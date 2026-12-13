@@ -13,6 +13,10 @@
 //! preempted with RECOMPUTE: its blocks are released and its prompt is
 //! extended by the generated tokens so nothing is lost.
 
+pub mod kv_connector;
+
+pub use kv_connector::{KVConnector, NoopKVConnector};
+
 use std::collections::VecDeque;
 
 use engine_core::{EngineError, Result, SchedulerConfig, SequenceRequest, StopReason};
@@ -121,6 +125,8 @@ pub struct Scheduler {
     /// Models with recurrent state cannot resume from a cached prefix (the
     /// state at the prefix end is not cached), so prefix reuse is disabled.
     pub recurrent: bool,
+    /// Reserved PD-disaggregation hook (plan 3.1-3); no-op on a single node.
+    pub kv_connector: std::sync::Arc<dyn KVConnector>,
 }
 
 impl Scheduler {
@@ -135,6 +141,7 @@ impl Scheduler {
             eos_token_id: None,
             watermark_blocks: 1,
             recurrent: false,
+            kv_connector: std::sync::Arc::new(NoopKVConnector),
         }
     }
 
@@ -387,6 +394,27 @@ impl Scheduler {
         e.num_cached_tokens = matched;
         e.seq.num_computed_tokens = matched;
         e.seq.num_cached_tokens = matched;
+        // A request whose prompt alone needs more blocks than the whole pool
+        // can never be admitted: fail it permanently instead of re-queueing it
+        // forever (which would hang the caller).
+        let prompt_blocks = e.seq.prompt_tokens.len().div_ceil(bs);
+        if prompt_blocks > self.pool.num_blocks() {
+            self.cache.release_match(
+                &e.seq.prompt_tokens[..matched],
+                matched,
+                &e.cached_blocks,
+                &mut self.pool,
+            );
+            e.blocks.free(&mut self.pool);
+            out.failed.push((
+                e.seq.request_id,
+                format!(
+                    "prompt needs {prompt_blocks} KV blocks but the pool holds only {}",
+                    self.pool.num_blocks()
+                ),
+            ));
+            return Ok(false);
+        }
         let remaining = e.seq.remaining_prefill_tokens().max(1);
         let n = remaining
             .min(self.config.per_request_chunk_cap)

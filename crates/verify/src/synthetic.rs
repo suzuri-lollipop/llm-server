@@ -883,6 +883,8 @@ pub fn write_qwen4_with(
             );
         } else {
             // gated DeltaNet: qkv = [q(H*D) | k(H*D) | v(H*D)], gate z (H*D)
+            // NOTE: despite the "attn_" name this is the DeltaNet block's weight,
+            // so it follows zero_ssm (not zero_gqa).
             mat0(
                 &mut rng,
                 &mut w,
@@ -891,7 +893,7 @@ pub fn write_qwen4_with(
                 sh.n,
                 0.05,
                 ty,
-                zero_gqa,
+                zero_ssm,
             )?;
             mat0(
                 &mut rng,

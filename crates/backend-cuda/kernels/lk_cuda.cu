@@ -334,22 +334,21 @@ __global__ void k_gemv_q4_0(const float * __restrict__ x, const uint8_t * __rest
         const uint8_t * blk = wr + b * 18;
         float d = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
         int base = b * 32;
-        float wlo = 0.f, whi = 0.f;
+        // lanes 0..15 carry the two nibbles of byte `lane`; lanes 16..31 idle.
+        // All x reads stay within [base, base+31] (no out-of-bounds on the last block).
         if (lane < 16) {
             uint8_t q = blk[2 + lane];
-            wlo = (float) ((int) (q & 0x0f) - 8) * d;
-            whi = (float) ((int) (q >> 4) - 8) * d;
-        }
-        float xlo = (lane < 16) ? x[base + lane] : 0.f;
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            if (j < m) {
-                float xl = x[(size_t) j * k + base + lane];
-                float xh = x[(size_t) j * k + base + 16 + lane];
-                acc[j] += xl * wlo + xh * whi;
+            float wlo = (float) ((int) (q & 0x0f) - 8) * d;
+            float whi = (float) ((int) (q >> 4) - 8) * d;
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (j < m) {
+                    float xl = x[(size_t) j * k + base + lane];
+                    float xh = x[(size_t) j * k + base + 16 + lane];
+                    acc[j] += xl * wlo + xh * whi;
+                }
             }
         }
-        (void) xlo;
     }
     #pragma unroll
     for (int j = 0; j < 4; ++j) {

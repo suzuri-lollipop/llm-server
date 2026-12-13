@@ -1153,6 +1153,15 @@ impl ComputeBackend for CudaBackend {
                 EngineError::Backend(format!("attention: no KV cache for {layer_prefix}"))
             })?;
         let (hd, n_kv) = (layer.head_dim, layer.num_kv_heads);
+        // The warp-per-(token,head) kernel splits head_dim across 32 lanes; it
+        // is only correct for head_dim <= 32. Fail closed rather than silently
+        // computing the first 32 dims and leaving the rest garbage (real Qwen4
+        // uses head_dim 256). See docs/review for the tiled-kernel follow-up.
+        if hd > 32 {
+            return Err(EngineError::Backend(format!(
+                "cuda attention: head_dim {hd} > 32 is not supported by the current kernel (use --backend cpu)"
+            )));
+        }
         let n_heads = q_cols / hd;
         let row_len = n_kv * hd;
         let slots: Vec<i32> = ctx.slot_mapping.to_vec();

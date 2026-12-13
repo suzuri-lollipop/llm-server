@@ -122,20 +122,15 @@ impl ForwardStream {
         StreamTicket { rx }
     }
 
-    /// Queue a model forward.
-    #[allow(clippy::too_many_arguments)]
+    /// Queue a model forward. `attn` must already carry `seq_ids` / `history`.
     pub fn submit_forward(
         &self,
         model: Arc<dyn engine_core::CausalLM>,
         input_ids: Vec<u32>,
         positions: Vec<u32>,
-        mut attn: OwnedAttentionMetadata,
+        attn: OwnedAttentionMetadata,
         low_latency: bool,
-        seq_ids: Vec<u64>,
-        history: Vec<Vec<u32>>,
     ) -> StreamTicket<TensorHandle> {
-        attn.seq_ids = seq_ids;
-        attn.history = history;
         self.submit(move |b| model.forward(&input_ids, &positions, &attn.context(b, low_latency)))
     }
 

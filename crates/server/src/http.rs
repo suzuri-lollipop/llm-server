@@ -426,7 +426,14 @@ async fn completions(
         temperature: req.temperature.unwrap_or(0.0),
         top_p: req.top_p.unwrap_or(1.0),
         seed: req.seed,
-        stop: req.stop.as_ref().map(|_| vec![]).unwrap_or_default(),
+        stop: req
+            .stop
+            .as_ref()
+            .map(|s| match s {
+                StopField::One(x) => vec![x.clone()],
+                StopField::Many(v) => v.clone(),
+            })
+            .unwrap_or_default(),
         ..SamplingParams::default()
     };
     let id = format!("cmpl-{}", s.next_id.fetch_add(1, Ordering::Relaxed));

@@ -125,9 +125,18 @@ impl HighThroughputEngine {
     /// nothing is runnable (idle).
     pub fn submit_step(&mut self) -> Result<Option<StepTicket>> {
         let out = self.scheduler.schedule()?;
-        if out.input_ids.is_empty() {
-            // Failed requests surface even without a forward.
+        if out.input_ids.is_empty() && out.failed.is_empty() {
             return Ok(None);
+        }
+        if out.input_ids.is_empty() {
+            // Nothing to forward, but requests failed admission (e.g. KV pool
+            // too small): surface them through collect_step so callers can end
+            // the request instead of hanging.
+            return Ok(Some(StepTicket {
+                out,
+                params: Vec::new(),
+                forward: None,
+            }));
         }
         let params: Vec<SamplingParams> = out
             .scheduled
@@ -170,6 +179,9 @@ impl HighThroughputEngine {
             self.backend.reset_recurrent_state(*id);
         }
         self.pending_batch_tokens = out.num_tokens();
+        let mut attn = attn;
+        attn.seq_ids = seq_ids;
+        attn.history = history;
         let forward = match &self.stream {
             Some(stream) => stream.submit_forward(
                 Arc::clone(&self.model),
@@ -177,8 +189,6 @@ impl HighThroughputEngine {
                 out.positions.clone(),
                 attn,
                 false,
-                seq_ids,
-                history,
             ),
             None => {
                 // Run inline on the calling thread but keep the ticket API.
@@ -204,17 +214,29 @@ impl HighThroughputEngine {
             params,
             forward,
         } = ticket;
-        let logits = forward
-            .ok_or_else(|| {
-                engine_core::EngineError::InvalidArgument("step already collected".into())
-            })?
-            .wait()?;
-        self.last_logits = Some(logits.clone());
-        self.last_logits_rows = out.scheduled.iter().map(|s| s.request_id).collect();
-        let sampled = self
-            .backend
-            .sample_next_tokens(&logits, out.scheduled.len(), &params)?;
-        Ok(self.scheduler.update_after_forward(&out, &sampled))
+        let mut results = match forward {
+            Some(f) => {
+                let logits = f.wait()?;
+                self.last_logits = Some(logits.clone());
+                self.last_logits_rows = out.scheduled.iter().map(|s| s.request_id).collect();
+                let sampled =
+                    self.backend
+                        .sample_next_tokens(&logits, out.scheduled.len(), &params)?;
+                self.scheduler.update_after_forward(&out, &sampled)
+            }
+            None => Vec::new(),
+        };
+        // Requests that failed admission (e.g. KV pool too small) must still
+        // terminate so callers do not hang waiting for tokens.
+        for (id, _why) in &out.failed {
+            self.backend.reset_recurrent_state(*id);
+            results.push(StepOutput::Finished {
+                request_id: *id,
+                reason: engine_core::StopReason::Cancelled,
+                token: None,
+            });
+        }
+        Ok(results)
     }
 
     /// Synchronous convenience: submit + collect (the plan's `step_batched`).

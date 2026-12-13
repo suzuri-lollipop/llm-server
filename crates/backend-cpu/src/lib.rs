@@ -1116,16 +1116,22 @@ impl ComputeBackend for CpuBackend {
                     let vt = &vv[(t * heads + h) * dv..(t * heads + h + 1) * dv];
                     let decay = gv[t * heads + h].exp();
                     let b = bv[t * heads + h];
+                    // 1) decay the whole state first (ggml ops.cpp / Maya SPEC 5.4)
+                    for x in s.iter_mut() {
+                        *x *= decay;
+                    }
+                    // 2) delta from the DECAYED state, all rows before any update
                     let mut delta = vec![0f32; dv];
                     for j in 0..dv {
                         let row = &s[j * dk..(j + 1) * dk];
                         let sum: f32 = row.iter().zip(kt).map(|(a, b)| a * b).sum();
                         delta[j] = (vt[j] - sum) * b;
                     }
+                    // 3) rank-1 update
                     for j in 0..dv {
                         let row = &mut s[j * dk..(j + 1) * dk];
                         for i in 0..dk {
-                            row[i] = row[i] * decay + kt[i] * delta[j];
+                            row[i] += kt[i] * delta[j];
                         }
                     }
                     let o = &mut out[(t * heads + h) * dv..(t * heads + h + 1) * dv];

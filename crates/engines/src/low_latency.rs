@@ -316,6 +316,36 @@ impl LowLatencyEngine {
                     let (accepted, bonus) = self.step_single_speculative(req, state, &drafts)?;
                     self.stats.draft_tokens += drafts.len() as u64;
                     self.stats.accepted_draft_tokens += accepted as u64;
+                    // Speculative decoding must match greedy exactly: stop at the
+                    // first accepted EOS draft (or max_tokens), discarding the
+                    // remaining drafts and the bonus token.
+                    let stop_at = drafts[..accepted]
+                        .iter()
+                        .position(|&t| Some(t) == eos && !req.sampling.ignore_eos)
+                        .or_else(|| {
+                            if max_new > 0 && generated + accepted >= max_new {
+                                Some(max_new - generated)
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(p) = stop_at {
+                        // generated_tokens currently ends with drafts[..accepted] + bonus;
+                        // keep only drafts[..=p].
+                        let drop = (accepted - p) + 1;
+                        req.generated_tokens
+                            .truncate(req.generated_tokens.len() - drop);
+                        for t in &drafts[..=p] {
+                            on_token(*t, req);
+                        }
+                        let reason = if Some(drafts[p]) == eos && !req.sampling.ignore_eos {
+                            StopReason::EosToken
+                        } else {
+                            StopReason::Length
+                        };
+                        req.finish(reason);
+                        return Ok(reason);
+                    }
                     generated += accepted;
                     for t in &drafts[..accepted] {
                         on_token(*t, req);

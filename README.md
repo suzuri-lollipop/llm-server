@@ -68,7 +68,7 @@ cmake -B refs/llama.cpp/build -S refs/llama.cpp -DGGML_CUDA=OFF -DLLAMA_CURL=OFF
 | 逆量子化 12 種 vs ggml `dequantize_row_*` | 最大相対誤差 **0** |
 | 単一トークン logits vs 独立 f64 参照 | 最大誤差 **4.6e-6** |
 | greedy トークン列 vs llama.cpp (11 量子化 + 合成 dense/MoE × F32/Q4_K_M/Q6_K/Q8_0) | 全ステップ **argmax 一致** |
-| Qwen4 (`qwen4exp`) vs llama.cpp (合成モデル) | DeltaNet / gated attention 単体は 1e-6 台で一致。多層の組合せで argmax 一致、max logit 差 ~0.04-0.2 が残る (**未解決**、`docs/ir/03-moe-speculative.md`) |
+| Qwen4 (`qwen4exp`) vs llama.cpp (合成モデル) | 多層構成でも max logit 差 ~2.5e-4、argmax 全一致（`docs/review/REVIEW.md` で decay 順序バグを修正済み） |
 | CUDA (GEMV / GEMM / paged attention, packed Q8_0/Q4_0/Q4_K) vs CPU FP32 | 最大 logit 誤差 **3e-6** |
 | chunked prefill / バッチ / プリエンプション / prefix 共有 vs full prefill | **bit-identical** |
 | 投機的デコード (n-gram) vs greedy | トークン列完全一致 |

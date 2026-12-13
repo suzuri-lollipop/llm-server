@@ -50,7 +50,7 @@ HF 側は `Qwen4MoeForCausalLM` / `Qwen4ForCausalLM` / `Qwen4ExpForCausalLM` が
 | 両方有効 (2 層, T=1 / T=2 / T=4) | 1.7e-4 / 3.9e-2 / 5.1e-2 |
 | 4 層フルモデル (argmax 一致) | 1.8e-1 |
 
-各ブロック単体はオラクルと一致するが、DeltaNet 層の出力が後続の attention 層に入るとき (T >= 2) に差が残る。argmax は全ステップで一致。未解決の差として記録し、`qwen4_bisect` で再現できる。
+**解決済み（レビュー `docs/review/REVIEW.md` §1）**: 原因は (A) `gated_delta_net` の decay 適用順序が仕様と逆（減衰前に delta を計算していた）ことと、(B) bisect のゼロ化が `attn_qkv_gate` を GQA 側に誤分類し DeltaNet の状態再帰を実際に exercising していなかったこと、の2点。修正後は両方有効な多層構成でも max|Δlogit| ~2.5e-4（許容 1e-2 で PASS）。残る ~1e-4 は融合/非融合ミキサーの FMA 順序差（Maya SPEC 3.2）。回帰テスト `review_regressions.rs::gated_delta_net_decay_order` で固定。
 
 ## 3. 投機的デコードの設計
 
