@@ -161,6 +161,30 @@ __global__ void k_silu_mul(const float * g, const float * u, float * out, int n)
     if (i < n) out[i] = g[i] / (1.f + expf(-g[i])) * u[i];
 }
 
+__global__ void k_silu(const float * x, float * out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = x[i] / (1.f + expf(-x[i]));
+}
+
+__global__ void k_mul(const float * a, const float * b, float * out, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = a[i] * b[i];
+}
+
+extern "C" int lk_silu(const float * x, float * out, int n) {
+    int t = 256;
+    k_silu<<<(n + t - 1) / t, t>>>(x, out, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int lk_mul(const float * a, const float * b, float * out, int n) {
+    int t = 256;
+    k_mul<<<(n + t - 1) / t, t>>>(a, b, out, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
 extern "C" int lk_silu_mul(const float * g, const float * u, float * out, int n) {
     int t = 256;
     k_silu_mul<<<(n + t - 1) / t, t>>>(g, u, out, n);

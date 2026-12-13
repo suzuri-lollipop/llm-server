@@ -24,7 +24,8 @@ pub use backend::{
     AttentionMetadata, ComputeBackend, ForwardContext, KernelDispatchProfile, MatmulKernel,
 };
 pub use config::{
-    EngineConfig, ModelConfig, PreemptionMode, QuantType, RopeType, SamplingParams, SchedulerConfig,
+    EngineConfig, ModelConfig, PleConfig, PreemptionMode, QuantType, Qwen4Config, RopeType,
+    SamplingParams, SchedulerConfig,
 };
 pub use error::EngineError;
 pub use model::{CausalLM, SupportsMTP, SupportsMoE, SupportsRecurrentState, SupportsVision};

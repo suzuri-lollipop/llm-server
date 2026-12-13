@@ -11,6 +11,21 @@
 
 use std::sync::Arc;
 
+pub mod qwen4;
+
+pub use qwen4::Qwen4ForCausalLM;
+
+/// Factory for Qwen4 (`qwen4exp`).
+pub fn qwen4_factory(config: &EngineConfig, prefix: &str) -> Arc<dyn CausalLM> {
+    Arc::new(Qwen4ForCausalLM::new(config, prefix))
+}
+
+/// True when the model keeps recurrent state (prefix caching must then start
+/// at position 0 and drafting must not skip state updates).
+pub fn model_is_recurrent(model: &dyn CausalLM) -> bool {
+    model.architecture() == "qwen4exp"
+}
+
 use engine_core::{
     CausalLM, ComputeBackend, EngineConfig, ForwardContext, KernelDispatchProfile, ModelConfig,
     ModelRegistry, Result, RopeType, SupportsMTP, SupportsMoE, TensorHandle,
@@ -342,6 +357,8 @@ pub fn register_all(registry: &mut ModelRegistry) {
     for name in ["qwen2moe", "qwen3moe", "mixtral", "phimoe", "granite_moe"] {
         registry.register_model(name, moe_factory);
     }
+    registry.register_model("qwen4exp", qwen4_factory);
+    registry.register_model("qwen4", qwen4_factory);
 }
 
 /// Convenience for binaries: register into the global registry once.

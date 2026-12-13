@@ -125,6 +125,7 @@ impl Spec {
             shared_expert_intermediate_size: self.shared_ffn,
             normalize_expert_weights: self.arch != "qwen2moe",
             tie_word_embeddings: false,
+            qwen4: None,
         }
     }
 
@@ -439,3 +440,737 @@ pub fn spec_engine_config(spec: &Spec) -> EngineConfig {
 
 #[allow(dead_code)]
 fn _unused(_b: Arc<dyn engine_core::ComputeBackend>) {}
+
+/// Qwen4 (`qwen4exp`) test model: hyper-connections, 3 gated-DeltaNet layers
+/// + 1 full-attention layer, PLE on layer 0, MoE with a shared expert.
+///
+/// Layout notes follow llama.cpp's loader (`src/models/qwen4exp.cpp`):
+/// per-head interleaved `attn_q = [q_h | gate_h]`, merged
+/// `attn_qkv_gate = [wqkv | wqkv_gate]`, `ssm_beta_alpha = [beta | alpha]`,
+/// `hc_*_down_inject = [down | inject]`, norm gammas folded to `1 + w`,
+/// `ssm_a = -exp(A_log)`.
+pub fn write_qwen4(
+    path: impl AsRef<Path>,
+    weight_type: QuantType,
+    seed: u64,
+) -> Result<(usize, Qwen4Shape)> {
+    write_qwen4_with(path, &Qwen4Shape::default(), weight_type, seed)
+}
+
+/// `write_qwen4` with an explicit shape (feature toggles for bisecting).
+#[allow(clippy::too_many_arguments)]
+pub fn write_qwen4_with(
+    path: impl AsRef<Path>,
+    sh: &Qwen4Shape,
+    weight_type: QuantType,
+    seed: u64,
+) -> Result<(usize, Qwen4Shape)> {
+    use gguf::{GgmlType, GgufValue, GgufWriter};
+    let sh = sh.clone();
+    let mut w = GgufWriter::new();
+    let a = "qwen4exp";
+    fn u32k(w: &mut GgufWriter, k: String, v: u32) {
+        w.add_u32(k, v);
+    }
+    u32k(&mut w, format!("{a}.block_count"), sh.layers as u32);
+    u32k(&mut w, format!("{a}.context_length"), 512);
+    u32k(&mut w, format!("{a}.embedding_length"), sh.n as u32);
+    u32k(&mut w, format!("{a}.attention.head_count"), sh.heads as u32);
+    u32k(
+        &mut w,
+        format!("{a}.attention.head_count_kv"),
+        sh.kv_heads as u32,
+    );
+    u32k(&mut w, format!("{a}.attention.key_length"), sh.dh as u32);
+    u32k(&mut w, format!("{a}.attention.value_length"), sh.dh as u32);
+    w.add_f32(format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
+    w.add_f32(format!("{a}.rope.freq_base"), 1_000_000.0);
+    w.add_metadata(
+        format!("{a}.rope.dimension_sections"),
+        GgufValue::Array(vec![
+            GgufValue::U32(16),
+            GgufValue::U32(8),
+            GgufValue::U32(8),
+            GgufValue::U32(0),
+        ]),
+    );
+    if sh.dense {
+        u32k(&mut w, format!("{a}.feed_forward_length"), sh.ffn as u32);
+    }
+    u32k(
+        &mut w,
+        format!("{a}.expert_count"),
+        if sh.dense { 0 } else { sh.experts as u32 },
+    );
+    u32k(
+        &mut w,
+        format!("{a}.expert_used_count"),
+        if sh.dense { 0 } else { 2 },
+    );
+    u32k(
+        &mut w,
+        format!("{a}.expert_feed_forward_length"),
+        sh.ffn as u32,
+    );
+    u32k(
+        &mut w,
+        format!("{a}.expert_shared_feed_forward_length"),
+        sh.shexp as u32,
+    );
+    u32k(&mut w, format!("{a}.hyper_connection.count"), sh.hc as u32);
+    u32k(
+        &mut w,
+        format!("{a}.hyper_connection.low_rank"),
+        sh.hc_lr as u32,
+    );
+    u32k(&mut w, format!("{a}.attention.indexer.head_count"), 2);
+    u32k(&mut w, format!("{a}.attention.indexer.key_length"), 32);
+    u32k(&mut w, format!("{a}.attention.indexer.top_k"), 64);
+    w.add_metadata(
+        format!("{a}.attention.compress_ratios"),
+        GgufValue::Array(vec![GgufValue::U32(0); sh.layers]),
+    );
+    u32k(&mut w, format!("{a}.ssm.conv_kernel"), sh.d_conv as u32);
+    u32k(
+        &mut w,
+        format!("{a}.ssm.inner_size"),
+        (sh.h * sh.d_state) as u32,
+    );
+    u32k(&mut w, format!("{a}.ssm.state_size"), sh.d_state as u32);
+    u32k(&mut w, format!("{a}.ssm.time_step_rank"), sh.h as u32);
+    u32k(&mut w, format!("{a}.ssm.group_count"), sh.h as u32);
+    u32k(
+        &mut w,
+        format!("{a}.full_attention_interval"),
+        sh.interval.max(1) as u32,
+    );
+    if let Some(pat) = &sh.pattern {
+        w.add_metadata(
+            format!("{a}.attention.recurrent_layers"),
+            GgufValue::Array(pat.iter().map(|&r| GgufValue::U32(r as u32)).collect()),
+        );
+    } else if sh.interval == 0 {
+        // every layer recurrent (the interval itself must stay > 0)
+        w.add_metadata(
+            format!("{a}.attention.recurrent_layers"),
+            GgufValue::Array(vec![GgufValue::U32(1); sh.layers]),
+        );
+    }
+    u32k(&mut w, format!("{a}.nextn_predict_layers"), 0);
+    u32k(&mut w, format!("{a}.vocab_size"), sh.vocab as u32);
+    w.add_str("general.architecture", a);
+    // PLE on layer 0
+    let ple_layer = (0..sh.layers)
+        .find(|&l| {
+            sh.pattern
+                .as_ref()
+                .map(|p| p[l])
+                .unwrap_or(sh.interval == 0 || (l + 1) % sh.interval.max(1) != 0)
+        })
+        .unwrap_or(0);
+    w.add_metadata(
+        format!("{a}.ple.layers"),
+        GgufValue::Array(if sh.with_ple {
+            vec![GgufValue::U32(ple_layer as u32)]
+        } else {
+            vec![]
+        }),
+    );
+    u32k(&mut w, format!("{a}.ple.ngram_size"), sh.ple_ngram as u32);
+    u32k(
+        &mut w,
+        format!("{a}.ple.heads_per_ngram"),
+        sh.ple_heads_per_ngram as u32,
+    );
+    u32k(&mut w, format!("{a}.ple.conv_kernel"), sh.ple_conv as u32);
+    u32k(&mut w, format!("{a}.ple.eos_token_id"), 2);
+    u32k(
+        &mut w,
+        format!("{a}.embedding_length_per_layer_input"),
+        sh.ple_dim as u32,
+    );
+    let n_heads = (sh.ple_ngram - 1) * sh.ple_heads_per_ngram;
+    w.add_metadata(
+        format!("{a}.ple.layer_multipliers"),
+        GgufValue::Array(
+            (0..sh.ple_ngram)
+                .map(|i| GgufValue::U64(1_000_003 + i as u64 * 7919))
+                .collect(),
+        ),
+    );
+    w.add_metadata(
+        format!("{a}.ple.head_offsets"),
+        GgufValue::Array(
+            (0..n_heads)
+                .map(|i| GgufValue::U64(i as u64 * (sh.ple_rows as u64 / n_heads as u64)))
+                .collect(),
+        ),
+    );
+    w.add_metadata(
+        format!("{a}.ple.head_vocab_sizes"),
+        GgufValue::Array(vec![
+            GgufValue::U64(sh.ple_rows as u64 / n_heads as u64);
+            n_heads
+        ]),
+    );
+    // tokenizer (dummy SPM)
+    w.add_str("tokenizer.ggml.model", "llama");
+    w.add_strings(
+        "tokenizer.ggml.tokens",
+        &(0..sh.vocab).map(|i| format!("<t{i}>")).collect::<Vec<_>>(),
+    );
+    w.add_metadata(
+        "tokenizer.ggml.scores",
+        GgufValue::Array((0..sh.vocab).map(|_| GgufValue::F32(-10.0)).collect()),
+    );
+    w.add_metadata(
+        "tokenizer.ggml.token_type",
+        GgufValue::Array(
+            (0..sh.vocab)
+                .map(|i| GgufValue::I32(if i < 3 { 3 } else { 1 }))
+                .collect(),
+        ),
+    );
+    u32k(&mut w, "tokenizer.ggml.bos_token_id".to_string(), 1);
+    u32k(&mut w, "tokenizer.ggml.eos_token_id".to_string(), 2);
+
+    let mut rng = Rng::new(seed);
+    let ty = weight_type;
+    let f32t = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    // zero_mode: 0 none, 1 all, 2 attention side (DeltaNet+GQA+PLE), 3 FFN side,
+    // or a bitmask (+16): 1 FFN, 2 DeltaNet, 4 GQA, 8 PLE
+    let bits = if sh.zero_mode >= 16 {
+        sh.zero_mode - 16
+    } else {
+        match sh.zero_mode {
+            1 => 15,
+            2 => 14,
+            3 => 1,
+            _ => 0,
+        }
+    };
+    let zero_ffn = bits & 1 != 0;
+    let zero_ssm = bits & 2 != 0;
+    let zero_gqa = bits & 4 != 0;
+    let zero_ple = bits & 8 != 0;
+    let zero_attn = zero_ssm && zero_gqa && zero_ple;
+    let zero_layers = zero_attn && zero_ffn;
+    let zero_ple_key = zero_ple;
+    let zero_ple_conv = zero_ple;
+    let zero_ple_value = zero_ple;
+    fn mat0(
+        rng: &mut Rng,
+        w: &mut GgufWriter,
+        name: String,
+        rows: usize,
+        cols: usize,
+        scale: f32,
+        ty: QuantType,
+        zero: bool,
+    ) -> Result<()> {
+        let data = if zero {
+            vec![0f32; rows * cols]
+        } else {
+            rand_matrix(rng, rows, cols, scale)
+        };
+        let packed = gguf::writer::quantize_matrix(&data, ty)?;
+        w.add_tensor(
+            name,
+            vec![cols as u64, rows as u64],
+            GgmlType::from_u32(ggml_type_id(ty)),
+            packed,
+        );
+        Ok(())
+    }
+    let norm = |rng: &mut Rng, n: usize| -> Vec<f32> {
+        (0..n).map(|_| 1.0 + rng.normal() * 0.1).collect()
+    };
+    mat0(
+        &mut rng,
+        &mut w,
+        "token_embd.weight".into(),
+        sh.vocab,
+        sh.n,
+        0.05,
+        ty,
+        zero_layers,
+    )?;
+    mat0(
+        &mut rng,
+        &mut w,
+        "output.weight".into(),
+        sh.vocab,
+        sh.n,
+        0.05,
+        ty,
+        zero_layers,
+    )?;
+    // head mixer (no inject)
+    w.add_tensor(
+        "output_hc_norm.weight".to_string(),
+        vec![sh.n as u64, sh.hc as u64],
+        GgmlType::F32,
+        f32t(&norm(&mut rng, sh.hc * sh.n)).to_vec(),
+    );
+    mat0(
+        &mut rng,
+        &mut w,
+        "output_hc_down.weight".into(),
+        sh.hc_lr,
+        sh.hc * sh.n,
+        0.05,
+        ty,
+        zero_layers,
+    )?;
+    mat0(
+        &mut rng,
+        &mut w,
+        "output_hc_up.weight".into(),
+        sh.hc * sh.n,
+        sh.hc_lr,
+        0.05,
+        ty,
+        zero_layers,
+    )?;
+    // PLE table (only when a layer uses it: unused tensors are refused)
+    if sh.with_ple {
+        mat0(
+            &mut rng,
+            &mut w,
+            "per_layer_token_embd.weight".into(),
+            sh.ple_rows,
+            sh.ple_dim,
+            0.05,
+            ty,
+            zero_layers,
+        )?;
+    }
+    let (hd, hk) = (sh.d_state, sh.h);
+    for l in 0..sh.layers {
+        let p = format!("blk.{l}");
+        for which in ["attn", "ffn"] {
+            w.add_tensor(
+                format!("{p}.hc_{which}_norm.weight"),
+                vec![sh.n as u64, sh.hc as u64],
+                GgmlType::F32,
+                f32t(&norm(&mut rng, sh.hc * sh.n)).to_vec(),
+            );
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.hc_{which}_down_inject.weight"),
+                sh.hc_lr + sh.hc,
+                sh.hc * sh.n,
+                0.05,
+                ty,
+                zero_layers,
+            )?;
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.hc_{which}_up.weight"),
+                sh.hc * sh.n,
+                sh.hc_lr,
+                0.05,
+                ty,
+                zero_layers,
+            )?;
+        }
+        let is_attn = sh
+            .pattern
+            .as_ref()
+            .map(|p| !p[l])
+            .unwrap_or(sh.interval > 0 && (l + 1) % sh.interval == 0);
+        if is_attn {
+            // full attention: attn_q rows interleaved [q_h | gate_h]
+            let (qg, k, v) = (
+                2 * sh.dh * sh.heads,
+                sh.dh * sh.kv_heads,
+                sh.dh * sh.kv_heads,
+            );
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.attn_q.weight"),
+                qg,
+                sh.n,
+                0.05,
+                ty,
+                zero_gqa,
+            )?;
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.attn_k.weight"),
+                k,
+                sh.n,
+                0.05,
+                ty,
+                zero_gqa,
+            )?;
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.attn_v.weight"),
+                v,
+                sh.n,
+                0.05,
+                ty,
+                zero_gqa,
+            )?;
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.attn_output.weight"),
+                sh.n,
+                sh.dh * sh.heads,
+                0.05,
+                ty,
+                zero_gqa,
+            )?;
+            // indexer tensors are mandatory in the file; unused with compress ratio 0
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.indexer.q_proj.weight"),
+                64,
+                sh.n,
+                0.05,
+                ty,
+                zero_gqa,
+            )?;
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.indexer.k_proj.weight"),
+                32,
+                sh.n,
+                0.05,
+                ty,
+                zero_gqa,
+            )?;
+            w.add_tensor(
+                format!("{p}.indexer.q_norm.weight"),
+                vec![32],
+                GgmlType::F32,
+                f32t(&norm(&mut rng, 32)).to_vec(),
+            );
+            w.add_tensor(
+                format!("{p}.indexer.k_norm.weight"),
+                vec![32],
+                GgmlType::F32,
+                f32t(&norm(&mut rng, 32)).to_vec(),
+            );
+            w.add_tensor(
+                format!("{p}.attn_q_norm.weight"),
+                vec![sh.dh as u64],
+                GgmlType::F32,
+                f32t(&norm(&mut rng, sh.dh)).to_vec(),
+            );
+            w.add_tensor(
+                format!("{p}.attn_k_norm.weight"),
+                vec![sh.dh as u64],
+                GgmlType::F32,
+                f32t(&norm(&mut rng, sh.dh)).to_vec(),
+            );
+        } else {
+            // gated DeltaNet: qkv = [q(H*D) | k(H*D) | v(H*D)], gate z (H*D)
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.attn_qkv_gate.weight"),
+                4 * hk * hd,
+                sh.n,
+                0.05,
+                ty,
+                zero_gqa,
+            )?;
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.ssm_conv1d.weight"),
+                3 * hk * hd,
+                sh.d_conv,
+                0.2,
+                QuantType::F32,
+                zero_ssm,
+            )?;
+            let dt: Vec<f32> = (0..hk).map(|_| rng.normal() * 0.1).collect();
+            w.add_tensor(
+                format!("{p}.ssm_dt.bias"),
+                vec![hk as u64],
+                GgmlType::F32,
+                f32t(&dt).to_vec(),
+            );
+            let a_log: Vec<f32> = (0..hk).map(|_| -(rng.normal() * 0.3 + 1.0).exp()).collect(); // folded -exp(A_log)
+            w.add_tensor(
+                format!("{p}.ssm_a"),
+                vec![hk as u64],
+                GgmlType::F32,
+                f32t(&a_log).to_vec(),
+            );
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.ssm_beta_alpha.weight"),
+                2 * hk,
+                sh.n,
+                0.5,
+                QuantType::F32,
+                zero_ssm,
+            )?;
+            w.add_tensor(
+                format!("{p}.ssm_norm.weight"),
+                vec![hd as u64],
+                GgmlType::F32,
+                f32t(&norm(&mut rng, hd)).to_vec(),
+            );
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.ssm_out.weight"),
+                sh.n,
+                hk * hd,
+                0.05,
+                ty,
+                zero_ssm,
+            )?;
+        }
+        if l == ple_layer && sh.with_ple {
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.ple_key.weight"),
+                sh.hc * sh.n,
+                sh.ple_dim * n_heads,
+                0.05,
+                ty,
+                zero_ple_key,
+            )?;
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.ple_value.weight"),
+                sh.n,
+                sh.ple_dim * n_heads,
+                0.05,
+                ty,
+                zero_ple_value,
+            )?;
+            for nm in ["ple_norm_key", "ple_norm_query", "ple_norm_conv"] {
+                w.add_tensor(
+                    format!("{p}.{nm}.weight"),
+                    vec![sh.n as u64, sh.hc as u64],
+                    GgmlType::F32,
+                    f32t(&norm(&mut rng, sh.hc * sh.n)).to_vec(),
+                );
+            }
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.ple_conv1d.weight"),
+                sh.hc * sh.n,
+                sh.ple_conv,
+                0.2,
+                QuantType::F32,
+                zero_ple_conv,
+            )?;
+        }
+        // MoE + shared expert (sigmoid gate)
+        if sh.dense {
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.ffn_gate.weight"),
+                sh.ffn,
+                sh.n,
+                0.05,
+                ty,
+                zero_ffn,
+            )?;
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.ffn_up.weight"),
+                sh.ffn,
+                sh.n,
+                0.05,
+                ty,
+                zero_ffn,
+            )?;
+            mat0(
+                &mut rng,
+                &mut w,
+                format!("{p}.ffn_down.weight"),
+                sh.n,
+                sh.ffn,
+                0.05,
+                ty,
+                zero_ffn,
+            )?;
+            continue;
+        }
+        mat0(
+            &mut rng,
+            &mut w,
+            format!("{p}.ffn_gate_inp.weight"),
+            sh.experts,
+            sh.n,
+            0.5,
+            QuantType::F32,
+            zero_ffn,
+        )?;
+        let (e, f) = (sh.experts, sh.ffn);
+        for (nm, dims, rows, cols) in [
+            ("ffn_gate_exps", [sh.n, f, e], e * f, sh.n),
+            ("ffn_up_exps", [sh.n, f, e], e * f, sh.n),
+            ("ffn_down_exps", [f, sh.n, e], e * sh.n, f),
+        ] {
+            let data = rand_matrix(&mut rng, rows, cols, 0.05);
+            let packed = gguf::writer::quantize_matrix(&data, ty)?;
+            w.add_tensor(
+                format!("{p}.{nm}.weight"),
+                dims.iter().map(|&x| x as u64).collect(),
+                GgmlType::from_u32(ggml_type_id(ty)),
+                packed,
+            );
+        }
+        mat0(
+            &mut rng,
+            &mut w,
+            format!("{p}.ffn_gate_shexp.weight"),
+            sh.shexp,
+            sh.n,
+            0.05,
+            ty,
+            zero_ffn,
+        )?;
+        mat0(
+            &mut rng,
+            &mut w,
+            format!("{p}.ffn_up_shexp.weight"),
+            sh.shexp,
+            sh.n,
+            0.05,
+            ty,
+            zero_ffn,
+        )?;
+        mat0(
+            &mut rng,
+            &mut w,
+            format!("{p}.ffn_down_shexp.weight"),
+            sh.n,
+            sh.shexp,
+            0.05,
+            ty,
+            zero_ffn,
+        )?;
+        mat0(
+            &mut rng,
+            &mut w,
+            format!("{p}.ffn_gate_inp_shexp.weight"),
+            1,
+            sh.n,
+            0.5,
+            QuantType::F32,
+            zero_ffn,
+        )?;
+    }
+    w.write_to(path)?;
+    Ok((sh.layers, sh))
+}
+
+#[derive(Clone, Debug)]
+pub struct Qwen4Shape {
+    pub layers: usize,
+    pub n: usize,
+    pub hc: usize,
+    pub hc_lr: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub dh: usize,
+    pub h: usize,
+    pub d_state: usize,
+    pub d_conv: usize,
+    pub experts: usize,
+    pub ffn: usize,
+    pub shexp: usize,
+    pub vocab: usize,
+    pub ple_ngram: usize,
+    pub ple_heads_per_ngram: usize,
+    pub ple_conv: usize,
+    pub ple_dim: usize,
+    pub ple_rows: usize,
+    /// Every `interval`-th layer is full attention (4 = layers 0-2 recurrent).
+    pub interval: usize,
+    pub with_ple: bool,
+    pub with_shared: bool,
+    /// Dense SwiGLU FFN instead of MoE.
+    pub dense: bool,
+    /// Which layer weights are zeroed (bisecting against the oracle):
+    /// 0 none, 1 all, 2 attention/DeltaNet side, 3 FFN side.
+    pub zero_mode: u8,
+    /// Explicit per-layer pattern (true = recurrent); overrides `interval`.
+    pub pattern: Option<Vec<bool>>,
+}
+
+impl Default for Qwen4Shape {
+    fn default() -> Self {
+        Self {
+            layers: 4,
+            n: 256,
+            hc: 4,
+            hc_lr: 64,
+            heads: 8,
+            kv_heads: 2,
+            dh: 32,
+            h: 4,
+            d_state: 32,
+            d_conv: 4,
+            experts: 4,
+            ffn: 256,
+            shexp: 128,
+            vocab: 320,
+            ple_ngram: 3,
+            ple_heads_per_ngram: 2,
+            ple_conv: 3,
+            ple_dim: 64,
+            ple_rows: 256,
+            interval: 4,
+            with_ple: true,
+            with_shared: true,
+            dense: false,
+            zero_mode: 0,
+            pattern: None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod qwen4_tests {
+    #[test]
+    fn writes_qwen4() {
+        let dir = std::env::temp_dir().join(format!("q4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("q4.gguf");
+        let r = super::write_qwen4(&p, engine_core::QuantType::F32, 1);
+        eprintln!(
+            "result {:?} size {:?}",
+            r.as_ref().err(),
+            std::fs::metadata(&p).map(|m| m.len())
+        );
+        r.unwrap();
+        let f = gguf::GgufFile::open(&p).unwrap();
+        eprintln!("{} tensors", f.tensors.len());
+        let cfg = gguf::read_model_config(&f).unwrap();
+        eprintln!(
+            "{:?}",
+            cfg.qwen4.as_ref().map(|q| (
+                q.hc_count,
+                q.ssm_num_v_heads,
+                q.is_recurrent.clone(),
+                q.mtp_block
+            ))
+        );
+    }
+}

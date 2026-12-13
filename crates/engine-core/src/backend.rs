@@ -106,6 +106,11 @@ pub struct ForwardContext<'a> {
     pub max_blocks_per_seq: usize,
     pub max_seq_len: usize,
     pub backend: &'a dyn ComputeBackend,
+    /// Request id of every sequence in the batch (recurrent state is keyed
+    /// by request so it survives chunked prefill and batching).
+    pub seq_ids: &'a [u64],
+    /// Tokens of every sequence that precede this batch (for n-gram lookups).
+    pub history: &'a [Vec<u32>],
 }
 
 impl<'a> ForwardContext<'a> {
@@ -123,6 +128,8 @@ impl<'a> ForwardContext<'a> {
             max_blocks_per_seq: attn.max_blocks_per_seq,
             max_seq_len: attn.max_seq_len,
             backend,
+            seq_ids: &[],
+            history: &[],
         }
     }
 
@@ -219,6 +226,12 @@ pub trait ComputeBackend: Send + Sync {
     /// compute the vocabulary projection only for the positions that emit.
     fn gather_rows(&self, input: &TensorHandle, rows: &[u32]) -> Result<TensorHandle>;
 
+    /// `silu(x)` element-wise.
+    fn silu(&self, x: &TensorHandle) -> Result<TensorHandle>;
+
+    /// Element-wise product.
+    fn mul(&self, a: &TensorHandle, b: &TensorHandle) -> Result<TensorHandle>;
+
     /// `sigmoid(x)` element-wise.
     fn sigmoid(&self, x: &TensorHandle) -> Result<TensorHandle>;
 
@@ -275,6 +288,96 @@ pub trait ComputeBackend: Send + Sync {
         num_seqs: usize,
         params: &[SamplingParams],
     ) -> Result<Vec<u32>>;
+
+    // --------------------------------------------------------- grouped ops
+    /// Reinterpret a tensor's elements as `[rows, cols]` (no data movement).
+    fn reshape(&self, x: &TensorHandle, rows: usize, cols: usize) -> Result<TensorHandle>;
+    /// Split `[T, a + b]` along the last axis into `[T, a]` and `[T, b]`.
+    fn split_cols(&self, x: &TensorHandle, a: usize) -> Result<(TensorHandle, TensorHandle)>;
+
+    /// `x` `[T, n]` -> `[T, G*n]` with every row repeated per group.
+    fn repeat_groups(&self, x: &TensorHandle, groups: usize) -> Result<TensorHandle>;
+
+    /// `x` `[T, G*n]` viewed as `[T, G, n]`: normalize each group to unit
+    /// L2 length (`x / max(|x|, eps)`), per `(T, G)`.
+    fn l2norm_groups(&self, x: &TensorHandle, groups: usize, eps: f32) -> Result<TensorHandle>;
+
+    /// `x` `[T, G*n]` scaled by `s[t, g]` per group -> `[T, G*n]`.
+    fn mul_group_scale(
+        &self,
+        x: &TensorHandle,
+        s: &TensorHandle,
+        groups: usize,
+    ) -> Result<TensorHandle>;
+
+    /// PLE gate: for `a`, `b` `[T, G*n]`, `s[t,g] = (a·b)/sqrt(n)`, returns
+    /// `sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))` as `[T, G]`.
+    fn ple_gate(&self, a: &TensorHandle, b: &TensorHandle, groups: usize) -> Result<TensorHandle>;
+
+    // ------------------------------------------------------- recurrent layers
+    /// Grouped RMSNorm: `x` is `[T, G, n]`; normalize over `n` per group and
+    /// scale by `gamma[g, :]` (`[G, n]`). Hyper-connection norms use this.
+    fn rmsnorm_groups(
+        &self,
+        x: &TensorHandle,
+        gamma_prefix: &str,
+        groups: usize,
+        eps: f32,
+    ) -> Result<TensorHandle>;
+
+    /// Mean over the group axis of `[T, G, n]` -> `[T, n]`.
+    fn group_mean(&self, x: &TensorHandle, groups: usize) -> Result<TensorHandle>;
+
+    /// `res[t, g, :] += block[t, :] * w[t, g]` for `res` `[T, G, n]`, `block`
+    /// `[T, n]`, `w` `[T, G]`. Returns the updated residual.
+    fn add_grouped_scale(
+        &self,
+        res: &TensorHandle,
+        block: &TensorHandle,
+        w: &TensorHandle,
+        groups: usize,
+    ) -> Result<TensorHandle>;
+
+    /// Make room for the recurrent state of `n_seqs` sequences in `layer`.
+    fn allocate_recurrent_state(
+        &self,
+        layer_prefix: &str,
+        conv_channels: usize,
+        conv_hist: usize,
+        state_heads: usize,
+        state_dim: usize,
+    ) -> Result<()>;
+
+    /// Drop the recurrent state (DeltaNet state and conv histories) of a request.
+    fn reset_recurrent_state(&self, request_id: u64);
+
+    /// Depthwise causal convolution with per-sequence history stored in the
+    /// backend: `out[c, t] = sum_k w[k, c] * x[c, t - (K-1-k) * dilation]`.
+    /// `x` is `[T, C]` in batch order; tokens of a sequence are contiguous.
+    fn depthwise_conv1d(
+        &self,
+        layer_prefix: &str,
+        x: &TensorHandle,
+        weight_prefix: &str,
+        dilation: usize,
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle>;
+
+    /// Gated DeltaNet recurrence of one layer over the batch tokens, in
+    /// sequence order, updating and reading the per-request state.
+    /// `q`, `k` are `[T, H*dk]` (l2-normalized), `v` `[T, H*dv]`,
+    /// `g` `[T, H]` (log decay), `beta` `[T, H]`. Returns `[T, H*dv]`.
+    #[allow(clippy::too_many_arguments)]
+    fn gated_delta_net(
+        &self,
+        layer_prefix: &str,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        v: &TensorHandle,
+        g: &TensorHandle,
+        beta: &TensorHandle,
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle>;
 
     // --------------------------------------------------------------- KV cache
     /// Create (or resize) the paged KV cache of one layer.

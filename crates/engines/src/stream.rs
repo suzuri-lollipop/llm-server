@@ -21,6 +21,10 @@ pub struct OwnedAttentionMetadata {
     pub block_tables: Vec<i32>,
     pub max_blocks_per_seq: usize,
     pub max_seq_len: usize,
+    /// Request id per sequence (recurrent state key).
+    pub seq_ids: Vec<u64>,
+    /// Tokens preceding the batch, per sequence (n-gram lookups).
+    pub history: Vec<Vec<u32>>,
 }
 
 impl OwnedAttentionMetadata {
@@ -42,6 +46,8 @@ impl OwnedAttentionMetadata {
             max_blocks_per_seq: self.max_blocks_per_seq,
             max_seq_len: self.max_seq_len,
             backend,
+            seq_ids: &self.seq_ids,
+            history: &self.history,
         }
     }
 }
@@ -117,14 +123,19 @@ impl ForwardStream {
     }
 
     /// Queue a model forward.
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_forward(
         &self,
         model: Arc<dyn engine_core::CausalLM>,
         input_ids: Vec<u32>,
         positions: Vec<u32>,
-        attn: OwnedAttentionMetadata,
+        mut attn: OwnedAttentionMetadata,
         low_latency: bool,
+        seq_ids: Vec<u64>,
+        history: Vec<Vec<u32>>,
     ) -> StreamTicket<TensorHandle> {
+        attn.seq_ids = seq_ids;
+        attn.history = history;
         self.submit(move |b| model.forward(&input_ids, &positions, &attn.context(b, low_latency)))
     }
 

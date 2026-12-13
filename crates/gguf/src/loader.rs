@@ -5,11 +5,215 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use engine_core::{
-    ComputeBackend, EngineConfig, EngineError, ModelConfig, QuantType, Result, RopeType,
-    SchedulerConfig, WeightData,
+    ComputeBackend, EngineConfig, EngineError, ModelConfig, PleConfig, QuantType, Qwen4Config,
+    Result, RopeType, SchedulerConfig, WeightData,
 };
 
 use crate::file::{GgufFile, GgufValue};
+
+/// Read the `qwen4exp` hyper-parameters. The QSA indexer (sparse attention) is
+/// rejected fail-closed: this engine runs the full-attention layers densely,
+/// which is exact only for files without indexer tensors.
+fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> {
+    let ak = |name: &str| file.arch_key(name);
+    let u = |name: &str| -> Result<usize> {
+        ak(name)
+            .and_then(GgufValue::as_u64)
+            .map(|v| v as usize)
+            .ok_or_else(|| EngineError::Format(format!("qwen4exp: missing {name}")))
+    };
+    let u64s = |name: &str| -> Vec<u64> {
+        ak(name)
+            .and_then(GgufValue::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
+            .unwrap_or_default()
+    };
+    // Indexer tensors are mandatory in the format, but with every compress
+    // ratio at 0 the reference runs the attention layers densely and the
+    // indexer is never evaluated; sparse selection is what we refuse.
+    let compress: Vec<u64> = u64s("attention.compress_ratios");
+    if compress.iter().any(|&c| c > 0) {
+        return Err(EngineError::Format(
+            "qwen4exp: this file carries a QSA indexer (sparse attention); the engine does not implement it yet, refusing to run it inexactly".into(),
+        ));
+    }
+    let hc_count = u("hyper_connection.count")?;
+    let hc_low_rank = u("hyper_connection.low_rank")?;
+    let ssm_d_conv = u("ssm.conv_kernel")?;
+    let ssm_d_inner = u("ssm.inner_size")?;
+    let ssm_d_state = u("ssm.state_size")?;
+    let ssm_num_v_heads = u("ssm.time_step_rank")?;
+    let ssm_num_k_heads = u("ssm.group_count")?;
+    if ssm_num_k_heads != ssm_num_v_heads {
+        return Err(EngineError::Format(format!(
+            "qwen4exp: {ssm_num_k_heads} linear-attention key heads with {ssm_num_v_heads} value heads needs the tiled V-head order, which is not implemented"
+        )));
+    }
+    if ssm_d_state * ssm_num_v_heads != ssm_d_inner {
+        return Err(EngineError::Format(
+            "qwen4exp: ssm.inner_size must equal state_size * time_step_rank".into(),
+        ));
+    }
+    let n_all = file
+        .tensors
+        .iter()
+        .filter(|t| t.name.starts_with("blk."))
+        .filter_map(|t| t.name[4..].split('.').next())
+        .filter_map(|d| d.parse::<usize>().ok())
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(num_layers);
+    let interval = ak("full_attention_interval")
+        .and_then(GgufValue::as_u64)
+        .unwrap_or(4) as usize;
+    let mut is_recurrent = vec![false; num_layers];
+    if let Some(arr) = ak("attention.recurrent_layers").and_then(GgufValue::as_array) {
+        for (i, v) in arr.iter().take(num_layers).enumerate() {
+            is_recurrent[i] = v.as_u64().unwrap_or(0) != 0;
+        }
+    } else {
+        for (i, r) in is_recurrent.iter_mut().enumerate() {
+            // interval 0: every layer is linear attention
+            *r = interval == 0 || (i + 1) % interval != 0;
+        }
+    }
+    let ple_layers: Vec<u64> = u64s("ple.layers");
+    let ple = if ple_layers.is_empty() {
+        None
+    } else {
+        Some(PleConfig {
+            layers: ple_layers.iter().map(|&l| l as usize).collect(),
+            ngram_size: u("ple.ngram_size")?,
+            heads_per_ngram: u("ple.heads_per_ngram")?,
+            conv_kernel: u("ple.conv_kernel")?,
+            layer_multipliers: u64s("ple.layer_multipliers"),
+            head_offsets: u64s("ple.head_offsets"),
+            head_vocab_sizes: u64s("ple.head_vocab_sizes"),
+            eos_token_id: ak("ple.eos_token_id")
+                .and_then(GgufValue::as_u64)
+                .unwrap_or(2) as u32,
+            head_dim: u("embedding_length_per_layer_input").unwrap_or(0),
+        })
+    };
+    let mtp_block = n_all > num_layers;
+    Ok(Qwen4Config {
+        hc_count,
+        hc_low_rank,
+        ssm_d_conv,
+        ssm_d_inner,
+        ssm_d_state,
+        ssm_num_v_heads,
+        ssm_num_k_heads,
+        is_recurrent,
+        ple,
+        mtp_block,
+    })
+}
+
+/// Split the merged Qwen4 tensors into canonical parts. Returns `None` for
+/// tensors that are not merged.
+///
+/// * `blk.l.attn_q` (attention layers): `[q_h | gate_h]` interleaved per
+///   head -> `self_attn.q_proj` / `self_attn.gate_proj` (row gather, f32).
+/// * `blk.l.attn_qkv_gate` (linear layers): `[wqkv | wqkv_gate]` ->
+///   `linear_attn.qkv_proj` / `linear_attn.gate_proj` (zero-copy rows).
+/// * `blk.l.ssm_beta_alpha`: `[beta | alpha]` (zero-copy rows).
+/// * `blk.l.hc_*_down_inject`: `[down | inject]` (zero-copy rows).
+fn split_qwen4_tensor(
+    file: &GgufFile,
+    t: &crate::TensorInfo,
+    cfg: &EngineConfig,
+) -> Result<Option<Vec<(String, WeightData)>>> {
+    if cfg.model.qwen4.is_none() {
+        return Ok(None);
+    }
+    let q4 = cfg.model.qwen4.as_ref().unwrap();
+    let w = file.weight(t)?;
+    if w.shape.len() < 2 {
+        return Ok(None);
+    }
+    let (rows, cols) = (w.shape[0], w.shape[1]);
+    let base = t.name.trim_end_matches(".weight").trim_end_matches(".bias");
+    let Some(rest) = base.strip_prefix("blk.") else {
+        return Ok(None);
+    };
+    let Some((layer_s, tail)) = rest.split_once('.') else {
+        return Ok(None);
+    };
+    let Ok(layer) = layer_s.parse::<usize>() else {
+        return Ok(None);
+    };
+    if layer >= cfg.model.num_layers {
+        return Ok(None); // MTP block tensors are not loaded by the trunk
+    }
+    let lp = format!("model.layers.{layer}");
+    let part =
+        |w: &WeightData, start: usize, end: usize| -> Result<WeightData> { w.rows(start, end) };
+    let out = match tail {
+        "attn_q" if !q4.is_recurrent(layer) => {
+            // per-head interleave [q_h | gate_h], dh = head_dim
+            let dh = cfg.model.head_dim();
+            let heads = rows / (2 * dh);
+            let f = crate::dequant::dequantize_weight(&w)?;
+            let mut q = Vec::with_capacity(heads * dh * cols);
+            let mut g = Vec::with_capacity(heads * dh * cols);
+            for h in 0..heads {
+                let rq = h * 2 * dh;
+                q.extend_from_slice(&f[rq * cols..(rq + dh) * cols]);
+                g.extend_from_slice(&f[(rq + dh) * cols..(rq + 2 * dh) * cols]);
+            }
+            let bytes = |v: Vec<f32>| {
+                bytes::Bytes::from(v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+            };
+            vec![
+                (
+                    format!("{lp}.self_attn.q_proj"),
+                    WeightData::new(vec![heads * dh, cols], QuantType::F32, bytes(q))?,
+                ),
+                (
+                    format!("{lp}.self_attn.gate_proj"),
+                    WeightData::new(vec![heads * dh, cols], QuantType::F32, bytes(g))?,
+                ),
+            ]
+        }
+        "attn_qkv_gate" => {
+            let h = q4.ssm_num_v_heads;
+            let n_qkv = q4.ssm_num_k_heads * q4.ssm_d_state * 2 + h * q4.ssm_d_state;
+            if rows <= n_qkv {
+                return Ok(None);
+            }
+            vec![
+                (format!("{lp}.linear_attn.qkv_proj"), part(&w, 0, n_qkv)?),
+                (
+                    format!("{lp}.linear_attn.gate_proj"),
+                    part(&w, n_qkv, rows)?,
+                ),
+            ]
+        }
+        "ssm_beta_alpha" => {
+            let h = q4.ssm_num_v_heads;
+            vec![
+                (format!("{lp}.linear_attn.beta_proj"), part(&w, 0, h)?),
+                (format!("{lp}.linear_attn.alpha_proj"), part(&w, h, rows)?),
+            ]
+        }
+        "hc_attn_down_inject" | "hc_ffn_down_inject" => {
+            let hc = q4.hc_count;
+            let lr = rows - hc;
+            let which = if tail.starts_with("hc_attn") {
+                "hc_attn"
+            } else {
+                "hc_ffn"
+            };
+            vec![
+                (format!("{lp}.{which}.down"), part(&w, 0, lr)?),
+                (format!("{lp}.{which}.inject"), part(&w, lr, rows)?),
+            ]
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(out))
+}
 
 /// Architectures whose GGUF q/k weights are pre-permuted so that the
 /// "interleaved pairs" (NORM) rotation is the correct one. Everything else uses
@@ -144,6 +348,13 @@ pub fn read_model_config(file: &GgufFile) -> Result<ModelConfig> {
             "{arch}: rope scaling '{rope_scaling}' is not supported (only plain RoPE)"
         )));
     }
+    // Qwen4 (`qwen4exp`): hyper-connections, hybrid linear/full attention,
+    // PLE n-gram embeddings, optional in-file MTP block.
+    let qwen4 = if arch == "qwen4exp" {
+        Some(read_qwen4_config(file, num_layers)?)
+    } else {
+        None
+    };
     let has_output = file.tensor("output").is_some();
     // HF `norm_topk_prob`: false for Qwen2-MoE, true for the rest; an explicit
     // `{arch}.expert_weights_norm` key wins when present.
@@ -168,6 +379,7 @@ pub fn read_model_config(file: &GgufFile) -> Result<ModelConfig> {
         shared_expert_intermediate_size: shared_ffn,
         normalize_expert_weights,
         tie_word_embeddings: !has_output,
+        qwen4,
     })
 }
 
@@ -299,6 +511,33 @@ pub fn map_tensor_name(arch: &str, gguf_name: &str, num_experts: usize) -> Optio
             "ffn_up_shexp" => name("mlp.shared_expert.up_proj"),
             "ffn_down_shexp" => name("mlp.shared_expert.down_proj"),
             "ffn_gate_inp_shexp" => name("mlp.shared_expert_gate"),
+            "attn_qkv_gate" => name("self_attn.qkv_gate"),
+            "attn_qkv" => name("self_attn.qkv_proj"),
+            "attn_gate" => name("self_attn.gate_proj"),
+            "ssm_beta_alpha" => Some(MappedTensor::Simple(format!("{p}.linear_attn.beta_alpha"))),
+            "ssm_beta" => Some(MappedTensor::Simple(format!("{p}.linear_attn.beta_proj"))),
+            "ssm_alpha" => Some(MappedTensor::Simple(format!("{p}.linear_attn.alpha_proj"))),
+            "ssm_a" => Some(MappedTensor::Simple(format!("{p}.linear_attn.a_log"))),
+            "ssm_dt" => Some(MappedTensor::Simple(format!("{p}.linear_attn.dt_bias"))),
+            "ssm_conv1d" => Some(MappedTensor::Simple(format!("{p}.linear_attn.conv1d"))),
+            "ssm_norm" => Some(MappedTensor::Simple(format!("{p}.linear_attn.norm"))),
+            "ssm_out" => Some(MappedTensor::Simple(format!("{p}.linear_attn.out_proj"))),
+            "hc_attn_norm" => Some(MappedTensor::Simple(format!("{p}.hc_attn.norm"))),
+            "hc_attn_up" => Some(MappedTensor::Simple(format!("{p}.hc_attn.up"))),
+            "hc_attn_down_inject" => Some(MappedTensor::Simple(format!("{p}.hc_attn.down_inject"))),
+            "hc_attn_down" => Some(MappedTensor::Simple(format!("{p}.hc_attn.down"))),
+            "hc_attn_inject" => Some(MappedTensor::Simple(format!("{p}.hc_attn.inject"))),
+            "hc_ffn_norm" => Some(MappedTensor::Simple(format!("{p}.hc_ffn.norm"))),
+            "hc_ffn_up" => Some(MappedTensor::Simple(format!("{p}.hc_ffn.up"))),
+            "hc_ffn_down_inject" => Some(MappedTensor::Simple(format!("{p}.hc_ffn.down_inject"))),
+            "hc_ffn_down" => Some(MappedTensor::Simple(format!("{p}.hc_ffn.down"))),
+            "hc_ffn_inject" => Some(MappedTensor::Simple(format!("{p}.hc_ffn.inject"))),
+            "ple_key" => Some(MappedTensor::Simple(format!("{p}.ple.key_proj"))),
+            "ple_value" => Some(MappedTensor::Simple(format!("{p}.ple.value_proj"))),
+            "ple_norm_key" => Some(MappedTensor::Simple(format!("{p}.ple.norm_key"))),
+            "ple_norm_query" => Some(MappedTensor::Simple(format!("{p}.ple.norm_query"))),
+            "ple_norm_conv" => Some(MappedTensor::Simple(format!("{p}.ple.norm_conv"))),
+            "ple_conv1d" => Some(MappedTensor::Simple(format!("{p}.ple.conv1d"))),
             _ => None,
         };
     }
@@ -306,6 +545,10 @@ pub fn map_tensor_name(arch: &str, gguf_name: &str, num_experts: usize) -> Optio
         "token_embd" => Some(MappedTensor::Simple("model.embed_tokens".into())),
         "output_norm" => Some(MappedTensor::Simple("model.norm".into())),
         "output" => Some(MappedTensor::Simple("lm_head".into())),
+        "output_hc_norm" => Some(MappedTensor::Simple("model.hc_head.norm".into())),
+        "output_hc_up" => Some(MappedTensor::Simple("model.hc_head.up".into())),
+        "output_hc_down" => Some(MappedTensor::Simple("model.hc_head.down".into())),
+        "per_layer_token_embd" => Some(MappedTensor::Simple("model.ple_table".into())),
         _ => None,
     }
 }
@@ -405,6 +648,14 @@ impl GgufLoader {
         let file = GgufFile::open(&self.path)?;
         let mut n = 0;
         for t in &file.tensors {
+            // Qwen4 merged tensors: split into the engine's canonical parts.
+            if let Some(parts) = split_qwen4_tensor(&file, t, &info.config)? {
+                for (name, w) in parts {
+                    backend.load_weight(&name, w)?;
+                    n += 1;
+                }
+                continue;
+            }
             match map_tensor_name(&info.arch, &t.name, info.config.model.num_experts) {
                 Some(MappedTensor::Simple(name)) => {
                     backend.load_weight(&name, file.weight(t)?)?;

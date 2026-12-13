@@ -81,6 +81,11 @@ impl LowLatencyEngine {
                 model.head_dim(),
             )?;
         }
+        let spec_ngram = if models::model_is_recurrent(model.as_ref()) {
+            0
+        } else {
+            3
+        };
         Ok(Self {
             config,
             model,
@@ -88,7 +93,7 @@ impl LowLatencyEngine {
             pool: BlockPool::new(blocks),
             cache: RadixCache::new(bs),
             stats: LowLatencyStats::default(),
-            spec_ngram: 3,
+            spec_ngram,
             spec_max_drafts: 4,
             eos_token_id: None,
             last_logits: None,
@@ -183,6 +188,8 @@ impl LowLatencyEngine {
         tables: &'a [i32],
         max_blocks: usize,
         profile: KernelDispatchProfile,
+        seq_ids: &'a [u64],
+        history: &'a [Vec<u32>],
     ) -> ForwardContext<'a> {
         ForwardContext {
             profile,
@@ -193,6 +200,8 @@ impl LowLatencyEngine {
             max_blocks_per_seq: max_blocks,
             max_seq_len: seq_lens.iter().copied().max().unwrap_or(0) as usize,
             backend: self.backend.as_ref(),
+            seq_ids,
+            history,
         }
     }
 
@@ -229,6 +238,10 @@ impl LowLatencyEngine {
             (vec![req.last_token()], vec![req.num_computed_tokens as u32])
         };
         let n = input_ids.len();
+        // tokens before this batch (PLE n-gram lookups): prompt + generated so far
+        let mut history: Vec<u32> = req.prompt_tokens.clone();
+        history.extend_from_slice(&req.generated_tokens);
+        history.truncate(req.num_computed_tokens);
         self.ensure_blocks(state, req.num_computed_tokens + n)?;
         let slots: Vec<i32> = positions
             .iter()
@@ -246,6 +259,8 @@ impl LowLatencyEngine {
             &tables,
             tables.len(),
             KernelDispatchProfile::LowLatencySingle,
+            std::slice::from_ref(&req.request_id),
+            std::slice::from_ref(&history),
         );
         let logits = self.model.forward(&input_ids, &positions, &ctx)?;
         self.last_logits = Some(logits.clone());
@@ -384,6 +399,7 @@ impl LowLatencyEngine {
         for _ in 0..n {
             flat_tables.extend_from_slice(&tables);
         }
+        let empty: Vec<Vec<u32>> = Vec::new();
         let ctx = self.context(
             &input_ids,
             &positions,
@@ -393,6 +409,8 @@ impl LowLatencyEngine {
             &flat_tables,
             tables.len(),
             KernelDispatchProfile::LowLatencySingle,
+            std::slice::from_ref(&req.request_id),
+            &empty,
         );
         let logits = self.model.forward(&input_ids, &positions, &ctx)?;
         self.last_logits = Some(logits.clone());

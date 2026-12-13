@@ -52,6 +52,8 @@ int main(int argc, char ** argv) {
     cp.n_threads = 1;
     cp.n_threads_batch = 1;
     cp.no_perf = true;
+    // exact reference: no flash attention (its CPU path fuses/rounds differently)
+    if (!getenv("LLAMA_ORACLE_FA")) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     // FP32 KV cache: the oracle must be the exact FP32 reference, not the f16 default.
     cp.type_k = GGML_TYPE_F32;
     cp.type_v = GGML_TYPE_F32;

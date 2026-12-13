@@ -56,6 +56,8 @@ mod ffi {
             rope_type: i32,
         ) -> i32;
         pub fn lk_silu_mul(g: *const f32, u: *const f32, out: *mut f32, n: i32) -> i32;
+        pub fn lk_silu(x: *const f32, out: *mut f32, n: i32) -> i32;
+        pub fn lk_mul(a: *const f32, b: *const f32, out: *mut f32, n: i32) -> i32;
         pub fn lk_add(a: *const f32, b: *const f32, out: *mut f32, n: i32) -> i32;
         pub fn lk_sigmoid(x: *const f32, out: *mut f32, n: i32) -> i32;
         pub fn lk_mul_rows(x: *const f32, s: *const f32, out: *mut f32, m: i32, n: i32) -> i32;
@@ -902,6 +904,184 @@ impl ComputeBackend for CudaBackend {
         Ok(Self::tensor(vec![rows.len(), cols], out))
     }
 
+    fn silu(&self, x: &TensorHandle) -> Result<TensorHandle> {
+        let xb = self.buf(x)?;
+        let out = DeviceBuffer::alloc(xb.len)?;
+        check(
+            unsafe { ffi::lk_silu(xb.as_ptr(), out.as_mut_ptr(), xb.len as i32) },
+            "silu",
+        )?;
+        Ok(Self::tensor(x.shape().to_vec(), out))
+    }
+
+    fn mul(&self, a: &TensorHandle, b: &TensorHandle) -> Result<TensorHandle> {
+        let (xb, yb) = (self.buf(a)?, self.buf(b)?);
+        let out = DeviceBuffer::alloc(xb.len)?;
+        check(
+            unsafe { ffi::lk_mul(xb.as_ptr(), yb.as_ptr(), out.as_mut_ptr(), xb.len as i32) },
+            "mul",
+        )?;
+        Ok(Self::tensor(a.shape().to_vec(), out))
+    }
+
+    fn reshape(&self, x: &TensorHandle, rows: usize, cols: usize) -> Result<TensorHandle> {
+        Ok(TensorHandle::new(vec![rows, cols], x.payload_arc()))
+    }
+
+    fn split_cols(&self, x: &TensorHandle, a: usize) -> Result<(TensorHandle, TensorHandle)> {
+        let (_, cols) = x.try_dims2("split_cols")?;
+        let v = self.get_floats(x)?;
+        let rows = v.len() / cols;
+        let (mut l, mut r) = (
+            Vec::with_capacity(rows * a),
+            Vec::with_capacity(rows * (cols - a)),
+        );
+        for t in 0..rows {
+            l.extend_from_slice(&v[t * cols..t * cols + a]);
+            r.extend_from_slice(&v[t * cols + a..(t + 1) * cols]);
+        }
+        Ok((
+            Self::tensor(vec![rows, a], DeviceBuffer::from_slice(&l)?),
+            Self::tensor(vec![rows, cols - a], DeviceBuffer::from_slice(&r)?),
+        ))
+    }
+    fn repeat_groups(&self, x: &TensorHandle, groups: usize) -> Result<TensorHandle> {
+        let (rows, n) = x.try_dims2("repeat_groups")?;
+        let v = self.get_floats(x)?;
+        let mut out = vec![0f32; rows * groups * n];
+        for t in 0..rows {
+            for g in 0..groups {
+                out[t * groups * n + g * n..t * groups * n + (g + 1) * n]
+                    .copy_from_slice(&v[t * n..(t + 1) * n]);
+            }
+        }
+        Ok(Self::tensor(
+            vec![rows, groups * n],
+            DeviceBuffer::from_slice(&out)?,
+        ))
+    }
+    fn l2norm_groups(&self, x: &TensorHandle, groups: usize, eps: f32) -> Result<TensorHandle> {
+        let rows = x.shape().first().copied().unwrap_or(1);
+        let mut v = self.get_floats(x)?;
+        let n = v.len() / rows / groups.max(1);
+        for r in 0..rows * groups {
+            let g = &mut v[r * n..(r + 1) * n];
+            let norm = g.iter().map(|a| a * a).sum::<f32>().sqrt();
+            for a in g.iter_mut() {
+                *a *= 1.0 / norm.max(eps);
+            }
+        }
+        Ok(Self::tensor(
+            x.shape().to_vec(),
+            DeviceBuffer::from_slice(&v)?,
+        ))
+    }
+    fn mul_group_scale(
+        &self,
+        x: &TensorHandle,
+        s: &TensorHandle,
+        groups: usize,
+    ) -> Result<TensorHandle> {
+        let rows = x.shape().first().copied().unwrap_or(1);
+        let mut v = self.get_floats(x)?;
+        let sv = self.get_floats(s)?;
+        let n = v.len() / rows / groups.max(1);
+        for r in 0..rows * groups {
+            for a in &mut v[r * n..(r + 1) * n] {
+                *a *= sv[r];
+            }
+        }
+        Ok(Self::tensor(
+            x.shape().to_vec(),
+            DeviceBuffer::from_slice(&v)?,
+        ))
+    }
+    fn ple_gate(&self, a: &TensorHandle, b: &TensorHandle, groups: usize) -> Result<TensorHandle> {
+        let rows = a.shape().first().copied().unwrap_or(1);
+        let (av, bv) = (self.get_floats(a)?, self.get_floats(b)?);
+        let n = av.len() / rows / groups.max(1);
+        let mut out = vec![0f32; rows * groups];
+        for r in 0..rows * groups {
+            let s: f32 = av[r * n..(r + 1) * n]
+                .iter()
+                .zip(&bv[r * n..(r + 1) * n])
+                .map(|(x, y)| x * y)
+                .sum::<f32>()
+                / (n as f32).sqrt();
+            out[r] = 1.0 / (1.0 + (-s.signum() * s.abs().max(1e-6).sqrt()).exp());
+        }
+        Ok(Self::tensor(
+            vec![rows, groups],
+            DeviceBuffer::from_slice(&out)?,
+        ))
+    }
+    fn rmsnorm_groups(
+        &self,
+        _x: &TensorHandle,
+        _gamma_prefix: &str,
+        _groups: usize,
+        _eps: f32,
+    ) -> Result<TensorHandle> {
+        Err(EngineError::Backend(
+            "cuda: qwen4 hyper-connections not implemented yet (use --backend cpu)".into(),
+        ))
+    }
+    fn group_mean(&self, _x: &TensorHandle, _groups: usize) -> Result<TensorHandle> {
+        Err(EngineError::Backend(
+            "cuda: qwen4 hyper-connections not implemented yet (use --backend cpu)".into(),
+        ))
+    }
+    fn add_grouped_scale(
+        &self,
+        _res: &TensorHandle,
+        _block: &TensorHandle,
+        _w: &TensorHandle,
+        _groups: usize,
+    ) -> Result<TensorHandle> {
+        Err(EngineError::Backend(
+            "cuda: qwen4 hyper-connections not implemented yet (use --backend cpu)".into(),
+        ))
+    }
+    fn allocate_recurrent_state(
+        &self,
+        _layer_prefix: &str,
+        _c: usize,
+        _h: usize,
+        _heads: usize,
+        _d: usize,
+    ) -> Result<()> {
+        Err(EngineError::Backend(
+            "cuda: qwen4 recurrent layers not implemented yet (use --backend cpu)".into(),
+        ))
+    }
+    fn reset_recurrent_state(&self, _request_id: u64) {}
+    fn depthwise_conv1d(
+        &self,
+        _l: &str,
+        _x: &TensorHandle,
+        _w: &str,
+        _d: usize,
+        _ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        Err(EngineError::Backend(
+            "cuda: qwen4 recurrent layers not implemented yet (use --backend cpu)".into(),
+        ))
+    }
+    fn gated_delta_net(
+        &self,
+        _l: &str,
+        _q: &TensorHandle,
+        _k: &TensorHandle,
+        _v: &TensorHandle,
+        _g: &TensorHandle,
+        _b: &TensorHandle,
+        _ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        Err(EngineError::Backend(
+            "cuda: qwen4 recurrent layers not implemented yet (use --backend cpu)".into(),
+        ))
+    }
+
     fn sigmoid(&self, x: &TensorHandle) -> Result<TensorHandle> {
         let b = self.buf(x)?;
         let out = DeviceBuffer::alloc(b.len)?;
@@ -1536,6 +1716,8 @@ mod tests {
                     max_blocks_per_seq: 8,
                     max_seq_len: 6,
                     backend: $b,
+                    seq_ids: &[1, 2],
+                    history: &[],
                 }
             };
         }

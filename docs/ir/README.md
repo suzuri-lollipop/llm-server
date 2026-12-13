@@ -2,12 +2,14 @@
 
 各ドキュメントは、参照実装から**アルゴリズム仕様のみ**を抽出したクリーンルーム仕様です。コードは一切コピーしていません（計画書 第6節「クリーンルーム再実装によるライセンス整合」）。参照リポジトリは `refs/`（gitignore 済み）にのみ存在し、数値検証のオラクルとしても使います。
 
-| IR | 参照元 | 本実装での対応 |
+クローン済み参照 (`refs/`, gitignore 済み): llama.cpp, vLLM, SGLang, Strata, TensorRT-LLM, TensorRT-Edge-LLM, LiteRT-LM, infr, Pyxis, ExLlamaV3, Kapitsa。
+
+| IR | 参照元 (ファイルは各ドキュメント内に明記) | 本実装での対応 |
 | :-- | :-- | :-- |
 | [01-gguf-and-quantization.md](01-gguf-and-quantization.md) | llama.cpp (`ggml/src/ggml-common.h`, `ggml-quants.c`) | `crates/gguf` — パーサ、ライタ、12 種の逆量子化。全種を ggml の `dequantize_row_*` と照合（最大相対誤差 0） |
-| [02-scheduling-and-kv-cache.md](02-scheduling-and-kv-cache.md) | vLLM V1 (`v1/core/sched/scheduler.py`), SGLang (`python/sglang/srt/mem_cache/radix_cache.py`) | `crates/scheduler`, `crates/kv-cache`, `crates/engines` |
-| [03-moe-speculative.md](03-moe-speculative.md) | Strata, TensorRT-Edge-LLM (DFlash2/DDTree), LiteRT-LM, Qwen2/3-MoE の HF 実装 | `crates/models` (MoE, 共有エキスパート, `norm_topk_prob`), `crates/engines/src/low_latency.rs` (n-gram 投機的デコード) |
-| [04-backend-abstraction.md](04-backend-abstraction.md) | infr (`Backend` trait), Pyxis (最小ループ + logit 検証) | `crates/engine-core/src/backend.rs`, `crates/backend-cpu`, `crates/backend-cuda`, `crates/verify` |
+| [02-scheduling-and-kv-cache.md](02-scheduling-and-kv-cache.md) | vLLM V1 (`scheduler.py`, `async_scheduler.py`), SGLang (`radix_cache.py`, HiCache `cache_controller.py`), Strata (BATCHING, KV-streaming) | `crates/scheduler`, `crates/kv-cache`, `crates/engines` |
+| [03-moe-speculative.md](03-moe-speculative.md) | llama.cpp / SGLang / Strata の Qwen4 (`qwen4exp`) 実装, TensorRT-Edge-LLM / TensorRT-LLM の DFlash2, vLLM のドラフト判定, Strata の expert cache | `crates/models/src/qwen4.rs` (Qwen4), `crates/models` (MoE), `crates/engines/src/low_latency.rs` (n-gram 投機的デコード) |
+| [04-backend-abstraction.md](04-backend-abstraction.md) | infr (`Backend` trait), Pyxis (logit 検証), Strata / Kapitsa / ExLlamaV3 のカーネル・メモリ設計 | `crates/engine-core/src/backend.rs`, `crates/backend-cpu`, `crates/backend-cuda`, `crates/verify` |
 
 ## 検証のステータス（本環境で実測）
 
@@ -16,5 +18,6 @@
 - llama.cpp オラクル (greedy トークン一致): stories260K の 11 量子化変種、合成 dense/qwen3moe/qwen2moe × {F32, Q4_K_M, Q6_K, Q8_0} すべて PASS
 - CUDA vs CPU FP32: 最大 logit 誤差 3e-6 (dense/MoE, F32/Q4_K_M/Q8_0, GEMV・GEMM・paged attention)
 - スケジューラ不変性: chunked prefill / バッチ / RECOMPUTE プリエンプション / prefix cache 共有のいずれでも single-sequence の full prefill と bit-identical
+- Qwen4 (`qwen4exp`): DeltaNet 単体 3e-7、gated attention 単体 5e-7、両方を含む多層モデルでは argmax 一致しつつ max |Δlogit| が ~0.04-0.2 残る (IR-03 の「検証状況」参照、未解決)
 
 オラクルの検証で見つかった実バグ（いずれも修正済み）: 負の subnormal f16 の符号脱落、Qwen2-MoE の `norm_topk_prob=false`（top-k 重みを再正規化しない）、Q4_K の CUDA GEMV ニブル配置、タイル GEMM の共有メモリ インデックス、attention の warp reduction 未ブロードキャスト。

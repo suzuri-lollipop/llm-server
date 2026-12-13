@@ -1,6 +1,16 @@
 # IR-02: スケジューリングと KV キャッシュ
 
-参照: vLLM V1 (`vllm/v1/core/sched/scheduler.py`, `block_pool.py`), SGLang (`python/sglang/srt/mem_cache/radix_cache.py`, `schedule_batch.py`)。用語と予算の切り方は vLLM V1、prefix 共有は SGLang の RadixAttention に従う。
+参照 (いずれも `refs/` 内、仕様のみ抽出):
+
+| エンジン | ファイル | 抽出した点 |
+| :-- | :-- | :-- |
+| vLLM V1 | `vllm/vllm/v1/core/sched/scheduler.py` | トークン予算、chunked prefill、RECOMPUTE プリエンプション、`watermark`、ドラフトが無駄になるステップの判定 (`_drafts_go_unused`) |
+| vLLM V1 | `vllm/vllm/v1/core/sched/async_scheduler.py` | overlap scheduler: サンプリング前に次ステップを組み、`num_output_placeholders` で後からトークンを埋める |
+| SGLang | `python/sglang/srt/mem_cache/radix_cache.py`, `unified_radix_cache.py` | RadixAttention の一致・lock・LRU 追い出し |
+| SGLang | `python/sglang/srt/managers/cache_controller.py`, `mem_cache/hicache_storage.py`, `mem_cache/storage/` | HiCache: `write_policy` (default `write_through_selective`)、ストレージバックエンド (file / fast_file / hf3fs / lmcache / eic ...)、ホスト・ストレージ層への階層的オフロード |
+| Strata | `strata/docs/BATCHING.md`, `engine/src/prefill/`, `engine/src/core/layer.cpp` (`g_kv_resident`) | 1 プリフィルをサブチャンクに分けて間に decode ウィンドウを入れる連続バッチング、KV のホスト常駑 (`--kv-resident`) による KV-streaming |
+
+用語と予算の切り方は vLLM V1、prefix 共有は SGLang の RadixAttention に従う。
 
 ## 1. トークン予算の分離 (vLLM V1 `scheduler.schedule`)
 
@@ -34,7 +44,9 @@
 
 ## 4. Overlap スケジューラと stream 規約
 
-- vLLM V1 は API server / EngineCore / GPU worker をプロセス分離し、ステップ N の GPU 実行中に CPU はステップ N-1 のサンプリング後処理を行う。本実装は `ForwardStream` (専用スレッド) に forward / KV copy / KV 確保 / sampling を **投入順に実行** させ、HTTP レイヤは `submit_step` → (前ステップの出力を処理) → `collect_step` という順で重畳する。
+- vLLM V1 は API server / EngineCore / GPU worker をプロセス分離し、ステップ N の GPU 実行中に CPU はステップ N-1 のサンプリング後処理を行う。`AsyncScheduler` はさらに一歩進み、サンプリング結果を待たずに次ステップをスケジュールし、トークン位置を placeholder (`-1`) としてモデルランナーに渡してから埋める。
+- 本実装は `ForwardStream` (専用スレッド) に forward / KV copy / KV 確保 / sampling を **投入順に実行** させ、HTTP レイヤは `submit_step` → (前ステップの出力を処理) → `collect_step` という順で重畳する。placeholder トークンによる次ステップの先読みは未実装 (拡張点)。
+- HiCache (SGLang) のようなホスト/ストレージ層への KV 階層化は未実装。`PreemptionMode::Swap` と `KVConnector` がその拡張口。
 - 競合防止の規約: **KV キャッシュとリカレント状態のデータ操作はすべて forward stream 上で直列化する**。これは Mamba / DeltaNet 等のハイブリッドモデルで overlap scheduler が半更新状態を見ないための必要条件 (計画書 3.1-2)。
 - `KVConnector` (PD 分離用の拡張口) は単一ノードでは no-op 実装とする。
 

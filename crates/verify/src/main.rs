@@ -346,6 +346,9 @@ fn main() -> anyhow::Result<()> {
             let qt =
                 engine_core::QuantType::parse(&weight_type).unwrap_or(engine_core::QuantType::F32);
             let tag = weight_type.to_ascii_lowercase();
+            let q4 = out_dir.join(format!("synthetic-qwen4-{tag}.gguf"));
+            verify::synthetic::write_qwen4(&q4, qt, 42)?;
+            println!("wrote {}", q4.display());
             for (name, spec) in [
                 ("dense", verify::synthetic::Spec::dense()),
                 ("moe", verify::synthetic::Spec::moe()),

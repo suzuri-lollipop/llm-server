@@ -118,6 +118,9 @@ pub struct Scheduler {
     pub eos_token_id: Option<u32>,
     /// Blocks kept free when admitting new work, so decode can grow.
     pub watermark_blocks: usize,
+    /// Models with recurrent state cannot resume from a cached prefix (the
+    /// state at the prefix end is not cached), so prefix reuse is disabled.
+    pub recurrent: bool,
 }
 
 impl Scheduler {
@@ -131,7 +134,13 @@ impl Scheduler {
             metrics: SchedulerMetrics::default(),
             eos_token_id: None,
             watermark_blocks: 1,
+            recurrent: false,
         }
+    }
+
+    /// Sequence entry of a running request (for per-sequence batch context).
+    pub fn running_entry(&self, running_index: usize) -> Option<&SequenceEntry> {
+        self.running.get(running_index)
     }
 
     /// Size the KV pool (e.g. from `ComputeBackend::kv_num_blocks`).
@@ -578,6 +587,9 @@ impl Scheduler {
 
     /// Insert the sequence's full blocks that are not cached yet and lock them.
     fn cache_filled_blocks(&mut self, e: &mut SequenceEntry) {
+        if self.recurrent {
+            return;
+        }
         let bs = self.config.block_size;
         let full = e.seq.num_computed_tokens / bs;
         let cached = e.num_cached_tokens / bs;
@@ -605,7 +617,10 @@ impl Scheduler {
         let bs = self.config.block_size;
         let computed = e.seq.num_computed_tokens;
         let full_blocks = computed / bs;
-        if full_blocks > 0 && matches!(e.seq.status, engine_core::SequenceStatus::Finished(_)) {
+        if full_blocks > 0
+            && !self.recurrent
+            && matches!(e.seq.status, engine_core::SequenceStatus::Finished(_))
+        {
             let mut tokens = e.seq.prompt_tokens.clone();
             tokens.extend_from_slice(&e.seq.generated_tokens);
             if tokens.len() >= full_blocks * bs && e.blocks.len() >= full_blocks {

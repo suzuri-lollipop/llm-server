@@ -16,7 +16,8 @@ crates/
   scheduler     Chunked Prefill (decode 優先, 予算分離), RECOMPUTE プリエンプション, KVConnector (no-op)
   engines       Engine A: LowLatencyEngine (n-gram 投機的デコード, ホットスワップ)
                 Engine B: HighThroughputEngine + ForwardStream (overlap scheduler)
-  models        Llama / Qwen3 系 dense, Qwen3-MoE / Qwen2-MoE (shared expert + gate), 統一コンストラクタ (config, prefix)
+  models        Llama / Qwen3 系 dense, Qwen3-MoE / Qwen2-MoE, Qwen4 (`qwen4exp`: hyper-connections, gated DeltaNet,
+                gated attention, PLE n-gram 埋め込み, MoE + 共有エキスパート), 統一コンストラクタ (config, prefix)
   llm-tokenizer GGUF / tokenizer.json からのトークナイザ, Jinja チャットテンプレート
   server        OpenAI 互換 (/v1/chat/completions, /v1/completions, /v1/models) と
                 Anthropic 互換 (/v1/messages) の HTTP API (SSE ストリーミング)
@@ -43,7 +44,8 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/jso
 ./target/release/verify check  --model model.gguf --oracle-dir refs/llama.cpp   # llama.cpp と比較
 ./target/release/verify sched  --model model.gguf                               # スケジューラ不変性
 ./target/release/verify cross  --model model.gguf                               # CUDA vs CPU FP32
-./target/release/verify gen    --quantize                                       # 合成 dense/MoE テストモデルを生成
+./target/release/verify gen    --quantize                                       # 合成 dense/MoE/Qwen4 テストモデルを生成
+cargo test -p verify --test qwen4_bisect -- --ignored --nocapture               # Qwen4 のオラクル比較 (機能別)
 
 # ベンチマーク
 ./target/release/bench run --model model.gguf --backend cuda --prompt-tokens 512 --decode-tokens 64
@@ -51,7 +53,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/jso
 
 ## 参照リポジトリ (gitignore)
 
-`refs/` はコミットされません。数値検証のオラクルとして llama.cpp を**仕様の物差し**としてのみ使います（速度の比較対象ではありません。設計上の参照は vLLM / SGLang / TensorRT-LLM 等で、`docs/ir/` を参照）。
+`refs/` はコミットされません。設計上の参照は vLLM / SGLang / Strata / TensorRT-LLM / TensorRT-Edge-LLM / LiteRT-LM / infr / Pyxis / ExLlamaV3 / Kapitsa で、`docs/ir/` にファイル単位で抽出しています。llama.cpp は GGUF 形式とオラクル (数値の物差し) としてのみ使います (速度の比較対象ではありません)。
 
 ```bash
 git clone --depth 1 https://github.com/ggml-org/llama.cpp.git refs/llama.cpp
@@ -66,6 +68,7 @@ cmake -B refs/llama.cpp/build -S refs/llama.cpp -DGGML_CUDA=OFF -DLLAMA_CURL=OFF
 | 逆量子化 12 種 vs ggml `dequantize_row_*` | 最大相対誤差 **0** |
 | 単一トークン logits vs 独立 f64 参照 | 最大誤差 **4.6e-6** |
 | greedy トークン列 vs llama.cpp (11 量子化 + 合成 dense/MoE × F32/Q4_K_M/Q6_K/Q8_0) | 全ステップ **argmax 一致** |
+| Qwen4 (`qwen4exp`) vs llama.cpp (合成モデル) | DeltaNet / gated attention 単体は 1e-6 台で一致。多層の組合せで argmax 一致、max logit 差 ~0.04-0.2 が残る (**未解決**、`docs/ir/03-moe-speculative.md`) |
 | CUDA (GEMV / GEMM / paged attention, packed Q8_0/Q4_0/Q4_K) vs CPU FP32 | 最大 logit 誤差 **3e-6** |
 | chunked prefill / バッチ / プリエンプション / prefix 共有 vs full prefill | **bit-identical** |
 | 投機的デコード (n-gram) vs greedy | トークン列完全一致 |

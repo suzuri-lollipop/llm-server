@@ -60,6 +60,14 @@ impl KvLayer {
     }
 }
 
+/// Per-request recurrent state of one layer (DeltaNet state + conv history).
+#[derive(Default)]
+struct RecurrentLayer {
+    layout: Option<(usize, usize, usize, usize)>, // conv_channels, conv_hist, heads, state_dim
+    conv: HashMap<u64, Vec<f32>>,
+    state: HashMap<u64, Vec<f32>>,
+}
+
 #[derive(Clone, Debug)]
 pub struct CpuBackendOptions {
     /// Rayon worker threads; `0` = rayon default (logical CPUs).
@@ -82,6 +90,7 @@ impl Default for CpuBackendOptions {
 pub struct CpuBackend {
     weights: RwLock<HashMap<String, Arc<Weight>>>,
     kv: RwLock<HashMap<String, Arc<RwLock<KvLayer>>>>,
+    recurrent: Mutex<HashMap<String, RecurrentLayer>>,
     pub options: CpuBackendOptions,
     rng: Mutex<SmallRng>,
 }
@@ -102,6 +111,7 @@ impl CpuBackend {
         Self {
             weights: RwLock::new(HashMap::new()),
             kv: RwLock::new(HashMap::new()),
+            recurrent: Mutex::new(HashMap::new()),
             options,
             rng: Mutex::new(SmallRng::new(SmallRng::seed_from_entropy())),
         }
@@ -419,6 +429,30 @@ impl ComputeBackend for CpuBackend {
         Ok(TensorHandle::matrix(rows.len(), cols, Arc::new(out)))
     }
 
+    fn silu(&self, x: &TensorHandle) -> Result<TensorHandle> {
+        let v = self.tensor(x)?;
+        Ok(TensorHandle::new(
+            x.shape().to_vec(),
+            Arc::new(v.iter().map(|a| kernels::silu(*a)).collect::<Vec<f32>>()),
+        ))
+    }
+
+    fn mul(&self, a: &TensorHandle, b: &TensorHandle) -> Result<TensorHandle> {
+        let (x, y) = (self.tensor(a)?, self.tensor(b)?);
+        if x.len() != y.len() {
+            return Err(EngineError::TensorShape(format!(
+                "mul: {} vs {}",
+                x.len(),
+                y.len()
+            )));
+        }
+        let mut out = vec![0f32; x.len()];
+        for i in 0..out.len() {
+            out[i] = x[i] * y[i];
+        }
+        Ok(TensorHandle::new(a.shape().to_vec(), Arc::new(out)))
+    }
+
     fn sigmoid(&self, x: &TensorHandle) -> Result<TensorHandle> {
         let v = self.tensor(x)?;
         let out: Vec<f32> = v.iter().map(|a| 1.0 / (1.0 + (-a).exp())).collect();
@@ -727,6 +761,378 @@ impl ComputeBackend for CpuBackend {
         Ok(tokens)
     }
 
+    fn reshape(&self, x: &TensorHandle, rows: usize, cols: usize) -> Result<TensorHandle> {
+        let v = self.tensor(x)?;
+        if v.len() != rows * cols {
+            return Err(EngineError::TensorShape(format!(
+                "reshape: {} into {rows}x{cols}",
+                v.len()
+            )));
+        }
+        Ok(TensorHandle::matrix(rows, cols, Arc::new(v.clone())))
+    }
+
+    fn split_cols(&self, x: &TensorHandle, a: usize) -> Result<(TensorHandle, TensorHandle)> {
+        let v = self.tensor(x)?;
+        let (rows, cols) = x.try_dims2("split_cols")?;
+        if a > cols {
+            return Err(EngineError::TensorShape(format!(
+                "split_cols: {a} > {cols}"
+            )));
+        }
+        let mut left = Vec::with_capacity(rows * a);
+        let mut right = Vec::with_capacity(rows * (cols - a));
+        for r in 0..rows {
+            left.extend_from_slice(&v[r * cols..r * cols + a]);
+            right.extend_from_slice(&v[r * cols + a..(r + 1) * cols]);
+        }
+        Ok((
+            TensorHandle::matrix(rows, a, Arc::new(left)),
+            TensorHandle::matrix(rows, cols - a, Arc::new(right)),
+        ))
+    }
+
+    fn repeat_groups(&self, x: &TensorHandle, groups: usize) -> Result<TensorHandle> {
+        let v = self.tensor(x)?;
+        let (rows, n) = x.try_dims2("repeat_groups")?;
+        let mut out = vec![0f32; rows * groups * n];
+        for t in 0..rows {
+            for g in 0..groups {
+                out[t * groups * n + g * n..t * groups * n + (g + 1) * n]
+                    .copy_from_slice(&v[t * n..(t + 1) * n]);
+            }
+        }
+        Ok(TensorHandle::matrix(rows, groups * n, Arc::new(out)))
+    }
+
+    fn l2norm_groups(&self, x: &TensorHandle, groups: usize, eps: f32) -> Result<TensorHandle> {
+        let v = self.tensor(x)?;
+        let rows = x.shape().first().copied().unwrap_or(1);
+        if groups == 0 || v.len() % (rows * groups) != 0 {
+            return Err(EngineError::TensorShape("l2norm_groups: bad groups".into()));
+        }
+        let n = v.len() / rows / groups;
+        let mut out = v.clone();
+        for r in 0..rows * groups {
+            let g = &mut out[r * n..(r + 1) * n];
+            let norm = g.iter().map(|a| a * a).sum::<f32>().sqrt();
+            let inv = 1.0 / norm.max(eps);
+            for a in g.iter_mut() {
+                *a *= inv;
+            }
+        }
+        Ok(TensorHandle::new(x.shape().to_vec(), Arc::new(out)))
+    }
+
+    fn mul_group_scale(
+        &self,
+        x: &TensorHandle,
+        s: &TensorHandle,
+        groups: usize,
+    ) -> Result<TensorHandle> {
+        let (v, sv) = (self.tensor(x)?, self.tensor(s)?);
+        let rows = x.shape().first().copied().unwrap_or(1);
+        if groups == 0 || v.len() % (rows * groups) != 0 || sv.len() != rows * groups {
+            return Err(EngineError::TensorShape(
+                "mul_group_scale: shape mismatch".into(),
+            ));
+        }
+        let n = v.len() / rows / groups;
+        let mut out = v.clone();
+        for r in 0..rows * groups {
+            let sc = sv[r];
+            for a in &mut out[r * n..(r + 1) * n] {
+                *a *= sc;
+            }
+        }
+        Ok(TensorHandle::new(x.shape().to_vec(), Arc::new(out)))
+    }
+
+    fn ple_gate(&self, a: &TensorHandle, b: &TensorHandle, groups: usize) -> Result<TensorHandle> {
+        let (av, bv) = (self.tensor(a)?, self.tensor(b)?);
+        let rows = a.shape().first().copied().unwrap_or(1);
+        if av.len() != bv.len() || groups == 0 || av.len() % (rows * groups) != 0 {
+            return Err(EngineError::TensorShape("ple_gate: shape mismatch".into()));
+        }
+        let n = av.len() / rows / groups;
+        let mut out = vec![0f32; rows * groups];
+        for r in 0..rows * groups {
+            let s: f32 = av[r * n..(r + 1) * n]
+                .iter()
+                .zip(&bv[r * n..(r + 1) * n])
+                .map(|(x, y)| x * y)
+                .sum::<f32>()
+                / (n as f32).sqrt();
+            let mag = s.abs().max(1e-6).sqrt();
+            out[r] = 1.0 / (1.0 + (-s.signum() * mag).exp());
+        }
+        Ok(TensorHandle::matrix(rows, groups, Arc::new(out)))
+    }
+
+    fn rmsnorm_groups(
+        &self,
+        x: &TensorHandle,
+        gamma_prefix: &str,
+        groups: usize,
+        eps: f32,
+    ) -> Result<TensorHandle> {
+        let v = self.tensor(x)?;
+        let total = v.len();
+        let rows = x.shape().first().copied().unwrap_or(1);
+        if groups == 0 || total % (rows * groups) != 0 {
+            return Err(EngineError::TensorShape(format!(
+                "rmsnorm_groups: {total} elements, {groups} groups"
+            )));
+        }
+        let n = total / rows / groups;
+        let g = self.weight(gamma_prefix)?;
+        let Weight::F32 { data: gamma, .. } = &*g else {
+            return Err(EngineError::MissingWeight(format!("{gamma_prefix} (f32)")));
+        };
+        if gamma.len() != n * groups {
+            return Err(EngineError::WeightShape {
+                prefix: gamma_prefix.to_string(),
+                expected: vec![n * groups],
+                got: vec![gamma.len()],
+            });
+        }
+        // x is [T, G, n]: row r = t*G + g uses gamma[g*n..]
+        let mut out = vec![0f32; total];
+        use rayon::prelude::*;
+        out.par_chunks_exact_mut(n).enumerate().for_each(|(r, o)| {
+            let xr = &v[r * n..(r + 1) * n];
+            let gg = (r % groups) * n;
+            let ss: f32 = xr.iter().map(|a| a * a).sum::<f32>() / n as f32;
+            let inv = 1.0 / (ss + eps).sqrt();
+            for i in 0..n {
+                o[i] = xr[i] * inv * gamma[gg + i];
+            }
+        });
+        Ok(TensorHandle::new(x.shape().to_vec(), Arc::new(out)))
+    }
+
+    fn group_mean(&self, x: &TensorHandle, groups: usize) -> Result<TensorHandle> {
+        let v = self.tensor(x)?;
+        let rows = x.shape().first().copied().unwrap_or(1);
+        if groups == 0 || v.len() % (rows * groups) != 0 {
+            return Err(EngineError::TensorShape(format!(
+                "group_mean: shape {:?}",
+                x.shape()
+            )));
+        }
+        let n = v.len() / rows / groups;
+        let mut out = vec![0f32; rows * n];
+        for t in 0..rows {
+            for g in 0..groups {
+                let src = &v[(t * groups + g) * n..(t * groups + g + 1) * n];
+                let dst = &mut out[t * n..(t + 1) * n];
+                for i in 0..n {
+                    dst[i] += src[i] / groups as f32;
+                }
+            }
+        }
+        Ok(TensorHandle::matrix(rows, n, Arc::new(out)))
+    }
+
+    fn add_grouped_scale(
+        &self,
+        res: &TensorHandle,
+        block: &TensorHandle,
+        w: &TensorHandle,
+        groups: usize,
+    ) -> Result<TensorHandle> {
+        let (r, b, s) = (self.tensor(res)?, self.tensor(block)?, self.tensor(w)?);
+        let rows = block.shape().first().copied().unwrap_or(1);
+        let n = b.len() / rows.max(1);
+        if r.len() != rows * groups * n || s.len() != rows * groups {
+            return Err(EngineError::TensorShape(format!(
+                "add_grouped_scale: {:?} {:?} {:?}",
+                res.shape(),
+                block.shape(),
+                w.shape()
+            )));
+        }
+        let mut out = r.clone();
+        for t in 0..rows {
+            for g in 0..groups {
+                let wv = s[t * groups + g];
+                let dst = &mut out[(t * groups + g) * n..(t * groups + g + 1) * n];
+                for i in 0..n {
+                    dst[i] += b[t * n + i] * wv;
+                }
+            }
+        }
+        Ok(TensorHandle::new(res.shape().to_vec(), Arc::new(out)))
+    }
+
+    fn allocate_recurrent_state(
+        &self,
+        layer_prefix: &str,
+        conv_channels: usize,
+        conv_hist: usize,
+        state_heads: usize,
+        state_dim: usize,
+    ) -> Result<()> {
+        let mut rec = self.recurrent.lock().expect("recurrent");
+        let l = rec.entry(layer_prefix.to_string()).or_default();
+        if l.layout
+            .is_some_and(|p| p != (conv_channels, conv_hist, state_heads, state_dim))
+        {
+            l.conv.clear();
+            l.state.clear();
+        }
+        l.layout = Some((conv_channels, conv_hist, state_heads, state_dim));
+        Ok(())
+    }
+
+    fn reset_recurrent_state(&self, request_id: u64) {
+        let mut rec = self.recurrent.lock().expect("recurrent");
+        for l in rec.values_mut() {
+            l.conv.remove(&request_id);
+            l.state.remove(&request_id);
+        }
+    }
+
+    fn depthwise_conv1d(
+        &self,
+        layer_prefix: &str,
+        x: &TensorHandle,
+        weight_prefix: &str,
+        dilation: usize,
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        let v = self.tensor(x)?;
+        let (rows, c) = x.try_dims2("conv1d")?;
+        let w = self.weight(weight_prefix)?;
+        // the weight is stored HF-style as [channels, taps]
+        let (c_w, k) = (w.rows(), w.cols());
+        if c_w != c {
+            return Err(EngineError::WeightShape {
+                prefix: weight_prefix.to_string(),
+                expected: vec![c],
+                got: vec![c_w],
+            });
+        }
+        let hist = (k - 1) * dilation;
+        let mut scratch = vec![0f32; k];
+        let mut kern: Vec<f32> = Vec::with_capacity(k * c); // [tap][channel]
+        let mut by_channel = vec![0f32; c * k];
+        for ch in 0..c {
+            by_channel[ch * k..(ch + 1) * k].copy_from_slice(w.row_f32(ch, &mut scratch));
+        }
+        for kk in 0..k {
+            for ch in 0..c {
+                kern.push(by_channel[ch * k + kk]);
+            }
+        }
+        let mut rec = self.recurrent.lock().expect("recurrent");
+        let layer = rec.entry(layer_prefix.to_string()).or_default();
+        let mut out = vec![0f32; rows * c];
+        for seq in 0..ctx.seq_ids.len() {
+            let (start, end) = (
+                ctx.cu_seqlens_q[seq] as usize,
+                ctx.cu_seqlens_q[seq + 1] as usize,
+            );
+            let id = ctx.seq_ids[seq];
+            let history = layer
+                .conv
+                .entry(id)
+                .or_insert_with(|| vec![0f32; hist * c])
+                .clone();
+            let n = end - start;
+            let mut padded = Vec::with_capacity((hist + n) * c);
+            padded.extend_from_slice(&history);
+            padded.extend_from_slice(&v[start * c..end * c]);
+            for t in 0..n {
+                let o = &mut out[(start + t) * c..(start + t + 1) * c];
+                for kk in 0..k {
+                    let src_t = hist + t - (k - 1 - kk) * dilation;
+                    let kr = &kern[kk * c..(kk + 1) * c];
+                    let xr = &padded[src_t * c..(src_t + 1) * c];
+                    for ch in 0..c {
+                        o[ch] += kr[ch] * xr[ch];
+                    }
+                }
+            }
+            let keep_from = padded.len() - hist * c;
+            layer.conv.insert(id, padded[keep_from..].to_vec());
+        }
+        Ok(TensorHandle::matrix(rows, c, Arc::new(out)))
+    }
+
+    fn gated_delta_net(
+        &self,
+        layer_prefix: &str,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        v: &TensorHandle,
+        g: &TensorHandle,
+        beta: &TensorHandle,
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        let (qv, kv, vv, gv, bv) = (
+            self.tensor(q)?,
+            self.tensor(k)?,
+            self.tensor(v)?,
+            self.tensor(g)?,
+            self.tensor(beta)?,
+        );
+        // q/k/v are [T, H*D], beta/g are [T, H]; the per-head state is [dv, dk]
+        let (rows, qcols) = q.try_dims2("gdn q")?;
+        let heads = bv.len() / rows.max(1);
+        let (dk, dv) = (qcols / heads.max(1), v.shape()[1] / heads.max(1));
+        if heads == 0 || qcols != heads * dk {
+            return Err(EngineError::TensorShape(format!(
+                "gated_delta_net: q {qcols} cols, beta {} elems",
+                bv.len()
+            )));
+        }
+        let mut rec = self.recurrent.lock().expect("recurrent");
+        let layer = rec.entry(layer_prefix.to_string()).or_default();
+        let mut out = vec![0f32; rows * heads * dv];
+        let scale = 1.0 / (dk as f32).sqrt();
+        for seq in 0..ctx.seq_ids.len() {
+            let (start, end) = (
+                ctx.cu_seqlens_q[seq] as usize,
+                ctx.cu_seqlens_q[seq + 1] as usize,
+            );
+            let id = ctx.seq_ids[seq];
+            let mut st: Vec<f32> = layer
+                .state
+                .remove(&id)
+                .unwrap_or_else(|| vec![0f32; heads * dv * dk]);
+            for t in start..end {
+                for h in 0..heads {
+                    let s = &mut st[h * dv * dk..(h + 1) * dv * dk];
+                    let qt = &qv[(t * heads + h) * dk..(t * heads + h + 1) * dk];
+                    let kt = &kv[(t * heads + h) * dk..(t * heads + h + 1) * dk];
+                    let vt = &vv[(t * heads + h) * dv..(t * heads + h + 1) * dv];
+                    let decay = gv[t * heads + h].exp();
+                    let b = bv[t * heads + h];
+                    let mut delta = vec![0f32; dv];
+                    for j in 0..dv {
+                        let row = &s[j * dk..(j + 1) * dk];
+                        let sum: f32 = row.iter().zip(kt).map(|(a, b)| a * b).sum();
+                        delta[j] = (vt[j] - sum) * b;
+                    }
+                    for j in 0..dv {
+                        let row = &mut s[j * dk..(j + 1) * dk];
+                        for i in 0..dk {
+                            row[i] = row[i] * decay + kt[i] * delta[j];
+                        }
+                    }
+                    let o = &mut out[(t * heads + h) * dv..(t * heads + h + 1) * dv];
+                    for j in 0..dv {
+                        let row = &s[j * dk..(j + 1) * dk];
+                        o[j] = row.iter().zip(qt).map(|(a, b)| a * b).sum::<f32>() * scale;
+                    }
+                }
+            }
+            layer.state.insert(id, st);
+        }
+        Ok(TensorHandle::matrix(rows, heads * dv, Arc::new(out)))
+    }
+
     fn allocate_kv_cache(
         &self,
         layer_prefix: &str,
@@ -873,6 +1279,8 @@ mod tests {
             max_blocks_per_seq: 2,
             max_seq_len: 3,
             backend: &b,
+            seq_ids: &[1],
+            history: &[],
         };
         let out = b
             .get_floats(&b.attention(&q, &k, &v, "l0", &ctx).unwrap())

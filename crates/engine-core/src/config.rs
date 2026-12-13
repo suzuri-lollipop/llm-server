@@ -147,6 +147,72 @@ pub enum RopeType {
     None,
 }
 
+/// Qwen4 (`qwen4exp`) specific hyper-parameters.
+///
+/// Qwen4-35B-A3B replaces every layer norm with hyper-connections, alternates
+/// gated DeltaNet linear attention with full attention (every
+/// `full_attention_interval`-th layer), adds PLE n-gram hash embeddings on one
+/// layer and carries an in-file MTP block after the trunk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen4Config {
+    /// Parallel residual streams (`hyper_connection.count`), > 1.
+    pub hc_count: usize,
+    /// Low rank of the hyper-connection mixer.
+    pub hc_low_rank: usize,
+    /// Gated DeltaNet: depthwise conv kernel, inner size, state size, heads.
+    pub ssm_d_conv: usize,
+    pub ssm_d_inner: usize,
+    pub ssm_d_state: usize,
+    /// Value/query heads of the linear attention (`ssm.time_step_rank`).
+    pub ssm_num_v_heads: usize,
+    /// Key heads of the linear attention (`ssm.group_count`); tiled V order
+    /// only differs from the grouped one when this is smaller than the heads.
+    pub ssm_num_k_heads: usize,
+    /// `true` for linear-attention layers (index = layer).
+    pub is_recurrent: Vec<bool>,
+    pub ple: Option<PleConfig>,
+    /// Number of trunk layers; the MTP block (if any) is layer `num_layers`.
+    pub mtp_block: bool,
+}
+
+/// PLE ("per-layer embedding") n-gram hash embeddings.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PleConfig {
+    /// Layers that carry a PLE module (0-based).
+    pub layers: Vec<usize>,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    pub conv_kernel: usize,
+    /// Hash multipliers, one per n-gram position.
+    pub layer_multipliers: Vec<u64>,
+    pub head_offsets: Vec<u64>,
+    pub head_vocab_sizes: Vec<u64>,
+    pub eos_token_id: u32,
+    /// Row width of the shared table (`per_layer_token_embd`).
+    pub head_dim: usize,
+}
+
+impl Qwen4Config {
+    pub fn is_recurrent(&self, layer: usize) -> bool {
+        self.is_recurrent.get(layer).copied().unwrap_or(false)
+    }
+
+    pub fn is_ple(&self, layer: usize) -> bool {
+        self.ple
+            .as_ref()
+            .map(|p| p.layers.contains(&layer))
+            .unwrap_or(false)
+    }
+
+    /// Rows of the shared table each token gathers.
+    pub fn ple_num_heads(&self) -> usize {
+        self.ple
+            .as_ref()
+            .map(|p| (p.ngram_size - 1) * p.heads_per_ngram)
+            .unwrap_or(0)
+    }
+}
+
 /// Transformer hyper-parameters (what a GGUF/Safetensors header describes).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelConfig {
@@ -174,6 +240,8 @@ pub struct ModelConfig {
     /// for Qwen2-MoE).
     pub normalize_expert_weights: bool,
     pub tie_word_embeddings: bool,
+    /// Present for the Qwen4 `qwen4exp` architecture.
+    pub qwen4: Option<Qwen4Config>,
 }
 
 impl ModelConfig {
@@ -364,6 +432,7 @@ mod tests {
                 shared_expert_intermediate_size: 0,
                 normalize_expert_weights: true,
                 tie_word_embeddings: false,
+                qwen4: None,
             }
         }
     }

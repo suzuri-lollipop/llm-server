@@ -22,6 +22,7 @@ pub struct HighThroughputEngine {
     stream: Option<Arc<ForwardStream>>,
     /// Logits of the most recent collected step (`[n_seqs, vocab]`).
     pub last_logits: Option<engine_core::TensorHandle>,
+    pending_batch_tokens: usize,
     /// Request ids in row order of `last_logits`.
     pub last_logits_rows: Vec<u64>,
 }
@@ -51,6 +52,7 @@ impl HighThroughputEngine {
             )?;
         }
         let mut scheduler = Scheduler::new(config.scheduler.clone());
+        scheduler.recurrent = models::model_is_recurrent(model.as_ref());
         scheduler.set_num_blocks(blocks);
         Ok(Self {
             config,
@@ -60,6 +62,7 @@ impl HighThroughputEngine {
             stream: None,
             last_logits: None,
             last_logits_rows: Vec::new(),
+            pending_batch_tokens: 0,
         })
     }
 
@@ -132,6 +135,7 @@ impl HighThroughputEngine {
             .filter_map(|s| self.scheduler.get(s.request_id))
             .map(|r| r.sampling.clone())
             .collect();
+        self.pending_batch_tokens = out.num_tokens();
         // Row order of the logits is fixed by the batch, so publish it at submit time.
         self.last_logits_rows = out.scheduled.iter().map(|s| s.request_id).collect();
         let attn = OwnedAttentionMetadata {
@@ -141,7 +145,31 @@ impl HighThroughputEngine {
             block_tables: out.block_tables.clone(),
             max_blocks_per_seq: out.max_blocks_per_seq,
             max_seq_len: out.max_seq_len,
+            seq_ids: Vec::new(),
+            history: Vec::new(),
         };
+        // per-sequence batch context: request ids and the tokens before the batch
+        let mut seq_ids = Vec::with_capacity(out.scheduled.len());
+        let mut history: Vec<Vec<u32>> = Vec::with_capacity(out.scheduled.len());
+        for s in &out.scheduled {
+            seq_ids.push(s.request_id);
+            let hist = self
+                .scheduler
+                .running_entry(s.running_index)
+                .map(|e| {
+                    let mut t = e.seq.prompt_tokens.clone();
+                    t.extend_from_slice(&e.seq.generated_tokens);
+                    t.truncate(e.seq.num_computed_tokens);
+                    t
+                })
+                .unwrap_or_default();
+            history.push(hist);
+        }
+        // a preempted sequence recomputes from position 0: drop its recurrent state
+        for id in &out.preempted {
+            self.backend.reset_recurrent_state(*id);
+        }
+        self.pending_batch_tokens = out.num_tokens();
         let forward = match &self.stream {
             Some(stream) => stream.submit_forward(
                 Arc::clone(&self.model),
@@ -149,6 +177,8 @@ impl HighThroughputEngine {
                 out.positions.clone(),
                 attn,
                 false,
+                seq_ids,
+                history,
             ),
             None => {
                 // Run inline on the calling thread but keep the ticket API.
