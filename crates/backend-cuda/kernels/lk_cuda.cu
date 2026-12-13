@@ -10,9 +10,11 @@
 #include "lk_cuda.h"
 
 #include <cuda_runtime.h>
+
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <mutex>
 
 #define CHECK(call)                                                                                                 \
     do {                                                                                                            \
@@ -23,7 +25,95 @@
         }                                                                                                           \
     } while (0)
 
+
 static char last_error[512] = {0};
+// Trace aid: report a pending CUDA error at the entry of each extern.
+static bool trace_enabled() {
+    static int cached = -1;
+    if (cached < 0) cached = getenv("LK_CUDA_TRACE") ? 1 : 0;
+    return cached != 0;
+}
+static inline void trace_pending(const char * fn) {
+    cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        fprintf(stderr, "pending cuda error before %s: %s (cleared)\n", fn, cudaGetErrorString(e));
+    }
+}
+
+
+// Every launch and transfer goes through this stream so that a decode step
+// can be captured into a CUDA graph and replayed without host launches.
+static cudaStream_t g_stream = nullptr;
+// created once, however many threads initialize backends at the same time
+static cudaStream_t work_stream() {
+    static std::once_flag once;
+    std::call_once(once, [] { if (!g_stream) cudaStreamCreate(&g_stream); });
+    return g_stream;
+}
+extern "C" int lk_cuda_stream_begin_capture() {
+    if (trace_enabled()) trace_pending("lk_cuda_stream_begin_capture");
+    work_stream();
+    CHECK(cudaStreamSynchronize(g_stream));
+    CHECK(cudaStreamBeginCapture(g_stream, cudaStreamCaptureModeThreadLocal));
+    return 0;
+}
+extern "C" int lk_cuda_stream_end_capture(void ** graph) {
+    if (trace_enabled()) trace_pending("lk_cuda_stream_end_capture");
+    cudaGraph_t g = nullptr;
+    CHECK(cudaStreamEndCapture(g_stream, &g));
+    *graph = g;
+    return 0;
+}
+extern "C" int lk_cuda_graph_instantiate(void * graph, void ** exec) {
+    if (trace_enabled()) trace_pending("lk_cuda_graph_instantiate");
+    CHECK(cudaGraphInstantiate((cudaGraphExec_t *) exec, (cudaGraph_t) graph, nullptr, nullptr, 0));
+    return 0;
+}
+extern "C" int lk_cuda_graph_launch(void * exec) {
+    if (trace_enabled()) trace_pending("lk_cuda_graph_launch");
+    CHECK(cudaGraphLaunch((cudaGraphExec_t) exec, g_stream));
+    return 0;
+}
+extern "C" int lk_cuda_graph_destroy(void * graph, void * exec) {
+    if (trace_enabled()) trace_pending("lk_cuda_graph_destroy");
+    cudaGraphExecDestroy((cudaGraphExec_t) exec);
+    cudaGraphDestroy((cudaGraph_t) graph);
+    return 0;
+}
+extern "C" int lk_cuda_pinned_alloc(void ** p, size_t bytes) {
+    if (trace_enabled()) trace_pending("lk_cuda_pinned_alloc");
+    CHECK(cudaHostAlloc(p, bytes, cudaHostAllocDefault));
+    return 0;
+}
+extern "C" int lk_cuda_pinned_free(void * p) {
+    if (trace_enabled()) trace_pending("lk_cuda_pinned_free");
+    CHECK(cudaFreeHost(p));
+    return 0;
+}
+// Asynchronous transfer through the capture stream.
+extern "C" int lk_cuda_memcpy_async(void * dst, const void * src, size_t bytes, int to_device) {
+    if (trace_enabled()) trace_pending("lk_cuda_memcpy_async");
+    work_stream();
+    CHECK(cudaMemcpyAsync(dst, src, bytes, to_device ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToHost, g_stream));
+    return 0;
+}
+// Device-side elapsed time between a start and a stop marker on the stream.
+static cudaEvent_t g_t0 = nullptr, g_t1 = nullptr;
+extern "C" int lk_cuda_timer_start() {
+    if (trace_enabled()) trace_pending("lk_cuda_timer_start");
+    work_stream();
+    if (!g_t0) { cudaEventCreate(&g_t0); cudaEventCreate(&g_t1); }
+    CHECK(cudaEventRecord(g_t0, g_stream));
+    return 0;
+}
+extern "C" int lk_cuda_timer_stop_ms(float * ms) {
+    if (trace_enabled()) trace_pending("lk_cuda_timer_stop_ms");
+    CHECK(cudaEventRecord(g_t1, g_stream));
+    CHECK(cudaEventSynchronize(g_t1));
+    CHECK(cudaEventElapsedTime(ms, g_t0, g_t1));
+    return 0;
+}
+
 
 const char * lk_cuda_last_error(void) { return last_error; }
 
@@ -90,6 +180,21 @@ __device__ __forceinline__ float f16_to_f32(uint16_t h) {
     return __uint_as_float(bits);
 }
 
+// Unaligned 4-byte read of the Q8_0 quants (the 34-byte block stride keeps
+// them at 2-byte alignment): two aligned words and a funnel shift.
+__device__ __forceinline__ uint unaligned_uint4(const uint8_t * p) {
+    uintptr_t a = (uintptr_t) p;
+    const uint * base = reinterpret_cast<const uint *>(a & ~(uintptr_t) 3);
+    uint lo = *base;
+    if ((a & 3) == 0) return lo;
+    uint hi = *reinterpret_cast<const uint *>(reinterpret_cast<uintptr_t>(base) + 4);
+    return __funnelshift_r(lo, hi, (unsigned) (a & 3) * 8);
+}
+
+// Decode GEMV (m = 1) for Q8_0: one warp per four output rows; each lane
+// reads four quants of each row per 128-element tile (aligned 4-byte loads),
+// so 16 bytes of weights are in flight per lane and iteration.
+
 // ---------------------------------------------------------------- elementwise
 
 __global__ void k_rmsnorm(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ out, int rows, int cols, float eps) {
@@ -117,8 +222,9 @@ __global__ void k_rmsnorm(const float * __restrict__ x, const float * __restrict
 }
 
 extern "C" int lk_rmsnorm(const float * x, const float * w, float * out, int rows, int cols, float eps) {
+    if (trace_enabled()) trace_pending("lk_rmsnorm");
     int threads = min(cols, 256);
-    k_rmsnorm<<<rows, threads, threads * sizeof(float)>>>(x, w, out, rows, cols, eps);
+    k_rmsnorm<<<rows, threads, threads * sizeof(float), g_stream>>>(x, w, out, rows, cols, eps);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -150,9 +256,10 @@ __global__ void k_rope(float * __restrict__ x, const int * __restrict__ pos, int
 }
 
 extern "C" int lk_rope(float * x, const int * pos, int n_tokens, int n_heads, int head_dim, float theta, int rope_type, int rot_dim) {
+    if (trace_enabled()) trace_pending("lk_rope");
     int n = n_tokens * n_heads * (rot_dim / 2);
     int threads = 256;
-    k_rope<<<(n + threads - 1) / threads, threads>>>(x, pos, n_tokens, n_heads, head_dim, theta, rope_type, rot_dim);
+    k_rope<<<(n + threads - 1) / threads, threads, 0, g_stream>>>(x, pos, n_tokens, n_heads, head_dim, theta, rope_type, rot_dim);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -173,22 +280,25 @@ __global__ void k_mul(const float * a, const float * b, float * out, int n) {
 }
 
 extern "C" int lk_silu(const float * x, float * out, int n) {
+    if (trace_enabled()) trace_pending("lk_silu");
     int t = 256;
-    k_silu<<<(n + t - 1) / t, t>>>(x, out, n);
+    k_silu<<<(n + t - 1) / t, t, 0, g_stream>>>(x, out, n);
     CHECK(cudaGetLastError());
     return 0;
 }
 
 extern "C" int lk_mul(const float * a, const float * b, float * out, int n) {
+    if (trace_enabled()) trace_pending("lk_mul");
     int t = 256;
-    k_mul<<<(n + t - 1) / t, t>>>(a, b, out, n);
+    k_mul<<<(n + t - 1) / t, t, 0, g_stream>>>(a, b, out, n);
     CHECK(cudaGetLastError());
     return 0;
 }
 
 extern "C" int lk_silu_mul(const float * g, const float * u, float * out, int n) {
+    if (trace_enabled()) trace_pending("lk_silu_mul");
     int t = 256;
-    k_silu_mul<<<(n + t - 1) / t, t>>>(g, u, out, n);
+    k_silu_mul<<<(n + t - 1) / t, t, 0, g_stream>>>(g, u, out, n);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -199,8 +309,9 @@ __global__ void k_add(const float * a, const float * b, float * out, int n) {
 }
 
 extern "C" int lk_add(const float * a, const float * b, float * out, int n) {
+    if (trace_enabled()) trace_pending("lk_add");
     int t = 256;
-    k_add<<<(n + t - 1) / t, t>>>(a, b, out, n);
+    k_add<<<(n + t - 1) / t, t, 0, g_stream>>>(a, b, out, n);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -211,8 +322,9 @@ __global__ void k_sigmoid(const float * x, float * out, int n) {
 }
 
 extern "C" int lk_sigmoid(const float * x, float * out, int n) {
+    if (trace_enabled()) trace_pending("lk_sigmoid");
     int t = 256;
-    k_sigmoid<<<(n + t - 1) / t, t>>>(x, out, n);
+    k_sigmoid<<<(n + t - 1) / t, t, 0, g_stream>>>(x, out, n);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -223,9 +335,10 @@ __global__ void k_mul_rows(const float * x, const float * s, float * out, int m,
     if (i < m * n) out[i] = x[i] * s[i / n];
 }
 extern "C" int lk_mul_rows(const float * x, const float * s, float * out, int m, int n) {
+    if (trace_enabled()) trace_pending("lk_mul_rows");
     int t = 256;
     int total = m * n;
-    k_mul_rows<<<(total + t - 1) / t, t>>>(x, s, out, m, n);
+    k_mul_rows<<<(total + t - 1) / t, t, 0, g_stream>>>(x, s, out, m, n);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -239,8 +352,9 @@ __global__ void k_embedding(const float * table, const int * ids, float * out, i
 }
 
 extern "C" int lk_embedding(const float * table, const int * ids, float * out, int n_tokens, int hidden) {
+    if (trace_enabled()) trace_pending("lk_embedding");
     int t = 256;
-    k_embedding<<<(n_tokens * hidden + t - 1) / t, t>>>(table, ids, out, n_tokens, hidden);
+    k_embedding<<<(n_tokens * hidden + t - 1) / t, t, 0, g_stream>>>(table, ids, out, n_tokens, hidden);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -254,8 +368,9 @@ __global__ void k_gather_rows(const float * x, const int * rows, float * out, in
 }
 
 extern "C" int lk_gather_rows(const float * x, const int * rows, float * out, int n_rows, int cols) {
+    if (trace_enabled()) trace_pending("lk_gather_rows");
     int t = 256;
-    k_gather_rows<<<(n_rows * cols + t - 1) / t, t>>>(x, rows, out, n_rows, cols);
+    k_gather_rows<<<(n_rows * cols + t - 1) / t, t, 0, g_stream>>>(x, rows, out, n_rows, cols);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -285,9 +400,10 @@ __global__ void k_gemv_f32(const float * __restrict__ x, const float * __restric
 }
 
 extern "C" int lk_cuda_gemv_f32(const float * x, const float * w, float * out, int m, int k, int n) {
+    if (trace_enabled()) trace_pending("lk_cuda_gemv_f32");
     int warps = 8;
     dim3 block(32 * warps);
-    k_gemv_f32<<<(n + warps - 1) / warps, block>>>(x, w, out, m, k, n);
+    k_gemv_f32<<<(n + warps - 1) / warps, block, 0, g_stream>>>(x, w, out, m, k, n);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -317,8 +433,9 @@ __global__ void k_gemv_q8_0(const float * __restrict__ x, const uint8_t * __rest
 }
 
 extern "C" int lk_cuda_gemv_q8_0(const float * x, const uint8_t * w, float * out, int m, int k, int n) {
+    if (trace_enabled()) trace_pending("lk_cuda_gemv_q8_0");
     int warps = 8;
-    k_gemv_q8_0<<<(n + warps - 1) / warps, 32 * warps>>>(x, w, out, m, k, n);
+    k_gemv_q8_0<<<(n + warps - 1) / warps, 32 * warps, 0, g_stream>>>(x, w, out, m, k, n);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -358,8 +475,9 @@ __global__ void k_gemv_q4_0(const float * __restrict__ x, const uint8_t * __rest
 }
 
 extern "C" int lk_cuda_gemv_q4_0(const float * x, const uint8_t * w, float * out, int m, int k, int n) {
+    if (trace_enabled()) trace_pending("lk_cuda_gemv_q4_0");
     int warps = 8;
-    k_gemv_q4_0<<<(n + warps - 1) / warps, 32 * warps>>>(x, w, out, m, k, n);
+    k_gemv_q4_0<<<(n + warps - 1) / warps, 32 * warps, 0, g_stream>>>(x, w, out, m, k, n);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -415,8 +533,9 @@ __global__ void k_gemv_q4_k(const float * __restrict__ x, const uint8_t * __rest
 }
 
 extern "C" int lk_cuda_gemv_q4_k(const float * x, const uint8_t * w, float * out, int m, int k, int n) {
+    if (trace_enabled()) trace_pending("lk_cuda_gemv_q4_k");
     int warps = 8;
-    k_gemv_q4_k<<<(n + warps - 1) / warps, 32 * warps>>>(x, w, out, m, k, n);
+    k_gemv_q4_k<<<(n + warps - 1) / warps, 32 * warps, 0, g_stream>>>(x, w, out, m, k, n);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -452,9 +571,10 @@ __global__ void k_gemm_f32(const float * __restrict__ x, const float * __restric
 }
 
 extern "C" int lk_gemm_f32(const float * x, const float * w, float * out, int m, int k, int n) {
+    if (trace_enabled()) trace_pending("lk_gemm_f32");
     dim3 block(TILE, TILE);
     dim3 grid((n + TILE - 1) / TILE, (m + TILE - 1) / TILE);
-    k_gemm_f32<<<grid, block>>>(x, w, out, m, k, n);
+    k_gemm_f32<<<grid, block, 0, g_stream>>>(x, w, out, m, k, n);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -495,9 +615,10 @@ __global__ void k_dequant_rows(int dtype, const uint8_t * __restrict__ src, floa
 }
 
 extern "C" int lk_cuda_dequant_rows(int dtype, const uint8_t * src, float * out, int rows, int cols) {
+    if (trace_enabled()) trace_pending("lk_cuda_dequant_rows");
     int t = 256;
     int n = rows * cols;
-    k_dequant_rows<<<(n + t - 1) / t, t>>>(dtype, src, out, rows, cols);
+    k_dequant_rows<<<(n + t - 1) / t, t, 0, g_stream>>>(dtype, src, out, rows, cols);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -527,8 +648,9 @@ __global__ void k_argmax(const float * logits, int rows, int cols, int * out) {
 }
 
 extern "C" int lk_argmax(const float * logits, int rows, int cols, int * out) {
+    if (trace_enabled()) trace_pending("lk_argmax");
     int t = min(cols, 256);
-    k_argmax<<<rows, t>>>(logits, rows, cols, out);
+    k_argmax<<<rows, t, 0, g_stream>>>(logits, rows, cols, out);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -548,8 +670,9 @@ __global__ void k_kv_write(const float * __restrict__ k, const float * __restric
 }
 
 extern "C" int lk_kv_write(const float * k, const float * v, float * kc, float * vc, const int * slots, int n_tokens, int row_len) {
+    if (trace_enabled()) trace_pending("lk_kv_write");
     int t = 256;
-    k_kv_write<<<(n_tokens * row_len + t - 1) / t, t>>>(k, v, kc, vc, slots, n_tokens, row_len);
+    k_kv_write<<<(n_tokens * row_len + t - 1) / t, t, 0, g_stream>>>(k, v, kc, vc, slots, n_tokens, row_len);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -601,9 +724,10 @@ __global__ void k_attention(const float * __restrict__ q, const float * __restri
 
 extern "C" int lk_attention(const float * q, const float * kc, const float * vc, const int * cu_seqlens, const int * seq_lens, const int * tables,
                             int max_blocks, int block_size, int n_heads, int n_kv_heads, int head_dim, int n_tokens, float * out) {
+    if (trace_enabled()) trace_pending("lk_attention");
     int warps = 4;
     int total = n_tokens * n_heads;
-    k_attention<<<(total + warps - 1) / warps, 32 * warps>>>(q, kc, vc, cu_seqlens, seq_lens, tables, max_blocks, block_size, n_heads, n_kv_heads, head_dim, n_tokens, out);
+    k_attention<<<(total + warps - 1) / warps, 32 * warps, 0, g_stream>>>(q, kc, vc, cu_seqlens, seq_lens, tables, max_blocks, block_size, n_heads, n_kv_heads, head_dim, n_tokens, out);
     CHECK(cudaGetLastError());
     return 0;
 }
@@ -621,12 +745,1299 @@ __global__ void k_kv_copy(float * kc, float * vc, const int * src, const int * d
     vc[d] = vc[s];
 }
 extern "C" int lk_kv_copy(float * kc, float * vc, const int * src, const int * dst, int n, int block_size, int row_len) {
+    if (trace_enabled()) trace_pending("lk_kv_copy");
     int total = n * block_size * row_len;
     int t = 256;
-    k_kv_copy<<<(total + t - 1) / t, t>>>(kc, vc, src, dst, n, block_size, row_len);
+    k_kv_copy<<<(total + t - 1) / t, t, 0, g_stream>>>(kc, vc, src, dst, n, block_size, row_len);
     CHECK(cudaGetLastError());
     return 0;
 }
 
 // Copy n f32 values (device to device).
-extern "C" int lk_copy_f32(const float * src, float * dst, size_t n) { CHECK(cudaMemcpy(dst, src, n * 4, cudaMemcpyDeviceToDevice)); return 0; }
+extern "C" int lk_copy_f32(const float * src, float * dst, size_t n) {
+    if (trace_enabled()) trace_pending("lk_copy_f32");
+    work_stream();
+    CHECK(cudaMemcpyAsync(dst, src, n * 4, cudaMemcpyDeviceToDevice, g_stream));
+    return 0;
+}
+
+// ---------------------------------------------------------------- Qwen4 grouped ops
+// Tensors are [T, G, n] row-major (row r = t*G + g).
+
+// RMSNorm over n per row, gamma per group: out[r,i] = x[r,i] * rsqrt(mean(x[r]^2)+eps) * gamma[(r%G)*n+i]
+__global__ void k_rmsnorm_groups(const float * __restrict__ x, const float * __restrict__ gamma, float * __restrict__ out,
+                                 int rows, int groups, int n, float eps) {
+    extern __shared__ float s[];
+    int r = blockIdx.x;
+    const float * xr = x + (size_t) r * n;
+    const float * gr = gamma + (size_t)(r % groups) * n;
+    float * orow = out + (size_t) r * n;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    s[threadIdx.x] = ss;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.f;
+        for (int i = 0; i < blockDim.x; ++i) total += s[i];
+        s[0] = rsqrtf(total / n + eps);
+    }
+    __syncthreads();
+    float inv = s[0];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) orow[i] = xr[i] * inv * gr[i];
+}
+
+extern "C" int lk_rmsnorm_groups(const float * x, const float * gamma, float * out, int rows, int groups, int n, float eps) {
+    if (trace_enabled()) trace_pending("lk_rmsnorm_groups");
+    k_rmsnorm_groups<<<rows, 256, 256 * sizeof(float), g_stream>>>(x, gamma, out, rows, groups, n, eps);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// L2 normalize each row to unit length: x / max(|x|, eps)
+__global__ void k_l2norm_groups(const float * __restrict__ x, float * __restrict__ out, int rows, int n, float eps) {
+    extern __shared__ float s[];
+    int r = blockIdx.x;
+    const float * xr = x + (size_t) r * n;
+    float ss = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float v = xr[i];
+        ss += v * v;
+    }
+    s[threadIdx.x] = ss;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.f;
+        for (int i = 0; i < blockDim.x; ++i) total += s[i];
+        s[0] = 1.f / fmaxf(sqrtf(total), eps);
+    }
+    __syncthreads();
+    float inv = s[0];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) out[(size_t) r * n + i] = xr[i] * inv;
+}
+
+extern "C" int lk_l2norm_groups(const float * x, float * out, int rows, int n, float eps) {
+    if (trace_enabled()) trace_pending("lk_l2norm_groups");
+    k_l2norm_groups<<<rows, 256, 256 * sizeof(float), g_stream>>>(x, out, rows, n, eps);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// out[t,i] = sum_g x[t,g,i] / G
+__global__ void k_group_mean(const float * __restrict__ x, float * __restrict__ out, int T, int G, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= T * n) return;
+    int t = i / n;
+    float acc = 0.f;
+    for (int g = 0; g < G; ++g) acc += x[((size_t) t * G + g) * n + i % n];
+    out[i] = acc / (float) G;
+}
+
+extern "C" int lk_group_mean(const float * x, float * out, int T, int G, int n) {
+    if (trace_enabled()) trace_pending("lk_group_mean");
+    int total = T * n, t = 256;
+    k_group_mean<<<(total + t - 1) / t, t, 0, g_stream>>>(x, out, T, G, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// out[t,g,i] = res[t,g,i] + block[t,i] * w[t,g]
+__global__ void k_add_grouped_scale(const float * __restrict__ res, const float * __restrict__ block, const float * __restrict__ w,
+                                    float * __restrict__ out, int T, int G, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) T * G * n) return;
+    int gn = G * n;
+    int t = i / gn;
+    int r = (i / n) % G;
+    out[i] = res[i] + block[(size_t) t * n + i % n] * w[t * G + r];
+}
+
+extern "C" int lk_add_grouped_scale(const float * res, const float * block, const float * w, float * out, int T, int G, int n) {
+    if (trace_enabled()) trace_pending("lk_add_grouped_scale");
+    size_t total = (size_t) T * G * n;
+    int t = 256;
+    k_add_grouped_scale<<<(unsigned) ((total + t - 1) / t), t, 0, g_stream>>>(res, block, w, out, T, G, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// out[r,i] = x[r,i] * s[r]
+__global__ void k_mul_group_scale(const float * __restrict__ x, const float * __restrict__ s, float * __restrict__ out, int rows, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) rows * n) return;
+    out[i] = x[i] * s[i / n];
+}
+
+extern "C" int lk_mul_group_scale(const float * x, const float * s, float * out, int rows, int n) {
+    if (trace_enabled()) trace_pending("lk_mul_group_scale");
+    size_t total = (size_t) rows * n;
+    int t = 256;
+    k_mul_group_scale<<<(unsigned) ((total + t - 1) / t), t, 0, g_stream>>>(x, s, out, rows, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// PLE gate: s = (a[r] . b[r]) / sqrt(n); out[r] = sigmoid(sign(s) * sqrt(max(|s|, 1e-6)))
+__global__ void k_ple_gate(const float * __restrict__ a, const float * __restrict__ b, float * __restrict__ out, int rows, int n) {
+    extern __shared__ float s[];
+    int r = blockIdx.x;
+    const float * ar = a + (size_t) r * n;
+    const float * br = b + (size_t) r * n;
+    float acc = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) acc += ar[i] * br[i];
+    s[threadIdx.x] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.f;
+        for (int i = 0; i < blockDim.x; ++i) total += s[i];
+        float d = total / sqrtf((float) n);
+        out[r] = 1.f / (1.f + __expf(-copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d)));
+    }
+}
+
+extern "C" int lk_ple_gate(const float * a, const float * b, float * out, int rows, int n) {
+    if (trace_enabled()) trace_pending("lk_ple_gate");
+    k_ple_gate<<<rows, 256, 256 * sizeof(float), g_stream>>>(a, b, out, rows, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Depthwise causal conv over one sequence: rows [hist_rows history | T new] x[C],
+// out[t,c] = sum_k w[c*K + k] * x[t - (K-1-k)*dilation, c] with history for negative t.
+__global__ void k_conv1d(const float * __restrict__ x, const float * __restrict__ hist, const float * __restrict__ w, float * __restrict__ out,
+                         int T, int hist_rows, int C, int K, int dilation) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) T * C) return;
+    int t = i / C, c = i % C;
+    float acc = 0.f;
+    for (int k = 0; k < K; ++k) {
+        int src = t - (K - 1 - k) * dilation;
+        float xv = (src >= 0) ? x[(size_t) src * C + c] : hist[(size_t)(hist_rows + src) * C + c];
+        acc += w[c * K + k] * xv;
+    }
+    out[i] = acc;
+}
+
+// New history = last hist_rows rows of [old history | x]: padded row T + h
+// (see k_conv1d layout) is x[T + h - hist_rows] when that is a new token, else
+// the old history row T + h. One thread per column walks h upwards so a read
+// of row T + h happens before that row is overwritten (T + h > h).
+__global__ void k_conv1d_history(const float * __restrict__ x, float * __restrict__ hist, int T, int hist_rows, int C) {
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    for (int h = 0; h < hist_rows; ++h) {
+        float v = (T + h >= hist_rows) ? x[(size_t)(T + h - hist_rows) * C + c] : hist[(size_t)(T + h) * C + c];
+        hist[(size_t) h * C + c] = v;
+    }
+}
+
+extern "C" int lk_conv1d(const float * x, const float * hist, const float * w, float * out, int T, int hist_rows, int C, int K, int dilation) {
+    if (trace_enabled()) trace_pending("lk_conv1d");
+    int t = 256;
+    k_conv1d<<<(unsigned) (((size_t) T * C + t - 1) / t), t, 0, g_stream>>>(x, hist, w, out, T, hist_rows, C, K, dilation);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int lk_conv1d_history(float * x, float * hist, int T, int hist_rows, int C) {
+    if (trace_enabled()) trace_pending("lk_conv1d_history");
+    // x is const; cast away for the shared signature
+    int t = 256;
+    k_conv1d_history<<<(unsigned) ((C + t - 1) / t), t, 0, g_stream>>>(x, hist, T, hist_rows, C);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Gated DeltaNet over the tokens [t0, t1) of one sequence, one block per V head.
+// q/k are [tokens, Hk*dk], v/g/beta [tokens, H*dv]; state [H, dv, dk] per request.
+__global__ void k_gdn(const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
+                      const float * __restrict__ g, const float * __restrict__ beta, float * __restrict__ state, float * __restrict__ out,
+                      int t0, int t1, int k_heads, int heads, int dk, int dv, float scale) {
+    extern __shared__ float sm[]; // dv deltas
+    int h = blockIdx.x;
+    int kh = h % k_heads;
+    float * S = state + (size_t) h * dv * dk;
+    for (int t = t0; t < t1; ++t) {
+        const float * qt = q + (size_t)(t * k_heads + kh) * dk;
+        const float * kt = k + (size_t)(t * k_heads + kh) * dk;
+        const float * vt = v + (size_t)(t * heads + h) * dv;
+        float decay = __expf(g[t * heads + h]);
+        float b = beta[t * heads + h];
+        // 1) decay the whole state
+        for (int e = threadIdx.x; e < dv * dk; e += blockDim.x) S[e] *= decay;
+        __syncthreads();
+        // 2) delta from the decayed state, all rows before any update
+        for (int j = threadIdx.x; j < dv; j += blockDim.x) {
+            const float * row = S + (size_t) j * dk;
+            float sum = 0.f;
+            for (int i = 0; i < dk; ++i) sum += row[i] * kt[i];
+            sm[j] = (vt[j] - sum) * b;
+        }
+        __syncthreads();
+        // 3) rank-1 update and 4) output
+        for (int j = threadIdx.x; j < dv; j += blockDim.x) {
+            float *row = S + (size_t) j * dk;
+            float d = sm[j];
+            float o = 0.f;
+            for (int i = 0; i < dk; ++i) {
+                row[i] += kt[i] * d;
+                o += row[i] * qt[i];
+            }
+            out[(size_t)(t * heads + h) * dv + j] = o * scale;
+        }
+        __syncthreads();
+    }
+}
+
+// Gated DeltaNet, decode shape (dk % 128 == 0, dv % 8 == 0): every state row
+// is independent (delta and update touch only row j), so one warp owns a row
+// and keeps its 4 consecutive cells per lane in registers across the three
+// phases: one load and one store per token instead of three passes.
+__global__ void k_gdn_rows(const float * __restrict__ q, const float * __restrict__ k, const float * __restrict__ v,
+                           const float * __restrict__ g, const float * __restrict__ beta, float * __restrict__ state, float * __restrict__ out,
+                           int t0, int t1, int k_heads, int heads, int dk, int dv, float scale) {
+    int lane = threadIdx.x % 32;
+    int warp = threadIdx.x / 32;
+    int rows_per_block = blockDim.x / 32;
+    int h = blockIdx.x / ((dv + rows_per_block - 1) / rows_per_block);
+    int j = (blockIdx.x % ((dv + rows_per_block - 1) / rows_per_block)) * rows_per_block + warp;
+    if (j >= dv) return;
+    int kh = h % k_heads;
+    const int chunks = dk / 128;
+    float * S = state + (size_t) h * dv * dk + (size_t) j * dk;
+    for (int t = t0; t < t1; ++t) {
+        const float * qt = q + (size_t)(t * k_heads + kh) * dk;
+        const float * kt = k + (size_t)(t * k_heads + kh) * dk;
+        const float * vt = v + (size_t)(t * heads + h) * dv;
+        float decay = __expf(g[t * heads + h]);
+        float b = beta[t * heads + h];
+        // phase 1 + 2: decay the row (in registers) and the delta
+        float sum = 0.f;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if (c >= chunks) break;
+            float4 cell = *reinterpret_cast<const float4 *>(S + c * 128 + lane * 4);
+            const float4 kk = *reinterpret_cast<const float4 *>(kt + c * 128 + lane * 4);
+            cell.x *= decay; cell.y *= decay; cell.z *= decay; cell.w *= decay;
+            sum += cell.x * kk.x + cell.y * kk.y + cell.z * kk.z + cell.w * kk.w;
+            *reinterpret_cast<float4 *>(&S[c * 128 + lane * 4]) = cell;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+        float d = (vt[j] - sum) * b;
+        // phase 3 + 4: rank-1 update and output
+        float o = 0.f;
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            if (c >= chunks) break;
+            float4 cell = *reinterpret_cast<const float4 *>(S + c * 128 + lane * 4);
+            const float4 kk = *reinterpret_cast<const float4 *>(kt + c * 128 + lane * 4);
+            const float4 qq = *reinterpret_cast<const float4 *>(qt + c * 128 + lane * 4);
+            cell.x += kk.x * d; cell.y += kk.y * d; cell.z += kk.z * d; cell.w += kk.w * d;
+            o += cell.x * qq.x + cell.y * qq.y + cell.z * qq.z + cell.w * qq.w;
+            *reinterpret_cast<float4 *>(&S[c * 128 + lane * 4]) = cell;
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) o += __shfl_xor_sync(0xffffffffu, o, off);
+        if (lane == 0) out[(size_t)(t * heads + h) * dv + j] = o * scale;
+    }
+}
+
+extern "C" int lk_gdn(const float * q, const float * k, const float * v, const float * g, const float * beta, float * state, float * out,
+                      int t0, int t1, int k_heads, int heads, int dk, int dv) {
+    if (trace_enabled()) trace_pending("lk_gdn");
+    if (dk % 128 == 0 && dk <= 1024 && dv % 8 == 0) {
+        int rows_per_block = 8;
+        int blocks = heads * ((dv + rows_per_block - 1) / rows_per_block);
+        k_gdn_rows<<<blocks, 32 * rows_per_block, 0, g_stream>>>(q, k, v, g, beta, state, out, t0, t1, k_heads, heads, dk, dv, rsqrtf((float) dk));
+    } else {
+        k_gdn<<<heads, 256, dv * sizeof(float), g_stream>>>(q, k, v, g, beta, state, out, t0, t1, k_heads, heads, dk, dv, rsqrtf((float) dk));
+    }
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Attention for head_dim up to 256: one block (head_dim threads = 8 warps) per
+// (token, head); each warp scores one key position, 8 positions per tile.
+__global__ void k_attention_hd(const float * __restrict__ q, const float * __restrict__ kc, const float * __restrict__ vc,
+                               const int * __restrict__ cu_seqlens, const int * __restrict__ seq_lens, const int * __restrict__ tables,
+                               int max_blocks, int block_size, int n_heads, int n_kv_heads, int head_dim, int n_tokens, float * __restrict__ out) {
+    extern __shared__ float sm[]; // [8][head_dim] partials, [8] dots, [head_dim] q
+    float *part = sm;
+    float *dots = sm + 8 * head_dim;
+    float *qv = dots + 8;
+    int t = blockIdx.x;
+    int h = blockIdx.y;
+    int lane = threadIdx.x % 32;
+    int warp = threadIdx.x / 32;
+    int seq = 0;
+    while (cu_seqlens[seq + 1] <= t) seq++;
+    int kv_len = seq_lens[seq];
+    int n_new = cu_seqlens[seq + 1] - cu_seqlens[seq];
+    int pos = kv_len - n_new + (t - cu_seqlens[seq]);
+    const int *table = tables + seq * max_blocks;
+    int kvh = h / (n_heads / n_kv_heads);
+    float scale = rsqrtf((float) head_dim);
+    qv[threadIdx.x] = q[((size_t) t * n_heads + h) * head_dim + threadIdx.x];
+    float o = 0.f, m = -INFINITY, l = 0.f;
+    __syncthreads();
+    int per_lane = head_dim / 32;
+    for (int base = 0; base <= pos; base += 8) {
+        int p = base + warp;
+        float dot = -INFINITY;
+        if (p <= pos) {
+            int slot = table[p / block_size] * block_size + p % block_size;
+            const float *kr = kc + (size_t) slot * n_kv_heads * head_dim + kvh * head_dim;
+            dot = 0.f;
+            for (int j = 0; j < per_lane; ++j) {
+                int d = lane * per_lane + j;
+                dot += qv[d] * kr[d];
+            }
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+            if (lane == 0) dots[warp] = dot * scale;
+        }
+        __syncwarp();
+        if (p <= pos) {
+            // the warp's lanes fetch the value row (8 consecutive dims each)
+            int slot = table[p / block_size] * block_size + p % block_size;
+            const float *vr = vc + (size_t) slot * n_kv_heads * head_dim + kvh * head_dim;
+            for (int j = 0; j < per_lane; ++j) part[warp * head_dim + lane * per_lane + j] = vr[lane * per_lane + j];
+        }
+        __syncthreads();
+        float tile_max = m;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (base + w <= pos) tile_max = fmaxf(tile_max, dots[w]);
+        }
+        float alpha = __expf(m - tile_max);
+        float o_new = 0.f, l_new = 0.f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (base + w > pos) break;
+            float pj = __expf(dots[w] - tile_max);
+            o_new += pj * part[w * head_dim + threadIdx.x];
+            l_new += pj;
+        }
+        o = o * alpha + o_new;
+        l = l * alpha + l_new;
+        m = tile_max;
+        __syncthreads();
+    }
+    out[((size_t) t * n_heads + h) * head_dim + threadIdx.x] = o / l;
+}
+
+extern "C" int lk_attention_hd(const float * q, const float * kc, const float * vc, const int * cu_seqlens, const int * seq_lens, const int * tables,
+                               int max_blocks, int block_size, int n_heads, int n_kv_heads, int head_dim, int n_tokens, float * out) {
+    if (trace_enabled()) trace_pending("lk_attention_hd");
+    dim3 grid(n_tokens, n_heads);
+    size_t smem = (8 * head_dim + 8 + head_dim) * sizeof(float);
+    k_attention_hd<<<grid, head_dim, smem, g_stream>>>(q, kc, vc, cu_seqlens, seq_lens, tables, max_blocks, block_size, n_heads, n_kv_heads, head_dim, n_tokens, out);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------- elementwise helpers
+__global__ void k_scale(const float * __restrict__ x, float * __restrict__ out, float s, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = x[i] * s;
+}
+extern "C" int lk_scale(const float * x, float * out, float s, int n) {
+    if (trace_enabled()) trace_pending("lk_scale");
+    int t = 256;
+    k_scale<<<(n + t - 1) / t, t, 0, g_stream>>>(x, out, s, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// g[t,h] = a_log[h] * softplus(alpha[t,h] + dt_bias[h])
+__global__ void k_gdn_decay(const float * __restrict__ alpha, const float * __restrict__ dt, const float * __restrict__ al,
+                            float * __restrict__ out, int rows, int h) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * h) return;
+    float v = alpha[i] + dt[i % h];
+    out[i] = al[i % h] * (v > 20.f ? v : log1pf(__expf(v)));
+}
+extern "C" int lk_gdn_decay(const float * alpha, const float * dt, const float * al, float * out, int rows, int h) {
+    if (trace_enabled()) trace_pending("lk_gdn_decay");
+    int total = rows * h, t = 256;
+    k_gdn_decay<<<(total + t - 1) / t, t, 0, g_stream>>>(alpha, dt, al, out, rows, h);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// out[t[i]*hidden + c] += contrib[i*hidden + c] over all tokens i
+__global__ void k_scatter_add(const float * __restrict__ contrib, float * __restrict__ out, const int * __restrict__ t, int n_members, int hidden) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) n_members * hidden) return;
+    int m = i / hidden, c = i % hidden;
+    atomicAdd(out + (size_t) t[m] * hidden + c, contrib[i]);
+}
+extern "C" int lk_scatter_add(const float * contrib, float * out, const int * t, int n_members, int hidden) {
+    if (trace_enabled()) trace_pending("lk_scatter_add");
+    size_t total = (size_t) n_members * hidden;
+    int th = 256;
+    k_scatter_add<<<(unsigned) ((total + th - 1) / th), th, 0, g_stream>>>(contrib, out, t, n_members, hidden);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Gather rows of a packed table on the device: out[i*cols..] = dequant(row ids[i])
+__global__ void k_gather_q8_0(const uint8_t * __restrict__ table, const int * __restrict__ ids, float * __restrict__ out, int n_rows, int cols) {
+    // one block per gathered row, 256 threads; Q8_0 block = 32 values
+    int r = blockIdx.x;
+    const uint8_t * src = table + (size_t) ids[r] * (cols / 32) * 34;
+    float * o = out + (size_t) r * cols;
+    for (int b = threadIdx.x; b < cols / 32; b += blockDim.x) {
+        const uint8_t * blk = src + b * 34;
+        // exact f16 -> f32 (embedding rows can carry denormal scales)
+        unsigned short h = (unsigned short)(blk[0] | (blk[1] << 8));
+        unsigned int sign = (unsigned int)(h >> 15) << 31;
+        unsigned int ex = (h >> 10) & 0x1f;
+        unsigned int fr = h & 0x3ff;
+        unsigned int bits = (ex == 0)
+            ? __float_as_uint((sign ? -1.0f : 1.0f) * (float) fr * 5.9604644775390625e-8f)
+            : sign | ((ex + 112) << 23) | (fr << 13);
+        float d = __uint_as_float(bits);
+        for (int j = 0; j < 32; ++j) o[b * 32 + j] = d * (float) (signed char) blk[2 + j];
+    }
+}
+extern "C" int lk_gather_q8_0(const uint8_t * table, const int * ids, float * out, int n_rows, int cols) {
+    if (trace_enabled()) trace_pending("lk_gather_q8_0");
+    k_gather_q8_0<<<n_rows, 256, 0, g_stream>>>(table, ids, out, n_rows, cols);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------- fused MoE (decode)
+// Lane-parallel partial dot of x[k] with one packed weight row.
+__device__ __forceinline__ float row_partial(int dtype, const float * __restrict__ x, const uint8_t * __restrict__ wr, int k, int lane) {
+    float acc = 0.f;
+    if (dtype == 8) { // Q8_0
+        for (int b = 0; b < k / 32; ++b) {
+            const uint8_t * blk = wr + b * 34;
+            float d = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
+            acc += x[b * 32 + lane] * (float) ((int8_t) blk[2 + lane]) * d;
+        }
+        return acc;
+    }
+    // Q4_K
+    for (int b = 0; b < k / 256; ++b) {
+        const uint8_t * blk = wr + b * 144;
+        float d    = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
+        float dmin = f16_to_f32((uint16_t)(blk[2] | (blk[3] << 8)));
+        const uint8_t * scales = blk + 4;
+        const uint8_t * qs = blk + 16;
+        for (int j = 0; j < 4; ++j) {
+            uint8_t sc0, m0, sc1, m1;
+            scale_min_k4(2 * j, scales, &sc0, &m0);
+            scale_min_k4(2 * j + 1, scales, &sc1, &m1);
+            uint8_t q0 = qs[j * 32 + lane];
+            float wlo = (float) (q0 & 0x0f) * (d * sc0) - (dmin * m0);
+            float whi = (float) (q0 >> 4) * (d * sc1) - (dmin * m1);
+            int base = b * 256 + j * 64;
+            acc += x[base + lane] * wlo + x[base + 32 + lane] * whi;
+        }
+    }
+    return acc;
+}
+
+__device__ __forceinline__ size_t row_stride(int dtype, int k) {
+    return dtype == 8 ? (size_t)(k / 32) * 34 : (size_t)(k / 256) * 144;
+}
+
+// One Q8_0 row against x (x in shared memory): lane covers 4 consecutive
+// quants of a 128-element tile (aligned 4-byte reads).
+__device__ __forceinline__ float row_q8_0(const float * __restrict__ sx, const uint8_t * __restrict__ wr, int k, int lane) {
+    const int nb = k / 32;
+    const int e0 = lane * 4;
+    const int blk = e0 / 32;
+    const int off = e0 % 32;
+    float acc = 0.f;
+    for (int t = 0; t < k; t += 128) {
+        const float4 xv = *reinterpret_cast<const float4 *>(sx + t + e0);
+        const size_t bi = (size_t)(t / 32 + blk) * 34;
+        uint q = unaligned_uint4(wr + bi + 2 + off);
+        const int8_t * qq = reinterpret_cast<const int8_t *>(&q);
+        const float d = f16_to_f32((uint16_t)(wr[bi] | (wr[bi + 1] << 8)));
+        acc += (qq[0] * xv.x + qq[1] * xv.y + qq[2] * xv.z + qq[3] * xv.w) * d;
+    }
+    return acc;
+}
+
+// One Q4_K row against x (x in shared memory): lane reads 4 consecutive quant
+// bytes of a 256-element block (8 quants: 4 low-nibble of group 2j, 4
+// high-nibble of group 2j + 1, j = lane / 8) with one 4-byte load.
+__device__ __forceinline__ float row_q4_k(const float * __restrict__ sx, const uint8_t * __restrict__ wr, int k, int lane) {
+    const int nb = k / 256;
+    const int i0 = lane * 4;          // first byte of this lane within a block
+    const int j = i0 / 32;            // 64-element pair index
+    const int ip = i0 % 32;           // byte index within the pair
+    float acc = 0.f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t * blk = wr + (size_t) b * 144;
+        const float d = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
+        const float dmin = f16_to_f32((uint16_t)(blk[2] | (blk[3] << 8)));
+        uint8_t sc0, m0, sc1, m1;
+        scale_min_k4(2 * j, blk + 4, &sc0, &m0);
+        scale_min_k4(2 * j + 1, blk + 4, &sc1, &m1);
+        const float lo_s = d * (float) sc0, hi_s = d * (float) sc1;
+        const float lo_m = dmin * (float) m0, hi_m = dmin * (float) m1;
+        uint q = unaligned_uint4(blk + 16 + i0);
+        const uint8_t * qq = reinterpret_cast<const uint8_t *>(&q);
+        const int base = b * 256 + j * 64;
+        const float4 xa = *reinterpret_cast<const float4 *>(sx + base + ip);
+        const float4 xb = *reinterpret_cast<const float4 *>(sx + base + 32 + ip);
+        acc += ((float) (qq[0] & 0x0f) * lo_s - lo_m) * xa.x + ((float) (qq[1] & 0x0f) * lo_s - lo_m) * xa.y
+             + ((float) (qq[2] & 0x0f) * lo_s - lo_m) * xa.z + ((float) (qq[3] & 0x0f) * lo_s - lo_m) * xa.w
+             + ((float) (qq[0] >> 4) * hi_s - hi_m) * xb.x + ((float) (qq[1] >> 4) * hi_s - hi_m) * xb.y
+             + ((float) (qq[2] >> 4) * hi_s - hi_m) * xb.z + ((float) (qq[3] >> 4) * hi_s - hi_m) * xb.w;
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float row_fast(int dtype, const float * __restrict__ sx, const uint8_t * __restrict__ wr, int k, int lane) {
+    return dtype == 8 ? row_q8_0(sx, wr, k, lane) : row_q4_k(sx, wr, k, lane);
+}
+
+// act[s][r] = silu(g) * u with g = Wg_s[r] . x, u = Wu_s[r] . x. x in shared
+// memory; selection s == n_routed_sel (the last one) is the shared expert,
+// whose weights may use another dtype.
+__global__ void k_moe_gate_up(const float * __restrict__ x, const uint8_t * const * __restrict__ wg, const uint8_t * const * __restrict__ wu,
+                              const int * __restrict__ ids, float * __restrict__ act, int dtype, int k, int ffn, int n_routed_sel,
+                              const uint8_t * __restrict__ sg, const uint8_t * __restrict__ su, int sdtype) {
+    extern __shared__ float sx[];
+    for (int i = threadIdx.x; i < k; i += blockDim.x) sx[i] = x[i];
+    __syncthreads();
+    int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row >= ffn) return;
+    int lane = threadIdx.x % 32;
+    int s = blockIdx.y;
+    bool shared = s >= n_routed_sel;
+    int dt = shared ? sdtype : dtype;
+    const uint8_t * pg = shared ? sg : wg[ids[s]];
+    const uint8_t * pu = shared ? su : wu[ids[s]];
+    size_t rs = row_stride(dt, k);
+    float g = warp_sum(row_fast(dt, sx, pg + (size_t) row * rs, k, lane));
+    float u = warp_sum(row_fast(dt, sx, pu + (size_t) row * rs, k, lane));
+    if (lane == 0) act[(size_t) s * ffn + row] = (g / (1.f + __expf(-g))) * u;
+}
+
+// out[r] += w_s * (Wd_s[r] . act[s]); act[s] (k floats) in shared memory.
+__global__ void k_moe_down(const uint8_t * const * __restrict__ wd, const float * __restrict__ act, const float * __restrict__ weights,
+                           const int * __restrict__ ids, float * __restrict__ out, int dtype, int k, int hidden, int n_routed_sel,
+                           const uint8_t * __restrict__ sd, int sdtype) {
+    extern __shared__ float sx[];
+    {
+        const float * a = act + (size_t) blockIdx.y * k;
+        for (int i = threadIdx.x; i < k; i += blockDim.x) sx[i] = a[i];
+    }
+    __syncthreads();
+    int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row >= hidden) return;
+    int lane = threadIdx.x % 32;
+    int s = blockIdx.y;
+    bool shared = s >= n_routed_sel;
+    int dt = shared ? sdtype : dtype;
+    const uint8_t * pd = shared ? sd : wd[ids[s]];
+    size_t rs = row_stride(dt, k);
+    float v = warp_sum(row_fast(dt, sx, pd + (size_t) row * rs, k, lane));
+    if (lane == 0) atomicAdd(out + row, v * weights[s]);
+}
+
+extern "C" int lk_moe_gate_up(const float * x, const uint8_t * const * wg, const uint8_t * const * wu, const int * ids, float * act, int dtype, int k, int ffn, int n_sel,
+                               int n_routed_sel, const uint8_t * sg, const uint8_t * su, int sdtype) {
+    if (trace_enabled()) trace_pending("lk_moe_gate_up");
+    dim3 grid((ffn + 7) / 8, n_sel);
+    k_moe_gate_up<<<grid, 256, k * sizeof(float), g_stream>>>(x, wg, wu, ids, act, dtype, k, ffn, n_routed_sel, sg, su, sdtype);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int lk_moe_down(const uint8_t * const * wd, const float * act, const float * weights, const int * ids, float * out, int dtype, int k, int hidden, int n_sel,
+                           int n_routed_sel, const uint8_t * sd, int sdtype) {
+    if (trace_enabled()) trace_pending("lk_moe_down");
+    dim3 grid((hidden + 7) / 8, n_sel);
+    k_moe_down<<<grid, 256, k * sizeof(float), g_stream>>>(wd, act, weights, ids, out, dtype, k, hidden, n_routed_sel, sd, sdtype);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Device top-k softmax for one router row: ids[n] (int32) and weights[n]
+// (f32). Parallel arg-max: one thread per expert, warp then block reduction,
+// `kk` rounds. With a shared-gate logit, one extra selection (index
+// `shared_id`, weight sigmoid(logit)) is appended for the shared expert.
+__global__ void k_topk_softmax(const float * __restrict__ logits, int n_experts, int kk, int normalize, int * __restrict__ ids, float * __restrict__ weights,
+                               const float * __restrict__ shared_logit, int shared_id) {
+    extern __shared__ float sm[]; // logits copy, then 8 warp-best values
+    float * wb = sm + n_experts;   // 8 floats + 8 ints
+    int * wi = reinterpret_cast<int *>(wb + 8);
+    for (int i = threadIdx.x; i < n_experts; i += blockDim.x) sm[i] = logits[i];
+    __syncthreads();
+    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32, nwarps = blockDim.x / 32;
+    float maxv = -INFINITY;
+    for (int i = threadIdx.x; i < n_experts; i += blockDim.x) maxv = fmaxf(maxv, sm[i]);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) maxv = fmaxf(maxv, __shfl_xor_sync(0xffffffffu, maxv, off));
+    if (lane == 0) wb[warp] = maxv;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w2 = 1; w2 < nwarps; ++w2) maxv = fmaxf(maxv, wb[w2]);
+        wb[0] = maxv;
+    }
+    __syncthreads();
+    maxv = wb[0];
+    float total = 0.f;
+    int chosen[16];
+    float vals[16];
+    for (int j = 0; j < kk; ++j) {
+        // best (value, index) across the block
+        float bv = -INFINITY;
+        int bi = -1;
+        for (int i = threadIdx.x; i < n_experts; i += blockDim.x) {
+            if (sm[i] > bv) { bv = sm[i]; bi = i; }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xffffffffu, bv, off);
+            int oi = __shfl_xor_sync(0xffffffffu, bi, off);
+            if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+        }
+        if (lane == 0) { wb[warp] = bv; wi[warp] = bi; }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            bv = wb[0]; bi = wi[0];
+            for (int w2 = 1; w2 < nwarps; ++w2) {
+                if (wb[w2] > bv || (wb[w2] == bv && wi[w2] < bi)) { bv = wb[w2]; bi = wi[w2]; }
+            }
+            sm[bi] = -INFINITY;
+            chosen[j] = bi;
+            vals[j] = __expf(bv - maxv);
+            total += vals[j];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        for (int j = 0; j < kk; ++j) {
+            ids[j] = chosen[j];
+            weights[j] = normalize ? vals[j] / total : vals[j];
+        }
+        if (shared_logit) {
+            ids[kk] = shared_id;
+            weights[kk] = 1.f / (1.f + __expf(-shared_logit[0]));
+        }
+    }
+}
+
+// Shared expert gate logit for one token (w . x), one block; the top-k
+// kernel applies the sigmoid.
+__global__ void k_shared_gate(const float * __restrict__ x, const float * __restrict__ w, int k, float * __restrict__ out) {
+    float acc = 0.f;
+    for (int i = threadIdx.x; i < k; i += blockDim.x) acc += x[i] * w[i];
+    __shared__ float red[8];
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
+    if (lane == 0) red[warp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int j = 1; j < 8; ++j) acc += red[j];
+        out[0] = acc;
+    }
+}
+extern "C" int lk_shared_gate(const float * x, const float * w, int k, float * out) {
+    k_shared_gate<<<1, 256, 0, g_stream>>>(x, w, k, out);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int lk_topk_softmax(const float * logits, int n_experts, int kk, int normalize, int * ids, float * weights,
+                                const float * shared_logit, int shared_id) {
+    if (trace_enabled()) trace_pending("lk_topk_softmax");
+    k_topk_softmax<<<1, 256, (n_experts + 16) * sizeof(float), g_stream>>>(logits, n_experts, kk, normalize, ids, weights, shared_logit, shared_id);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Fill with a constant (replaces synchronous cudaMemset on the hot path).
+__global__ void k_fill(float * __restrict__ out, float v, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = v;
+}
+extern "C" int lk_fill(float * out, float v, int n) {
+    if (trace_enabled()) trace_pending("lk_fill");
+    int t = 256;
+    k_fill<<<(n + t - 1) / t, t, 0, g_stream>>>(out, v, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Device-side timing of the fused MoE kernels (trace mode only).
+extern "C" int lk_moe_timed(const float * x, const uint8_t * const * wg, const uint8_t * const * wu, const uint8_t * const * wd,
+                            const float * router, int n_experts, int kk, int normalize, int dtype, int k, int ffn, int hidden, float * out,
+                            float * ms_topk, float * ms_gate_up, float * ms_down) {
+    if (trace_enabled()) trace_pending("lk_moe_timed");
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    int * ids = nullptr;
+    float * w = nullptr;
+    float * act = nullptr;
+    cudaMalloc(&ids, kk * 4);
+    cudaMalloc(&w, kk * 4);
+    cudaMalloc(&act, (size_t) kk * ffn * 4);
+    cudaEventRecord(a);
+    k_topk_softmax<<<1, 256, n_experts * sizeof(float), g_stream>>>(router, n_experts, kk, normalize, ids, w, nullptr, -1);
+    cudaEventRecord(b);
+    cudaEventSynchronize(b);
+    cudaEventElapsedTime(ms_topk, a, b);
+    cudaEventRecord(a);
+    k_moe_gate_up<<<dim3((ffn + 7) / 8, kk), 256, k * sizeof(float), g_stream>>>(x, wg, wu, ids, act, dtype, k, ffn, kk, nullptr, nullptr, 0);
+    cudaEventRecord(b);
+    cudaEventSynchronize(b);
+    cudaEventElapsedTime(ms_gate_up, a, b);
+    cudaEventRecord(a);
+    k_fill<<<(hidden + 255) / 256, 256, 0, g_stream>>>(out, 0.f, hidden);
+    k_moe_down<<<dim3((hidden + 7) / 8, kk), 256, k * sizeof(float), g_stream>>>(wd, act, w, ids, out, dtype, k, hidden, kk, nullptr, 0);
+    cudaEventRecord(b);
+    cudaEventSynchronize(b);
+    cudaEventElapsedTime(ms_down, a, b);
+    cudaFree(ids);
+    cudaFree(w);
+    cudaFree(act);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    return 0;
+}
+
+// Split [rows, cols] into [rows, a] and [rows, cols - a] (device copies).
+__global__ void k_split_cols(const float * __restrict__ x, float * __restrict__ l, float * __restrict__ r, int rows, int cols, int a) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * cols) return;
+    int c = i % cols;
+    float v = x[i];
+    int row = i / cols;
+    if (c < a) l[row * a + c] = v;
+    else r[row * (cols - a) + (c - a)] = v;
+}
+extern "C" int lk_split_cols(const float * x, float * l, float * r, int rows, int cols, int a) {
+    if (trace_enabled()) trace_pending("lk_split_cols");
+    int t = 256;
+    k_split_cols<<<(rows * cols + t - 1) / t, t, 0, g_stream>>>(x, l, r, rows, cols, a);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// out[t, g, :] = x[t, :] for every group g.
+__global__ void k_repeat_groups(const float * __restrict__ x, float * __restrict__ out, int rows, int groups, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * groups * n) return;
+    int gn = groups * n;
+    out[i] = x[(i / gn) * n + i % n];
+}
+extern "C" int lk_repeat_groups(const float * x, float * out, int rows, int groups, int n) {
+    if (trace_enabled()) trace_pending("lk_repeat_groups");
+    int t = 256;
+    k_repeat_groups<<<(rows * groups * n + t - 1) / t, t, 0, g_stream>>>(x, out, rows, groups, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+__global__ void k_gemv_q8_0_m1(const float * __restrict__ x, const uint8_t * __restrict__ w, float * __restrict__ out, int k, int n, int rpw) {
+    int lane = threadIdx.x % 32;
+    int warp = threadIdx.x / 32;
+    const int nb = k / 32;
+    int row = blockIdx.x * (blockDim.x / 32) * rpw + warp * rpw;
+    const bool live = row < n;
+    const int rows = live ? min(rpw, n - row) : 0;
+    const int e0 = lane * 4;
+    const int blk = e0 / 32;
+    const int off = e0 % 32; // multiple of 4
+    // the input row is read straight from L2 (no shared staging, no barrier)
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int t = 0; t < k && live; t += 128) {
+        const float4 xv = *reinterpret_cast<const float4 *>(x + t + e0);
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r < rows) {
+                const uint8_t * wr = w + (size_t)(row + r) * nb * 34;
+                const size_t bi = (size_t)(t / 32 + blk) * 34;
+                uint q = unaligned_uint4(wr + bi + 2 + off);
+                const int8_t * qq = reinterpret_cast<const int8_t *>(&q);
+                const float dot = qq[0] * xv.x + qq[1] * xv.y + qq[2] * xv.z + qq[3] * xv.w;
+                const float d = f16_to_f32((uint16_t)(wr[bi] | (wr[bi + 1] << 8)));
+                acc[r] += dot * d;
+            }
+        }
+    }
+    if (!live) return;
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) acc[r] = warp_sum(acc[r]);
+    if (lane == 0) {
+        for (int r = 0; r < rows; ++r) out[row + r] = acc[r];
+    }
+}
+
+extern "C" int lk_cuda_gemv_q8_0_m1(const float * x, const uint8_t * w, float * out, int k, int n) {
+    if (trace_enabled()) trace_pending("lk_cuda_gemv_q8_0_m1");
+    int warps = 8;
+    // few rows: fewer rows per warp so more blocks cover the GPU
+    int rpw = n <= 2048 ? 1 : (n <= 4096 ? 2 : 4);
+    if (getenv("LK_RPW")) rpw = atoi(getenv("LK_RPW"));
+    if (getenv("LK_WARPS")) warps = atoi(getenv("LK_WARPS"));
+    int rows_per_block = warps * rpw;
+    k_gemv_q8_0_m1<<<(n + rows_per_block - 1) / rows_per_block, 32 * warps, 0, g_stream>>>(x, w, out, k, n, rpw);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Decode GEMV (m = 1) for f32 weights: one warp per four rows, each lane
+// reading four consecutive weights (float4).
+__global__ void k_gemv_f32_m1(const float * __restrict__ x, const float * __restrict__ w, float * __restrict__ out, int k, int n) {
+    extern __shared__ float sx[];
+    for (int i = threadIdx.x; i < k; i += blockDim.x) sx[i] = x[i];
+    __syncthreads();
+    int lane = threadIdx.x % 32;
+    int warp = threadIdx.x / 32;
+    int row = blockIdx.x * (blockDim.x / 32) * 4 + warp * 4;
+    if (row >= n) return;
+    const int rows = min(4, n - row);
+    const int e0 = lane * 4;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int t = 0; t < k; t += 128) {
+        const int e = t + e0;
+        if (e < k) {
+            const float4 xv = *reinterpret_cast<const float4 *>(sx + e);
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                if (r < rows) {
+                    const float4 wv = *reinterpret_cast<const float4 *>(w + (size_t)(row + r) * k + e);
+                    acc[r] += wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+                }
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) acc[r] = warp_sum(acc[r]);
+    if (lane == 0) {
+        for (int r = 0; r < rows; ++r) out[row + r] = acc[r];
+    }
+}
+
+extern "C" int lk_cuda_gemv_f32_m1(const float * x, const float * w, float * out, int k, int n) {
+    k_gemv_f32_m1<<<(n + 31) / 32, 256, k * sizeof(float), g_stream>>>(x, w, out, k, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Decode GEMV for tall-skinny outputs (n <= 1024, large k): each row is split
+// over 4 warps along k so the whole GPU works on a 260-row matrix.
+__global__ void k_gemv_q8_0_m1_split(const float * __restrict__ x, const uint8_t * __restrict__ w, float * __restrict__ out, int k, int n) {
+    extern __shared__ float sx[];            // k floats
+    __shared__ float partial[8][4];           // per warp, per row quarter
+    for (int i = threadIdx.x; i < k; i += blockDim.x) sx[i] = x[i];
+    __syncthreads();
+    int lane = threadIdx.x % 32;
+    int warp = threadIdx.x / 32;              // 0..7: warp = row_in_block * 4 + quarter
+    int rib = warp / 4, quarter = warp % 4;
+    int row = blockIdx.x * 2 + rib;
+    if (row < n) {
+        const int nb = k / 32;
+        const uint8_t * wr = w + (size_t) row * nb * 34;
+        // this warp covers blocks [quarter * nb / 4, (quarter + 1) * nb / 4)
+        const int b_begin = quarter * (nb / 4);
+        const int b_end = (quarter == 3) ? nb : (quarter + 1) * (nb / 4);
+        const int e0 = lane * 4;
+        const int blk = e0 / 32;
+        const int off = e0 % 32;
+        float acc = 0.f;
+        for (int t = b_begin * 32; t < b_end * 32; t += 128) {
+            const int e = t + e0;
+            if (e < b_end * 32) {
+                const float4 xv = *reinterpret_cast<const float4 *>(sx + e);
+                const size_t bi = (size_t)(t / 32 + blk) * 34;
+                const float d = f16_to_f32((uint16_t)(wr[bi] | (wr[bi + 1] << 8)));
+                uint q = unaligned_uint4(wr + bi + 2 + off);
+                const int8_t * qq = reinterpret_cast<const int8_t *>(&q);
+                acc += (qq[0] * xv.x + qq[1] * xv.y + qq[2] * xv.z + qq[3] * xv.w) * d;
+            }
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) partial[rib][quarter] = acc;
+    }
+    __syncthreads();
+    if (quarter == 0 && lane == 0 && row < n) {
+        out[row] = partial[rib][0] + partial[rib][1] + partial[rib][2] + partial[rib][3];
+    }
+}
+
+extern "C" int lk_cuda_gemv_q8_0_m1_split(const float * x, const uint8_t * w, float * out, int k, int n) {
+    k_gemv_q8_0_m1_split<<<(n + 1) / 2, 256, k * sizeof(float), g_stream>>>(x, w, out, k, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Micro-benchmark: time N launches of the decode Q8_0 GEMV (trace aid).
+extern "C" int lk_cuda_bench_gemv_q8_0(const float * x, const uint8_t * w, float * out, int k, int n, int iters, float * ms) {
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    for (int i = 0; i < 3; ++i) lk_cuda_gemv_q8_0_m1(x, w, out, k, n);
+    cudaStreamSynchronize(g_stream);
+    cudaEventRecord(a, g_stream);
+    for (int i = 0; i < iters; ++i) lk_cuda_gemv_q8_0_m1(x, w, out, k, n);
+    cudaEventRecord(b, g_stream);
+    cudaEventSynchronize(b);
+    cudaEventElapsedTime(ms, a, b);
+    *ms /= iters;
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    return 0;
+}
+
+// ---------------------------------------------------------------- repacked Q8_0 (dense decode)
+// Four Q8_0 blocks as one 144-byte group: [qs x4 (128 B, 16-byte aligned)]
+// [d x4 (8 B)] [pad (8 B)], so a lane reads 16 quants with one int4 load.
+__global__ void k_gemv_q8_0r(const float * __restrict__ x, const uint8_t * __restrict__ w, float * __restrict__ out, int k, int n) {
+    extern __shared__ float sx[];
+    for (int i = threadIdx.x; i < k; i += blockDim.x) sx[i] = x[i];
+    __syncthreads();
+    int lane = threadIdx.x % 32;
+    int warp = threadIdx.x / 32;
+    const int ng = k / 128; // 4-block groups per row
+    int row = blockIdx.x * (blockDim.x / 32) * 8 + warp * 8;
+    if (row >= n) return;
+    const int rows = min(8, n - row);
+    // per iteration the warp covers 4 groups (512 elements): lanes 8g..8g+7
+    // read group g, lane L covering quants [16 (L % 8), +16) of block (L % 8) / 2
+    const int qoff = (lane % 8) * 16;
+    const int db = (lane % 8) / 2;
+    const int gdb = lane / 8;
+    float acc[8];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) acc[r] = 0.f;
+    for (int g = 0; g < ng; g += 4) {
+        const int e = g * 128 + lane * 16;
+        const bool live = g + gdb < ng; // ng may not be a multiple of 4
+        float4 xa = {0.f, 0.f, 0.f, 0.f}, xb = xa, xc = xa, xd = xa;
+        if (live) {
+            xa = *reinterpret_cast<const float4 *>(sx + e);
+            xb = *reinterpret_cast<const float4 *>(sx + e + 4);
+            xc = *reinterpret_cast<const float4 *>(sx + e + 8);
+            xd = *reinterpret_cast<const float4 *>(sx + e + 12);
+        }
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            if (r < rows && live) {
+                const uint8_t * grp = w + ((size_t)(row + r) * ng + g + gdb) * 144;
+                const int4 q = *reinterpret_cast<const int4 *>(grp + qoff);
+                const float d = f16_to_f32((uint16_t)(grp[128 + 2 * db] | (grp[129 + 2 * db] << 8)));
+                const int8_t * qq = reinterpret_cast<const int8_t *>(&q);
+                float s = 0.f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    s += (float) qq[i] * (&xa.x)[i] + (float) qq[4 + i] * (&xb.x)[i]
+                       + (float) qq[8 + i] * (&xc.x)[i] + (float) qq[12 + i] * (&xd.x)[i];
+                }
+                acc[r] += s * d;
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) acc[r] = warp_sum(acc[r]);
+    if (lane == 0) {
+        for (int r = 0; r < rows; ++r) out[row + r] = acc[r];
+    }
+}
+
+extern "C" int lk_cuda_gemv_q8_0r(const float * x, const uint8_t * w, float * out, int k, int n) {
+    int warps = 4; // 8 rows per warp
+    k_gemv_q8_0r<<<(n + warps * 8 - 1) / (warps * 8), 32 * warps, k * sizeof(float), g_stream>>>(x, w, out, k, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Dequantize repacked Q8_0 rows to f32 (prefill path): one thread per block.
+__global__ void k_dequant_rows_q8_0r(const uint8_t * __restrict__ src, float * __restrict__ out, int rows, int k) {
+    int nb = k / 32;
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * nb) return;
+    int r = i / nb, b = i % nb;
+    const uint8_t * grp = src + ((size_t) r * (nb / 4) + b / 4) * 144;
+    const float d = f16_to_f32((uint16_t)(grp[128 + 2 * (b % 4)] | (grp[129 + 2 * (b % 4)] << 8)));
+    const uint8_t * q = grp + (b % 4) * 32;
+    float * o = out + (size_t) r * k + b * 32;
+    #pragma unroll
+    for (int j = 0; j < 32; ++j) o[j] = (float) ((int8_t) q[j]) * d;
+}
+extern "C" int lk_dequant_rows_q8_0r(const uint8_t * src, float * out, int rows, int k) {
+    int total = rows * (k / 32), t = 256;
+    k_dequant_rows_q8_0r<<<(total + t - 1) / t, t, 0, g_stream>>>(src, out, rows, k);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+extern "C" int lk_cuda_bench_gemv_q8_0r(const float * x, const uint8_t * w, float * out, int k, int n, int iters, float * ms) {
+    cudaEvent_t a, b;
+    cudaEventCreate(&a);
+    cudaEventCreate(&b);
+    for (int i = 0; i < 3; ++i) lk_cuda_gemv_q8_0r(x, w, out, k, n);
+    cudaStreamSynchronize(g_stream);
+    cudaEventRecord(a, g_stream);
+    for (int i = 0; i < iters; ++i) lk_cuda_gemv_q8_0r(x, w, out, k, n);
+    cudaEventRecord(b, g_stream);
+    cudaEventSynchronize(b);
+    cudaEventElapsedTime(ms, a, b);
+    *ms /= iters;
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+    return 0;
+}
+
+// ---------------------------------------------------------------- fused projections
+// Several Q8_0 projections of the same input row in one launch: up to four
+// matrices with the same k. Blocks are assigned to matrices in chunks of 32
+// rows; the body is the decode GEMV (4 rows per warp). The pointers travel
+// as kernel arguments, so a captured graph keeps them.
+__global__ void k_gemv_q8_0_multi(const float * __restrict__ x, const uint8_t * __restrict__ w0, const uint8_t * __restrict__ w1,
+                                  const uint8_t * __restrict__ w2, const uint8_t * __restrict__ w3,
+                                  float * __restrict__ o0, float * __restrict__ o1, float * __restrict__ o2, float * __restrict__ o3,
+                                  int n0, int n1, int n2, int n3, int nmat, int k) {
+    extern __shared__ float sx[];
+    for (int i = threadIdx.x; i < k; i += blockDim.x) sx[i] = x[i];
+    __syncthreads();
+    const uint8_t * wptr[4] = {w0, w1, w2, w3};
+    float * optr[4] = {o0, o1, o2, o3};
+    const int ns[4] = {n0, n1, n2, n3};
+    // rows per warp by matrix height (as in the single GEMV)
+    int rpw[4];
+    int bb[5];
+    bb[0] = 0;
+    for (int i = 0; i < 4; ++i) {
+        rpw[i] = i < nmat ? (ns[i] <= 2048 ? 1 : 4) : 1;
+        bb[i + 1] = bb[i] + (i < nmat ? (ns[i] + 8 * rpw[i] - 1) / (8 * rpw[i]) : 0);
+    }
+    int b = blockIdx.x;
+    int mi = 0;
+    while (mi + 1 < nmat && b >= bb[mi + 1]) ++mi;
+    int row0 = (b - bb[mi]) * (blockDim.x / 32) * rpw[mi] + (threadIdx.x / 32) * rpw[mi];
+    const int n = ns[mi];
+    if (row0 >= n) return;
+    const uint8_t * w = wptr[mi];
+    float * out = optr[mi];
+    int lane = threadIdx.x % 32;
+    const int nb = k / 32;
+    const int rows = min(rpw[mi], n - row0);
+    const int e0 = lane * 4;
+    const int blk = e0 / 32;
+    const int off = e0 % 32;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int t = 0; t < k; t += 128) {
+        const int e = t + e0;
+        const float4 xv = *reinterpret_cast<const float4 *>(sx + e);
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            if (r < rows) {
+                const uint8_t * wr = w + (size_t)(row0 + r) * nb * 34;
+                const size_t bi = (size_t)(t / 32 + blk) * 34;
+                uint q = unaligned_uint4(wr + bi + 2 + off);
+                const int8_t * qq = reinterpret_cast<const int8_t *>(&q);
+                const float dot = qq[0] * xv.x + qq[1] * xv.y + qq[2] * xv.z + qq[3] * xv.w;
+                const float d = f16_to_f32((uint16_t)(wr[bi] | (wr[bi + 1] << 8)));
+                acc[r] += dot * d;
+            }
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) acc[r] = warp_sum(acc[r]);
+    if (lane == 0) {
+        for (int r = 0; r < rows; ++r) out[row0 + r] = acc[r];
+    }
+}
+
+extern "C" int lk_cuda_gemv_q8_0_multi(const float * x, const uint8_t * w0, const uint8_t * w1, const uint8_t * w2, const uint8_t * w3,
+                                       float * o0, float * o1, float * o2, float * o3, int n0, int n1, int n2, int n3, int nmat, int k, int blocks) {
+    k_gemv_q8_0_multi<<<blocks, 256, k * sizeof(float), g_stream>>>(
+        x, w0, nmat > 1 ? w1 : w0, nmat > 2 ? w2 : w0, nmat > 3 ? w3 : w0,
+        o0, nmat > 1 ? o1 : o0, nmat > 2 ? o2 : o0, nmat > 3 ? o3 : o0,
+        n0, nmat > 1 ? n1 : 0, nmat > 2 ? n2 : 0, nmat > 3 ? n3 : 0, nmat, k);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------- device sampling
+// Many blocks per row. mode 0: argmax. mode 1: Gumbel-max of logits / T
+// (exact multinomial sampling; shift-free, so no max pass is needed) with
+// hash-based uniforms from (seed, index). Each block folds its best
+// (value, index) into one 64-bit key and keeps the maximum with an atomic;
+// the host decodes the key.
+__device__ __forceinline__ unsigned long long sample_key(float v, int idx) {
+    // monotonic integer for the float (handles negatives), index inverted so
+    // a larger key prefers the smaller index on ties
+    unsigned int u = __float_as_uint(v);
+    unsigned int mono = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return ((unsigned long long) mono << 32) | (unsigned long long)(~(unsigned int) idx);
+}
+
+__global__ void k_sample(const float * __restrict__ logits, int cols, int mode, float temperature, unsigned long long seed,
+                         unsigned long long * __restrict__ keys) {
+    __shared__ float bv[8];
+    __shared__ int bi[8];
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32, nwarps = blockDim.x / 32;
+    int r = blockIdx.y;
+    const float * row = logits + (size_t) r * cols;
+    float best = -INFINITY;
+    int idx = -1;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < cols; i += gridDim.x * blockDim.x) {
+        float v;
+        if (mode == 0) {
+            v = row[i];
+        } else {
+            unsigned long long h = seed ^ (0x9E3779B97F4A7C15ULL * (unsigned long long) (i + 1));
+            h ^= h >> 29; h *= 0xBF58476D1CE4E5B9ULL; h ^= h >> 32; h *= 0x94D049BB133111EBULL; h ^= h >> 31;
+            float u = (float) ((h >> 40) * (1.0f / 16777216.0f));
+            u = fminf(fmaxf(u, 1e-7f), 1.f - 1e-7f);
+            v = row[i] / temperature + __logf(-__logf(u));
+        }
+        if (v > best) { best = v; idx = i; }
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best, off);
+        int oi = __shfl_xor_sync(0xffffffffu, idx, off);
+        if (ov > best || (ov == best && oi < idx)) { best = ov; idx = oi; }
+    }
+    if (lane == 0) { bv[warp] = best; bi[warp] = idx; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int w2 = 1; w2 < nwarps; ++w2) {
+            if (bv[w2] > best || (bv[w2] == best && bi[w2] < idx)) { best = bv[w2]; idx = bi[w2]; }
+        }
+        if (idx >= 0) atomicMax(keys + r, sample_key(best, idx));
+    }
+}
+
+extern "C" int lk_cuda_sample(const float * logits, int rows, int cols, int mode, float temperature, unsigned long long seed,
+                              unsigned long long * keys) {
+    // keys must be zeroed by the caller; the largest key holds the answer
+    dim3 grid((cols + 2047) / 2048, rows);
+    k_sample<<<grid, 256, 0, g_stream>>>(logits, cols, mode, temperature, seed, keys);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+
+// ---------------------------------------------------------------- fused hc mixer
+// Hyper-connection mixer, first half, decode (one token): xn = rmsnorm(res)
+// per group (gamma), lo = silu((xn . W_down[r]) * inv_hc) for rows < n_lo,
+// inject = (xn . W_inject[r]) * inv_hc for the rest. W is the merged
+// [down | inject] matrix [n_lo + hc, hc * n]; k is split over 4 warps per row.
+__global__ void k_hc_down(const float * __restrict__ res, const float * __restrict__ gamma, const uint8_t * __restrict__ w,
+                          float * __restrict__ xn, float * __restrict__ lo, float * __restrict__ inject,
+                          int n, int groups, int n_lo, float eps, float inv_hc) {
+    extern __shared__ float sx[]; // res -> xn (k floats); gamma stays in global (L2)
+    const int k = n * groups;
+    for (int i = threadIdx.x; i < k; i += blockDim.x) sx[i] = res[i];
+    __syncthreads();
+    // per-group mean square, one warp per group
+    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+    __shared__ float ms[32];
+    if (warp < groups) {
+        float s = 0.f;
+        for (int i = lane; i < n; i += 32) s += sx[warp * n + i] * sx[warp * n + i];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_xor_sync(0xffffffffu, s, off);
+        if (lane == 0) ms[warp] = rsqrtf(s / n + eps);
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < k; i += blockDim.x) sx[i] = sx[i] * ms[i / n] * gamma[i];
+    __syncthreads();
+    for (int i = threadIdx.x; i < k; i += blockDim.x) xn[i] = sx[i];
+    // split-k GEMV: warp = row_in_block * 4 + quarter, 2 rows per block
+    int rib = warp / 4, quarter = warp % 4;
+    int row = blockIdx.x * 2 + rib;
+    const int nb = k / 32;
+    const uint8_t * wr = w + (size_t) row * nb * 34;
+    const int b_begin = quarter * (nb / 4);
+    const int b_end = (quarter == 3) ? nb : (quarter + 1) * (nb / 4);
+    const int e0 = lane * 4;
+    const int blk = e0 / 32;
+    const int off = e0 % 32;
+    float acc = 0.f;
+    {
+        for (int t = b_begin * 32; t < b_end * 32; t += 128) {
+            const int e = t + e0;
+            if (e < b_end * 32) {
+                const float4 xv = *reinterpret_cast<const float4 *>(sx + e);
+                const size_t bi = (size_t)(t / 32 + blk) * 34;
+                uint q = unaligned_uint4(wr + bi + 2 + off);
+                const int8_t * qq = reinterpret_cast<const int8_t *>(&q);
+                const float d = f16_to_f32((uint16_t)(wr[bi] | (wr[bi + 1] << 8)));
+                acc += (qq[0] * xv.x + qq[1] * xv.y + qq[2] * xv.z + qq[3] * xv.w) * d;
+            }
+        }
+    }
+    __shared__ float partial[8][4];
+    acc = warp_sum(acc);
+    if (lane == 0) partial[rib][quarter] = acc;
+    __syncthreads();
+    if (quarter == 0 && lane == 0) {
+        float v = (partial[rib][0] + partial[rib][1] + partial[rib][2] + partial[rib][3]) * inv_hc;
+        if (row < n_lo) lo[row] = v / (1.f + __expf(-v));
+        else inject[row - n_lo] = v;
+    }
+}
+
+extern "C" int lk_hc_down(const float * res, const float * gamma, const uint8_t * w, float * xn, float * lo, float * inject,
+                          int n, int groups, int n_lo, int n_inject, float eps, float inv_hc) {
+    int rows = n_lo + n_inject;
+    size_t smem = (size_t) n * groups * sizeof(float);
+    k_hc_down<<<(rows + 1) / 2, 256, smem, g_stream>>>(res, gamma, w, xn, lo, inject, n, groups, n_lo, eps, inv_hc);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Second half: mixed[i] = mean over groups g of xn[g, i] * sigmoid(gate[g, i])
+// (one output per column, `n` columns).
+__global__ void k_sigmoid_mul_mean(const float * __restrict__ xn, const float * __restrict__ gate, float * __restrict__ out, int groups, int n, float inv_groups) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float s = 0.f;
+    for (int g = 0; g < groups; ++g) {
+        size_t idx = (size_t) g * n + i;
+        s += xn[idx] / (1.f + __expf(-gate[idx]));
+    }
+    out[i] = s * inv_groups;
+}
+extern "C" int lk_sigmoid_mul_mean(const float * xn, const float * gate, float * out, int groups, int n) {
+    int t = 256;
+    k_sigmoid_mul_mean<<<(n + t - 1) / t, t, 0, g_stream>>>(xn, gate, out, groups, n, 1.f / groups);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Streaming-read benchmark (trace aid): sum 16-byte loads over `bytes`.
+__global__ void k_stream_read(const uint4 * __restrict__ src, size_t n4, float * __restrict__ out) {
+    size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned acc = 0;
+    if (i < n4) {
+        uint4 v = src[i];
+        acc = v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (acc == 0x12345678u) out[0] = 1.f;
+}
+extern "C" int lk_cuda_stream_read(const void * src, size_t bytes, int iters, float * ms) {
+    size_t n4 = bytes / 16;
+    int t = 256;
+    cudaEvent_t a, b;
+    cudaEventCreate(&a); cudaEventCreate(&b);
+    cudaDeviceSynchronize();
+    cudaEventRecord(a, g_stream);
+    for (int i = 0; i < iters; ++i) k_stream_read<<<(unsigned) ((n4 + t - 1) / t), t, 0, g_stream>>>((const uint4 *) src, n4, ms);
+    cudaEventRecord(b, g_stream);
+    cudaEventSynchronize(b);
+    cudaEventElapsedTime(ms, a, b);
+    *ms /= iters;
+    cudaEventDestroy(a); cudaEventDestroy(b);
+    return 0;
+}

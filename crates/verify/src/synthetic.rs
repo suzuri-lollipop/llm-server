@@ -494,13 +494,18 @@ pub fn write_qwen4_with(
     w.add_metadata(
         format!("{a}.rope.dimension_sections"),
         // sections whose every sector selects the t/h/w component (so the
-        // engine's "all components equal the text position" holds exactly)
-        GgufValue::Array(vec![
-            GgufValue::U32(3),
-            GgufValue::U32(3),
-            GgufValue::U32(2),
-            GgufValue::U32(0),
-        ]),
+        // engine's "all components equal the text position" holds exactly);
+        // t/h/w split the rotated pairs (dh/8 of them), e gets none
+        GgufValue::Array({
+            let pairs = (sh.dh / 8) as u32;
+            let a = pairs.div_ceil(3);
+            vec![
+                GgufValue::U32(a),
+                GgufValue::U32(a),
+                GgufValue::U32(pairs - 2 * a),
+                GgufValue::U32(0),
+            ]
+        }),
     );
     if sh.dense {
         u32k(&mut w, format!("{a}.feed_forward_length"), sh.ffn as u32);
@@ -531,12 +536,24 @@ pub fn write_qwen4_with(
         format!("{a}.hyper_connection.low_rank"),
         sh.hc_lr as u32,
     );
-    u32k(&mut w, format!("{a}.attention.indexer.head_count"), 2);
-    u32k(&mut w, format!("{a}.attention.indexer.key_length"), 32);
+    // the indexer keys take the model's partial rotary, so they are at
+    // least rope.dimension_count wide
+    let idx_dim = (sh.dh / 4).max(32);
+    let idx_heads = 2;
+    u32k(
+        &mut w,
+        format!("{a}.attention.indexer.head_count"),
+        idx_heads as u32,
+    );
+    u32k(
+        &mut w,
+        format!("{a}.attention.indexer.key_length"),
+        idx_dim as u32,
+    );
     u32k(&mut w, format!("{a}.attention.indexer.top_k"), 64);
     w.add_metadata(
         format!("{a}.attention.compress_ratios"),
-        GgufValue::Array(vec![GgufValue::U32(0); sh.layers]),
+        GgufValue::Array(vec![GgufValue::U32(sh.compress); sh.layers]),
     );
     u32k(&mut w, format!("{a}.ssm.conv_kernel"), sh.d_conv as u32);
     u32k(
@@ -546,7 +563,11 @@ pub fn write_qwen4_with(
     );
     u32k(&mut w, format!("{a}.ssm.state_size"), sh.d_state as u32);
     u32k(&mut w, format!("{a}.ssm.time_step_rank"), sh.h as u32);
-    u32k(&mut w, format!("{a}.ssm.group_count"), sh.h as u32);
+    u32k(
+        &mut w,
+        format!("{a}.ssm.group_count"),
+        sh.hk.unwrap_or(sh.h) as u32,
+    );
     u32k(
         &mut w,
         format!("{a}.full_attention_interval"),
@@ -753,7 +774,7 @@ pub fn write_qwen4_with(
             zero_layers,
         )?;
     }
-    let (hd, hk) = (sh.d_state, sh.h);
+    let (hd, hk, hv) = (sh.d_state, sh.hk.unwrap_or(sh.h), sh.h);
     for l in 0..sh.layers {
         let p = format!("blk.{l}");
         for which in ["attn", "ffn"] {
@@ -841,7 +862,7 @@ pub fn write_qwen4_with(
                 &mut rng,
                 &mut w,
                 format!("{p}.indexer.q_proj.weight"),
-                64,
+                idx_dim * idx_heads,
                 sh.n,
                 0.05,
                 ty,
@@ -851,7 +872,7 @@ pub fn write_qwen4_with(
                 &mut rng,
                 &mut w,
                 format!("{p}.indexer.k_proj.weight"),
-                32,
+                idx_dim,
                 sh.n,
                 0.05,
                 ty,
@@ -859,15 +880,15 @@ pub fn write_qwen4_with(
             )?;
             w.add_tensor(
                 format!("{p}.indexer.q_norm.weight"),
-                vec![32],
+                vec![idx_dim as u64],
                 GgmlType::F32,
-                f32t(&norm(&mut rng, 32)).to_vec(),
+                f32t(&norm(&mut rng, idx_dim)).to_vec(),
             );
             w.add_tensor(
                 format!("{p}.indexer.k_norm.weight"),
-                vec![32],
+                vec![idx_dim as u64],
                 GgmlType::F32,
-                f32t(&norm(&mut rng, 32)).to_vec(),
+                f32t(&norm(&mut rng, idx_dim)).to_vec(),
             );
             w.add_tensor(
                 format!("{p}.attn_q_norm.weight"),
@@ -889,7 +910,7 @@ pub fn write_qwen4_with(
                 &mut rng,
                 &mut w,
                 format!("{p}.attn_qkv_gate.weight"),
-                4 * hk * hd,
+                (2 * hk + 2 * hv) * hd,
                 sh.n,
                 0.05,
                 ty,
@@ -899,23 +920,23 @@ pub fn write_qwen4_with(
                 &mut rng,
                 &mut w,
                 format!("{p}.ssm_conv1d.weight"),
-                3 * hk * hd,
+                (2 * hk + hv) * hd,
                 sh.d_conv,
                 0.2,
                 QuantType::F32,
                 zero_ssm,
             )?;
-            let dt: Vec<f32> = (0..hk).map(|_| rng.normal() * 0.1).collect();
+            let dt: Vec<f32> = (0..hv).map(|_| rng.normal() * 0.1).collect();
             w.add_tensor(
                 format!("{p}.ssm_dt.bias"),
-                vec![hk as u64],
+                vec![hv as u64],
                 GgmlType::F32,
                 f32t(&dt).to_vec(),
             );
-            let a_log: Vec<f32> = (0..hk).map(|_| -(rng.normal() * 0.3 + 1.0).exp()).collect(); // folded -exp(A_log)
+            let a_log: Vec<f32> = (0..hv).map(|_| -(rng.normal() * 0.3 + 1.0).exp()).collect(); // folded -exp(A_log)
             w.add_tensor(
                 format!("{p}.ssm_a"),
-                vec![hk as u64],
+                vec![hv as u64],
                 GgmlType::F32,
                 f32t(&a_log).to_vec(),
             );
@@ -923,7 +944,7 @@ pub fn write_qwen4_with(
                 &mut rng,
                 &mut w,
                 format!("{p}.ssm_beta_alpha.weight"),
-                2 * hk,
+                2 * hv,
                 sh.n,
                 0.5,
                 QuantType::F32,
@@ -940,7 +961,7 @@ pub fn write_qwen4_with(
                 &mut w,
                 format!("{p}.ssm_out.weight"),
                 sh.n,
-                hk * hd,
+                hv * hd,
                 0.05,
                 ty,
                 zero_ssm,
@@ -1122,6 +1143,12 @@ pub struct Qwen4Shape {
     pub zero_mode: u8,
     /// Explicit per-layer pattern (true = recurrent); overrides `interval`.
     pub pattern: Option<Vec<bool>>,
+    /// Key heads of the linear attention (`ssm.group_count`); `None` = `h`.
+    /// Fewer than `h` exercises the tiled V-head order.
+    pub hk: Option<usize>,
+    /// `attention.compress_ratios` of every layer (0 = dense attention;
+    /// nonzero turns the attention layers into QSA layers).
+    pub compress: u32,
 }
 
 impl Default for Qwen4Shape {
@@ -1152,6 +1179,8 @@ impl Default for Qwen4Shape {
             dense: false,
             zero_mode: 0,
             pattern: None,
+            hk: None,
+            compress: 0,
         }
     }
 }

@@ -165,14 +165,21 @@ pub struct Qwen4Config {
     pub ssm_d_state: usize,
     /// Value/query heads of the linear attention (`ssm.time_step_rank`).
     pub ssm_num_v_heads: usize,
-    /// Key heads of the linear attention (`ssm.group_count`); tiled V order
-    /// only differs from the grouped one when this is smaller than the heads.
+    /// Key heads of the linear attention (`ssm.group_count`). The GGUF stores
+    /// the V heads in tiled order, so V head `j` pairs with key head
+    /// `j % ssm_num_k_heads` when this is smaller than `ssm_num_v_heads`.
     pub ssm_num_k_heads: usize,
     /// `true` for linear-attention layers (index = layer).
     pub is_recurrent: Vec<bool>,
     pub ple: Option<PleConfig>,
     /// Number of trunk layers; the MTP block (if any) is layer `num_layers`.
     pub mtp_block: bool,
+    /// QSA sparse attention: the per-token selection budget (`attention.
+    /// indexer.top_k`) when any `attention.compress_ratios` entry is nonzero.
+    /// The engine runs those layers densely, which is exact while every
+    /// sequence has at most `qsa_top_k` attention cells; longer sequences
+    /// are refused.
+    pub qsa_top_k: Option<usize>,
 }
 
 /// PLE ("per-layer embedding") n-gram hash embeddings.

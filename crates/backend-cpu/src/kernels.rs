@@ -58,22 +58,64 @@ pub fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
 ///
 /// Each weight row is read once and dotted against every token row, so the
 /// work is parallel over the `n` output columns (good even for `m == 1`).
-pub fn matmul_f32(x: &[f32], m: usize, k: usize, w: &[f32], n: usize, out: &mut [f32]) {
+/// Below this many multiply-accumulates a product runs on the calling
+/// thread: waking the pool costs ~100 us, more than the work itself.
+pub const SERIAL_ELEMS: usize = 1 << 20;
+
+/// At least this many output columns per pool task, so the splitting overhead
+/// stays small next to the dot products.
+const MIN_COLS_PER_TASK: usize = 16;
+
+/// `x[m,k] @ W[n,k]^T` with `dot(col, x_row)` the product of output column
+/// `col`. Decode (`m == 1`) writes straight into `out`; wider batches go
+/// through a column-major scratch so each task reads one weight row once.
+pub fn matmul_with<D>(x: &[f32], m: usize, k: usize, n: usize, out: &mut [f32], dot: D)
+where
+    D: Fn(usize, &[f32]) -> f32 + Send + Sync,
+{
     use rayon::prelude::*;
-    let mut tmp = vec![0f32; n * m]; // column-major scratch [n][m]
-    tmp.par_chunks_exact_mut(m)
-        .enumerate()
-        .for_each(|(col, o)| {
-            let wr = &w[col * k..(col + 1) * k];
-            for (i, o_i) in o.iter_mut().enumerate() {
-                *o_i = dot_f32(&x[i * k..(i + 1) * k], wr);
+    if m == 1 {
+        let xr = &x[..k];
+        if n * k < SERIAL_ELEMS {
+            for (c, o) in out.iter_mut().enumerate() {
+                *o = dot(c, xr);
             }
-        });
-    for i in 0..m {
-        for c in 0..n {
-            out[i * n + c] = tmp[c * m + i];
+        } else {
+            out.par_iter_mut()
+                .enumerate()
+                .with_min_len(MIN_COLS_PER_TASK)
+                .for_each(|(c, o)| *o = dot(c, xr));
+        }
+        return;
+    }
+    let mut tmp = vec![0f32; n * m]; // column-major scratch [n][m]
+    if n * k * m < SERIAL_ELEMS {
+        for (col, o) in tmp.chunks_exact_mut(m).enumerate() {
+            for (i, o_i) in o.iter_mut().enumerate() {
+                *o_i = dot(col, &x[i * k..(i + 1) * k]);
+            }
+        }
+    } else {
+        tmp.par_chunks_exact_mut(m)
+            .enumerate()
+            .with_min_len(MIN_COLS_PER_TASK)
+            .for_each(|(col, o)| {
+                for (i, o_i) in o.iter_mut().enumerate() {
+                    *o_i = dot(col, &x[i * k..(i + 1) * k]);
+                }
+            });
+    }
+    for (i, row) in out.chunks_exact_mut(n).enumerate() {
+        for (c, o) in row.iter_mut().enumerate() {
+            *o = tmp[c * m + i];
         }
     }
+}
+
+pub fn matmul_f32(x: &[f32], m: usize, k: usize, w: &[f32], n: usize, out: &mut [f32]) {
+    matmul_with(x, m, k, n, out, |col, xr| {
+        dot_f32(xr, &w[col * k..(col + 1) * k])
+    });
 }
 
 /// Row-major `x[m,k] @ w[n,k]^T` where each weight row is produced by
@@ -93,9 +135,9 @@ where
                 *o_i = dot_f32(&x[i * k..(i + 1) * k], &buf);
             }
         });
-    for i in 0..m {
-        for c in 0..n {
-            out[i * n + c] = tmp[c * m + i];
+    for (i, row) in out.chunks_exact_mut(n).enumerate() {
+        for (c, o) in row.iter_mut().enumerate() {
+            *o = tmp[c * m + i];
         }
     }
 }

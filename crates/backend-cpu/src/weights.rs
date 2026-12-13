@@ -6,7 +6,8 @@ use engine_core::{QuantType, WeightData};
 /// How a quantized weight is kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WeightStorage {
-    /// Keep packed when a fast kernel exists for the type, otherwise
+    /// Keep quantized weights packed; 16-bit floats stay packed when the f32
+    /// copy would be large (see `PACKED_16BIT_MIN_BYTES`), otherwise
     /// dequantize once at load time.
     Auto,
     /// Always dequantize to FP32 at load time (reference path, most memory).
@@ -14,6 +15,12 @@ pub enum WeightStorage {
     /// Always keep packed (least memory; GEMV dequantizes blocks on the fly).
     AlwaysPacked,
 }
+
+/// Under `Auto`, an F16/BF16 tensor at least this large (bytes in the file)
+/// stays packed: its f32 copy would be twice the size, and the per-row
+/// conversion in the GEMV is cheap next to the dot product. Smaller tensors
+/// (norms, convolutions, narrow projections) are dequantized for speed.
+const PACKED_16BIT_MIN_BYTES: usize = 1 << 20;
 
 pub enum Weight {
     F32 {
@@ -37,11 +44,14 @@ impl Weight {
         } else {
             (1, w.shape[0])
         };
-        let fast_kernel = matches!(w.dtype, QuantType::F32 | QuantType::Fp16 | QuantType::Bf16);
         let keep_packed = match storage {
             WeightStorage::AlwaysF32 => false,
-            WeightStorage::AlwaysPacked => w.dtype.is_quantized(),
-            WeightStorage::Auto => w.dtype.is_quantized() && !fast_kernel,
+            WeightStorage::AlwaysPacked => w.dtype != QuantType::F32,
+            WeightStorage::Auto => match w.dtype {
+                QuantType::F32 => false,
+                QuantType::Fp16 | QuantType::Bf16 => w.data.len() >= PACKED_16BIT_MIN_BYTES,
+                _ => true,
+            },
         };
         if keep_packed {
             Ok(Weight::Packed {

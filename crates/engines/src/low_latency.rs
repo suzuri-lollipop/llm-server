@@ -72,7 +72,7 @@ impl LowLatencyEngine {
         backend: Arc<dyn ComputeBackend>,
     ) -> Result<Self> {
         let (blocks, bs) = (config.scheduler.num_kv_blocks, config.scheduler.block_size);
-        for l in 0..model.num_layers() {
+        for l in (0..model.num_layers()).filter(|&l| model.layer_needs_kv_cache(l)) {
             backend.allocate_kv_cache(
                 &model.kv_cache_layer_prefix(l),
                 blocks,
@@ -119,7 +119,7 @@ impl LowLatencyEngine {
             || model.head_dim() != self.model.head_dim()
             || model.num_kv_heads() != self.model.num_kv_heads()
         {
-            for l in 0..model.num_layers() {
+            for l in (0..model.num_layers()).filter(|&l| model.layer_needs_kv_cache(l)) {
                 self.backend.allocate_kv_cache(
                     &model.kv_cache_layer_prefix(l),
                     self.config.scheduler.num_kv_blocks,
@@ -262,8 +262,10 @@ impl LowLatencyEngine {
             std::slice::from_ref(&req.request_id),
             std::slice::from_ref(&history),
         );
+        self.backend.begin_step(req.request_id, &input_ids);
         let logits = self.model.forward(&input_ids, &positions, &ctx)?;
         self.last_logits = Some(logits.clone());
+        self.backend.end_step()?;
         let params = [req.sampling.clone()];
         let tokens = self.backend.sample_next_tokens(&logits, 1, &params)?;
         let next = tokens[0];
@@ -298,7 +300,20 @@ impl LowLatencyEngine {
     }
 
     /// Run the prompt and generate until EOS / `max_tokens` / context.
+    /// Greedy (optionally n-gram drafted) generation for one request. The
+    /// request's recurrent state is dropped when generation ends.
     pub fn generate(
+        &mut self,
+        req: &mut SequenceRequest,
+        state: &mut SequenceState,
+        on_token: impl FnMut(u32, &SequenceRequest),
+    ) -> Result<StopReason> {
+        let reason = self.generate_inner(req, state, on_token)?;
+        self.backend.reset_recurrent_state(req.request_id);
+        Ok(reason)
+    }
+
+    fn generate_inner(
         &mut self,
         req: &mut SequenceRequest,
         state: &mut SequenceState,

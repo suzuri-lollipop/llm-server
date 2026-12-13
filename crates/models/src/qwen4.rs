@@ -21,6 +21,8 @@
 
 use std::sync::Arc;
 
+use std::collections::HashMap;
+
 use engine_core::{
     CausalLM, ComputeBackend, EngineConfig, ForwardContext, KernelDispatchProfile, ModelConfig,
     Qwen4Config, Result, RopeType, SupportsMTP, SupportsRecurrentState, TensorHandle,
@@ -30,6 +32,9 @@ pub struct Qwen4ForCausalLM {
     cfg: ModelConfig,
     q4: Qwen4Config,
     prefix: String,
+    /// Layer-scoped weight names, interned once so the decode step's
+    /// host glue does not format ~1,600 strings per token.
+    name_cache: std::sync::Mutex<HashMap<String, HashMap<&'static str, &'static str>>>,
 }
 
 fn join(prefix: &str, name: &str) -> String {
@@ -50,11 +55,7 @@ fn linear(
 }
 
 fn scale_host(be: &dyn ComputeBackend, x: &TensorHandle, s: f32) -> Result<TensorHandle> {
-    let v = be.get_floats(x)?;
-    Ok(TensorHandle::new(
-        x.shape().to_vec(),
-        Arc::new(v.iter().map(|a| a * s).collect::<Vec<f32>>()),
-    ))
+    be.scale(x, s)
 }
 
 fn add_host(be: &dyn ComputeBackend, a: &TensorHandle, b: &TensorHandle) -> Result<TensorHandle> {
@@ -67,7 +68,20 @@ impl Qwen4ForCausalLM {
             cfg: config.model.clone(),
             q4: config.model.qwen4.clone().expect("qwen4 config"),
             prefix: prefix.to_string(),
+            name_cache: std::sync::Mutex::new(HashMap::new()),
         }
+    }
+
+    /// `"{lp}.{suffix}"`, interned (allocated once per layer and suffix).
+    fn n(&self, lp: &str, suffix: &'static str) -> &'static str {
+        let mut cache = self.name_cache.lock().expect("name cache");
+        let entry = cache.entry(lp.to_string()).or_default();
+        if let Some(n) = entry.get(suffix) {
+            return n;
+        }
+        let owned: &'static str = Box::leak(format!("{lp}.{suffix}").into_boxed_str());
+        entry.insert(suffix, owned);
+        owned
     }
 
     /// Hyper-connection mixer over the residual `res` `[T, hc*n]`.
@@ -82,15 +96,38 @@ impl Qwen4ForCausalLM {
         has_inject: bool,
     ) -> Result<(TensorHandle, TensorHandle)> {
         let hc = self.q4.hc_count;
+        let inv_hc = 1.0 / hc as f32;
+        let merged = format!("{lp}.hc_{which}.down_inject");
+        if has_inject && be.has_weight(&merged) {
+            if let Some((mixed, inject)) = be.hc_mix(
+                res,
+                &format!("{lp}.hc_{which}.norm"),
+                &merged,
+                &format!("{lp}.hc_{which}.up"),
+                hc,
+                self.cfg.rms_norm_eps,
+            )? {
+                return Ok((mixed, inject));
+            }
+        }
         let xn = be.rmsnorm_groups(
             res,
             &format!("{lp}.hc_{which}.norm"),
             hc,
             self.cfg.rms_norm_eps,
         )?;
-        let inv_hc = 1.0 / hc as f32;
-        let (lo, inject) = if has_inject {
-            // the loader split the merged [down | inject] rows into two weights
+        let (lo, inject) = if has_inject && be.has_weight(&merged) {
+            // one projection over the merged [down | inject] rows, then a
+            // zero-copy split of the output columns
+            let both = linear(be, &xn, &merged, p)?;
+            let cols = both.shape()[1];
+            let (lo, inject) = be.split_cols(&both, cols - hc)?;
+            (
+                scale_host(be, &lo, inv_hc)?,
+                scale_host(be, &inject, inv_hc)?,
+            )
+        } else if has_inject {
+            // files with separate down / inject tensors
             let lo = scale_host(
                 be,
                 &linear(be, &xn, &format!("{lp}.hc_{which}.down"), p)?,
@@ -141,30 +178,26 @@ impl Qwen4ForCausalLM {
     ) -> Result<TensorHandle> {
         let hc = self.q4.hc_count;
         let key = be.rmsnorm_groups(
-            &linear(be, table_rows, &format!("{lp}.ple.key_proj"), p)?,
-            &format!("{lp}.ple.norm_key"),
+            &linear(be, table_rows, self.n(lp, "ple.key_proj"), p)?,
+            self.n(lp, "ple.norm_key"),
             hc,
             self.cfg.rms_norm_eps,
         )?;
-        let query = be.rmsnorm_groups(
-            res,
-            &format!("{lp}.ple.norm_query"),
-            hc,
-            self.cfg.rms_norm_eps,
-        )?;
+        let query =
+            be.rmsnorm_groups(res, self.n(lp, "ple.norm_query"), hc, self.cfg.rms_norm_eps)?;
         let gate = be.ple_gate(&key, &query, hc)?;
-        let value = linear(be, table_rows, &format!("{lp}.ple.value_proj"), p)?;
+        let value = linear(be, table_rows, self.n(lp, "ple.value_proj"), p)?;
         let gated = be.mul_group_scale(&be.repeat_groups(&value, hc)?, &gate, hc)?;
         let normalized = be.rmsnorm_groups(
             &gated,
-            &format!("{lp}.ple.norm_conv"),
+            self.n(lp, "ple.norm_conv"),
             hc,
             self.cfg.rms_norm_eps,
         )?;
         let conv = be.depthwise_conv1d(
-            &format!("{lp}.ple.conv"),
+            self.n(lp, "ple.conv"),
             &normalized,
-            &format!("{lp}.ple.conv1d"),
+            self.n(lp, "ple.conv1d"),
             self.q4.ple.as_ref().map(|c| c.ngram_size).unwrap_or(1),
             ctx,
         )?;
@@ -173,6 +206,10 @@ impl Qwen4ForCausalLM {
     }
 
     /// Gated DeltaNet linear attention (one token at a time in sequence order).
+    ///
+    /// The q/k projections have `ssm_num_k_heads` heads and v `ssm_num_v_heads`;
+    /// the GGUF stores the V heads in tiled order, so the backend pairs V head
+    /// `j` with key head `j % ssm_num_k_heads`.
     fn linear_attention(
         &self,
         be: &dyn ComputeBackend,
@@ -181,50 +218,57 @@ impl Qwen4ForCausalLM {
         ctx: &ForwardContext,
         p: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
-        let (h, d) = (self.q4.ssm_num_v_heads, self.q4.ssm_d_state);
-        let qkv = linear(be, cur, &format!("{lp}.linear_attn.qkv_proj"), p)?; // [T, 3HD]
+        let (hv, hk, d) = (
+            self.q4.ssm_num_v_heads,
+            self.q4.ssm_num_k_heads,
+            self.q4.ssm_d_state,
+        );
+        // qkv / gate / beta / alpha share the input: one grouped projection
+        let [qkv, z, beta_p, alpha] = be
+            .linears(
+                cur,
+                &[
+                    self.n(lp, "linear_attn.qkv_proj"),
+                    self.n(lp, "linear_attn.gate_proj"),
+                    self.n(lp, "linear_attn.beta_proj"),
+                    self.n(lp, "linear_attn.alpha_proj"),
+                ],
+                p,
+            )?
+            .try_into()
+            .map_err(|_| engine_core::EngineError::TensorShape("linears: 4 outputs".into()))?; // qkv: [T, (2Hk+Hv)D]
         let conv = be.depthwise_conv1d(
-            &format!("{lp}.linear_attn.conv"),
+            self.n(lp, "linear_attn.conv"),
             &qkv,
-            &format!("{lp}.linear_attn.conv1d"),
+            self.n(lp, "linear_attn.conv1d"),
             1,
             ctx,
         )?;
         let conv = be.silu(&conv)?;
-        let (q, rest) = be.split_cols(&conv, h * d)?;
-        let (k, v) = be.split_cols(&rest, h * d)?;
+        let (q, rest) = be.split_cols(&conv, hk * d)?;
+        let (k, v) = be.split_cols(&rest, hk * d)?;
         let eps = self.cfg.rms_norm_eps;
-        let (q, k) = (be.l2norm_groups(&q, h, eps)?, be.l2norm_groups(&k, h, eps)?);
+        let (q, k) = (
+            be.l2norm_groups(&q, hk, eps)?,
+            be.l2norm_groups(&k, hk, eps)?,
+        );
         // the loader split [beta | alpha] into two weights
-        let beta = be.sigmoid(&linear(be, cur, &format!("{lp}.linear_attn.beta_proj"), p)?)?; // [T, H]
-        let alpha = linear(be, cur, &format!("{lp}.linear_attn.alpha_proj"), p)?; // [T, H]
-                                                                                  // g = -exp(A_log) * softplus(alpha + dt_bias), per head (tiny [T, H] tensors: host)
-        let dt_bias = be.get_floats(&be.embedding(&[0], &format!("{lp}.linear_attn.dt_bias"))?)?;
-        let a_log = be.get_floats(&be.embedding(&[0], &format!("{lp}.linear_attn.a_log"))?)?;
-        let av = be.get_floats(&alpha)?;
-        let (rows, h) = (av.len() / dt_bias.len(), dt_bias.len());
-        let mut g = vec![0f32; av.len()];
-        for t in 0..rows {
-            for hh in 0..h {
-                let x = av[t * h + hh] + dt_bias[hh];
-                let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
-                g[t * h + hh] = a_log[hh] * sp;
-            }
+        let beta = be.sigmoid(&beta_p)?; // [T, H]
+                                         // g = -exp(A_log) * softplus(alpha + dt_bias) per head, on the device
+        let dt_bias = be.embedding(&[0], self.n(lp, "linear_attn.dt_bias"))?;
+        let a_log = be.embedding(&[0], self.n(lp, "linear_attn.a_log"))?;
+        if alpha.shape()[1] != hv {
+            return Err(engine_core::EngineError::WeightShape {
+                prefix: format!("{lp}.linear_attn.alpha_proj"),
+                expected: vec![hv],
+                got: vec![alpha.shape()[1]],
+            });
         }
-        let g = TensorHandle::matrix(rows, h, Arc::new(g));
-        let o = be.gated_delta_net(
-            &format!("{lp}.linear_attn.state"),
-            &q,
-            &k,
-            &v,
-            &g,
-            &beta,
-            ctx,
-        )?; // [T, H, D]
-        let z = linear(be, cur, &format!("{lp}.linear_attn.gate_proj"), p)?; // [T, H*D]
-        let normed = be.rmsnorm_per_head(&o, &format!("{lp}.linear_attn.norm"), eps, d)?;
+        let g = be.gdn_log_decay(&alpha, &dt_bias, &a_log)?;
+        let o = be.gated_delta_net(self.n(lp, "linear_attn.state"), &q, &k, &v, &g, &beta, ctx)?; // [T, H, D]
+        let normed = be.rmsnorm_per_head(&o, self.n(lp, "linear_attn.norm"), eps, d)?;
         let out = be.mul(&normed, &be.sigmoid(&z)?)?;
-        linear(be, &out, &format!("{lp}.linear_attn.out_proj"), p)
+        linear(be, &out, self.n(lp, "linear_attn.out_proj"), p)
     }
 
     /// Full attention with sigmoid output gate.
@@ -237,13 +281,34 @@ impl Qwen4ForCausalLM {
         ctx: &ForwardContext,
         p: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
+        // QSA sparse selection is not implemented. Dense attention is exact
+        // only while every sequence fits the selection budget: the reference
+        // then keeps every pool and attends densely. Refuse longer sequences.
+        if let Some(top_k) = self.q4.qsa_top_k {
+            if let Some(&longest) = ctx.seq_lens.iter().max() {
+                if longest as usize > top_k {
+                    return Err(engine_core::EngineError::UnsupportedArchitecture(format!(
+                        "qwen4exp: {longest} attention cells exceed the sparse-attention budget {top_k}; QSA selection is not implemented"
+                    )));
+                }
+            }
+        }
         let (dh, eps) = (self.cfg.head_dim(), self.cfg.rms_norm_eps);
-        let q = linear(be, cur, &format!("{lp}.self_attn.q_proj"), p)?;
-        let gate = linear(be, cur, &format!("{lp}.self_attn.gate_proj"), p)?;
-        let k = linear(be, cur, &format!("{lp}.self_attn.k_proj"), p)?;
-        let v = linear(be, cur, &format!("{lp}.self_attn.v_proj"), p)?;
-        let q = be.rmsnorm_per_head(&q, &format!("{lp}.self_attn.q_norm"), eps, dh)?;
-        let k = be.rmsnorm_per_head(&k, &format!("{lp}.self_attn.k_norm"), eps, dh)?;
+        let [q, gate, k, v] = be
+            .linears(
+                cur,
+                &[
+                    self.n(lp, "self_attn.q_proj"),
+                    self.n(lp, "self_attn.gate_proj"),
+                    self.n(lp, "self_attn.k_proj"),
+                    self.n(lp, "self_attn.v_proj"),
+                ],
+                p,
+            )?
+            .try_into()
+            .map_err(|_| engine_core::EngineError::TensorShape("linears: 4 outputs".into()))?;
+        let q = be.rmsnorm_per_head(&q, self.n(lp, "self_attn.q_norm"), eps, dh)?;
+        let k = be.rmsnorm_per_head(&k, self.n(lp, "self_attn.k_norm"), eps, dh)?;
         // IM-RoPE: for text tokens every section carries the same position, so
         // the rotation is the rotate-half (NEOX) one.
         let theta = self.cfg.rope_theta;
@@ -265,9 +330,9 @@ impl Qwen4ForCausalLM {
                 self.cfg.rope_dimension_count.unwrap_or(dh),
             )?,
         );
-        let a = be.attention(&q, &k, &v, &format!("{lp}.self_attn"), ctx)?;
+        let a = be.attention(&q, &k, &v, self.n(lp, "self_attn"), ctx)?;
         let a = be.mul(&a, &be.sigmoid(&gate)?)?;
-        linear(be, &a, &format!("{lp}.self_attn.o_proj"), p)
+        linear(be, &a, self.n(lp, "self_attn.o_proj"), p)
     }
 
     fn ffn(
@@ -279,33 +344,34 @@ impl Qwen4ForCausalLM {
     ) -> Result<TensorHandle> {
         if self.cfg.num_experts == 0 {
             let (g, u) = (
-                linear(be, cur, &format!("{lp}.mlp.gate_proj"), p)?,
-                linear(be, cur, &format!("{lp}.mlp.up_proj"), p)?,
+                linear(be, cur, self.n(lp, "mlp.gate_proj"), p)?,
+                linear(be, cur, self.n(lp, "mlp.up_proj"), p)?,
             );
-            return linear(be, &be.silu_mul(&g, &u)?, &format!("{lp}.mlp.down_proj"), p);
+            return linear(be, &be.silu_mul(&g, &u)?, self.n(lp, "mlp.down_proj"), p);
         }
         let k = self.cfg.num_experts_per_tok;
-        let router = linear(be, cur, &format!("{lp}.mlp.gate"), p)?;
-        let (ids, weights) = be.topk_softmax(&router, k, self.cfg.normalize_expert_weights)?;
-        let mut out = be.moe(cur, &format!("{lp}.mlp.experts"), &ids, &weights, p)?;
+        let router = linear(be, cur, self.n(lp, "mlp.gate"), p)?;
+        // the shared expert rides along as one more always-selected expert
         if self.cfg.shared_expert_intermediate_size > 0 {
-            let (gate_w, up_w) = (
-                format!("{lp}.mlp.shared_expert.gate_proj"),
-                format!("{lp}.mlp.shared_expert.up_proj"),
-            );
-            let (g, u) = (linear(be, cur, &gate_w, p)?, linear(be, cur, &up_w, p)?);
-            let act = be.silu_mul(&g, &u)?;
-            let down = linear(be, &act, &format!("{lp}.mlp.shared_expert.down_proj"), p)?;
-            let sg = be.sigmoid(&linear(
-                be,
+            return be.moe_with_shared(
                 cur,
-                &format!("{lp}.mlp.shared_expert_gate"),
+                &router,
+                self.n(lp, "mlp.experts"),
+                k,
+                self.cfg.normalize_expert_weights,
+                self.n(lp, "mlp.shared_expert"),
+                self.n(lp, "mlp.shared_expert_gate"),
                 p,
-            )?)?;
-            let shared = be.mul_rows(&down, &sg)?;
-            out = be.add(&out, &shared)?;
+            );
         }
-        Ok(out)
+        be.moe_routed(
+            cur,
+            &router,
+            self.n(lp, "mlp.experts"),
+            k,
+            self.cfg.normalize_expert_weights,
+            p,
+        )
     }
 
     /// Host-side PLE hash: rows of the shared table for every token.
@@ -426,6 +492,10 @@ impl CausalLM for Qwen4ForCausalLM {
         format!("{}.model.layers.{layer}.self_attn", self.prefix)
             .trim_start_matches('.')
             .to_string()
+    }
+
+    fn layer_needs_kv_cache(&self, layer: usize) -> bool {
+        !self.q4.is_recurrent(layer)
     }
 }
 

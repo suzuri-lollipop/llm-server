@@ -42,7 +42,7 @@ impl HighThroughputEngine {
         backend: Arc<dyn ComputeBackend>,
     ) -> Result<Self> {
         let (blocks, bs) = (config.scheduler.num_kv_blocks, config.scheduler.block_size);
-        for l in 0..model.num_layers() {
+        for l in (0..model.num_layers()).filter(|&l| model.layer_needs_kv_cache(l)) {
             backend.allocate_kv_cache(
                 &model.kv_cache_layer_prefix(l),
                 blocks,
@@ -106,7 +106,7 @@ impl HighThroughputEngine {
             || model.head_dim() != self.model.head_dim()
             || model.num_kv_heads() != self.model.num_kv_heads()
         {
-            for l in 0..model.num_layers() {
+            for l in (0..model.num_layers()).filter(|&l| model.layer_needs_kv_cache(l)) {
                 self.backend.allocate_kv_cache(
                     &model.kv_cache_layer_prefix(l),
                     self.config.scheduler.num_kv_blocks,
@@ -235,6 +235,13 @@ impl HighThroughputEngine {
                 reason: engine_core::StopReason::Cancelled,
                 token: None,
             });
+        }
+        // a finished request's recurrent state (DeltaNet state, conv history)
+        // is dead weight; drop it so a reused request id starts clean
+        for r in &results {
+            if let StepOutput::Finished { request_id, .. } = r {
+                self.backend.reset_recurrent_state(*request_id);
+            }
         }
         Ok(results)
     }

@@ -36,7 +36,7 @@ HF 側は `Qwen4MoeForCausalLM` / `Qwen4ForCausalLM` / `Qwen4ExpForCausalLM` が
 
 * 実装済み: hyper-connections、gated DeltaNet (リクエスト単位の状態・conv 履歴、トークン順に逐次更新)、gated full attention、PLE (ホスト側ハッシュ + テーブル gather)、MoE + sigmoid ゲート付き共有エキスパート、dense FFN。
 * マージテンソルはローダで分割: `attn_q` はヘッド毎の `[q | gate]` を行 gather で f32 化、`attn_qkv_gate` / `ssm_beta_alpha` / `hc_*_down_inject` はゼロコピーの行分割。
-* 制約 (フェイルクローズ): QSA indexer (compress_ratio > 0) はロード拒否。V ヘッド数 < K ヘッド数 (tiled 順序) は未対応で拒否。CUDA バックエンドは Qwen4 の層を未実装 (明示的エラー)。MTP ドラフトは `SupportsMTP` のフックのみ (DeltaNet 状態のスナップショットが必要なため n-gram ドラフトに切り替え)。
+* 制約 (フェイルクローズ): QSA indexer (compress_ratio > 0) は dense で動作し、選択予算 `indexer.top_k` 以下の系列では参照実装と厳密に一致 (全プールが選ばれるため)。予算を超える系列は拒否。top-k 選択本体は未実装。 tiled V 順序 (K ヘッド数 < V ヘッド数、実モデルは 16 < 32) は対応済み: V ヘッド `j` に K ヘッド `j % H_k`。CUDA バックエンドは Qwen4 の層を未実装 (明示的エラー)。MTP ドラフトは `SupportsMTP` のフックのみ (DeltaNet 状態のスナップショットが必要なため n-gram ドラフトに切り替え)。分割 GGUF と `block_count` に含まれる MTP ブロック (トランクは `block_count - nextn_predict_layers`) はローダーが処理する。
 * リカレント層を持つモデルはプレフィックスキャッシュを使わない (状態がキャッシュされないため)。RECOMPUTE プリエンプション時に状態をリセットする。
 
 ### 検証状況 (合成 `qwen4exp` モデル、llama.cpp オラクル)

@@ -24,6 +24,9 @@ enum Cmd {
         model: String,
         #[arg(long, default_value = "cpu")]
         backend: String,
+        /// CUDA: keep MoE experts and the PLE table in host memory (streamed)
+        #[arg(long)]
+        host_experts: bool,
         #[arg(long)]
         threads: Option<usize>,
         #[arg(long, default_value_t = 512)]
@@ -65,7 +68,11 @@ struct Sample {
     bytes_per_step: u64,
 }
 
+/// `--host-experts` (CUDA): read by `make_backend` through the measurement helpers.
+static HOST_EXPERTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn make_backend(name: &str, threads: usize) -> anyhow::Result<Arc<dyn ComputeBackend>> {
+    let _host_experts = HOST_EXPERTS.load(std::sync::atomic::Ordering::Relaxed);
     match name {
         "cpu" => Ok(Arc::new(backend_cpu::CpuBackend::new(
             backend_cpu::CpuBackendOptions {
@@ -77,7 +84,10 @@ fn make_backend(name: &str, threads: usize) -> anyhow::Result<Arc<dyn ComputeBac
             #[cfg(feature = "cuda")]
             {
                 Ok(Arc::new(backend_cuda::CudaBackend::new(
-                    backend_cuda::CudaOptions::default(),
+                    backend_cuda::CudaOptions {
+                        host_experts: _host_experts,
+                        ..backend_cuda::CudaOptions::default()
+                    },
                 )?))
             }
             #[cfg(not(feature = "cuda"))]
@@ -219,6 +229,7 @@ fn main() -> anyhow::Result<()> {
         Cmd::Run {
             model,
             backend,
+            host_experts,
             threads,
             prompt_tokens,
             decode_tokens,
@@ -226,6 +237,7 @@ fn main() -> anyhow::Result<()> {
             seed,
         } => {
             let threads = threads.unwrap_or(0);
+            HOST_EXPERTS.store(host_experts, std::sync::atomic::Ordering::Relaxed);
             // warm-up
             measure(
                 &model,

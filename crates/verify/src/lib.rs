@@ -5,6 +5,7 @@
 //! stays below the threshold for every step of a fixed token sequence.
 
 pub mod synthetic;
+pub mod traced;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -117,15 +118,26 @@ pub fn low_latency_logits(
     steps: usize,
     tune: impl FnOnce(&mut EngineConfig),
 ) -> Result<Vec<Vec<f32>>> {
+    low_latency_logits_with(loaded, Arc::clone(&loaded.backend), tokens, steps, tune)
+}
+
+/// `low_latency_logits` through an explicit backend (e.g. a timing wrapper
+/// around `loaded.backend`); the model's weights live in `loaded.backend`.
+pub fn low_latency_logits_with(
+    loaded: &LoadedModel,
+    backend: Arc<dyn ComputeBackend>,
+    tokens: &[u32],
+    steps: usize,
+    tune: impl FnOnce(&mut EngineConfig),
+) -> Result<Vec<Vec<f32>>> {
     let mut config = loaded.info.config.clone();
     tune(&mut config);
-    let mut engine = LowLatencyEngine::new(
-        config,
-        Arc::clone(&loaded.model),
-        Arc::clone(&loaded.backend),
-    )?;
+    let mut engine = LowLatencyEngine::new(config, Arc::clone(&loaded.model), backend)?;
     let mut req = SequenceRequest::new(1, tokens.to_vec());
     let mut state = SequenceState::default();
+    // the backend is shared with the throughput runs below: start and end
+    // clean so request id 1 carries no recurrent state across harnesses
+    engine.backend().reset_recurrent_state(req.request_id);
     engine.start_sequence(&mut req, &mut state)?;
     let mut rows = Vec::with_capacity(steps);
     for _ in 0..steps {
@@ -136,6 +148,7 @@ pub fn low_latency_logits(
             0,
         )?);
     }
+    engine.backend().reset_recurrent_state(req.request_id);
     Ok(rows)
 }
 
@@ -270,7 +283,11 @@ impl Oracle {
         if !self.available() {
             self.build()?;
         }
-        let out_path = std::env::temp_dir().join(format!("oracle-{}.bin", std::process::id()));
+        // unique per call: tests run on parallel threads within one process
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let out_path =
+            std::env::temp_dir().join(format!("oracle-{}-{call}.bin", std::process::id()));
         let mut cmd = Command::new(&self.binary);
         cmd.arg(model).arg(&out_path).arg(steps.to_string());
         if let Some(c) = continuation {

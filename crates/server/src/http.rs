@@ -130,7 +130,11 @@ struct ChatChunk {
 #[derive(Serialize, Clone)]
 struct ChatChoice {
     index: usize,
-    message: ChatMessageOut,
+    /// Final response; streamed chunks carry `delta` instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<ChatMessageOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delta: Option<ChatMessageOut>,
     #[serde(skip_serializing_if = "Option::is_none")]
     finish_reason: Option<String>,
 }
@@ -223,10 +227,11 @@ fn tokio_stream_to_body(
                         model: (*model).clone(),
                         choices: vec![ChatChoice {
                             index: 0,
-                            message: ChatMessageOut {
+                            message: None,
+                            delta: Some(ChatMessageOut {
                                 role: None,
                                 content: Some(text),
-                            },
+                            }),
                             finish_reason: None,
                         }],
                         usage: None,
@@ -251,14 +256,15 @@ fn tokio_stream_to_body(
                         model: (*model).clone(),
                         choices: vec![ChatChoice {
                             index: 0,
-                            message: ChatMessageOut {
+                            message: None,
+                            delta: Some(ChatMessageOut {
                                 role: None,
                                 content: if text.is_empty() {
                                     None
                                 } else {
                                     Some(String::new())
                                 },
-                            },
+                            }),
                             finish_reason: Some(finish_reason(reason)),
                         }],
                         usage: Some(Usage {
@@ -334,10 +340,11 @@ async fn chat_completions(
                             model: (*model).clone(),
                             choices: vec![ChatChoice {
                                 index: 0,
-                                message: ChatMessageOut {
+                                message: Some(ChatMessageOut {
                                     role: Some("assistant"),
                                     content: Some(final_text),
-                                },
+                                }),
+                                delta: None,
                                 finish_reason: Some(finish_reason(reason)),
                             }],
                             usage: Some(Usage {

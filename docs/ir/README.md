@@ -18,6 +18,6 @@
 - llama.cpp オラクル (greedy トークン一致): stories260K の 11 量子化変種、合成 dense/qwen3moe/qwen2moe × {F32, Q4_K_M, Q6_K, Q8_0} すべて PASS
 - CUDA vs CPU FP32: 最大 logit 誤差 3e-6 (dense/MoE, F32/Q4_K_M/Q8_0, GEMV・GEMM・paged attention)
 - スケジューラ不変性: chunked prefill / バッチ / RECOMPUTE プリエンプション / prefix cache 共有のいずれでも single-sequence の full prefill と bit-identical
-- Qwen4 (`qwen4exp`): DeltaNet 単体 3e-7、gated attention 単体 5e-7、両方を含む多層モデルでは argmax 一致しつつ max |Δlogit| が ~0.04-0.2 残る (IR-03 の「検証状況」参照、未解決)
+- Qwen4 (`qwen4exp`): 合成モデル (F32) で多層構成 max |Δlogit| ~3e-4、tiled V (Hk<Hv) と QSA dense フォールバックも一致。実 Qwen4-35B-A3B (Unsloth GGUF, F16 変換) で 4.1e-4、`verify sched` bit-identical (`docs/models.md` §7)
 
 オラクルの検証で見つかった実バグ（いずれも修正済み）: 負の subnormal f16 の符号脱落、Qwen2-MoE の `norm_topk_prob=false`（top-k 重みを再正規化しない）、Q4_K の CUDA GEMV ニブル配置、タイル GEMM の共有メモリ インデックス、attention の warp reduction 未ブロードキャスト。

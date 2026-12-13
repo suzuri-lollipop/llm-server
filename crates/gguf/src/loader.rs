@@ -11,9 +11,14 @@ use engine_core::{
 
 use crate::file::{GgufFile, GgufValue};
 
-/// Read the `qwen4exp` hyper-parameters. The QSA indexer (sparse attention) is
-/// rejected fail-closed: this engine runs the full-attention layers densely,
-/// which is exact only for files without indexer tensors.
+/// Read the `qwen4exp` hyper-parameters.
+///
+/// QSA sparse attention (`attention.compress_ratios` with a nonzero entry)
+/// is accepted and recorded as `qsa_top_k`: the engine runs those layers
+/// densely, which the reference also does while every sequence has at most
+/// `top_k` attention cells (every pool is then selected). Longer sequences
+/// are refused at forward time. A nonzero ratio without a budget is a format
+/// error.
 fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> {
     let ak = |name: &str| file.arch_key(name);
     let u = |name: &str| -> Result<usize> {
@@ -28,15 +33,24 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
             .map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
             .unwrap_or_default()
     };
-    // Indexer tensors are mandatory in the format, but with every compress
-    // ratio at 0 the reference runs the attention layers densely and the
-    // indexer is never evaluated; sparse selection is what we refuse.
     let compress: Vec<u64> = u64s("attention.compress_ratios");
-    if compress.iter().any(|&c| c > 0) {
-        return Err(EngineError::Format(
-            "qwen4exp: this file carries a QSA indexer (sparse attention); the engine does not implement it yet, refusing to run it inexactly".into(),
-        ));
-    }
+    let qsa_top_k = if compress.iter().any(|&c| c > 0) {
+        let top_k = ak("attention.indexer.top_k")
+            .and_then(GgufValue::as_u64)
+            .ok_or_else(|| {
+                EngineError::Format(
+                    "qwen4exp: sparse attention without attention.indexer.top_k".into(),
+                )
+            })? as usize;
+        if top_k == 0 {
+            return Err(EngineError::Format(
+                "qwen4exp: attention.indexer.top_k must be nonzero for sparse attention".into(),
+            ));
+        }
+        Some(top_k)
+    } else {
+        None
+    };
     let hc_count = u("hyper_connection.count")?;
     let hc_low_rank = u("hyper_connection.low_rank")?;
     let ssm_d_conv = u("ssm.conv_kernel")?;
@@ -44,9 +58,9 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
     let ssm_d_state = u("ssm.state_size")?;
     let ssm_num_v_heads = u("ssm.time_step_rank")?;
     let ssm_num_k_heads = u("ssm.group_count")?;
-    if ssm_num_k_heads != ssm_num_v_heads {
+    if ssm_num_k_heads == 0 || ssm_num_v_heads % ssm_num_k_heads != 0 {
         return Err(EngineError::Format(format!(
-            "qwen4exp: {ssm_num_k_heads} linear-attention key heads with {ssm_num_v_heads} value heads needs the tiled V-head order, which is not implemented"
+            "qwen4exp: {ssm_num_v_heads} linear-attention value heads must be a multiple of the {ssm_num_k_heads} key heads"
         )));
     }
     if ssm_d_state * ssm_num_v_heads != ssm_d_inner {
@@ -54,6 +68,9 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
             "qwen4exp: ssm.inner_size must equal state_size * time_step_rank".into(),
         ));
     }
+    let nextn = ak("nextn_predict_layers")
+        .and_then(GgufValue::as_u64)
+        .unwrap_or(0) as usize;
     let n_all = file
         .tensors
         .iter()
@@ -62,7 +79,7 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
         .filter_map(|d| d.parse::<usize>().ok())
         .max()
         .map(|m| m + 1)
-        .unwrap_or(num_layers);
+        .unwrap_or(num_layers + nextn);
     let interval = ak("full_attention_interval")
         .and_then(GgufValue::as_u64)
         .unwrap_or(4) as usize;
@@ -95,7 +112,7 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
             head_dim: u("embedding_length_per_layer_input").unwrap_or(0),
         })
     };
-    let mtp_block = n_all > num_layers;
+    let mtp_block = nextn > 0 || n_all > num_layers;
     Ok(Qwen4Config {
         hc_count,
         hc_low_rank,
@@ -107,7 +124,30 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
         is_recurrent,
         ple,
         mtp_block,
+        qsa_top_k,
     })
+}
+
+/// Tensors of blocks beyond the trunk (the qwen4exp MTP block): the trunk
+/// never reads them, so they are not uploaded.
+fn is_trunk_excluded(name: &str, cfg: &EngineConfig) -> bool {
+    if cfg.model.qwen4.is_none() {
+        return false;
+    }
+    name.strip_prefix("blk.")
+        .and_then(|r| r.split('.').next())
+        .and_then(|l| l.parse::<usize>().ok())
+        .is_some_and(|l| l >= cfg.model.num_layers)
+}
+
+/// Trunk layer count of a `qwen4exp` file: `block_count` counts the in-file
+/// MTP block, which is not part of the trunk.
+fn qwen4_trunk_layers(file: &GgufFile, block_count: usize) -> usize {
+    let nextn = file
+        .arch_key("nextn_predict_layers")
+        .and_then(GgufValue::as_u64)
+        .unwrap_or(0) as usize;
+    block_count.saturating_sub(nextn).max(1)
 }
 
 /// Split the merged Qwen4 tensors into canonical parts. Returns `None` for
@@ -118,7 +158,9 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
 /// * `blk.l.attn_qkv_gate` (linear layers): `[wqkv | wqkv_gate]` ->
 ///   `linear_attn.qkv_proj` / `linear_attn.gate_proj` (zero-copy rows).
 /// * `blk.l.ssm_beta_alpha`: `[beta | alpha]` (zero-copy rows).
-/// * `blk.l.hc_*_down_inject`: `[down | inject]` (zero-copy rows).
+///
+/// `hc_*_down_inject` stays merged (`hc_*.down_inject`): one projection
+/// feeds both the low-rank input and the inject weights.
 fn split_qwen4_tensor(
     file: &GgufFile,
     t: &crate::TensorInfo,
@@ -144,35 +186,46 @@ fn split_qwen4_tensor(
         return Ok(None);
     };
     if layer >= cfg.model.num_layers {
-        return Ok(None); // MTP block tensors are not loaded by the trunk
+        return Ok(None); // handled by the caller: MTP block tensors are not loaded
     }
     let lp = format!("model.layers.{layer}");
+    // Some converters write `ple_conv1d` as 3-D `[kernel, 1, hc_dim]` in
+    // file order; the engine reads `[channels, taps]`, the same memory.
+    if tail == "ple_conv1d" && w.shape.len() == 3 && w.shape[1] == 1 {
+        return Ok(Some(vec![(
+            format!("{lp}.ple.conv1d"),
+            WeightData::new(vec![w.shape[0], w.shape[2]], w.dtype, w.data.clone())?,
+        )]));
+    }
     let part =
         |w: &WeightData, start: usize, end: usize| -> Result<WeightData> { w.rows(start, end) };
     let out = match tail {
         "attn_q" if !q4.is_recurrent(layer) => {
-            // per-head interleave [q_h | gate_h], dh = head_dim
+            // per-head interleave [q_h | gate_h], dh = head_dim; the head
+            // blocks are whole rows, so the split is a packed byte copy
+            // (no dequantization) and the parts keep their dtype
             let dh = cfg.model.head_dim();
             let heads = rows / (2 * dh);
-            let f = crate::dequant::dequantize_weight(&w)?;
-            let mut q = Vec::with_capacity(heads * dh * cols);
-            let mut g = Vec::with_capacity(heads * dh * cols);
+            let bs = w.dtype.block_size();
+            let bpb = w.dtype.bytes_per_block().unwrap_or(0);
+            let row_bytes = if bpb > 0 { (cols / bs) * bpb } else { cols * 4 };
+            let src = &w.data[..rows * row_bytes];
+            let mut q = Vec::with_capacity(heads * dh * row_bytes);
+            let mut g = Vec::with_capacity(heads * dh * row_bytes);
             for h in 0..heads {
                 let rq = h * 2 * dh;
-                q.extend_from_slice(&f[rq * cols..(rq + dh) * cols]);
-                g.extend_from_slice(&f[(rq + dh) * cols..(rq + 2 * dh) * cols]);
+                q.extend_from_slice(&src[rq * row_bytes..(rq + dh) * row_bytes]);
+                g.extend_from_slice(&src[(rq + dh) * row_bytes..(rq + 2 * dh) * row_bytes]);
             }
-            let bytes = |v: Vec<f32>| {
-                bytes::Bytes::from(v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
-            };
+            let bytes = |v: Vec<u8>| bytes::Bytes::from(v);
             vec![
                 (
                     format!("{lp}.self_attn.q_proj"),
-                    WeightData::new(vec![heads * dh, cols], QuantType::F32, bytes(q))?,
+                    WeightData::new(vec![heads * dh, cols], w.dtype, bytes(q))?,
                 ),
                 (
                     format!("{lp}.self_attn.gate_proj"),
-                    WeightData::new(vec![heads * dh, cols], QuantType::F32, bytes(g))?,
+                    WeightData::new(vec![heads * dh, cols], w.dtype, bytes(g))?,
                 ),
             ]
         }
@@ -197,19 +250,8 @@ fn split_qwen4_tensor(
                 (format!("{lp}.linear_attn.alpha_proj"), part(&w, h, rows)?),
             ]
         }
-        "hc_attn_down_inject" | "hc_ffn_down_inject" => {
-            let hc = q4.hc_count;
-            let lr = rows - hc;
-            let which = if tail.starts_with("hc_attn") {
-                "hc_attn"
-            } else {
-                "hc_ffn"
-            };
-            vec![
-                (format!("{lp}.{which}.down"), part(&w, 0, lr)?),
-                (format!("{lp}.{which}.inject"), part(&w, lr, rows)?),
-            ]
-        }
+        // the merged [down | inject] rows stay one weight: the mixer does a
+        // single projection and splits the output columns
         _ => return Ok(None),
     };
     Ok(Some(out))
@@ -274,9 +316,12 @@ pub struct TokenizerMeta {
     pub chat_template: Option<String>,
 }
 
-/// Everything learned from the header of one GGUF file.
+/// Everything learned from the header of one GGUF file (or split set).
 pub struct GgufModelInfo {
+    /// The path that was passed (any shard of a split set).
     pub path: PathBuf,
+    /// Every shard in `split.no` order; one entry when unsplit.
+    pub shard_paths: Vec<PathBuf>,
     pub arch: String,
     pub config: EngineConfig,
     pub tokenizer: TokenizerMeta,
@@ -300,11 +345,15 @@ pub fn read_model_config(file: &GgufFile) -> Result<ModelConfig> {
     };
     let f = |name: &str, default: f32| ak(name).and_then(GgufValue::as_f32).unwrap_or(default);
 
-    let num_layers = u("block_count", 0)?;
+    let mut num_layers = u("block_count", 0)?;
     if num_layers == 0 {
         return Err(EngineError::Format(format!(
             "{arch}: missing {arch}.block_count"
         )));
+    }
+    // qwen4exp counts the in-file MTP block in block_count; the trunk is shorter.
+    if arch == "qwen4exp" {
+        num_layers = qwen4_trunk_layers(file, num_layers);
     }
     let hidden_size = u("embedding_length", 0)?;
     if hidden_size == 0 {
@@ -458,7 +507,10 @@ pub fn default_scheduler_config(model: &ModelConfig) -> SchedulerConfig {
     let ctx = model.max_position_embeddings;
     let mut cfg = SchedulerConfig::local_default(ctx);
     cfg.block_size = block_size;
-    cfg.num_kv_blocks = (ctx / block_size).clamp(64, 4096) * 2;
+    // 512 blocks of 16 tokens = 8K cells per layer: enough for serving,
+    // small enough to allocate on a 24 GB card (a 1M-context model would
+    // otherwise reserve 8192 blocks per layer); `--kv-blocks` overrides
+    cfg.num_kv_blocks = (ctx / block_size).clamp(64, 512) * 2;
     cfg.max_num_seqs = 32;
     cfg
 }
@@ -578,66 +630,71 @@ impl GgufLoader {
         }
     }
 
-    /// Parse the header and resolve every tensor's canonical name.
+    /// Parse the headers and resolve every tensor's canonical name. A split
+    /// GGUF (`split.count > 1`) is read from all of its shards.
     pub fn inspect(&self) -> Result<GgufModelInfo> {
-        let file = GgufFile::open(&self.path)?;
-        let model = read_model_config(&file)?;
+        let shards = crate::file::open_shards(&self.path)?;
+        let file = &shards[0];
+        let model = read_model_config(file)?;
         let arch = model.architecture.clone();
         let scheduler = default_scheduler_config(&model);
         let mut config = EngineConfig::new(model, scheduler);
         config.kv_cache_dtype = "f32".into();
-        let tokenizer = read_tokenizer_meta(&file);
+        let tokenizer = read_tokenizer_meta(file);
         let mut weights = HashMap::new();
         let mut split = 0usize;
-        for t in &file.tensors {
-            match map_tensor_name(&arch, &t.name, config.model.num_experts) {
-                Some(MappedTensor::Simple(name)) => {
-                    let qt = t.quant_type().ok_or_else(|| {
-                        EngineError::Format(format!(
-                            "{}: unsupported tensor type {}",
-                            t.name,
-                            t.ggml_type.name()
-                        ))
-                    })?;
-                    weights.insert(name, (t.name.clone(), qt));
+        for file in &shards {
+            for t in &file.tensors {
+                match map_tensor_name(&arch, &t.name, config.model.num_experts) {
+                    Some(MappedTensor::Simple(name)) => {
+                        let qt = t.quant_type().ok_or_else(|| {
+                            EngineError::Format(format!(
+                                "{}: unsupported tensor type {}",
+                                t.name,
+                                t.ggml_type.name()
+                            ))
+                        })?;
+                        weights.insert(name, (t.name.clone(), qt));
+                    }
+                    Some(MappedTensor::Experts {
+                        layer,
+                        proj,
+                        num_experts,
+                    }) => {
+                        let qt = t.quant_type().ok_or_else(|| {
+                            EngineError::Format(format!(
+                                "{}: unsupported tensor type {}",
+                                t.name,
+                                t.ggml_type.name()
+                            ))
+                        })?;
+                        if t.dims.len() != 3 {
+                            return Err(EngineError::Format(format!(
+                                "{}: expert tensor must be 3-D, got {:?}",
+                                t.name, t.dims
+                            )));
+                        }
+                        if t.dims[2] as usize != num_experts {
+                            return Err(EngineError::Format(format!(
+                                "{}: holds {} experts but the header says {num_experts}",
+                                t.name, t.dims[2]
+                            )));
+                        }
+                        for e in 0..num_experts {
+                            weights.insert(
+                                format!("model.layers.{layer}.mlp.experts.{e}.{proj}"),
+                                (t.name.clone(), qt),
+                            );
+                        }
+                        split += 1;
+                    }
+                    None => {}
                 }
-                Some(MappedTensor::Experts {
-                    layer,
-                    proj,
-                    num_experts,
-                }) => {
-                    let qt = t.quant_type().ok_or_else(|| {
-                        EngineError::Format(format!(
-                            "{}: unsupported tensor type {}",
-                            t.name,
-                            t.ggml_type.name()
-                        ))
-                    })?;
-                    if t.dims.len() != 3 {
-                        return Err(EngineError::Format(format!(
-                            "{}: expert tensor must be 3-D, got {:?}",
-                            t.name, t.dims
-                        )));
-                    }
-                    if t.dims[2] as usize != num_experts {
-                        return Err(EngineError::Format(format!(
-                            "{}: holds {} experts but the header says {num_experts}",
-                            t.name, t.dims[2]
-                        )));
-                    }
-                    for e in 0..num_experts {
-                        weights.insert(
-                            format!("model.layers.{layer}.mlp.experts.{e}.{proj}"),
-                            (t.name.clone(), qt),
-                        );
-                    }
-                    split += 1;
-                }
-                None => {}
             }
         }
         Ok(GgufModelInfo {
             path: self.path.clone(),
+            shard_paths: shards.iter().map(|s| s.path.clone()).collect(),
             arch,
             config,
             tokenizer,
@@ -647,49 +704,63 @@ impl GgufLoader {
     }
 
     /// Upload all weights into `backend`. Returns the number of weights stored.
-    pub fn load(&self, info: &GgufModelInfo, backend: &dyn ComputeBackend) -> Result<usize> {
-        let file = GgufFile::open(&self.path)?;
+    pub fn load(&self, _info: &GgufModelInfo, backend: &dyn ComputeBackend) -> Result<usize> {
+        let shards = crate::file::open_shards(&self.path)?;
         let mut n = 0;
-        for t in &file.tensors {
-            // Qwen4 merged tensors: split into the engine's canonical parts.
-            if let Some(parts) = split_qwen4_tensor(&file, t, &info.config)? {
-                for (name, w) in parts {
-                    backend.load_weight(&name, w)?;
-                    n += 1;
+        for file in &shards {
+            for t in &file.tensors {
+                if is_trunk_excluded(&t.name, &_info.config) {
+                    continue;
                 }
-                continue;
-            }
-            match map_tensor_name(&info.arch, &t.name, info.config.model.num_experts) {
-                Some(MappedTensor::Simple(name)) => {
-                    backend.load_weight(&name, file.weight(t)?)?;
-                    n += 1;
-                }
-                Some(MappedTensor::Experts {
-                    layer,
-                    proj,
-                    num_experts,
-                }) => {
-                    // 3-D [experts, ffn, hidden] (expert-major) -> one 2-D
-                    // weight per expert, zero-copy slices of the mmap
-                    let w = file.weight(t)?;
-                    if w.shape.len() != 3 {
-                        return Err(EngineError::Format(format!(
-                            "{}: expected a 3-D expert tensor",
-                            t.name
-                        )));
-                    }
-                    let (n_e, ffn, hidden) = (w.shape[0], w.shape[1], w.shape[2]);
-                    let flat = WeightData::new(vec![n_e * ffn, hidden], w.dtype, w.data.clone())?;
-                    for e in 0..num_experts.min(n_e) {
-                        let part = flat.rows(e * ffn, (e + 1) * ffn)?;
-                        backend.load_weight(
-                            &format!("model.layers.{layer}.mlp.experts.{e}.{proj}"),
-                            part,
-                        )?;
+                // Qwen4 merged tensors: split into the engine's canonical parts.
+                if let Some(parts) = split_qwen4_tensor(file, t, &_info.config)? {
+                    for (name, w) in parts {
+                        backend.load_weight(&name, w)?;
                         n += 1;
                     }
+                    continue;
                 }
-                None => {}
+                match map_tensor_name(&_info.arch, &t.name, _info.config.model.num_experts) {
+                    Some(MappedTensor::Simple(name)) => {
+                        backend.load_weight(&name, file.weight(t)?)?;
+                        n += 1;
+                    }
+                    Some(MappedTensor::Experts {
+                        layer,
+                        proj,
+                        num_experts,
+                    }) => {
+                        // 3-D [experts, ffn, hidden] (expert-major) -> one 2-D
+                        // weight per expert, zero-copy slices of the mmap
+                        let w = file.weight(t)?;
+                        if backend.load_expert_group(
+                            &format!("model.layers.{layer}.mlp.experts"),
+                            proj,
+                            &w,
+                        )? {
+                            n += num_experts;
+                            continue;
+                        }
+                        if w.shape.len() != 3 {
+                            return Err(EngineError::Format(format!(
+                                "{}: expected a 3-D expert tensor",
+                                t.name
+                            )));
+                        }
+                        let (n_e, ffn, hidden) = (w.shape[0], w.shape[1], w.shape[2]);
+                        let flat =
+                            WeightData::new(vec![n_e * ffn, hidden], w.dtype, w.data.clone())?;
+                        for e in 0..num_experts.min(n_e) {
+                            let part = flat.rows(e * ffn, (e + 1) * ffn)?;
+                            backend.load_weight(
+                                &format!("model.layers.{layer}.mlp.experts.{e}.{proj}"),
+                                part,
+                            )?;
+                            n += 1;
+                        }
+                    }
+                    None => {}
+                }
             }
         }
         backend.finish_loading()?;

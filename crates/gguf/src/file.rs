@@ -227,6 +227,68 @@ impl TensorInfo {
 
 struct MmapOwner(Arc<Mmap>);
 
+/// `stem-NNNNN-of-NNNNN.gguf` -> `(stem, number)`. The file number is
+/// 1-based; the `split.no` key of that shard is `number - 1`.
+pub fn split_stem_and_no(path: &Path) -> Option<(String, u64)> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.strip_suffix(".gguf")?;
+    let (left, count) = stem.split_once("-of-")?;
+    let count: u64 = count.parse().ok()?;
+    let (stem, no) = left.rsplit_once('-')?;
+    let no: u64 = no.parse().ok()?;
+    if no == 0 || no > count || count < 2 {
+        return None;
+    }
+    Some((stem.to_string(), no))
+}
+
+/// Open every shard of a (possibly split) GGUF, ordered by `split.no`.
+///
+/// A split file `stem-NNNNN-of-NNNNN.gguf` repeats the metadata in every
+/// shard and spreads the tensors over them; any shard may be passed. Shard 0
+/// is authoritative for the model header (the tokenizer arrays are only
+/// written there). The returned vector has one entry for an unsplit file.
+pub fn open_shards(path: impl AsRef<Path>) -> Result<Vec<GgufFile>, EngineError> {
+    let path = path.as_ref().to_path_buf();
+    let first = GgufFile::open(&path)?;
+    let count = first.get_u64("split.count").unwrap_or(1);
+    if count <= 1 {
+        return Ok(vec![first]);
+    }
+    let arch = first.arch().map(str::to_string);
+    let (stem, _) = split_stem_and_no(&path).ok_or_else(|| {
+        EngineError::Format(format!(
+            "{}: split into {count} shards but not named stem-NNNNN-of-NNNNN.gguf",
+            path.display()
+        ))
+    })?;
+    let mut shards = Vec::with_capacity(count as usize);
+    for no in 0..count {
+        // files are numbered from 1, `split.no` from 0
+        let p = path.with_file_name(format!("{stem}-{:05}-of-{count:05}.gguf", no + 1));
+        let f = GgufFile::open(&p)?;
+        let (f_no, f_count) = f.split();
+        if f_no != no || f_count != count {
+            return Err(EngineError::Format(format!(
+                "{}: shard {f_no} of {f_count}, expected {no} of {count}",
+                p.display()
+            )));
+        }
+        // later shards may carry only the split keys; a declared
+        // architecture must still agree with shard 0
+        if let Some(a) = f.arch() {
+            if arch.as_deref() != Some(a) {
+                return Err(EngineError::Format(format!(
+                    "{}: architecture {a:?} differs from shard 0 ({arch:?})",
+                    p.display()
+                )));
+            }
+        }
+        shards.push(f);
+    }
+    Ok(shards)
+}
+
 impl AsRef<[u8]> for MmapOwner {
     fn as_ref(&self) -> &[u8] {
         &self.0[..]
@@ -341,6 +403,14 @@ impl GgufFile {
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.iter().find(|t| t.name == name)
+    }
+
+    /// `split.no` / `split.count` of a split GGUF (`(0, 1)` when unsplit).
+    pub fn split(&self) -> (u64, u64) {
+        (
+            self.get_u64("split.no").unwrap_or(0),
+            self.get_u64("split.count").unwrap_or(1),
+        )
     }
 
     /// Raw bytes of a tensor.

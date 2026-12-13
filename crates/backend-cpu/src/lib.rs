@@ -101,13 +101,49 @@ impl Default for CpuBackend {
     }
 }
 
+/// Physical cores of the machine: logical CPUs divided by the SMT width
+/// from `/sys/devices/system/cpu/cpu0/topology/thread_siblings_list` (Linux),
+/// else the logical count. GEMV work is AVX2-bound, so SMT siblings only
+/// contend for the cores: the default pool uses one thread per physical core.
+pub fn physical_cores() -> usize {
+    let logical = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    #[cfg(target_os = "linux")]
+    {
+        use std::collections::HashSet;
+        if let Ok(list) =
+            std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list")
+        {
+            let siblings: HashSet<u32> = list
+                .split(',')
+                .filter_map(|part| {
+                    part.trim()
+                        .split_once('-')
+                        .and_then(|(a, b)| Some(a.parse().ok()?..=b.parse().ok()?))
+                        .map(|r| r.into_iter().collect::<Vec<_>>())
+                        .or_else(|| part.trim().parse().ok().map(|v| vec![v]))
+                })
+                .flatten()
+                .collect();
+            if !siblings.is_empty() {
+                return (logical / siblings.len()).max(1);
+            }
+        }
+    }
+    logical
+}
+
 impl CpuBackend {
     pub fn new(options: CpuBackendOptions) -> Self {
-        if options.threads > 0 {
-            let _ = rayon::ThreadPoolBuilder::new()
-                .num_threads(options.threads)
-                .build_global();
-        }
+        let threads = if options.threads > 0 {
+            options.threads
+        } else {
+            physical_cores()
+        };
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build_global();
         Self {
             weights: RwLock::new(HashMap::new()),
             kv: RwLock::new(HashMap::new()),
@@ -181,32 +217,21 @@ impl CpuBackend {
                     let bs = dtype.block_size();
                     let bpb = dtype.bytes_per_block().unwrap();
                     let nb = cols / bs;
-                    let mut tmp = vec![0f32; n * m];
-                    tmp.par_chunks_exact_mut(m)
-                        .enumerate()
-                        .for_each(|(col, o)| {
-                            let src = &data[col * nb * bpb..(col + 1) * nb * bpb];
-                            for (i, o_i) in o.iter_mut().enumerate() {
-                                let xi = &x[i * k..(i + 1) * k];
-                                *o_i = match dtype {
-                                    engine_core::QuantType::Q8_0 => unsafe {
-                                        kernels_c::gemv_q8_0_avx2(src, xi)
-                                    },
-                                    engine_core::QuantType::Q4_0 => unsafe {
-                                        kernels_c::gemv_q4_0_avx2(src, xi)
-                                    },
-                                    engine_core::QuantType::Q4K => unsafe {
-                                        kernels_c::gemv_q4_k_avx2(src, xi)
-                                    },
-                                    _ => unreachable!("kernel listed as available"),
-                                };
-                            }
-                        });
-                    for i in 0..m {
-                        for c in 0..n {
-                            out[i * n + c] = tmp[c * m + i];
+                    kernels::matmul_with(x, m, k, n, out, |col, xi| {
+                        let src = &data[col * nb * bpb..(col + 1) * nb * bpb];
+                        match dtype {
+                            engine_core::QuantType::Q8_0 => unsafe {
+                                kernels_c::gemv_q8_0_avx2(src, xi)
+                            },
+                            engine_core::QuantType::Q4_0 => unsafe {
+                                kernels_c::gemv_q4_0_avx2(src, xi)
+                            },
+                            engine_core::QuantType::Q4K => unsafe {
+                                kernels_c::gemv_q4_k_avx2(src, xi)
+                            },
+                            _ => unreachable!("kernel listed as available"),
                         }
-                    }
+                    });
                 } else {
                     kernels::matmul_packed(x, m, k, n, out, |col, buf| {
                         w.dequant_row_into(col, buf);
@@ -466,6 +491,41 @@ impl ComputeBackend for CpuBackend {
         Ok(TensorHandle::new(x.shape().to_vec(), Arc::new(out)))
     }
 
+    fn scale(&self, x: &TensorHandle, s: f32) -> Result<TensorHandle> {
+        let v = self.tensor(x)?;
+        let out: Vec<f32> = v.iter().map(|a| a * s).collect();
+        Ok(TensorHandle::new(x.shape().to_vec(), Arc::new(out)))
+    }
+
+    fn gdn_log_decay(
+        &self,
+        alpha: &TensorHandle,
+        dt_bias: &TensorHandle,
+        a_log: &TensorHandle,
+    ) -> Result<TensorHandle> {
+        let a = self.tensor(alpha)?;
+        let dt = self.tensor(dt_bias)?;
+        let al = self.tensor(a_log)?;
+        let h = dt.len();
+        if al.len() != h || h == 0 || a.len() % h != 0 {
+            return Err(EngineError::TensorShape(format!(
+                "gdn_log_decay: alpha {} elements, dt_bias {h}, a_log {}",
+                a.len(),
+                al.len()
+            )));
+        }
+        let out: Vec<f32> = a
+            .chunks_exact(h)
+            .flat_map(|row| {
+                row.iter().zip(dt.iter().zip(al.iter())).map(|(x, (d, l))| {
+                    let v = x + d;
+                    l * if v > 20.0 { v } else { (1.0 + v.exp()).ln() }
+                })
+            })
+            .collect();
+        Ok(TensorHandle::new(alpha.shape().to_vec(), Arc::new(out)))
+    }
+
     fn mul_rows(&self, x: &TensorHandle, scale: &TensorHandle) -> Result<TensorHandle> {
         let v = self.tensor(x)?;
         let s = self.tensor(scale)?;
@@ -702,28 +762,39 @@ impl ComputeBackend for CpuBackend {
                 by_expert[e].push((t, topk_weights[t * k + j]));
             }
         }
+        // experts run concurrently (one task each, projections nested); the
+        // weighted sums are reduced serially because experts share token rows
+        type Contribution = Option<(Vec<(usize, f32)>, Vec<f32>)>;
+        let contributions: Vec<Contribution> = by_expert
+            .into_par_iter()
+            .enumerate()
+            .map(|(e, members)| -> Result<Contribution> {
+                if members.is_empty() {
+                    return Ok(None);
+                }
+                let gate = self.weight(&format!("{prefix}.{e}.gate_proj"))?;
+                let up = self.weight(&format!("{prefix}.{e}.up_proj"))?;
+                let down = self.weight(&format!("{prefix}.{e}.down_proj"))?;
+                let n = members.len();
+                let mut xe = vec![0f32; n * hidden];
+                for (i, &(t, _)) in members.iter().enumerate() {
+                    xe[i * hidden..(i + 1) * hidden]
+                        .copy_from_slice(&x[t * hidden..(t + 1) * hidden]);
+                }
+                let ff = gate.rows();
+                let mut g = vec![0f32; n * ff];
+                let mut u = vec![0f32; n * ff];
+                self.matmul(&xe, n, hidden, &gate, ff, &mut g);
+                self.matmul(&xe, n, hidden, &up, ff, &mut u);
+                let mut act = vec![0f32; n * ff];
+                kernels::silu_mul(&g, &u, &mut act);
+                let mut d = vec![0f32; n * hidden];
+                self.matmul(&act, n, ff, &down, hidden, &mut d);
+                Ok(Some((members, d)))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut out = vec![0f32; m * hidden];
-        for (e, members) in by_expert.iter().enumerate() {
-            if members.is_empty() {
-                continue;
-            }
-            let gate = self.weight(&format!("{prefix}.{e}.gate_proj"))?;
-            let up = self.weight(&format!("{prefix}.{e}.up_proj"))?;
-            let down = self.weight(&format!("{prefix}.{e}.down_proj"))?;
-            let n = members.len();
-            let mut xe = vec![0f32; n * hidden];
-            for (i, &(t, _)) in members.iter().enumerate() {
-                xe[i * hidden..(i + 1) * hidden].copy_from_slice(&x[t * hidden..(t + 1) * hidden]);
-            }
-            let ff = gate.rows();
-            let mut g = vec![0f32; n * ff];
-            let mut u = vec![0f32; n * ff];
-            self.matmul(&xe, n, hidden, &gate, ff, &mut g);
-            self.matmul(&xe, n, hidden, &up, ff, &mut u);
-            let mut act = vec![0f32; n * ff];
-            kernels::silu_mul(&g, &u, &mut act);
-            let mut d = vec![0f32; n * hidden];
-            self.matmul(&act, n, ff, &down, hidden, &mut d);
+        for (members, d) in contributions.into_iter().flatten() {
             for (i, &(t, w)) in members.iter().enumerate() {
                 for c in 0..hidden {
                     out[t * hidden + c] += w * d[i * hidden + c];
@@ -1084,20 +1155,34 @@ impl ComputeBackend for CpuBackend {
             self.tensor(g)?,
             self.tensor(beta)?,
         );
-        // q/k/v are [T, H*D], beta/g are [T, H]; the per-head state is [dv, dk]
+        // q/k are [T, Hk*D] and v is [T, Hv*D]; beta/g are [T, Hv]; the
+        // per-head state is [dv, dk]. The V heads are in tiled order: V head
+        // j pairs with key head j % Hk (Hv is a multiple of Hk).
         let (rows, qcols) = q.try_dims2("gdn q")?;
+        let (vrows, vcols) = v.try_dims2("gdn v")?;
         let heads = bv.len() / rows.max(1);
-        let (dk, dv) = (qcols / heads.max(1), v.shape()[1] / heads.max(1));
-        if heads == 0 || qcols != heads * dk {
+        let dv = vcols / heads.max(1);
+        let k_heads = qcols.checked_div(dv).unwrap_or(0);
+        if heads == 0
+            || k_heads == 0
+            || qcols != k_heads * dv
+            || vrows != rows
+            || vcols != heads * dv
+            || heads % k_heads != 0
+        {
             return Err(EngineError::TensorShape(format!(
-                "gated_delta_net: q {qcols} cols, beta {} elems",
+                "gated_delta_net: q {qcols} cols, v {vcols} cols, beta {} elems",
                 bv.len()
             )));
         }
+        let (dk, dv) = (qcols / k_heads, dv);
         let mut rec = self.recurrent.lock().expect("recurrent");
         let layer = rec.entry(layer_prefix.to_string()).or_default();
-        let mut out = vec![0f32; rows * heads * dv];
         let scale = 1.0 / (dk as f32).sqrt();
+        // one task per head: the heads share nothing, and every head walks
+        // its sequence in token order
+        use rayon::prelude::*;
+        let mut out = vec![0f32; rows * heads * dv];
         for seq in 0..ctx.seq_ids.len() {
             let (start, end) = (
                 ctx.cu_seqlens_q[seq] as usize,
@@ -1108,37 +1193,48 @@ impl ComputeBackend for CpuBackend {
                 .state
                 .remove(&id)
                 .unwrap_or_else(|| vec![0f32; heads * dv * dk]);
-            for t in start..end {
-                for h in 0..heads {
-                    let s = &mut st[h * dv * dk..(h + 1) * dv * dk];
-                    let qt = &qv[(t * heads + h) * dk..(t * heads + h + 1) * dk];
-                    let kt = &kv[(t * heads + h) * dk..(t * heads + h + 1) * dk];
-                    let vt = &vv[(t * heads + h) * dv..(t * heads + h + 1) * dv];
-                    let decay = gv[t * heads + h].exp();
-                    let b = bv[t * heads + h];
-                    // 1) decay the whole state first (ggml ops.cpp / Maya SPEC 5.4)
-                    for x in s.iter_mut() {
-                        *x *= decay;
-                    }
-                    // 2) delta from the DECAYED state, all rows before any update
+            // head-major outputs, gathered into [T, H, D] below
+            let mut ho = vec![0f32; heads * (end - start) * dv];
+            st.par_chunks_exact_mut(dv * dk)
+                .zip(ho.par_chunks_exact_mut((end - start) * dv))
+                .enumerate()
+                .for_each(|(h, (s, ho))| {
+                    let kh = h % k_heads;
                     let mut delta = vec![0f32; dv];
-                    for j in 0..dv {
-                        let row = &s[j * dk..(j + 1) * dk];
-                        let sum: f32 = row.iter().zip(kt).map(|(a, b)| a * b).sum();
-                        delta[j] = (vt[j] - sum) * b;
-                    }
-                    // 3) rank-1 update
-                    for j in 0..dv {
-                        let row = &mut s[j * dk..(j + 1) * dk];
-                        for i in 0..dk {
-                            row[i] += kt[i] * delta[j];
+                    for (i, t) in (start..end).enumerate() {
+                        let qt = &qv[(t * k_heads + kh) * dk..(t * k_heads + kh + 1) * dk];
+                        let kt = &kv[(t * k_heads + kh) * dk..(t * k_heads + kh + 1) * dk];
+                        let vt = &vv[(t * heads + h) * dv..(t * heads + h + 1) * dv];
+                        let decay = gv[t * heads + h].exp();
+                        let b = bv[t * heads + h];
+                        // 1) decay the whole state first (ggml ops.cpp / Maya SPEC 5.4)
+                        for x in s.iter_mut() {
+                            *x *= decay;
+                        }
+                        // 2) delta from the DECAYED state, all rows before any update
+                        for j in 0..dv {
+                            let row = &s[j * dk..(j + 1) * dk];
+                            let sum: f32 = row.iter().zip(kt).map(|(a, b)| a * b).sum();
+                            delta[j] = (vt[j] - sum) * b;
+                        }
+                        // 3) rank-1 update
+                        for j in 0..dv {
+                            let row = &mut s[j * dk..(j + 1) * dk];
+                            for i in 0..dk {
+                                row[i] += kt[i] * delta[j];
+                            }
+                        }
+                        let o = &mut ho[i * dv..(i + 1) * dv];
+                        for j in 0..dv {
+                            let row = &s[j * dk..(j + 1) * dk];
+                            o[j] = row.iter().zip(qt).map(|(a, b)| a * b).sum::<f32>() * scale;
                         }
                     }
+                });
+            for (i, t) in (start..end).enumerate() {
+                for h in 0..heads {
                     let o = &mut out[(t * heads + h) * dv..(t * heads + h + 1) * dv];
-                    for j in 0..dv {
-                        let row = &s[j * dk..(j + 1) * dk];
-                        o[j] = row.iter().zip(qt).map(|(a, b)| a * b).sum::<f32>() * scale;
-                    }
+                    o.copy_from_slice(&ho[(h * (end - start) + i) * dv..][..dv]);
                 }
             }
             layer.state.insert(id, st);

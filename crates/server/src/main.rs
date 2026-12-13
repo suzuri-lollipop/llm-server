@@ -22,6 +22,9 @@ struct Args {
     /// cpu or cuda.
     #[arg(long, default_value = "cpu")]
     backend: String,
+    /// CUDA: keep MoE experts and the PLE table in host memory (streamed)
+    #[arg(long)]
+    host_experts: bool,
     /// CUDA device index.
     #[arg(long, default_value_t = 0)]
     device: i32,
@@ -82,6 +85,7 @@ fn main() -> anyhow::Result<()> {
             {
                 let b = backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
                     device: args.device,
+                    host_experts: args.host_experts,
                     ..Default::default()
                 })?;
                 use engine_core::ComputeBackend as _;
@@ -123,6 +127,10 @@ fn main() -> anyhow::Result<()> {
     }
     if let Some(c) = args.context_len {
         config.scheduler.context_len = c;
+    } else if let Some(top_k) = config.model.qwen4.as_ref().and_then(|q| q.qsa_top_k) {
+        // the QSA layers attend densely only within the selection budget;
+        // cap the default context so longer prompts are refused at admission
+        config.scheduler.context_len = config.scheduler.context_len.min(top_k);
     }
     if let Some(m) = args.max_seqs {
         config.scheduler.max_num_seqs = m;

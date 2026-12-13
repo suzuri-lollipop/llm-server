@@ -40,6 +40,13 @@ pub trait CausalLM: Send + Sync {
     /// `model.layers.0.self_attn`. Engines call `allocate_kv_cache` with it.
     fn kv_cache_layer_prefix(&self, layer: usize) -> String;
 
+    /// Whether layer `layer` has a paged KV cache (attention layers); models
+    /// with linear-attention layers return false for those, so no cache is
+    /// allocated for them.
+    fn layer_needs_kv_cache(&self, _layer: usize) -> bool {
+        true
+    }
+
     fn num_layers(&self) -> usize {
         self.config().num_layers
     }

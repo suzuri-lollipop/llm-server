@@ -14,7 +14,7 @@ use tokenizers::pre_tokenizers::metaspace::{Metaspace, PrependScheme};
 use tokenizers::pre_tokenizers::sequence::Sequence;
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
 use tokenizers::{
-    DecoderWrapper, ModelWrapper, PreTokenizerWrapper, SplitDelimiterBehavior,
+    AddedToken, DecoderWrapper, ModelWrapper, PreTokenizerWrapper, SplitDelimiterBehavior,
     Tokenizer as HfTokenizer,
 };
 
@@ -134,12 +134,26 @@ impl Tokenizer {
                     PreTokenizerWrapper::Split(split),
                     PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, true, false)),
                 ]);
-                HfTokenizer::new(ModelWrapper::BPE(bpe))
+                let mut tok = HfTokenizer::new(ModelWrapper::BPE(bpe))
                     .with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(pre)))
                     .with_decoder(Some(DecoderWrapper::ByteLevel(ByteLevel::new(
                         false, true, false,
                     ))))
-                    .clone()
+                    .clone();
+                // control / user-defined tokens (`<|im_start|>`, `<|im_end|>`,
+                // ...) are single ids even inside plain text, as in the
+                // reference tokenizer; otherwise the model never sees them
+                let special: Vec<AddedToken> = meta
+                    .tokens
+                    .iter()
+                    .zip(&meta.token_types)
+                    .filter(|(_, ty)| matches!(ty, 3 | 4))
+                    .map(|(t, _)| AddedToken::from(t.clone(), true))
+                    .collect();
+                if !special.is_empty() {
+                    tok.add_special_tokens(&special);
+                }
+                tok
             }
             "llama" | "spm" => {
                 let vocab: Vec<(String, f64)> = meta
@@ -224,8 +238,23 @@ impl Tokenizer {
             return Ok(out);
         };
         let mut env = minijinja::Environment::new();
-        env.add_template("chat", tpl)
+        let tpl = rewrite_get_calls(&rewrite_generation_tags(tpl));
+        env.add_template("chat", &tpl)
             .map_err(|e| TokenizerError::Template(e.to_string()))?;
+        // `map.get(key[, default])` of HF templates, rewritten to a call
+        env.add_function(
+            "get",
+            |v: minijinja::Value, k: minijinja::Value, default: Option<minijinja::Value>| {
+                let found = k
+                    .as_str()
+                    .and_then(|name| v.get_attr(name).ok())
+                    .filter(|x| !x.is_undefined())
+                    .or_else(|| v.get_item(&k).ok().filter(|x| !x.is_undefined()));
+                found
+                    .or(default)
+                    .unwrap_or_else(|| minijinja::Value::from(()))
+            },
+        );
         env.add_function(
             "raise_exception",
             |msg: String| -> Result<String, minijinja::Error> {
@@ -266,6 +295,134 @@ impl Tokenizer {
     }
 }
 
+/// Rewrite `expr.get(a, b)` into `get(expr, a, b)`: minijinja maps have no
+/// `get` method while HF templates rely on it. The receiver is scanned back
+/// over postfix tokens (names, `.name`, `[...]`, `(...)`); anything else ends
+/// it, so `a.b.c.get(x)` and `(a + b).get(x)` both rewrite.
+fn rewrite_get_calls(tpl: &str) -> String {
+    let b = tpl.as_bytes();
+    let mut out = String::with_capacity(tpl.len());
+    let mut i = 0;
+    while let Some(p) = tpl[i..].find(".get(") {
+        let at = i + p;
+        let Some(start) = postfix_start(b, at) else {
+            out.push_str(&tpl[i..at + 5]);
+            i = at + 5;
+            continue;
+        };
+        out.push_str(&tpl[i..start]);
+        out.push_str("get(");
+        out.push_str(&tpl[start..at]);
+        out.push(',');
+        i = at + 5;
+    }
+    out.push_str(&tpl[i..]);
+    out
+}
+
+/// Start index of the postfix expression that ends at `end` (exclusive).
+fn postfix_start(b: &[u8], mut end: usize) -> Option<usize> {
+    loop {
+        while end > 0 && b[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        match b.get(end.wrapping_sub(1)) {
+            Some(b')') | Some(b']') => {
+                let (open, close) = if b[end - 1] == b')' {
+                    (b'(', b')')
+                } else {
+                    (b'[', b']')
+                };
+                let mut depth = 0usize;
+                let mut j = end;
+                while j > 0 {
+                    j -= 1;
+                    if b[j] == close {
+                        depth += 1;
+                    } else if b[j] == open {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = j;
+                            break;
+                        }
+                    }
+                }
+                if depth != 0 {
+                    return None;
+                }
+                // a name directly before the bracket is a call/index on it
+                if end > 0 && (b[end - 1].is_ascii_alphanumeric() || b[end - 1] == b'_') {
+                    end -= 1;
+                    while end > 0 && (b[end - 1].is_ascii_alphanumeric() || b[end - 1] == b'_') {
+                        end -= 1;
+                    }
+                }
+            }
+            Some(c) if c.is_ascii_alphanumeric() || *c == b'_' => {
+                end -= 1;
+                while end > 0 && (b[end - 1].is_ascii_alphanumeric() || b[end - 1] == b'_') {
+                    end -= 1;
+                }
+            }
+            _ => return Some(end),
+        }
+        // a `.` continues the chain; anything else terminates (the receiver
+        // keeps its own leading whitespace)
+        let mut probe = end;
+        while probe > 0 && b[probe - 1].is_ascii_whitespace() {
+            probe -= 1;
+        }
+        if probe > 0 && b[probe - 1] == b'.' {
+            end = probe - 1;
+            continue;
+        }
+        return Some(end);
+    }
+}
+
+/// HF chat templates mark the assistant span with `{% generation %}` /
+/// `{% endgeneration %}`, a `tokenizers` extension for training masks. The
+/// span is exactly what a prompt renderer emits, so the tags become
+/// `if true` / `endif` with the same whitespace-control dashes.
+fn rewrite_generation_tags(tpl: &str) -> String {
+    let mut out = String::with_capacity(tpl.len());
+    let mut rest = tpl;
+    while let Some(i) = rest.find("{%") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 2..];
+        let Some(j) = after.find("%}") else {
+            break;
+        };
+        let tag = &after[..j];
+        let statement = tag.trim_matches(|c: char| c == '-' || c.is_whitespace());
+        let replacement = match statement {
+            "generation" => Some("if true"),
+            "endgeneration" => Some("endif"),
+            _ => None,
+        };
+        match replacement {
+            Some(new) => {
+                let trimmed = tag.trim();
+                out.push_str("{%");
+                if trimmed.starts_with('-') {
+                    out.push('-');
+                }
+                out.push(' ');
+                out.push_str(new);
+                out.push(' ');
+                if trimmed.ends_with('-') {
+                    out.push('-');
+                }
+                out.push_str("%}");
+            }
+            None => out.push_str(&rest[i..i + 2 + j + 2]),
+        }
+        rest = &after[j + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 fn id_of(tok: &HfTokenizer, t: &serde_json::Value) -> Option<u32> {
     let s = t
         .as_str()
@@ -278,6 +435,11 @@ fn pre_regex(pre: Option<&str>) -> Option<&'static str> {
     Some(match pre? {
         "qwen2" | "qwen" => {
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        }
+        // Qwen3.5 / Qwen4: letters cover combining marks, contractions are
+        // case-insensitive; the GGUF merges list carries one split per token
+        "qwen35" | "qwen4" => {
+            r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
         }
         "gpt-2" | "default" => {
             r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?'\S)|\s+"
@@ -301,6 +463,47 @@ mod tests {
         let f = gguf::GgufFile::open(p).ok()?;
         let meta = gguf::read_tokenizer_meta(&f);
         Tokenizer::from_gguf(&meta, "stories").ok()
+    }
+
+    #[test]
+    fn get_calls_become_functions() {
+        assert_eq!(
+            rewrite_get_calls("{{ message.get('role') }}"),
+            "{{ get(message,'role') }}"
+        );
+        assert_eq!(
+            rewrite_get_calls("{%- if a.b.c.get('x', '') == 'y' -%}"),
+            "{%- if get(a.b.c,'x', '') == 'y' -%}"
+        );
+        assert_eq!(
+            rewrite_get_calls("{{ (a + b).get(k) }} {{ items[i].get(0) }}"),
+            "{{ get((a + b),k) }} {{ get(items[i],0) }}"
+        );
+        assert_eq!(rewrite_get_calls("{{ x.widget(1) }}"), "{{ x.widget(1) }}");
+        assert_eq!(
+            rewrite_get_calls("{%- if order.pending | sort(attribute='position') -%}"),
+            "{%- if order.pending | sort(attribute='position') -%}"
+        );
+    }
+
+    #[test]
+    fn generation_tags_become_blocks() {
+        assert_eq!(
+            rewrite_generation_tags("a{%- generation -%}b{%- endgeneration -%}c"),
+            "a{%- if true -%}b{%- endif -%}c"
+        );
+        assert_eq!(
+            rewrite_generation_tags("x{% generation %}y{% endgeneration %}z"),
+            "x{% if true %}y{% endif %}z"
+        );
+        assert_eq!(
+            rewrite_generation_tags("{% if x %}{% generation %}{{ v }}"),
+            "{% if x %}{% if true %}{{ v }}"
+        );
+        assert_eq!(
+            rewrite_generation_tags("no tags {%- if a -%}"),
+            "no tags {%- if a -%}"
+        );
     }
 
     #[test]

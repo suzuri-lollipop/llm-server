@@ -28,6 +28,14 @@ int lk_embedding(const float * table, const int * ids, float * out, int n_tokens
 int lk_gather_rows(const float * x, const int * rows, float * out, int n_rows, int cols);
 int lk_cuda_gemv_f32(const float * x, const float * w, float * out, int m, int k, int n);
 int lk_gemm_f32(const float * x, const float * w, float * out, int m, int k, int n);
+int lk_cuda_gemv_q8_0_m1_split(const float * x, const uint8_t * w, float * out, int k, int n);
+int lk_cuda_bench_gemv_q8_0r(const float * x, const uint8_t * w, float * out, int k, int n, int iters, float * ms);
+int lk_cuda_bench_gemv_q8_0(const float * x, const uint8_t * w, float * out, int k, int n, int iters, float * ms);
+int lk_dequant_rows_q8_0r(const uint8_t * src, float * out, int rows, int k);
+int lk_cuda_gemv_q8_0r(const float * x, const uint8_t * w, float * out, int k, int n);
+int lk_cuda_gemv_q8_0_multi(const float * x, const uint8_t * w0, const uint8_t * w1, const uint8_t * w2, const uint8_t * w3, float * o0, float * o1, float * o2, float * o3, int n0, int n1, int n2, int n3, int nmat, int k, int blocks);
+int lk_cuda_gemv_f32_m1(const float * x, const float * w, float * out, int k, int n);
+int lk_cuda_gemv_q8_0_m1(const float * x, const uint8_t * w, float * out, int k, int n);
 int lk_cuda_gemv_q8_0(const float * x, const uint8_t * w, float * out, int m, int k, int n);
 int lk_cuda_gemv_q4_0(const float * x, const uint8_t * w, float * out, int m, int k, int n);
 int lk_cuda_gemv_q4_k(const float * x, const uint8_t * w, float * out, int m, int k, int n);
@@ -38,6 +46,36 @@ int lk_attention(const float * q, const float * kc, const float * vc, const int 
                  int max_blocks, int block_size, int n_heads, int n_kv_heads, int head_dim, int n_tokens, float * out);
 int lk_kv_copy(float * kc, float * vc, const int * src, const int * dst, int n, int block_size, int row_len);
 int lk_copy_f32(const float * src, float * dst, size_t n);
+/* Qwen4 grouped ops over [T, G, n] rows (row r = t*G + g) */
+int lk_rmsnorm_groups(const float * x, const float * gamma, float * out, int rows, int groups, int n, float eps);
+int lk_l2norm_groups(const float * x, float * out, int rows, int n, float eps);
+int lk_group_mean(const float * x, float * out, int T, int G, int n);
+int lk_add_grouped_scale(const float * res, const float * block, const float * w, float * out, int T, int G, int n);
+int lk_mul_group_scale(const float * x, const float * s, float * out, int rows, int n);
+int lk_ple_gate(const float * a, const float * b, float * out, int rows, int n);
+int lk_conv1d(const float * x, const float * hist, const float * w, float * out, int T, int hist_rows, int C, int K, int dilation);
+int lk_conv1d_history(float * x, float * hist, int T, int hist_rows, int C);
+int lk_gdn(const float * q, const float * k, const float * v, const float * g, const float * beta, float * state, float * out,
+           int t0, int t1, int k_heads, int heads, int dk, int dv);
+int lk_scale(const float * x, float * out, float s, int n);
+int lk_split_cols(const float * x, float * l, float * r, int rows, int cols, int a);
+int lk_repeat_groups(const float * x, float * out, int rows, int groups, int n);
+int lk_cuda_sample(const float * logits, int rows, int cols, int mode, float temperature, unsigned long long seed, unsigned long long * keys);
+int lk_hc_down(const float * res, const float * gamma, const uint8_t * w, float * xn, float * lo, float * inject, int n, int groups, int n_lo, int n_inject, float eps, float inv_hc);
+int lk_sigmoid_mul_mean(const float * xn, const float * gate, float * out, int groups, int n);
+int lk_cuda_timer_start();
+int lk_cuda_timer_stop_ms(float * ms);
+int lk_fill(float * out, float v, int n);
+int lk_moe_timed(const float * x, const uint8_t * const * wg, const uint8_t * const * wu, const uint8_t * const * wd, const float * router, int n_experts, int kk, int normalize, int dtype, int k, int ffn, int hidden, float * out, float * ms_topk, float * ms_gate_up, float * ms_down);
+int lk_gdn_decay(const float * alpha, const float * dt, const float * al, float * out, int rows, int h);
+int lk_scatter_add(const float * contrib, float * out, const int * t, int n_members, int hidden);
+int lk_gather_q8_0(const uint8_t * table, const int * ids, float * out, int n_rows, int cols);
+int lk_moe_gate_up(const float * x, const uint8_t * const * wg, const uint8_t * const * wu, const int * ids, float * act, int dtype, int k, int ffn, int n_sel, int n_routed_sel, const uint8_t * sg, const uint8_t * su, int sdtype);
+int lk_moe_down(const uint8_t * const * wd, const float * act, const float * weights, const int * ids, float * out, int dtype, int k, int hidden, int n_sel, int n_routed_sel, const uint8_t * sd, int sdtype);
+int lk_shared_gate(const float * x, const float * w, int k, float * out);
+int lk_topk_softmax(const float * logits, int n_experts, int kk, int normalize, int * ids, float * weights, const float * shared_logit, int shared_id);
+int lk_attention_hd(const float * q, const float * kc, const float * vc, const int * cu_seqlens, const int * seq_lens, const int * tables,
+                    int max_blocks, int block_size, int n_heads, int n_kv_heads, int head_dim, int n_tokens, float * out);
 
 #ifdef __cplusplus
 }

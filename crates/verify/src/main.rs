@@ -94,6 +94,9 @@ enum Cmd {
         steps: usize,
         #[arg(long, default_value_t = PACKED_TOLERANCE)]
         tolerance: f32,
+        /// CUDA: keep MoE experts and the PLE table in host memory (streamed).
+        #[arg(long)]
+        host_experts: bool,
     },
     /// Build the oracle binary.
     BuildOracle {
@@ -105,12 +108,18 @@ enum Cmd {
 fn make_backend(
     name: &str,
     opts: backend_cpu::CpuBackendOptions,
+    host_experts: bool,
 ) -> anyhow::Result<Arc<dyn engine_core::ComputeBackend>> {
+    #[cfg(not(feature = "cuda"))]
+    let _ = host_experts;
     match name {
         "cuda" => {
             #[cfg(feature = "cuda")]
             {
-                let b = backend_cuda::CudaBackend::new(backend_cuda::CudaOptions::default())?;
+                let b = backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+                    host_experts,
+                    ..backend_cuda::CudaOptions::default()
+                })?;
                 use engine_core::ComputeBackend as _;
                 eprintln!("cuda backend: {}", b.device_description());
                 Ok(Arc::new(b))
@@ -211,7 +220,8 @@ fn main() -> anyhow::Result<()> {
                 },
                 threads,
             };
-            let backend: Arc<dyn engine_core::ComputeBackend> = make_backend(&backend, opts)?;
+            let backend: Arc<dyn engine_core::ComputeBackend> =
+                make_backend(&backend, opts, false)?;
             let loaded = load_model(&model, backend)?;
             let tokens = parse_tokens(&tokens);
             let t0 = std::time::Instant::now();
@@ -390,42 +400,77 @@ fn main() -> anyhow::Result<()> {
             tokens,
             steps,
             tolerance,
+            host_experts,
         } => {
-            let tokens = parse_tokens(&tokens);
-            let cpu = load_model(&model, verify::cpu_backend())?;
-            let base = low_latency_logits(&cpu, &tokens, steps, |_| {})?;
+            let _ = host_experts;
             #[cfg(feature = "cuda")]
             {
-                let cuda = load_model(
-                    &model,
-                    Arc::new(backend_cuda::CudaBackend::new(
-                        backend_cuda::CudaOptions::default(),
-                    )?),
-                )?;
-                let t0 = std::time::Instant::now();
-                let got = low_latency_logits(&cuda, &tokens, steps, |_| {})?;
-                let dt = t0.elapsed();
-                let d = compare_logits(&base, &got);
-                println!("cuda device       : {}", cuda.backend.device_description());
-                println!("max |delta logit| : {:.3e}", d.max_abs);
-                println!("mean |delta|      : {:.3e}", d.mean_abs);
-                println!("argmax mismatches : {}", d.argmax_mismatches);
-                println!("cuda engine time  : {:.1} ms", dt.as_secs_f64() * 1e3);
-                let ok = d.passes(tolerance);
-                println!(
-                    "gate              : {} (tolerance {:.1e})",
-                    if ok { "PASS" } else { "FAIL" },
-                    tolerance
-                );
-                if !ok {
-                    std::process::exit(1);
+                let tokens = parse_tokens(&tokens);
+                let cpu = load_model(&model, verify::cpu_backend())?;
+                let base = low_latency_logits(&cpu, &tokens, steps, |_| {})?;
+                // LK_TRACE_DIR=<dir>: record every op of both backends for the
+                // first step and write <dir>/{cpu,cuda}.bin (compare with
+                // models/inspect/cmp_trace.py)
+                let trace_dir = std::env::var_os("LK_TRACE_DIR").map(std::path::PathBuf::from);
+                {
+                    let cuda = load_model(
+                        &model,
+                        Arc::new(backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+                            host_experts,
+                            ..backend_cuda::CudaOptions::default()
+                        })?),
+                    )?;
+                    let t0 = std::time::Instant::now();
+                    if let Some(dir) = &trace_dir {
+                        let rec = Arc::new(verify::traced::Recorder::default());
+                        let traced = Arc::new(verify::traced::Traced {
+                            inner: Arc::clone(&cuda.backend),
+                            rec: rec.clone(),
+                        });
+                        let _ = verify::low_latency_logits_with(&cuda, traced, &tokens, 1, |_| {})?;
+                        verify::traced::dump(&rec, &dir.join("cuda.bin"))?;
+                        let rec = Arc::new(verify::traced::Recorder::default());
+                        let traced = Arc::new(verify::traced::Traced {
+                            inner: Arc::clone(&cpu.backend),
+                            rec: rec.clone(),
+                        });
+                        let _ = verify::low_latency_logits_with(&cpu, traced, &tokens, 1, |_| {})?;
+                        verify::traced::dump(&rec, &dir.join("cpu.bin"))?;
+                    }
+                    let got = low_latency_logits(&cuda, &tokens, steps, |_| {})?;
+                    let dt = t0.elapsed();
+                    let d = compare_logits(&base, &got);
+                    if std::env::var_os("LK_TRACE_STEPS").is_some() {
+                        for (i, (a, b)) in base.iter().zip(&got).enumerate() {
+                            let di =
+                                compare_logits(std::slice::from_ref(a), std::slice::from_ref(b));
+                            eprintln!("step {i}: max |delta| {:.3e}", di.max_abs);
+                        }
+                    }
+                    println!("cuda device       : {}", cuda.backend.device_description());
+                    println!("max |delta logit| : {:.3e}", d.max_abs);
+                    println!("mean |delta|      : {:.3e}", d.mean_abs);
+                    println!("argmax mismatches : {}", d.argmax_mismatches);
+                    println!("cuda engine time  : {:.1} ms", dt.as_secs_f64() * 1e3);
+                    let ok = d.passes(tolerance);
+                    println!(
+                        "gate              : {} (tolerance {:.1e})",
+                        if ok { "PASS" } else { "FAIL" },
+                        tolerance
+                    );
+                    if !ok {
+                        std::process::exit(1);
+                    }
                 }
+                Ok(())
             }
             #[cfg(not(feature = "cuda"))]
             {
-                anyhow::bail!("cuda support not compiled in (build verify with --features cuda)");
+                let _ = (model, tokens, steps, tolerance);
+                Err(anyhow::anyhow!(
+                    "cuda support not compiled in (build verify with --features cuda)"
+                ))
             }
-            Ok(())
         }
         Cmd::BuildOracle { oracle_dir } => {
             let oracle = Oracle::new(&oracle_dir);

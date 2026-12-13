@@ -8,10 +8,11 @@
 crates/
   engine-core   共通 Base 層: EngineConfig (単一設定), ComputeBackend trait, CausalLM + 能力 trait,
                 ModelRegistry (プラグイン登録), SequenceRequest
-  gguf          GGUF v3 のパーサ / ライタ / 逆量子化 (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K〜Q6_K)
+  gguf          GGUF v3 のパーサ / ライタ / 逆量子化 (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K〜Q6_K) と分割ファイル
   backend-cpu   純 Rust CPU FP32 参照バックエンド (paged attention, packed GEMV, AVX2 カーネル呼出)
   kernels-c     C/AVX2 量子化 GEMV (Q8_0 / Q4_0 / Q4_K) — Rust⇄C の FFI 境界
-  backend-cuda  nvcc でビルドする CUDA カーネル (decode GEMV, タイル GEMM, paged attention) を C ABI で呼ぶ
+  backend-cuda  nvcc でビルドする CUDA カーネル (decode GEMV, タイル GEMM, paged attention, Qwen4 の層:
+                head_dim 256 attention, DeltaNet, hyper-connection, PLE, fused MoE) を C ABI で呼ぶ
   kv-cache      ブロックプール (参照カウント), ブロックテーブル, Radix プレフィックスキャッシュ
   scheduler     Chunked Prefill (decode 優先, 予算分離), RECOMPUTE プリエンプション, KVConnector (no-op)
   engines       Engine A: LowLatencyEngine (n-gram 投機的デコード, ホットスワップ)
@@ -23,6 +24,7 @@ crates/
                 Anthropic 互換 (/v1/messages) の HTTP API (SSE ストリーミング)
   verify        数値検証ハーネス (f64 参照, llama.cpp オラクル, CUDA⇄CPU, スケジューラ不変性)
   bench         TTFT / prefill / decode tok/s、インターリーブ A/B 比較 (Welch t 検定)
+docs/plan.md    設計・開発計画 / docs/models.md 実モデル対応計画 / docs/perf.md 性能目標 (RTX PRO 4000 で 300 tok/s)
 docs/ir/        Phase 1 の解析仕様書 (クリーンルーム、コードコピーなし)
 tools/          オラクル (llama.cpp とリンクする参照バイナリ), 自己改善ループ (Phase 5)
 ```
@@ -33,6 +35,11 @@ tools/          オラクル (llama.cpp とリンクする参照バイナリ), �
 # ビルド (CUDA カーネルは nvcc があれば自動でビルド、なければスタブ)
 cargo build --release
 cargo build --release -p server -p verify -p bench --features cuda   # CUDA 有効化
+
+# 実 Qwen4-35B-A3B (Unsloth GGUF, 分割ファイルは先頭シャードを指定; 詳細は docs/models.md)
+./target/release/llm-server --model models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf --port 8080
+# GPU (24 GB): experts requantized to Q4_K so they stay resident (docs/perf.md §2)
+./target/release/llm-server --model models/Qwen4-35B-A3B-Q8_0Q4K-00001-of-00002.gguf --backend cuda --port 8080
 
 # サーバ (OpenAI / Anthropic 互換)
 ./target/release/llm-server --model models/your-model-Q4_K_M.gguf --port 8080
@@ -49,6 +56,12 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture               
 
 # ベンチマーク
 ./target/release/bench run --model model.gguf --backend cuda --prompt-tokens 512 --decode-tokens 64
+cargo run --release -p verify --example profile -- model.gguf 8 4     # 演算別の内訳 (実モデル)
+
+# 開発用ツール
+cargo run -p gguf --example dump -- model.gguf --tensors --shards    # GGUF メタデータ / テンソル一覧 / 分割
+cargo run -p llm-tokenizer --example tokenize -- model.gguf           # トークン ID (--template でチャットテンプレート)
+refs/oracle/llama_tokenize model.gguf                                  # llama.cpp 側のトークナイザ
 ```
 
 ## 参照リポジトリ (gitignore)
@@ -73,6 +86,9 @@ cmake -B refs/llama.cpp/build -S refs/llama.cpp -DGGML_CUDA=OFF -DLLAMA_CURL=OFF
 | chunked prefill / バッチ / プリエンプション / prefix 共有 vs full prefill | **bit-identical** |
 | 投機的デコード (n-gram) vs greedy | トークン列完全一致 |
 | 性能 (合成 MoE, 256 tok prefill + 32 tok decode) | CUDA 785 tok/s (decode), 14.3k tok/s (prefill) vs CPU 56 tok/s |
+| 性能 (実 Qwen4-35B-A3B Q8_0, CPU 44 物理コア) | decode **3.9 tok/s** (最適化前 2.0)。GPU 300 tok/s への計画は `docs/perf.md` |
+| **実 Qwen4-35B-A3B on CUDA** (RTX PRO 4000 Blackwell 24 GB, Q8_0 dense + Q4_K experts resident, PLE table on host) | `verify cross` max logit 差 **1.8e-5** vs CPU、decode **75 tok/s** (CUDA Graph 再生、Q8_0 デコード GEMV、射影 / hc ミキサー / 共有エキスパートの融合、MoE 行内積のベクトル化、デバイス側サンプリング)。Qwen4 の層 (attention head_dim 256, DeltaNet, hyper-connection, PLE, fused MoE) を CUDA に実装 |
+| **実 Qwen4-35B-A3B** (Unsloth GGUF, CPU) | F16 重みで llama.cpp と max logit 差 **4.1e-4** (8 ステップ argmax 全一致)、`verify sched` bit-identical、トークナイザ完全一致、`/v1/chat/completions` で応答 (`docs/models.md` §7) |
 
 ## 自己改善ループ (Phase 5)
 

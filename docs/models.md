@@ -1,0 +1,169 @@
+# 実モデル対応計画 — Qwen4-35B-A3B
+
+`docs/plan.md` の設計に基づく実装が最終的に動かす**実モデル (real checkpoints)** と、その対応順・検証基準を定めます。2026-12-13 時点で **Unsloth GGUF (Q8_0, 2 シャード) の実 Qwen4-35B-A3B が CPU でロード・生成し、llama.cpp オラクルとの等価性 (`verify check`) とスケジューラ不変性 (`verify sched`) を通過**しています (§7)。まだ残るギャップは §3 に状態つきで示します。
+
+---
+
+## 1. 対応モデルと優先順位
+
+対応は **① 公式 → ② NVFP4 → ③ Unsloth GGUF → ④ 無検閲 (abliterated)** の順で進めます。**公式 BF16 を数値参照の基準**とし、GGUF 系の基準 (オラクル比較・量子化検証の物差し) は **Unsloth** のリポジトリを使います。
+
+| # | 種別 | リポジトリ | 配布形式 | 本実装での役割 | 状態 |
+| :-: | :-- | :-- | :-- | :-- | :-- |
+| 1 | **公式 BF16** | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Safetensors (BF16) | **数値参照の基準**。以降の全チェックポイントをこれと比較する | 未対応 (Safetensors ローダー未実装) |
+| 1 | **公式 FP8** | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | Safetensors (block FP8 experts) | ① を FP8 にした公式版。FP8 パスの検証対象 | 未対応 (同上) |
+| 2 | **NVFP4** | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | Safetensors (NVFP4 experts, キャリブレーション済み scale) | 32 GB 級 GPU 1 枚に収まる配布。FP4 パスの検証対象 | 未対応 (量子化形式未実装) |
+| 2 | DFlash2 ドラフト | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | Safetensors (ドラフトヘッド) | 投機的デコード用の補助モデル。単体では動かさず NVFP4 / BF16 に併用 | 未対応 (`SupportsMTP` フックのみ) |
+| 3 | **Unsloth GGUF** | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | GGUF (`qwen4exp`) | **GGUF の基準**。llama.cpp オラクル比較・量子化検証はこのリポジトリで行う | **対応済み** — Q8_0 (2 シャード) で CPU ロード・生成、オラクル等価・スケジューラ不変性を確認 (§7) |
+| 4 | 無検閲 GGUF | [orcarouter/Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/orcarouter/Qwen4-35B-A3B-abliterated-GGUF) | GGUF | 派生 (abliterated)。ロード・生成の互換性のみ検証 | 未検証 (③ と同じ形式なので動作するはず) |
+| 4 | 無検閲 GGUF | [huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF) | GGUF | 同上 | 未検証 (同上) |
+
+ライセンスは公式が Apache-2.0。各派生のライセンスはダウンロード時に各リポジトリで確認します。モデルファイルは `models/` 配下 (`.gitignore` 対象) に置き、コミットしません。
+
+---
+
+## 2. 各チェックポイントの詳細
+
+### 2.1 ① 公式 BF16 / FP8 (Safetensors)
+
+| 項目 | BF16 | FP8 |
+| :-- | :-- | :-- |
+| HF クラス | `Qwen4MoeForConditionalGeneration` (llama.cpp の converter は `Qwen4ForConditionalGeneration` / `Qwen4ExpForConditionalGeneration` も受付) | 同左 |
+| 重み | BF16 (全テンソル) | エキスパートが block-scaled FP8、その他は BF16 |
+| PLE テーブル | `ngram_embedding.safetensors` (行 128 次元、シャード分割) | 同一。シャード全体で 1 つのスカラー scale (`*.ngram_embedding.weight_scale`) |
+| MTP | `mtp.*` テンソル (トランク後の 1 ブロック + draft vocab) | 同左 |
+| トークナイザ | tiktoken (`tiktoken.model` + `merges.txt`) と Qwen 自身の `encoding_qwen4.py` | 同左 |
+| 目安サイズ | 約 70 GB (35B × 2 B) | 約 35 GB |
+
+* **BF16 が最初の目標**。本エンジンは現在 GGUF ローダーのみ (`crates/gguf`) で Safetensors ローダーは未実装 (`docs/plan.md` §3 の Base 層には GGUF / Safetensors の併記あり)。まずは llama.cpp の `convert_hf_to_gguf.py` で BF16 → GGUF (BF16 / F16) に変換したファイルを本エンジンと llama.cpp オラクルの両方に読ませ、**実重みでの `verify check` を通す**ことを第 1 関門とします。Safetensors 直接ロードは FP8 / NVFP4 のネイティブ形式と合わせて後続で追加します。
+* **FP8** は llama.cpp と同じく BF16 へ逆量子化してから扱う方法 (オラクルと同一の結果が得られる) と、`QuantType::Fp8` をネイティブに扱う方法の 2 段階で検証します。いずれも BF16 の logits が物差しです。
+* 35B の BF16 / FP8 は 32 GB GPU に載りません (SGLang の cookbook も 32 GB では無効化)。VRAM/RAM/SSD の MoE オフロード (計画 Engine A、現在は `SupportsMoE::last_expert_usage` のフックのみ) が前提になるため、最初の検証は **PLE テーブルとエキスパートをホスト RAM に置ける環境**で行います。
+
+### 2.2 ② NVFP4 + DFlash2 (Safetensors)
+
+* **RadixArk/Qwen4-35B-A3B-NVFP4**: ルーティングエキスパートが NVFP4 (16 値ごとの UE4M3 scale + ブロックごとの FP32 scale、キャリブレーション済み)。RTX 5090 (32 GB) でエキスパートを全て GPU に載せ、PLE テーブルのみホスト RAM に置く構成で動作実績があります (SGLang: `--trust-remote-code --qsa-indexer-dtype fp8_e4m3`、ホスト RAM 約 25 GiB)。BF16 / FP8 が 32 GB に載らないことから、**単一 GPU での実運用の中核**になる配布です。
+* **RadixArk/Qwen4-35B-A3B-Dflash2**: DFlash 2 ブロックドラフター。SGLang では `--speculative-draft-model-path` として NVFP4 / BF16 に併用します。`docs/ir/03-moe-speculative.md` §3 の `SupportsMTP::draft` 差し替え口を通して実装しますが、これは**本モデル対応の最後** (投機的デコードは速度最適化であり、正しさの検証が先)。
+* エンジン側の新規作業: `QuantType` に NVFP4 を追加、逆量子化 (FP4 → BF16/FP32) と Blackwell (SM120 以降) 向けの FP4 GEMV/GEMM カーネル、Safetensors ローダー (scale 付き block 量子化テンソル)。
+
+### 2.3 ③ Unsloth GGUF (GGUF の基準)
+
+[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) はアーキテクチャ `qwen4exp` の GGUF で、llama.cpp / SGLang / Strata / vLLM の各種ベンチマークがこのリポジトリを参照しています。**本実装の GGUF 検証 (オラクル比較、量子化種別、分割ファイル、MTP 同梱ファイル) はすべてこのリポジトリを基準**にします。
+
+| 量子化 | 用途 | 本エンジン |
+| :-- | :-- | :-- |
+| `BF16/` | ① との比較用 (量子化誤差なし) | 対応可 (逆量子化実装済み) |
+| `Q8_0/` | **品質参照** (量子化版の物差し、PLE テーブルも Q8_0) | 対応可 |
+| `UD-Q4_K_XL/` | **標準構成** (動的 2 シャード、33.74 GiB、各種ベンチの実績最多) | 対応可 (Q4_K / Q6_K 混在) |
+| `UD-Q4_K_M`, `UD-Q5_K_M`, `UD-Q5_K_XL`, `UD-Q6_K_XL` | 中間ビット幅 | 対応可 |
+| `UD-IQ4_XS`, `UD-IQ3_S`, `UD-IQ3_XXS`, `UD-IQ2_M`, `UD-IQ2_XXS`, `UD-IQ1_M`, `UD-IQ1_S` | 低ビット i-quant | **未対応** (`crates/gguf` に IQ 系逆量子化が無い) |
+
+* ほとんどの量子化は `-00001-of-00002.gguf` / `-00002-of-00002.gguf` の 2 シャード分割。**分割 GGUF のロード**は実モデル対応で最初に必要になる機能です。
+* 同梱ファイル: `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (in-file MTP ドラフター、別ロード)、`mmproj-BF16.gguf` (ビジョン、`qwen3vl_merger`、`SupportsVision` は予約のみ)。
+* 最初の目標は **`Q8_0` で `verify check` を通すこと** (量子化誤差が最小で、オラクルとの差分が実装バグに帰属しやすい)。次に `UD-Q4_K_XL` を標準構成として検証します。
+
+### 2.4 ④ 無検閲 (abliterated) GGUF
+
+[orcarouter](https://huggingface.co/orcarouter/Qwen4-35B-A3B-abliterated-GGUF) と [huihui-ai](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF) の 2 リポジトリ。いずれも公式重みに対して拒絶応答を減らす加工 (abliteration) を施した派生で、**アーキテクチャ (`qwen4exp`) とトークナイザは公式 / Unsloth と同一**であることを前提に、③ の実装がそのまま通るかを確認する対象です。
+
+* 検証は ③ と同じゲート (同一ファイルを llama.cpp オラクルと比較、`verify sched`、`verify cross`) のみ。**BF16 との比較は行いません** (重みが意図的に異なるため)。
+* 確認事項: テンソル名・量子化種別が Unsloth と同じ規約か、チャットテンプレートや特殊トークンが変更されていないか、シャード構成。
+
+---
+
+## 3. 実モデルをロードするために必要な作業 (既知のギャップ)
+
+`docs/review/REVIEW.md` §3「実モデル互換性のギャップ」とコード上の拒否点を、対応順に沿って整理します。いずれも黙って誤った結果を出さないフェイルクローズですが、① の BF16 GGUF を通すには **3.1〜3.4 が必須**です。
+
+| # | ギャップ | 現状 | 影響するティア |
+| :-: | :-- | :-- | :-- |
+| 3.1 | **QSA indexer** (sparse attention, 実モデルは `compress_ratio = 4`) | **dense フォールバックで対応**。選択予算 (`indexer.top_k = 2048`) 以下の系列では参照実装も全プールを残すため dense と厳密に一致 (オラクルで一致を確認)。2048 セルを超える系列は現状拒否 (フェイルクローズ)。**top-k 選択本体は未実装** | 全ティア (2048 トークン超) |
+| 3.2 | **PLE conv1d の 3D 重み** `[kernel, 1, hc_dim]` | **対応済み**: ローダーが `[channels, taps]` に正規化 (Unsloth のファイルは 2D) | — |
+| 3.3 | **DeltaNet の tiled V 順序** (`H_k < H_v`) | **対応済み**: 実モデルは `H_k = 16, H_v = 32`。V ヘッド `j` に キー ヘッド `j % H_k` を対応させ、合成モデル (Hk 1/2, Hv 4) と実モデルの両方でオラクルと一致 | — |
+| 3.4 | **CUDA attention の `head_dim > 32`** (実モデルは 256) | head_dim ≤ 32 前提のカーネル。ガードで明示エラー → CPU 誘導。タイル化カーネルが必要 | 全ティア (CUDA) |
+| 3.5 | **分割 GGUF** (`-00001-of-NNNNN.gguf`) のロード | **対応済み** (`gguf::file::open_shards`): ファイル番号は 1 始まり、`split.no` は 0 始まり | — |
+| 3.6 | **Safetensors ローダー** | 未実装 (plan.md §3 の Base 層にのみ記載) | ① ② |
+| 3.7 | **FP8 / NVFP4 の逆量子化とカーネル** | `QuantType::Fp8` は列挙子のみ。NVFP4 は列挙子なし | ① FP8, ② |
+| 3.8 | **IQ 系 i-quant** の逆量子化 | `crates/gguf` に無い | ③ の低ビット版 |
+| 3.9 | **DFlash2 / MTP ドラフター** | `SupportsMTP::draft` はフック (DeltaNet 状態スナップショット未実装)。n-gram ドラフトのみ動作 | ② の DFlash2, ③ の `MTP/` |
+| 3.10 | **MoE オフロード** (VRAM / RAM / SSD) | 重みは全デバイス常駐 (CPU は mmap なので実使用分のみページイン)。`SupportsMoE::last_expert_usage` のフックのみ | 全ティア (35B を 1 GPU で動かす場合) |
+| 3.12 | **CUDA バックエンドの Qwen4 層** | **対応済み**: attention (head_dim 256, タイルカーネル), DeltaNet, hyper-connection, PLE, MoE (top-k を含む融合カーネル)。24 GB に載せるためエキスパートは Q4_K に再量子化 (`llama-quantize --tensor-type ffn_*_exps=Q4_K`)、PLE テーブルはホスト常駐。RTX PRO 4000 Blackwell で 31 tok/s、CPU との logit 差 1.8e-5 (`docs/perf.md`) | 全ティア (GPU) |
+| 3.11 | **F16 / BF16 のメモリ** | 16 bit 浮動小数点テンソルは 1 MiB 以上なら packed のまま保持し GEMV で行変換 (36B パラメータの F16 展開を避ける)。小さいテンソルは F32 に展開 | ① BF16 (GGUF 化時) |
+
+---
+
+## 4. 検証基準
+
+計画 §6「数値検証なしの最適化を禁止」を実モデルに適用します。ティアごとに次のゲートを通過します。
+
+1. **同一重みの等価性 (ハードゲート、全ティア必須)**: 同じチェックポイントを llama.cpp オラクルで読ませた出力と、本エンジンの greedy トークン列が全ステップ argmax 一致、かつ max |Δlogit| ≤ 1e-2 (`verify check`)。Safetensors 系は変換後の GGUF をオラクルに与えます。
+2. **BF16 との比較 (ソフトゲート、② ③ の量子化版)**: ① BF16 の logits と比較し、KLD と top-1 一致率を記録。閾値は量子化ビット幅ごとに設定 (Q8_0 は最も厳しく、Q4 系は緩く)。参考として Basalt の NVFP4 パックは BF16 対比で KLD 0.0721 / top-1 93.71% を報告。
+3. **スケジューラ不変性**: `verify sched` — chunked prefill / バッチ / RECOMPUTE プリエンプション / prefix 共有が single-sequence の full prefill と bit-identical。
+4. **CUDA ⇄ CPU**: `verify cross` — CUDA カーネル (GEMV / GEMM / paged attention) と CPU FP32 参照の最大 logit 誤差 ≤ 1e-2。
+5. **実動作確認**: `/v1/chat/completions` と `/v1/messages` でストリーミング生成、ツール呼び出し、reasoning parser (Qwen の thinking タグ) が llama.cpp の出力と整合。
+
+② ④ は ① のゲート通過後に、それぞれ独立した `verify` 対象として CI に追加します。実モデルは巨大なため、CI の通常実行には含めず、`--ignored` テスト (`qwen4_bisect` と同じ形式) とします。
+
+---
+
+## 5. ダウンロード
+
+`hf` (Hugging Face CLI) を使います。`models/` は `.gitignore` 対象です。
+
+```bash
+# ① 公式 (BF16 を先に)
+hf download Qwen/Qwen4-35B-A3B        --local-dir models/Qwen4-35B-A3B
+hf download Qwen/Qwen4-35B-A3B-FP8    --local-dir models/Qwen4-35B-A3B-FP8
+
+# ② NVFP4 と DFlash2 ドラフター
+hf download RadixArk/Qwen4-35B-A3B-NVFP4   --local-dir models/Qwen4-35B-A3B-NVFP4
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --local-dir models/Qwen4-35B-A3B-Dflash2
+
+# ③ Unsloth GGUF (基準: Q8_0 と UD-Q4_K_XL、MTP ドラフター)
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "Q8_0/*" "UD-Q4_K_XL/*" "MTP/*" \
+   --local-dir models/Qwen4-35B-A3B-GGUF
+
+# ④ 無検閲 (abliterated) GGUF
+hf download orcarouter/Qwen4-35B-A3B-abliterated-GGUF       --local-dir models/Qwen4-35B-A3B-abliterated-orcarouter
+hf download huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF --local-dir models/Qwen4-35B-A3B-abliterated-huihui
+
+# ① BF16 → GGUF 変換 (オラクルと本エンジンの両方に読ませる)
+python3 refs/llama.cpp/convert_hf_to_gguf.py models/Qwen4-35B-A3B --outfile models/Qwen4-35B-A3B-BF16.gguf --outtype bf16
+```
+
+---
+
+## 6. 対応の進め方 (まとめ)
+
+1. **① 公式 BF16**: §3 の 3.1〜3.4 を実装し、変換した BF16 GGUF が llama.cpp オラクルと一致 (`verify check`)。ここで実重みの数値参照が確定。
+2. **① 公式 FP8**: BF16 逆量子化パスで一致確認後、ネイティブ FP8 を検証。
+3. **② NVFP4**: Safetensors ローダーと FP4 逆量子化・カーネルを追加し、BF16 との KLD / top-1 を測定。DFlash2 は最後。
+4. **③ Unsloth GGUF**: 分割ロード (3.5) を実装し、`Q8_0` → `UD-Q4_K_XL` の順で `verify check`。GGUF 基準として確立。
+5. **④ 無検閲 GGUF**: ③ の実装でそのまま通ることを確認 (同一ファイルのオラクル比較のみ)。
+
+③ は ② より前に進めても問題ありません (GGUF ローダーは既にあり、③ の成果が ② のオラクル比較にも使えるため)。ただし**数値の物差しは常に ① の BF16** です。
+
+---
+
+## 7. 検証結果 (実 Qwen4-35B-A3B, 2026-12-13, CPU 88 スレッド)
+
+対象は Unsloth GGUF `Q8_0` (2 シャード, 60 GB)。llama.cpp の CPU 実装は量子化重みの GEMV で**活性を Q8_1 (int8) に丸める**ため、Q8_0 のままのオラクル比較は参照側の量子化誤差 (実モデルで max |Δlogit| ≈ 1.7, mean ≈ 0.16) を含みます。そこで `llama-quantize --allow-requantize --pure --keep-split` で同じ重みを **F16** に変換したファイル (llama.cpp は F16 重みに f32 活性の混合ドットを使う) を物差しにします。BF16 は逆に llama.cpp が活性を bf16 に丸めるため密な参照には使えません (合成モデルで |Δ| ≈ 0.1)。
+
+| ゲート | 結果 |
+| :-- | :-- |
+| `verify check` F16 (16 トークン, 8 ステップ) | max \|Δlogit\| **4.1e-4**、argmax 全ステップ一致 (許容 1e-2 で PASS) |
+| `verify check` Q8_0 (6 トークン, 4 ステップ) | max 1.7e0 / mean 1.6e-1、argmax 3/4 — オラクル側の活性量子化による (上記) |
+| `verify sched` F16 | chunked prefill / 3 系列 batch + RECOMPUTE プリエンプションともに single-sequence と **bit-identical** |
+| 合成モデル (実モデルの次元, F32 / F16) vs オラクル | 1.6e-4 / 2.2e-4 (`cargo test -p verify --test qwen4_bisect -- --ignored`: `real_dimensions`, `tiled_v_heads`, `qsa_dense_within_budget`, `quantized_qwen4`) |
+| トークナイザ vs `llama_tokenize` (llama.cpp) | 英語・日本語・韓国語・中国語・ロシア語・絵文字・コード・記号 17 行 + 特殊トークン 3 行で **完全一致** (`tokenizer.ggml.pre = "qwen4"`) |
+| サーバ (`/v1/chat/completions`, `/v1/messages`, SSE) | 「フランスの首都は?」→ thinking の後に "The capital of France is Paris."、`<|im_end|>` で停止 (finish_reason `stop`)。日本語の応答も正常。Q8_0 で CPU 3.9 tok/s (約 0.26 秒 / トークン、`docs/perf.md`) |
+
+実モデル対応で見つかった不具合 (いずれも修正済み):
+
+* **分割 GGUF の番号付け**: ファイル名は 1 始まり (`-00001-of-00002`)、`split.no` は 0 始まり。
+* **`block_count = 41` は MTP ブロックを含む**: トランクは `block_count - nextn_predict_layers = 40`。
+* **チャットテンプレート**: HF の `{% generation %}` タグと `dict.get()` を minijinja は解釈できないため、`if true` / `endif` と `get()` 関数に書き換えてから描画。
+* **特殊トークン**: `token_type` が CONTROL / USER_DEFINED の語を特殊トークンとして登録していないと `<|im_start|>` が分割され、モデルが `<|im_end|>` を特殊トークンとして出力しない (生成が止まらない)。
+* **SSE のチャンク**: OpenAI 互換の `delta` ではなく `message` を送っていた。
+* **リカレント状態の残留**: 終了した要求の DeltaNet 状態・conv 履歴を破棄していなかった (メモリリーク)。`verify sched` は要求 ID を再利用するため、残留状態が偽の不一致 (|Δ| ≈ 1〜6) を出していた。両エンジンで終了時に `reset_recurrent_state` を呼ぶように修正。
+
+開発用ツール: `cargo run -p gguf --example dump -- <file.gguf> [--tensors|--shards]` (メタデータ・テンソル一覧)、`cargo run -p llm-tokenizer --example tokenize -- <file.gguf>` (トークン ID、`--template` でチャットテンプレートを書き出し)、`refs/oracle/llama_tokenize` (llama.cpp 側のトークナイザ、`LLAMA_ORACLE_SPECIAL=1` で特殊トークンを解析)。

@@ -169,6 +169,19 @@ pub trait ComputeBackend: Send + Sync {
 
     fn has_weight(&self, prefix: &str) -> bool;
 
+    /// Upload one 3-D expert tensor `[experts, ffn, hidden]` for the MoE under
+    /// `{prefix}.{e}.{proj}_proj` (e = expert). Backends that can share one
+    /// allocation for all experts return `true`; the default returns `false`
+    /// and the loader stores the experts one by one.
+    fn load_expert_group(
+        &self,
+        _prefix: &str,
+        _proj: &'static str,
+        _weight: &WeightData,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     fn weight_shape(&self, prefix: &str) -> Option<Vec<usize>>;
 
     /// Called once after the last weight; backends may finalize layouts here.
@@ -187,6 +200,20 @@ pub trait ComputeBackend: Send + Sync {
         weight_prefix: &str,
         profile: KernelDispatchProfile,
     ) -> Result<TensorHandle>;
+
+    /// Several projections of the same input, one weight per prefix, in
+    /// prefix order. Backends may run them as one kernel; the default loops.
+    fn linears(
+        &self,
+        input: &TensorHandle,
+        prefixes: &[&str],
+        profile: KernelDispatchProfile,
+    ) -> Result<Vec<TensorHandle>> {
+        prefixes
+            .iter()
+            .map(|p| self.linear(input, p, profile))
+            .collect()
+    }
 
     /// Final vocabulary projection. Separate from `linear` so backends can
     /// fuse the last norm, use a tied embedding or restrict the vocabulary.
@@ -242,6 +269,20 @@ pub trait ComputeBackend: Send + Sync {
     /// Multiply every row of `x` (`[m, n]`) by `scale[i]` (`[m]` or `[m, 1]`).
     fn mul_rows(&self, x: &TensorHandle, scale: &TensorHandle) -> Result<TensorHandle>;
 
+    /// `x * s`, element-wise.
+    fn scale(&self, x: &TensorHandle, s: f32) -> Result<TensorHandle>;
+
+    /// Gated DeltaNet log decay per head: `a_log * softplus(alpha + dt_bias)`
+    /// for `alpha` `[T, H]` and the per-head vectors `dt_bias`, `a_log`
+    /// (`[H]` or `[1, H]`). Keeping this on the device avoids a host round
+    /// trip per layer and token.
+    fn gdn_log_decay(
+        &self,
+        alpha: &TensorHandle,
+        dt_bias: &TensorHandle,
+        a_log: &TensorHandle,
+    ) -> Result<TensorHandle>;
+
     /// `silu(gate) * up`, element-wise.
     fn silu_mul(&self, gate: &TensorHandle, up: &TensorHandle) -> Result<TensorHandle>;
 
@@ -280,6 +321,74 @@ pub trait ComputeBackend: Send + Sync {
         topk_weights: &[f32],
         profile: KernelDispatchProfile,
     ) -> Result<TensorHandle>;
+
+    /// Sparse MoE with routing done by the backend: `router_logits` is
+    /// `[num_tokens, num_experts]`. Backends that fuse the top-k with the
+    /// expert computation override this to avoid a host round trip; the
+    /// default composes `topk_softmax` and `moe`.
+    fn moe_routed(
+        &self,
+        input: &TensorHandle,
+        router_logits: &TensorHandle,
+        prefix: &str,
+        k: usize,
+        normalize: bool,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        let (ids, weights) = self.topk_softmax(router_logits, k, normalize)?;
+        self.moe(input, prefix, &ids, &weights, profile)
+    }
+
+    /// Fused hyper-connection mixer (decode, one token):
+    /// `xn = rmsnorm(res)` per group, `lo = silu((xn W_down) / hc)`,
+    /// `inject = (xn W_inject) / hc`, `gate = lo W_up`,
+    /// `mixed = mean_groups(xn * sigmoid(gate))`. Weights: `norm` (f32 gamma),
+    /// `down_inject` `[n/hc + hc, n]` merged rows, `up` `[n, n/hc]`.
+    /// Returns `None` when the backend cannot fuse it (the model then runs
+    /// the generic op sequence).
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix(
+        &self,
+        res: &TensorHandle,
+        norm: &str,
+        down_inject: &str,
+        up: &str,
+        groups: usize,
+        eps: f32,
+    ) -> Result<Option<(TensorHandle, TensorHandle)>> {
+        let _ = (res, norm, down_inject, up, groups, eps);
+        Ok(None)
+    }
+
+    /// Routed MoE plus the layer's shared expert: `routed + sigmoid(g) *
+    /// down(silu(gate(x)) * up(x))` where `g = shared_gate_prefix . x` is the
+    /// `[num_tokens, 1]` pre-activation. Backends that fuse the shared
+    /// expert into the MoE kernels override this; the default composes.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_with_shared(
+        &self,
+        input: &TensorHandle,
+        router_logits: &TensorHandle,
+        prefix: &str,
+        k: usize,
+        normalize: bool,
+        shared_prefix: &str,
+        shared_gate_prefix: &str,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        let mut out = self.moe_routed(input, router_logits, prefix, k, normalize, profile)?;
+        let (g, u) = (
+            self.linear(input, &format!("{shared_prefix}.gate_proj"), profile)?,
+            self.linear(input, &format!("{shared_prefix}.up_proj"), profile)?,
+        );
+        let act = self.silu_mul(&g, &u)?;
+        let down = self.linear(&act, &format!("{shared_prefix}.down_proj"), profile)?;
+        let gate = self.linear(input, shared_gate_prefix, profile)?;
+        let sg = self.sigmoid(&gate)?;
+        let shared = self.mul_rows(&down, &sg)?;
+        out = self.add(&out, &shared)?;
+        Ok(out)
+    }
 
     /// Argmax of every row (utility shared by samplers and tests).
     fn argmax(&self, logits: &TensorHandle) -> Result<Vec<u32>>;
@@ -409,4 +518,15 @@ pub trait ComputeBackend: Send + Sync {
 
     /// Block until all queued work finished.
     fn synchronize(&self) {}
+
+    /// A forward of `input_ids` for `request_id` starts. Backends that replay
+    /// a recorded decode step use this to pick the record; the default does
+    /// nothing. `end_step` follows after the forward's last op.
+    fn begin_step(&self, _request_id: u64, _input_ids: &[u32]) {}
+
+    /// The forward's logits are about to be read: finish or replay the
+    /// recorded step.
+    fn end_step(&self) -> Result<()> {
+        Ok(())
+    }
 }

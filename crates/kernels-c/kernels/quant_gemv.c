@@ -42,30 +42,38 @@ int lk_cpu_has_avx2(void) {
     return cached_has_avx2;
 }
 
+// normal f16 (exponent 1..30) -> f32 by bit shift; the two special exponents
+// take the exact path
+static inline float f16_to_f32_fast(uint16_t h) {
+    uint32_t exp = (h >> 10) & 0x1f;
+    if (exp == 0 || exp == 0x1f) return f16_to_f32(h);
+    uint32_t bits = ((uint32_t)h << 13) + 0x38000000u;
+    float out;
+    __builtin_memcpy(&out, &bits, 4);
+    return out;
+}
+
 // Q8_0 block: f16 d, int8 qs[32]
 __attribute__((target("avx2,fma")))
 float lk_gemv_q8_0(const uint8_t * src, const float * x, int k) {
-    __m256 acc = _mm256_setzero_ps();
+    // two accumulators: four FMAs into one register serialize on its latency
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
     const int nb = k / 32;
     for (int b = 0; b < nb; ++b) {
         const uint8_t * blk = src + b * 34;
-        const float d = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
+        const float d = f16_to_f32_fast((uint16_t)(blk[0] | (blk[1] << 8)));
         const __m256i q = _mm256_loadu_si256((const __m256i *)(blk + 2));
         const __m128i lo = _mm256_castsi256_si128(q);
         const __m128i hi = _mm256_extracti128_si256(q, 1);
         const __m256 dv = _mm256_set1_ps(d);
-        const __m256i parts[4] = {
-            _mm256_cvtepi8_epi32(lo),
-            _mm256_cvtepi8_epi32(_mm_bsrli_si128(lo, 8)),
-            _mm256_cvtepi8_epi32(hi),
-            _mm256_cvtepi8_epi32(_mm_bsrli_si128(hi, 8)),
-        };
-        for (int p = 0; p < 4; ++p) {
-            __m256 w = _mm256_mul_ps(_mm256_cvtepi32_ps(parts[p]), dv);
-            acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(x + b * 32 + p * 8), acc);
-        }
+        const float * xb = x + b * 32;
+        acc0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), dv), _mm256_loadu_ps(xb), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(lo, 8))), dv), _mm256_loadu_ps(xb + 8), acc1);
+        acc0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), dv), _mm256_loadu_ps(xb + 16), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(hi, 8))), dv), _mm256_loadu_ps(xb + 24), acc1);
     }
-    return hsum8(acc);
+    return hsum8(_mm256_add_ps(acc0, acc1));
 }
 
 // Q4_0 block: f16 d, uint8 qs[16] (low nibbles -> first 16, high -> next 16)

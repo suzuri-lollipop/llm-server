@@ -350,3 +350,23 @@ impl HighThroughputEngine {
 
 * **クリーンルーム再実装によるライセンス整合:** 既存バックエンドからコードを直接コピーせず、仕様・アルゴリズムを抽出して再実装することで、MIT / Apache-2.0 などのライセンス整合性を保つ。
 * **数値検証なしの最適化を禁止:** すべてのカーネル最適化・量子化実装・スケジューラ変更は、CPU FP32参照実装に対するLogit誤差テストを通過しない限りマージ不可とする。
+
+---
+
+## 7. 実モデル対応計画（Qwen4-35B-A3B）
+
+実装が最終的に動かす実モデル (real checkpoints) と対応順を次のように定めます。詳細 (各チェックポイントの形式、既知のギャップ、検証基準、ダウンロード方法) は [models.md](models.md) に記載します。
+
+対応は **① 公式 → ② NVFP4 → ③ Unsloth GGUF → ④ 無検閲 (abliterated)** の順で進め、**公式 BF16 を数値参照の基準**、**Unsloth を GGUF の基準**とします。
+
+| # | 種別 | リポジトリ | 配布形式 | 役割 |
+| :-: | :-- | :-- | :-- | :-- |
+| 1 | 公式 BF16 | [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | Safetensors | 数値参照の基準 |
+| 1 | 公式 FP8 | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | Safetensors (block FP8) | FP8 パスの検証対象 |
+| 2 | NVFP4 | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | Safetensors (NVFP4 experts) | 単一 32 GB GPU 向けの中核配布 |
+| 2 | DFlash2 ドラフト | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | Safetensors | 投機的デコード用の補助モデル |
+| 3 | Unsloth GGUF | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | GGUF (`qwen4exp`) | **GGUF の基準** (オラクル比較・量子化検証) |
+| 4 | 無検閲 GGUF | [orcarouter/Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/orcarouter/Qwen4-35B-A3B-abliterated-GGUF) | GGUF | 派生。ロード・生成の互換性のみ検証 |
+| 4 | 無検閲 GGUF | [huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF) | GGUF | 同上 |
+
+現状、実 Qwen4-35B-A3B は QSA indexer・PLE 3D conv・tiled V の各ギャップによりロード拒否中です (`docs/review/REVIEW.md` §3、`models.md` §3)。第 1 関門は公式 BF16 を GGUF 化して llama.cpp オラクルと一致させることで、ここで実重みの数値参照を確定させます。
