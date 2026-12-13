@@ -1,0 +1,28 @@
+[package]
+name = "verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Numerical verification harness: logit equivalence against the FP32 reference, llama.cpp oracle and across backends/schedulers"
+
+[dependencies]
+engine-core.workspace = true
+gguf.workspace = true
+backend-cpu.workspace = true
+models.workspace = true
+engines.workspace = true
+scheduler.workspace = true
+kv-cache.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+backend-cpu.workspace = true
+
+[features]
+default = []
+cuda = ["backend-cuda"]
+
+[dependencies.backend-cuda]
+workspace = true
+optional = true

@@ -1,0 +1,191 @@
+//! Forward stream: the serialization point for every KV data operation.
+//!
+//! One dedicated thread executes closures in submission order: model
+//! forwards, copy-on-write of blocks, (re)allocation, sampling. This is the
+//! "all KV data operations live on the forward stream" rule of the plan: an
+//! overlap scheduler may prepare step N+1 while step N is still running, but
+//! it can only *enqueue* stream work, never race it.
+
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::Arc;
+use std::thread::JoinHandle;
+
+use engine_core::{ComputeBackend, EngineError, Result, SamplingParams, TensorHandle};
+
+/// Owned attention metadata that can cross the thread boundary.
+#[derive(Debug, Clone, Default)]
+pub struct OwnedAttentionMetadata {
+    pub cu_seqlens_q: Vec<i32>,
+    pub slot_mapping: Vec<i32>,
+    pub seq_lens: Vec<i32>,
+    pub block_tables: Vec<i32>,
+    pub max_blocks_per_seq: usize,
+    pub max_seq_len: usize,
+}
+
+impl OwnedAttentionMetadata {
+    pub fn context<'a>(
+        &'a self,
+        backend: &'a dyn ComputeBackend,
+        low_latency: bool,
+    ) -> engine_core::ForwardContext<'a> {
+        engine_core::ForwardContext {
+            profile: if low_latency {
+                engine_core::KernelDispatchProfile::LowLatencySingle
+            } else {
+                engine_core::KernelDispatchProfile::HighThroughputBatched
+            },
+            cu_seqlens_q: &self.cu_seqlens_q,
+            slot_mapping: &self.slot_mapping,
+            seq_lens: &self.seq_lens,
+            block_tables: &self.block_tables,
+            max_blocks_per_seq: self.max_blocks_per_seq,
+            max_seq_len: self.max_seq_len,
+            backend,
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+enum Command {
+    Run(Box<dyn FnOnce(&dyn ComputeBackend) + Send + 'static>),
+}
+
+/// A streamed step whose result is still pending.
+pub struct StreamTicket<T> {
+    rx: Receiver<Result<T>>,
+}
+
+#[allow(clippy::type_complexity)]
+impl<T> StreamTicket<T> {
+    /// A ticket that is already resolved (inline execution).
+    pub fn from_result(value: Result<T>) -> Self {
+        let (tx, rx) = channel();
+        let _ = tx.send(value);
+        Self { rx }
+    }
+
+    pub fn wait(self) -> Result<T> {
+        self.rx
+            .recv()
+            .map_err(|_| EngineError::Backend("forward stream closed".into()))?
+    }
+
+    pub fn try_wait(&self) -> Option<Result<T>> {
+        self.rx.try_recv().ok()
+    }
+}
+
+/// Handle to the stream thread.
+pub struct ForwardStream {
+    tx: Sender<Command>,
+    #[allow(dead_code)]
+    handle: Option<JoinHandle<()>>,
+    pub backend: Arc<dyn ComputeBackend>,
+}
+
+impl ForwardStream {
+    pub fn new(backend: Arc<dyn ComputeBackend>) -> Self {
+        let (tx, rx) = channel::<Command>();
+        let b = Arc::clone(&backend);
+        let handle = std::thread::Builder::new()
+            .name("forward-stream".into())
+            .spawn(move || {
+                for Command::Run(f) in rx {
+                    f(b.as_ref());
+                }
+            })
+            .expect("spawn forward stream");
+        Self {
+            tx,
+            handle: Some(handle),
+            backend,
+        }
+    }
+
+    fn submit<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&dyn ComputeBackend) -> Result<T> + Send + 'static,
+    ) -> StreamTicket<T> {
+        let (reply, rx) = channel();
+        let wrapped = move |b: &dyn ComputeBackend| {
+            let _ = reply.send(f(b));
+        };
+        // A closed channel means the stream is gone; the ticket then fails on wait().
+        let _ = self.tx.send(Command::Run(Box::new(wrapped)));
+        StreamTicket { rx }
+    }
+
+    /// Queue a model forward.
+    pub fn submit_forward(
+        &self,
+        model: Arc<dyn engine_core::CausalLM>,
+        input_ids: Vec<u32>,
+        positions: Vec<u32>,
+        attn: OwnedAttentionMetadata,
+        low_latency: bool,
+    ) -> StreamTicket<TensorHandle> {
+        self.submit(move |b| model.forward(&input_ids, &positions, &attn.context(b, low_latency)))
+    }
+
+    pub fn submit_sample(
+        &self,
+        logits: &TensorHandle,
+        num_seqs: usize,
+        params: Vec<SamplingParams>,
+    ) -> StreamTicket<Vec<u32>> {
+        let logits = logits.clone();
+        self.submit(move |b| b.sample_next_tokens(&logits, num_seqs, &params))
+    }
+
+    pub fn copy_blocks(&self, src: Vec<i32>, dst: Vec<i32>) -> StreamTicket<()> {
+        self.submit(move |b| b.kv_copy_blocks(&src, &dst))
+    }
+
+    pub fn allocate_kv(
+        &self,
+        layer_prefix: String,
+        num_blocks: usize,
+        block_size: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> StreamTicket<()> {
+        self.submit(move |b| {
+            b.allocate_kv_cache(
+                &layer_prefix,
+                num_blocks,
+                block_size,
+                num_kv_heads,
+                head_dim,
+            )
+        })
+    }
+
+    pub fn sync(&self) -> StreamTicket<()> {
+        self.submit(|b| {
+            b.synchronize();
+            Ok(())
+        })
+    }
+
+    pub fn get_floats(&self, t: &TensorHandle) -> StreamTicket<Vec<f32>> {
+        let t = t.clone();
+        self.submit(move |b| b.get_floats(&t))
+    }
+
+    /// Block until everything submitted so far has finished.
+    pub fn synchronize(&self) -> Result<()> {
+        self.sync().wait()
+    }
+}
+
+impl Drop for ForwardStream {
+    fn drop(&mut self) {
+        // dropping the sender ends the worker loop
+        let (tx, _rx) = channel();
+        self.tx = tx;
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}

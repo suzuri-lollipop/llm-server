@@ -1,0 +1,9 @@
+[package]
+name = "kv-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Logical paged KV block management: block pool with refcounts, per-sequence block tables, radix prefix cache"
+
+[dependencies]
+engine-core.workspace = true

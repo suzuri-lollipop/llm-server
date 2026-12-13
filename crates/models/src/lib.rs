@@ -1,0 +1,356 @@
+//! Model implementations.
+//!
+//! Both models share one constructor signature `(config: &EngineConfig,
+//! prefix: &str)` and never look at anything but `input_ids`, `positions`
+//! and the opaque [`ForwardContext`], so they run unchanged under both
+//! engines and on every backend.
+//!
+//! Weight names are canonical (HF style), e.g.
+//! `model.layers.3.self_attn.q_proj`, `model.layers.3.mlp.experts.7.up_proj`.
+//! A non-empty `prefix` (for a draft/MTP head) is prepended: `prefix.model...`.
+
+use std::sync::Arc;
+
+use engine_core::{
+    CausalLM, ComputeBackend, EngineConfig, ForwardContext, KernelDispatchProfile, ModelConfig,
+    ModelRegistry, Result, RopeType, SupportsMTP, SupportsMoE, TensorHandle,
+};
+
+/// Join a module prefix: `"" + "model"` -> `"model"`, `"draft" + "model"` -> `"draft.model"`.
+pub fn join_prefix(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}.{name}")
+    }
+}
+
+/// Dense SwiGLU transformer in the Llama / Qwen3 family.
+pub struct DenseForCausalLM {
+    cfg: ModelConfig,
+    prefix: String,
+    arch: &'static str,
+}
+
+/// Sparse MoE transformer in the Qwen3-MoE / Mixtral family with an optional
+/// shared expert.
+pub struct MoeForCausalLM {
+    cfg: ModelConfig,
+    prefix: String,
+    arch: &'static str,
+    /// Weight prefix -> experts used in the most recent forward (per layer).
+    last_usage: std::sync::Mutex<Vec<Vec<u32>>>,
+}
+
+/// Qwen3-style per-head q/k RMSNorm weights present?
+fn has_qk_norm(be: &dyn ComputeBackend, prefix: &str, layer: usize) -> bool {
+    let p = format!("{prefix}.layers.{layer}.self_attn");
+    be.has_weight(&format!("{p}.q_norm")) && be.has_weight(&format!("{p}.k_norm"))
+}
+
+fn mlp(
+    be: &dyn ComputeBackend,
+    x: &TensorHandle,
+    mlp_prefix: &str,
+    profile: KernelDispatchProfile,
+) -> Result<TensorHandle> {
+    let gate = be.linear(x, &format!("{mlp_prefix}.gate_proj"), profile)?;
+    let up = be.linear(x, &format!("{mlp_prefix}.up_proj"), profile)?;
+    let act = be.silu_mul(&gate, &up)?;
+    be.linear(&act, &format!("{mlp_prefix}.down_proj"), profile)
+}
+
+/// Shared transformer body. `attention_extra` lets MoE/dense variants share
+/// everything else.
+fn transformer_forward(
+    be: &dyn ComputeBackend,
+    cfg: &ModelConfig,
+    prefix: &str,
+    input_ids: &[u32],
+    positions: &[u32],
+    ctx: &ForwardContext,
+    moe: Option<&MoeForCausalLM>,
+) -> Result<TensorHandle> {
+    let profile = ctx.profile;
+    let (eps, theta, hd) = (cfg.rms_norm_eps, cfg.rope_theta, cfg.head_dim());
+    let rope_type: RopeType = cfg.rope_type;
+    let mut h = embedding(be, input_ids, &format!("{prefix}.embed_tokens"))?;
+    let qk_norm_layer0 = has_qk_norm(be, prefix, 0);
+    for l in 0..cfg.num_layers {
+        let lp = format!("{prefix}.layers.{l}");
+        let attn_p = format!("{lp}.self_attn");
+        let residual = h.clone();
+        let normed = be.rmsnorm(&h, &format!("{lp}.input_layernorm"), eps)?;
+        let q = be.linear(&normed, &format!("{attn_p}.q_proj"), profile)?;
+        let k = be.linear(&normed, &format!("{attn_p}.k_proj"), profile)?;
+        let v = be.linear(&normed, &format!("{attn_p}.v_proj"), profile)?;
+        let (q, k) = if qk_norm_layer0 && has_qk_norm(be, prefix, l) {
+            (
+                be.rmsnorm_per_head(&q, &format!("{attn_p}.q_norm"), eps, hd)?,
+                be.rmsnorm_per_head(&k, &format!("{attn_p}.k_norm"), eps, hd)?,
+            )
+        } else {
+            (q, k)
+        };
+        let q = be.rope(&q, positions, theta, rope_type, hd)?;
+        let k = be.rope(&k, positions, theta, rope_type, hd)?;
+        let attn = be.attention(&q, &k, &v, &attn_p, ctx)?;
+        let attn = be.linear(&attn, &format!("{attn_p}.o_proj"), profile)?;
+        h = be.add(&residual, &attn)?;
+
+        let residual = h.clone();
+        let normed = be.rmsnorm(&h, &format!("{lp}.post_attention_layernorm"), eps)?;
+        let mlp_out = match moe {
+            None => mlp(be, &normed, &format!("{lp}.mlp"), profile)?,
+            Some(m) => m.sparse_mlp(be, &normed, &lp, l, profile)?,
+        };
+        h = be.add(&residual, &mlp_out)?;
+    }
+    let h = be.rmsnorm(&h, &format!("{prefix}.norm"), eps)?;
+    // Only the last position of every sequence produces logits.
+    let rows: Vec<u32> = (0..ctx.seq_lens.len())
+        .map(|s| (ctx.cu_seqlens_q[s + 1] - 1) as u32)
+        .collect();
+    let last = be.gather_rows(&h, &rows)?;
+    be.lm_head(&last, profile)
+}
+
+fn embedding(be: &dyn ComputeBackend, input_ids: &[u32], prefix: &str) -> Result<TensorHandle> {
+    be.embedding(input_ids, prefix)
+}
+
+impl CausalLM for DenseForCausalLM {
+    fn architecture(&self) -> &str {
+        self.arch
+    }
+
+    fn config(&self) -> &ModelConfig {
+        &self.cfg
+    }
+
+    fn forward(
+        &self,
+        input_ids: &[u32],
+        positions: &[u32],
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        check_shapes(input_ids, positions, ctx)?;
+        transformer_forward(
+            ctx.backend,
+            &self.cfg,
+            &join_prefix(&self.prefix, "model"),
+            input_ids,
+            positions,
+            ctx,
+            None,
+        )
+    }
+
+    fn get_input_embeddings(
+        &self,
+        input_ids: &[u32],
+        backend: &dyn ComputeBackend,
+    ) -> Result<TensorHandle> {
+        embedding(
+            backend,
+            input_ids,
+            &join_prefix(&self.prefix, "model.embed_tokens"),
+        )
+    }
+
+    fn kv_cache_layer_prefix(&self, layer: usize) -> String {
+        format!("{}.model.layers.{layer}.self_attn", self.prefix)
+            .trim_start_matches('.')
+            .to_string()
+    }
+}
+
+impl CausalLM for MoeForCausalLM {
+    fn architecture(&self) -> &str {
+        self.arch
+    }
+
+    fn config(&self) -> &ModelConfig {
+        &self.cfg
+    }
+
+    fn forward(
+        &self,
+        input_ids: &[u32],
+        positions: &[u32],
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        check_shapes(input_ids, positions, ctx)?;
+        transformer_forward(
+            ctx.backend,
+            &self.cfg,
+            &join_prefix(&self.prefix, "model"),
+            input_ids,
+            positions,
+            ctx,
+            Some(self),
+        )
+    }
+
+    fn get_input_embeddings(
+        &self,
+        input_ids: &[u32],
+        backend: &dyn ComputeBackend,
+    ) -> Result<TensorHandle> {
+        embedding(
+            backend,
+            input_ids,
+            &join_prefix(&self.prefix, "model.embed_tokens"),
+        )
+    }
+
+    fn kv_cache_layer_prefix(&self, layer: usize) -> String {
+        format!("{}.model.layers.{layer}.self_attn", self.prefix)
+            .trim_start_matches('.')
+            .to_string()
+    }
+}
+
+fn check_shapes(input_ids: &[u32], positions: &[u32], ctx: &ForwardContext) -> Result<()> {
+    if input_ids.len() != positions.len() || positions.len() != ctx.slot_mapping.len() {
+        return Err(engine_core::EngineError::InvalidArgument(format!(
+            "forward: {} ids, {} positions, {} slots",
+            input_ids.len(),
+            positions.len(),
+            ctx.slot_mapping.len()
+        )));
+    }
+    Ok(())
+}
+
+impl DenseForCausalLM {
+    pub fn new(config: &EngineConfig, prefix: &str, arch: &'static str) -> Self {
+        Self {
+            cfg: config.model.clone(),
+            prefix: prefix.to_string(),
+            arch,
+        }
+    }
+}
+
+impl MoeForCausalLM {
+    pub fn new(config: &EngineConfig, prefix: &str) -> Self {
+        let n = config.model.num_layers;
+        Self {
+            cfg: config.model.clone(),
+            prefix: prefix.to_string(),
+            arch: "qwen3moe",
+            last_usage: std::sync::Mutex::new(vec![Vec::new(); n]),
+        }
+    }
+
+    fn sparse_mlp(
+        &self,
+        be: &dyn ComputeBackend,
+        x: &TensorHandle,
+        lp: &str,
+        layer: usize,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        let k = self.cfg.num_experts_per_tok;
+        let router = be.linear(x, &format!("{lp}.mlp.gate"), profile)?;
+        let (ids, weights) = be.topk_softmax(&router, k, self.cfg.normalize_expert_weights)?;
+        if let Ok(mut usage) = self.last_usage.lock() {
+            if layer < usage.len() {
+                usage[layer] = ids.clone();
+            }
+        }
+        let mut out = be.moe(x, &format!("{lp}.mlp.experts"), &ids, &weights, profile)?;
+        if self.cfg.shared_expert_intermediate_size > 0 {
+            let mut shared = mlp(be, x, &format!("{lp}.mlp.shared_expert"), profile)?;
+            // Qwen2-MoE: shared expert is gated by sigmoid(shared_expert_gate(x))
+            let gate_prefix = format!("{lp}.mlp.shared_expert_gate");
+            if be.has_weight(&gate_prefix) {
+                let g = be.sigmoid(&be.linear(x, &gate_prefix, profile)?)?;
+                shared = be.mul_rows(&shared, &g)?;
+            }
+            out = be.add(&out, &shared)?;
+        }
+        Ok(out)
+    }
+}
+
+impl SupportsMoE for MoeForCausalLM {
+    fn num_experts(&self) -> usize {
+        self.cfg.num_experts
+    }
+
+    fn experts_per_tok(&self) -> usize {
+        self.cfg.num_experts_per_tok
+    }
+
+    fn expert_prefix(&self, layer: usize, expert: usize) -> String {
+        join_prefix(
+            &self.prefix,
+            &format!("model.layers.{layer}.mlp.experts.{expert}"),
+        )
+    }
+
+    fn last_expert_usage(&self, layer: usize) -> Vec<u32> {
+        self.last_usage
+            .lock()
+            .map(|u| u.get(layer).cloned().unwrap_or_default())
+            .unwrap_or_default()
+    }
+}
+
+// The capability traits are attachable later; the dense model advertises the
+// hook for speculative decoding so an MTP head can be mounted under `prefix`.
+impl SupportsMTP for DenseForCausalLM {
+    fn num_draft_tokens(&self) -> usize {
+        0
+    }
+
+    fn draft(&self, _hidden: &TensorHandle, _backend: &dyn ComputeBackend) -> Result<TensorHandle> {
+        Err(engine_core::EngineError::UnsupportedArchitecture(
+            "this model has no MTP head".into(),
+        ))
+    }
+}
+
+/// Factory shared by every architecture that is structurally a Llama-style
+/// dense decoder (llama, qwen2, qwen3, mistral, ...).
+pub fn dense_factory(config: &EngineConfig, prefix: &str) -> Arc<dyn CausalLM> {
+    let arch: &'static str = match config.model.architecture.to_ascii_lowercase().as_str() {
+        "llama" => "llama",
+        "qwen2" => "qwen2",
+        "qwen3" => "qwen3",
+        "mistral" | "mistral3" | "smollm3" => "llama",
+        _ => "llama",
+    };
+    Arc::new(DenseForCausalLM::new(config, prefix, arch))
+}
+
+/// Factory for Mixtral / Qwen3-MoE style models (selected when
+/// `config.model.num_experts > 0`).
+pub fn moe_factory(config: &EngineConfig, prefix: &str) -> Arc<dyn CausalLM> {
+    Arc::new(MoeForCausalLM::new(config, prefix))
+}
+
+/// Register all built-in architectures.
+pub fn register_all(registry: &mut ModelRegistry) {
+    for name in [
+        "llama", "qwen2", "qwen3", "mistral", "mistral3", "smollm3", "granite", "olmo2",
+    ] {
+        registry.register_model(name, dense_factory);
+    }
+    for name in ["qwen2moe", "qwen3moe", "mixtral", "phimoe", "granite_moe"] {
+        registry.register_model(name, moe_factory);
+    }
+}
+
+/// Convenience for binaries: register into the global registry once.
+pub fn install_global() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut reg = engine_core::registry::global_registry()
+            .write()
+            .expect("registry poisoned");
+        register_all(&mut reg);
+    });
+}

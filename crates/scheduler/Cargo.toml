@@ -1,0 +1,10 @@
+[package]
+name = "scheduler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Chunked-prefill scheduler with separated decode/prefill token budgets, RECOMPUTE preemption and radix prefix caching"
+
+[dependencies]
+engine-core.workspace = true
+kv-cache.workspace = true

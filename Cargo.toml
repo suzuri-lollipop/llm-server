@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/engine-core",
+    "crates/gguf",
+    "crates/backend-cpu",
+    "crates/kv-cache",
+    "crates/scheduler",
+    "crates/models",
+    "crates/engines",
+    "crates/kernels-c",
+    "crates/backend-cuda",
+    "crates/tokenizer",
+    "crates/server",
+    "crates/verify",
+    "crates/bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+engine-core = { path = "crates/engine-core" }
+gguf = { path = "crates/gguf" }
+backend-cpu = { path = "crates/backend-cpu" }
+backend-cuda = { path = "crates/backend-cuda" }
+kv-cache = { path = "crates/kv-cache" }
+scheduler = { path = "crates/scheduler" }
+models = { path = "crates/models" }
+engines = { path = "crates/engines" }
+kernels-c = { path = "crates/kernels-c" }
+llm-tokenizer = { path = "crates/tokenizer" }
+verify = { path = "crates/verify" }
+
+thiserror = "2"
+bytes = "1"
+memmap2 = "0.9"
+rayon = "1"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+axum = { version = "0.8", features = ["json", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+futures = "0.3"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+minijinja = { version = "2", features = ["json", "builtins"] }
+clap = { version = "4", features = ["derive"] }
+anyhow = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+debug = true
+
+[profile.release-dbg]
+inherits = "release"
+debug = true
+lto = false
+codegen-units = 16

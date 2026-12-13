@@ -1,0 +1,21 @@
+[package]
+name = "bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Latency/throughput benchmarks (TTFT, prefill and decode tok/s, bandwidth) and interleaved A/B comparison"
+
+[dependencies]
+engine-core.workspace = true
+gguf.workspace = true
+backend-cpu.workspace = true
+backend-cuda = { workspace = true, optional = true }
+models.workspace = true
+engines.workspace = true
+verify.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+
+[features]
+cuda = ["backend-cuda", "verify/cuda"]

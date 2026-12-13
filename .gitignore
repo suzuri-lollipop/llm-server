@@ -1,0 +1,64 @@
+# ---- Rust / Cargo ----
+/target/
+**/*.rsbk
+**/*.rs.bk
+
+# ---- 参照リポジトリ（Phase 1 の解析専用。クリーンルーム再実装のためコミットしない）----
+/refs/
+/reference/
+/references/
+/third_party/
+/vendor/
+/refs/*
+!/refs/.gitkeep
+refs/**
+!refs/README.md
+
+# ---- モデル・トークナイザ・データ（巨大ファイルのためコミットしない）----
+/models/
+/model-cache/
+/tokenizers/
+*.gguf
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+
+# ---- ビルド成果物・キャッシュ ----
+/build/
+/dist/
+/out/
+*.o
+*.a
+*.so
+*.cubin
+*.ptx
+*.fatbin
+*.prof
+*.ncu-rep
+/nsys-reports/
+/profiles/
+/bench-results/
+/self-improve/
+/tools/self-improve/work/
+*.log
+
+# ---- 自己改善ループが生成する一時パッチ ----
+*.patch.tmp
+*.orig
+*.rej
+
+# ---- OS / エディタ ----
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# ---- Python（検証・自己改善ツール用）----
+__pycache__/
+*.pyc
+.venv/
+venv/

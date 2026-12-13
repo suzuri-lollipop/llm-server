@@ -1,0 +1,16 @@
+[package]
+name = "backend-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CUDA backend: nvcc-compiled kernels behind a C ABI (decode GEMV, tiled prefill GEMM, paged attention)"
+links = "lk_cuda"
+
+[dependencies]
+engine-core.workspace = true
+gguf.workspace = true
+backend-cpu.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true

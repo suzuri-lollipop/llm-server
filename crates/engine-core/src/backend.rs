@@ -1,0 +1,305 @@
+//! The `ComputeBackend` trait: the single boundary between the Rust
+//! orchestration layer and the C/C++/SIMD/GPU kernel layer.
+//!
+//! Design rules (see `docs/plan.md` section 3):
+//!
+//! * Models never see memory. They pass [`TensorHandle`]s back to the backend
+//!   and address weights by *prefix* (e.g. `model.layers.3.mlp.up_proj`).
+//! * The backend owns the paged KV storage. The scheduler only manages logical
+//!   block ids; `slot_mapping` / `block_tables` tell the backend where the
+//!   pages of each sequence live.
+//! * All KV *data* operations (writing K/V during attention, copy-on-write of
+//!   blocks) are issued in forward-stream order. A backend that has an
+//!   asynchronous stream must serialize them there, which is the rule that
+//!   keeps hybrid recurrent models (Mamba / DeltaNet) race free.
+
+use crate::config::{RopeType, SamplingParams};
+use crate::tensor::TensorHandle;
+use crate::weights::WeightData;
+use crate::Result;
+
+/// Which family of kernels a call should dispatch to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KernelDispatchProfile {
+    /// Single sequence, latency bound: fixed command graph, fused kernels.
+    LowLatencySingle,
+    /// Many sequences, throughput bound: tiled GEMM, FlashAttention prefill.
+    HighThroughputBatched,
+}
+
+/// Concrete matmul kernel chosen for a batch of `m` tokens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MatmulKernel {
+    /// Memory-bandwidth bound; one (or a few) rows against the weight matrix.
+    Gemv,
+    /// Compute bound; tiled matrix-matrix product.
+    Gemm,
+}
+
+impl KernelDispatchProfile {
+    /// Decode with `m` query tokens: small `m` is launch/bandwidth bound and
+    /// wants GEMV, larger `m` is compute bound and wants a tiled GEMM. The
+    /// low-latency engine keeps the GEMV path a little longer because it rarely
+    /// batches and prefers the fixed, fused decode command graph.
+    pub const fn matmul_kernel(self, m: usize) -> MatmulKernel {
+        let threshold = match self {
+            KernelDispatchProfile::LowLatencySingle => 4,
+            KernelDispatchProfile::HighThroughputBatched => 8,
+        };
+        if m <= threshold {
+            MatmulKernel::Gemv
+        } else {
+            MatmulKernel::Gemm
+        }
+    }
+}
+
+/// Per-step attention layout shared by both engines.
+///
+/// All sequences in a step are *flattened* into one ragged batch (no padding):
+/// token `t` of sequence `i` lives at flat index `cu_seqlens_q[i] + t`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AttentionMetadata<'a> {
+    /// `[n_seqs + 1]` flat query offsets.
+    pub cu_seqlens_q: &'a [i32],
+    /// KV cache slot written for every flat token.
+    pub slot_mapping: &'a [i32],
+    /// KV length (cached + new) of every sequence.
+    pub seq_lens: &'a [i32],
+    /// Flattened block tables, row-major `[n_seqs][max_blocks_per_seq]`.
+    pub block_tables: &'a [i32],
+    pub max_blocks_per_seq: usize,
+    pub max_seq_len: usize,
+}
+
+impl<'a> AttentionMetadata<'a> {
+    pub fn num_seqs(&self) -> usize {
+        self.seq_lens.len()
+    }
+
+    /// Total number of flat query tokens.
+    pub fn num_tokens(&self) -> usize {
+        self.cu_seqlens_q
+            .len()
+            .saturating_sub(1)
+            .max(self.slot_mapping.len())
+    }
+
+    /// Slot holding the KV of logical position `pos` of sequence `seq`.
+    pub fn slot_of(&self, seq: usize, pos: usize, block_size: usize) -> i32 {
+        let block = self.block_tables[seq * self.max_blocks_per_seq + pos / block_size];
+        block * block_size as i32 + (pos % block_size) as i32
+    }
+}
+
+/// Everything a model's `forward()` is allowed to know about the step.
+///
+/// The model receives flat `input_ids`/`positions` plus this context and
+/// nothing else, so one model implementation runs unchanged under the
+/// low-latency and the high-throughput engine (design principle 2).
+pub struct ForwardContext<'a> {
+    pub profile: KernelDispatchProfile,
+    pub cu_seqlens_q: &'a [i32],
+    pub slot_mapping: &'a [i32],
+    pub seq_lens: &'a [i32],
+    pub block_tables: &'a [i32],
+    pub max_blocks_per_seq: usize,
+    pub max_seq_len: usize,
+    pub backend: &'a dyn ComputeBackend,
+}
+
+impl<'a> ForwardContext<'a> {
+    pub fn new(
+        profile: KernelDispatchProfile,
+        attn: &AttentionMetadata<'a>,
+        backend: &'a dyn ComputeBackend,
+    ) -> Self {
+        Self {
+            profile,
+            cu_seqlens_q: attn.cu_seqlens_q,
+            slot_mapping: attn.slot_mapping,
+            seq_lens: attn.seq_lens,
+            block_tables: attn.block_tables,
+            max_blocks_per_seq: attn.max_blocks_per_seq,
+            max_seq_len: attn.max_seq_len,
+            backend,
+        }
+    }
+
+    pub fn attention_metadata(&self) -> AttentionMetadata<'_> {
+        AttentionMetadata {
+            cu_seqlens_q: self.cu_seqlens_q,
+            slot_mapping: self.slot_mapping,
+            seq_lens: self.seq_lens,
+            block_tables: self.block_tables,
+            max_blocks_per_seq: self.max_blocks_per_seq,
+            max_seq_len: self.max_seq_len,
+        }
+    }
+
+    pub fn num_tokens(&self) -> usize {
+        self.slot_mapping.len()
+    }
+}
+
+/// Device + kernel abstraction (`Backend` trait in the plan).
+///
+/// Implementations: `backend-cpu` (pure Rust FP32 reference + SIMD), and
+/// `backend-cuda` (C ABI over nvcc-compiled kernels).
+pub trait ComputeBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    /// Human readable device description for logs and benchmarks.
+    fn device_description(&self) -> String {
+        self.name().to_string()
+    }
+
+    // ---------------------------------------------------------------- weights
+    /// Store a weight under `prefix`. Quantized weights may stay quantized;
+    /// the backend decides whether to keep them packed (fast kernels) or to
+    /// dequantize once at load time (reference path).
+    fn load_weight(&self, prefix: &str, weight: WeightData) -> Result<()>;
+
+    fn has_weight(&self, prefix: &str) -> bool;
+
+    fn weight_shape(&self, prefix: &str) -> Option<Vec<usize>>;
+
+    /// Called once after the last weight; backends may finalize layouts here.
+    fn finish_loading(&self) -> Result<()> {
+        Ok(())
+    }
+
+    // -------------------------------------------------------------- primitives
+    /// `embed_tokens[input_ids]` -> `[num_tokens, hidden]`.
+    fn embedding(&self, input_ids: &[u32], prefix: &str) -> Result<TensorHandle>;
+
+    /// `input @ W^T` with `W` stored under `weight_prefix` as `[out, in]`.
+    fn linear(
+        &self,
+        input: &TensorHandle,
+        weight_prefix: &str,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle>;
+
+    /// Final vocabulary projection. Separate from `linear` so backends can
+    /// fuse the last norm, use a tied embedding or restrict the vocabulary.
+    fn lm_head(
+        &self,
+        hidden: &TensorHandle,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle>;
+
+    /// `x / sqrt(mean(x^2) + eps) * w`.
+    fn rmsnorm(&self, input: &TensorHandle, weight_prefix: &str, eps: f32) -> Result<TensorHandle>;
+
+    /// Rotary position embedding on `[num_tokens, num_heads * head_dim]`.
+    /// `head_dim` fixes the pairing of the rotation.
+    fn rope(
+        &self,
+        input: &TensorHandle,
+        positions: &[u32],
+        theta: f32,
+        rope_type: RopeType,
+        head_dim: usize,
+    ) -> Result<TensorHandle>;
+
+    /// RMSNorm applied independently to every `head_dim`-sized group of the
+    /// last axis (Qwen3-style `q_norm`/`k_norm`).
+    fn rmsnorm_per_head(
+        &self,
+        input: &TensorHandle,
+        weight_prefix: &str,
+        eps: f32,
+        head_dim: usize,
+    ) -> Result<TensorHandle>;
+
+    fn add(&self, a: &TensorHandle, b: &TensorHandle) -> Result<TensorHandle>;
+
+    /// Pick rows `rows` out of a 2-D tensor -> `[rows.len(), cols]`. Used to
+    /// compute the vocabulary projection only for the positions that emit.
+    fn gather_rows(&self, input: &TensorHandle, rows: &[u32]) -> Result<TensorHandle>;
+
+    /// `sigmoid(x)` element-wise.
+    fn sigmoid(&self, x: &TensorHandle) -> Result<TensorHandle>;
+
+    /// Multiply every row of `x` (`[m, n]`) by `scale[i]` (`[m]` or `[m, 1]`).
+    fn mul_rows(&self, x: &TensorHandle, scale: &TensorHandle) -> Result<TensorHandle>;
+
+    /// `silu(gate) * up`, element-wise.
+    fn silu_mul(&self, gate: &TensorHandle, up: &TensorHandle) -> Result<TensorHandle>;
+
+    /// Paged causal attention of one layer.
+    ///
+    /// `q` is `[num_tokens, num_heads * head_dim]`, `k`/`v` are
+    /// `[num_tokens, num_kv_heads * head_dim]` (already rotated). The backend
+    /// first writes `k`/`v` to the slots in `ctx.slot_mapping`, then every
+    /// query token at position `p` attends to positions `0..=p` of its own
+    /// sequence, reading past KV through `ctx.block_tables`.
+    fn attention(
+        &self,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        v: &TensorHandle,
+        layer_prefix: &str,
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle>;
+
+    /// Top-k ids and softmax weights of each router row; when `normalize` is
+    /// set the k weights are renormalized to sum to one.
+    fn topk_softmax(
+        &self,
+        router_logits: &TensorHandle,
+        k: usize,
+        normalize: bool,
+    ) -> Result<(Vec<u32>, Vec<f32>)>;
+
+    /// Sparse MoE MLP. Weights live under `{prefix}.{expert}.{gate,up,down}_proj`.
+    /// `topk_ids`/`topk_weights` are `[num_tokens * k]`.
+    fn moe(
+        &self,
+        input: &TensorHandle,
+        prefix: &str,
+        topk_ids: &[u32],
+        topk_weights: &[f32],
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle>;
+
+    /// Argmax of every row (utility shared by samplers and tests).
+    fn argmax(&self, logits: &TensorHandle) -> Result<Vec<u32>>;
+
+    /// Sample one token per sequence from `logits` `[num_seqs, vocab]`.
+    /// `params[i]` applies to row `i`.
+    fn sample_next_tokens(
+        &self,
+        logits: &TensorHandle,
+        num_seqs: usize,
+        params: &[SamplingParams],
+    ) -> Result<Vec<u32>>;
+
+    // --------------------------------------------------------------- KV cache
+    /// Create (or resize) the paged KV cache of one layer.
+    fn allocate_kv_cache(
+        &self,
+        layer_prefix: &str,
+        num_blocks: usize,
+        block_size: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<()>;
+
+    /// Number of blocks allocated for `layer_prefix`.
+    fn kv_num_blocks(&self, layer_prefix: &str) -> Option<usize>;
+
+    /// Copy-on-write: for every layer, copy `src_blocks[i]` to `dst_blocks[i]`.
+    /// Backends with asynchronous streams must queue this on the forward
+    /// stream *before* the next forward that touches `dst_blocks`.
+    fn kv_copy_blocks(&self, src_blocks: &[i32], dst_blocks: &[i32]) -> Result<()>;
+
+    // ------------------------------------------------------------ introspection
+    /// Copy a tensor to host as `Vec<f32>` (row-major). Used by the numerical
+    /// verification harness; never on the hot path.
+    fn get_floats(&self, t: &TensorHandle) -> Result<Vec<f32>>;
+
+    /// Block until all queued work finished.
+    fn synchronize(&self) {}
+}

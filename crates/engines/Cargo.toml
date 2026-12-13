@@ -1,0 +1,11 @@
+[package]
+name = "engines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Engine A (low latency, single sequence, speculative decoding) and Engine B (high throughput, chunked prefill, overlap stream) sharing one model/backend"
+
+[dependencies]
+engine-core.workspace = true
+kv-cache.workspace = true
+scheduler.workspace = true

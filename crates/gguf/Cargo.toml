@@ -1,0 +1,12 @@
+[package]
+name = "gguf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure Rust GGUF reader/writer, dequantization and model-config extraction"
+
+[dependencies]
+engine-core.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+memmap2.workspace = true

@@ -1,0 +1,16 @@
+[package]
+name = "kernels-c"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "C/AVX2 quantized GEMV kernels behind a thin C ABI (the Rust <-> C kernel boundary)"
+links = "lk_kernels"
+
+[dependencies]
+engine-core.workspace = true
+
+[build-dependencies]
+cc = "1"
+
+[dev-dependencies]
+gguf.workspace = true

@@ -1,0 +1,34 @@
+[package]
+name = "server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenAI- and Anthropic-compatible HTTP serving (Axum) over the high-throughput engine"
+
+[features]
+default = []
+cuda = ["backend-cuda"]
+
+[dependencies]
+engine-core.workspace = true
+gguf.workspace = true
+backend-cpu.workspace = true
+backend-cuda = { workspace = true, optional = true }
+models.workspace = true
+engines.workspace = true
+scheduler.workspace = true
+llm-tokenizer.workspace = true
+tokio.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+clap.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+bytes.workspace = true
+
+[[bin]]
+name = "llm-server"
+path = "src/main.rs"

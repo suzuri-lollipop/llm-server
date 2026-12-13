@@ -1,0 +1,13 @@
+[package]
+name = "backend-cpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure Rust CPU reference backend (FP32) with paged attention and packed-weight GEMV"
+
+[dependencies]
+engine-core.workspace = true
+gguf.workspace = true
+rayon.workspace = true
+bytes.workspace = true
+kernels-c.workspace = true
