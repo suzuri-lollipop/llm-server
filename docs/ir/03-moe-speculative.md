@@ -4,7 +4,8 @@
 
 | 領域 | 参照ファイル |
 | :-- | :-- |
-| Qwen4 アーキテクチャ | `llama.cpp/src/models/qwen4exp.cpp`, `llama.cpp/conversion/qwen4exp.py`, `sglang/python/sglang/srt/models/qwen4_exp.py` (`Qwen4ExpPLELayer`), `sglang/python/sglang/srt/layers/engram.py`, `strata/docs/QWEN4_35B.md` |
+| Qwen4 アーキテクチャ | `llama.cpp/src/models/qwen4exp.cpp`, `llama.cpp/conversion/qwen4exp.py`, `sglang/python/sglang/srt/models/qwen4_exp.py` (`Qwen4ExpPLELayer`), `sglang/python/sglang/srt/layers/engram.py`, `strata/docs/QWEN4_35B.md`, `project-maya/docs/qwen4moe/SPEC.md` (llama.cpp 実装を独自の言葉で書いた仕様書), `basalt/docs/models/qwen4-35b-a3b.md` |
+| MoE オフロード (VRAM/RAM/SSD) の実運用 | `basalt/docs/models/qwen4-35b-a3b.md` (expert tiers, `--ple-io direct/ram`, KV 形式), `project-maya/docs/MEMORY.md` (VRAM + RAM + NVMe の 3 層、使用状況に応じた移動) |
 | 投機的デコード (DFlash2 / DDTree) | `TensorRT-Edge-LLM/tensorrt_edgellm/dflash.py`, `.../models/dflash2/modeling_dflash2_draft.py`, `TensorRT-LLM/tensorrt_llm/_torch/speculative/dflash.py` |
 | in-file MTP | `llama.cpp/src/models/qwen4exp.cpp` (`graph_mtp`), `strata/docs/QWEN4_35B.md` §9, `vllm/vllm/v1/core/sched/scheduler.py` (`_drafts_go_unused`) |
 | MoE オフロード (VRAM/RAM/SSD) | `strata/engine/src/core/expert_cache.cpp` (ranked profile + arena), `LiteRT-LM` の SSD expert 議論, `sglang/python/sglang/srt/mem_cache/engram/embedding.py` (HiCache Engram) |
@@ -22,7 +23,8 @@ Qwen3.5 の gated DeltaNet と IM-RoPE を引き継ぎ、次を加える (llama.
 2. **ハイブリッド attention**: `full_attention_interval` 毎 (Qwen4-35B は 4) に full attention、それ以外は gated DeltaNet。
    - DeltaNet: `attn_qkv_gate = [wqkv | wqkv_gate]` (行連結)。`qkv` を channel 毎の causal conv1d (`ssm_d_conv`) + silu に通し、q/k を L2 正規化 (`x / max(|x|, eps)`)。`beta = sigmoid(ssm_beta)`、`g = -exp(A_log) * softplus(alpha + dt_bias)`。
      状態 `S[dv, dk]` の更新: `S *= exp(g)`、`delta_j = (v_j - S_j · k) * beta`、`S_j += k * delta_j`、出力 `o_j = S_j · q / sqrt(dk)`。出力に `rms_norm(S) * sigmoid(z)`、`ssm_out`。
-   - Full attention: `attn_q` はヘッド毎に `[q_h | gate_h]` が交互に並ぶ。q/k はヘッド毎 RMSNorm、IM-RoPE (テキストでは位置軸が全て等しいので rotate-half と同一)、出力は `attn * sigmoid(gate)`。
+   - Full attention: `attn_q` はヘッド毎に `[q_h | gate_h]` が交互に並ぶ。q/k はヘッド毎 RMSNorm、IM-RoPE、出力は `attn * sigmoid(gate)`。
+     IM-RoPE の詳細 (project-maya SPEC 6.2): 回転するのは `rope.dimension_count` (n_rot) チャネルだけで、**各ヘッドの 4 分の 1** (partial rotary)。テキストトークンの位置成分は `(t, h, w, e) = (p, p, p, 0)` で、ペア i のセクタ `σ = i mod Σsec` が t/h/w/e のどれを使うか決める。変換器の既定セクション `[11, 11, 10, 0]` では e (0) は選ばれないので「全成分 = p」と同じ結果になる。残りのチャネルはそのまま通す。
    - QSA (sparse attention indexer): `attention.indexer.*` と `attention.compress_ratios`。compress_ratio が全て 0 なら dense にフォールバック。
 3. **PLE n-gram hash embeddings** (`ple.layers` で指定した 1 層、DeltaNet 層): 各トークンは過去 `ngram_size-1` トークンと n-gram をなし、`mixed = XOR_j ctx[j] * multiplier[j]`、`row = mixed % vocab_size[h] + offset[h]` で共有テーブル `per_layer_token_embd` から `heads_per_ngram * (ngram_size-1)` 行を集める (EOS で窓を切断)。集めた行を連結して `key_proj` / `value_proj`、`key` と残差のクエリを grouped RMSNorm、`gate = sigmoid(sign(s) * sqrt(|s|))` で `s = (key·query)/sqrt(n)`、`gated = value * gate`、grouped norm、ngram_size 倍に膨張した depthwise conv1d + silu、`hidden + gated + conv`。
 4. **MoE**: `ffn_gate_inp` (softmax top-k、正規化あり)、`ffn_*_exps`、共有エキスパート `ffn_*_shexp` とその `ffn_gate_inp_shexp` (トークン毎の sigmoid ゲート)。
@@ -58,6 +60,13 @@ HF 側は `Qwen4MoeForCausalLM` / `Qwen4ForCausalLM` / `Qwen4ExpForCausalLM` が
 * **vLLM の注意**: プレフィルチャンクの直後や `max_tokens` に達するステップでは草案が無駄になるため、ドラフトを提案しない (`_drafts_go_unused`)。
 
 ## 4. MoE オフロード (VRAM / RAM / SSD)
+
+Basalt と Project Maya は Qwen4-35B-A3B (40 層 x 256 エキスパート、11.5 GB の PLE テーブル) を 1 枚の GPU で動かすために同じ 3 層構造を採る:
+
+- **Basalt** (`docs/models/qwen4-35b-a3b.md`, `docs/architecture/continuous.md`): VRAM に載るエキスパートは常駐、残りはホスト RAM の共有 tier (会話で使うものを adaptive swap で配置)。PLE テーブルは `--ple-io direct` で SSD から必要な行だけを読み (`ram` で RAM に固定)、KV は `fp16 / int8 / nvfp4`、`--kv-resident N` で N セルだけ VRAM に置き残りをピン留め RAM に。連続バッチングはスロットを KV プールから割り当て、`--max-running` が同時実行数 (vLLM の `max_num_seqs` に相当)。
+- **Project Maya** (`docs/MEMORY.md`, `docs/qwen4moe/SPEC.md`): 「よく使うエキスパートを GPU、次を RAM、残りを NVMe SSD」に置き、会話しながら移す。VRAM + RAM の合計でモデルが収まるかを判定する。Qwen4 エンジン (`src/qwen4moe/`) は llama.cpp の PR #33626 を仕様としてゼロから書かれ、SPEC.md に正確な CPU セマンティクス (FMA の順、畳み込みの履歴、IM-RoPE の成分選択まで) を記述している。本実装の DeltaNet・hyper-connection の実装はこの SPEC の 3〜6 節と照合済み。
+
+両者とも OpenAI / Anthropic 互換 API、DFlash2 / MTP ドラフター、ビジョン (Qwen3-VL tower) を持つ。
 
 Strata の `expert_cache.cpp` は (層, エキスパート) のペアを実測プロファイル (`tools/make_profile.py`) で順位付けし、VRAM のスロットに載せるペアを決める。載らないペアはピン留めホストメモリの arena に置き、必要時にストリームする (`--expert-cache auto` で全ペント常駐させるとミスゼロ)。Qwen4-35B は 40 x 256 = 10,240 ペア。KV は `--kv int8 --kv-resident N` でホストにピン留めし、セル単位でストリーミングする (KV-streaming)。
 

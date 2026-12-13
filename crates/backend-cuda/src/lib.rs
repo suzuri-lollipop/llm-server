@@ -54,6 +54,7 @@ mod ffi {
             head_dim: i32,
             theta: f32,
             rope_type: i32,
+            rot_dim: i32,
         ) -> i32;
         pub fn lk_silu_mul(g: *const f32, u: *const f32, out: *mut f32, n: i32) -> i32;
         pub fn lk_silu(x: *const f32, out: *mut f32, n: i32) -> i32;
@@ -820,7 +821,9 @@ impl ComputeBackend for CudaBackend {
         theta: f32,
         rope_type: RopeType,
         head_dim: usize,
+        rot_dim: usize,
     ) -> Result<TensorHandle> {
+        let rot_dim = if rot_dim == 0 { head_dim } else { rot_dim };
         let x = self.buf(input)?;
         let (rows, cols) = input.try_dims2("rope")?;
         if positions.len() != rows || cols % head_dim != 0 {
@@ -857,6 +860,7 @@ impl ComputeBackend for CudaBackend {
                     head_dim as i32,
                     theta,
                     rt,
+                    rot_dim as i32,
                 )
             },
             "rope",
@@ -1527,10 +1531,10 @@ mod tests {
         for (rt, name) in [(RopeType::NeoX, "neox"), (RopeType::Norm, "norm")] {
             let pos = vec![0u32, 1, 2, 7, 9];
             let got = b
-                .get_floats(&b.rope(&tx, &pos, 10000.0, rt, 16).unwrap())
+                .get_floats(&b.rope(&tx, &pos, 10000.0, rt, 16, 16).unwrap())
                 .unwrap();
             let exp = cpu
-                .get_floats(&cpu.rope(&tx_cpu, &pos, 10000.0, rt, 16).unwrap())
+                .get_floats(&cpu.rope(&tx_cpu, &pos, 10000.0, rt, 16, 16).unwrap())
                 .unwrap();
             assert!(
                 maxdiff(&got, &exp) < 1e-5,

@@ -123,24 +123,25 @@ extern "C" int lk_rmsnorm(const float * x, const float * w, float * out, int row
     return 0;
 }
 
-__global__ void k_rope(float * __restrict__ x, const int * __restrict__ pos, int n_tokens, int n_heads, int head_dim, float theta, int rope_type) {
+// rot_dim leading dimensions of each head rotate (partial rotary); the rest pass through
+__global__ void k_rope(float * __restrict__ x, const int * __restrict__ pos, int n_tokens, int n_heads, int head_dim, float theta, int rope_type, int rot_dim) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    int pairs_per_token = n_heads * (head_dim / 2);
+    int pairs_per_token = n_heads * (rot_dim / 2);
     if (idx >= n_tokens * pairs_per_token) return;
     int t = idx / pairs_per_token;
     int r = idx % pairs_per_token;
-    int h = r / (head_dim / 2);
-    int i = r % (head_dim / 2);
+    int h = r / (rot_dim / 2);
+    int i = r % (rot_dim / 2);
     float p = (float) pos[t];
-    float freq = powf(theta, -2.0f * (float) i / (float) head_dim);
+    float freq = powf(theta, -2.0f * (float) i / (float) rot_dim);
     float ang = p * freq;
     float s, c;
     sincosf(ang, &s, &c);
     float * row = x + ((size_t) t * n_heads + h) * head_dim;
-    if (rope_type == 0) { // NeoX: pairs (i, i + half)
-        float x0 = row[i], x1 = row[i + head_dim / 2];
+    if (rope_type == 0) { // NeoX: pairs (i, i + half) within the rotated dims
+        float x0 = row[i], x1 = row[i + rot_dim / 2];
         row[i]            = x0 * c - x1 * s;
-        row[i + head_dim / 2] = x0 * s + x1 * c;
+        row[i + rot_dim / 2] = x0 * s + x1 * c;
     } else { // Norm: pairs (2i, 2i + 1)
         float x0 = row[2 * i], x1 = row[2 * i + 1];
         row[2 * i]     = x0 * c - x1 * s;
@@ -148,10 +149,10 @@ __global__ void k_rope(float * __restrict__ x, const int * __restrict__ pos, int
     }
 }
 
-extern "C" int lk_rope(float * x, const int * pos, int n_tokens, int n_heads, int head_dim, float theta, int rope_type) {
-    int n = n_tokens * n_heads * (head_dim / 2);
+extern "C" int lk_rope(float * x, const int * pos, int n_tokens, int n_heads, int head_dim, float theta, int rope_type, int rot_dim) {
+    int n = n_tokens * n_heads * (rot_dim / 2);
     int threads = 256;
-    k_rope<<<(n + threads - 1) / threads, threads>>>(x, pos, n_tokens, n_heads, head_dim, theta, rope_type);
+    k_rope<<<(n + threads - 1) / threads, threads>>>(x, pos, n_tokens, n_heads, head_dim, theta, rope_type, rot_dim);
     CHECK(cudaGetLastError());
     return 0;
 }

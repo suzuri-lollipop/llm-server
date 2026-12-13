@@ -200,7 +200,10 @@ pub trait ComputeBackend: Send + Sync {
     fn rmsnorm(&self, input: &TensorHandle, weight_prefix: &str, eps: f32) -> Result<TensorHandle>;
 
     /// Rotary position embedding on `[num_tokens, num_heads * head_dim]`.
-    /// `head_dim` fixes the pairing of the rotation.
+    /// `head_dim` fixes the pairing of the rotation; `rot_dim` (<= head_dim,
+    /// even) is the number of leading head dimensions that rotate, the rest
+    /// pass through unchanged (partial rotary, `rope.dimension_count`).
+    #[allow(clippy::too_many_arguments)]
     fn rope(
         &self,
         input: &TensorHandle,
@@ -208,6 +211,7 @@ pub trait ComputeBackend: Send + Sync {
         theta: f32,
         rope_type: RopeType,
         head_dim: usize,
+        rot_dim: usize,
     ) -> Result<TensorHandle>;
 
     /// RMSNorm applied independently to every `head_dim`-sized group of the

@@ -372,6 +372,9 @@ pub fn read_model_config(file: &GgufFile) -> Result<ModelConfig> {
         rms_norm_eps: f("attention.layer_norm_rms_epsilon", 1e-5),
         rope_theta: f("rope.freq_base", 10000.0),
         rope_type: rope_type_for_arch(&arch),
+        rope_dimension_count: ak("rope.dimension_count")
+            .and_then(GgufValue::as_u64)
+            .map(|v| v as usize),
         max_position_embeddings: u("context_length", 2048)?,
         head_dim,
         num_experts,

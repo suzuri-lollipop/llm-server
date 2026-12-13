@@ -107,8 +107,9 @@ fn transformer_forward(
         } else {
             (q, k)
         };
-        let q = be.rope(&q, positions, theta, rope_type, hd)?;
-        let k = be.rope(&k, positions, theta, rope_type, hd)?;
+        let rot = cfg.rope_dimension_count.unwrap_or(hd);
+        let q = be.rope(&q, positions, theta, rope_type, hd, rot)?;
+        let k = be.rope(&k, positions, theta, rope_type, hd, rot)?;
         let attn = be.attention(&q, &k, &v, &attn_p, ctx)?;
         let attn = be.linear(&attn, &format!("{attn_p}.o_proj"), profile)?;
         h = be.add(&residual, &attn)?;

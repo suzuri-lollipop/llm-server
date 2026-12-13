@@ -53,7 +53,7 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture               
 
 ## 参照リポジトリ (gitignore)
 
-`refs/` はコミットされません。設計上の参照は vLLM / SGLang / Strata / TensorRT-LLM / TensorRT-Edge-LLM / LiteRT-LM / infr / Pyxis / ExLlamaV3 / Kapitsa で、`docs/ir/` にファイル単位で抽出しています。llama.cpp は GGUF 形式とオラクル (数値の物差し) としてのみ使います (速度の比較対象ではありません)。
+`refs/` はコミットされません。設計上の参照は vLLM / SGLang / Strata / TensorRT-LLM / TensorRT-Edge-LLM / LiteRT-LM / infr / Pyxis / ExLlamaV3 / Kapitsa / Basalt / Project Maya で、`docs/ir/` にファイル単位で抽出しています。llama.cpp は GGUF 形式とオラクル (数値の物差し) としてのみ使います (速度の比較対象ではありません)。
 
 ```bash
 git clone --depth 1 https://github.com/ggml-org/llama.cpp.git refs/llama.cpp

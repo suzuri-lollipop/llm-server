@@ -137,6 +137,9 @@ pub fn add(a: &[f32], b: &[f32], out: &mut [f32]) {
 /// Rotary embedding for one token row.
 ///
 /// `x` is `[num_heads, head_dim]`; `rope_type` selects the pairing.
+/// `rot_dim` (even, <= head_dim) leading dimensions of each head rotate; the
+/// rest pass through (partial rotary). Frequencies are spaced over `rot_dim`.
+#[allow(clippy::too_many_arguments)]
 pub fn rope_row(
     x: &mut [f32],
     num_heads: usize,
@@ -144,15 +147,17 @@ pub fn rope_row(
     pos: u32,
     theta: f32,
     rope_type: engine_core::RopeType,
+    rot_dim: usize,
 ) {
+    let rot = if rot_dim == 0 { head_dim } else { rot_dim };
     match rope_type {
         engine_core::RopeType::None => {}
         engine_core::RopeType::NeoX => {
-            let half = head_dim / 2;
+            let half = rot / 2;
             for h in 0..num_heads {
                 let r = &mut x[h * head_dim..(h + 1) * head_dim];
                 for i in 0..half {
-                    let freq = theta.powf(-(2.0 * i as f32) / head_dim as f32);
+                    let freq = theta.powf(-(2.0 * i as f32) / rot as f32);
                     let angle = pos as f32 * freq;
                     let (s, c) = angle.sin_cos();
                     let x0 = r[i];
@@ -165,8 +170,8 @@ pub fn rope_row(
         engine_core::RopeType::Norm => {
             for h in 0..num_heads {
                 let r = &mut x[h * head_dim..(h + 1) * head_dim];
-                for i in 0..head_dim / 2 {
-                    let freq = theta.powf(-(2.0 * i as f32) / head_dim as f32);
+                for i in 0..rot / 2 {
+                    let freq = theta.powf(-(2.0 * i as f32) / rot as f32);
                     let angle = pos as f32 * freq;
                     let (s, c) = angle.sin_cos();
                     let x0 = r[2 * i];
@@ -220,14 +225,14 @@ mod tests {
         let (h, d) = (1usize, 8usize);
         let orig: Vec<f32> = (0..d).map(|i| i as f32 + 0.5).collect();
         let mut neox = orig.clone();
-        rope_row(&mut neox, h, d, 7, 10000.0, engine_core::RopeType::NeoX);
+        rope_row(&mut neox, h, d, 7, 10000.0, engine_core::RopeType::NeoX, d);
         // permute: pairs (i, i+half) become adjacent: [x0, x4, x1, x5, x2, x6, x3, x7]
         let mut perm = vec![0f32; d];
         for i in 0..d / 2 {
             perm[2 * i] = orig[i];
             perm[2 * i + 1] = orig[i + d / 2];
         }
-        rope_row(&mut perm, h, d, 7, 10000.0, engine_core::RopeType::Norm);
+        rope_row(&mut perm, h, d, 7, 10000.0, engine_core::RopeType::Norm, d);
         for i in 0..d / 2 {
             assert!((perm[2 * i] - neox[i]).abs() < 1e-5);
             assert!((perm[2 * i + 1] - neox[i + d / 2]).abs() < 1e-5);

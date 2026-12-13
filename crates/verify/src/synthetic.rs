@@ -118,6 +118,7 @@ impl Spec {
             rms_norm_eps: 1e-5,
             rope_theta: 1_000_000.0,
             rope_type: self.rope_type,
+            rope_dimension_count: None,
             max_position_embeddings: self.context,
             head_dim: self.hidden / self.heads,
             num_experts: self.num_experts,
@@ -485,12 +486,19 @@ pub fn write_qwen4_with(
     u32k(&mut w, format!("{a}.attention.value_length"), sh.dh as u32);
     w.add_f32(format!("{a}.attention.layer_norm_rms_epsilon"), 1e-5);
     w.add_f32(format!("{a}.rope.freq_base"), 1_000_000.0);
+    u32k(
+        &mut w,
+        format!("{a}.rope.dimension_count"),
+        (sh.dh / 4) as u32,
+    ); // partial rotary: a quarter of each head
     w.add_metadata(
         format!("{a}.rope.dimension_sections"),
+        // sections whose every sector selects the t/h/w component (so the
+        // engine's "all components equal the text position" holds exactly)
         GgufValue::Array(vec![
-            GgufValue::U32(16),
-            GgufValue::U32(8),
-            GgufValue::U32(8),
+            GgufValue::U32(3),
+            GgufValue::U32(3),
+            GgufValue::U32(2),
             GgufValue::U32(0),
         ]),
     );

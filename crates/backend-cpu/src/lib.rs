@@ -372,13 +372,20 @@ impl ComputeBackend for CpuBackend {
         theta: f32,
         rope_type: RopeType,
         head_dim: usize,
+        rot_dim: usize,
     ) -> Result<TensorHandle> {
         let x = self.tensor(input)?;
         let (rows, cols) = input.try_dims2("rope")?;
+        let rot_dim = if rot_dim == 0 { head_dim } else { rot_dim };
         if positions.len() != rows {
             return Err(EngineError::TensorShape(format!(
                 "rope: {} positions for {rows} tokens",
                 positions.len()
+            )));
+        }
+        if rot_dim > head_dim || rot_dim % 2 != 0 {
+            return Err(EngineError::TensorShape(format!(
+                "rope: rot_dim {rot_dim} for head_dim {head_dim}"
             )));
         }
         if head_dim == 0 || cols % head_dim != 0 {
@@ -394,7 +401,7 @@ impl ComputeBackend for CpuBackend {
         out.par_chunks_exact_mut(cols)
             .zip(positions)
             .for_each(|(row, &pos)| {
-                kernels::rope_row(row, n_heads, head_dim, pos, theta, rope_type);
+                kernels::rope_row(row, n_heads, head_dim, pos, theta, rope_type, rot_dim);
             });
         Ok(TensorHandle::matrix(rows, cols, Arc::new(out)))
     }

@@ -248,8 +248,22 @@ impl Qwen4ForCausalLM {
         // the rotation is the rotate-half (NEOX) one.
         let theta = self.cfg.rope_theta;
         let (q, k) = (
-            be.rope(&q, positions, theta, RopeType::NeoX, dh)?,
-            be.rope(&k, positions, theta, RopeType::NeoX, dh)?,
+            be.rope(
+                &q,
+                positions,
+                theta,
+                RopeType::NeoX,
+                dh,
+                self.cfg.rope_dimension_count.unwrap_or(dh),
+            )?,
+            be.rope(
+                &k,
+                positions,
+                theta,
+                RopeType::NeoX,
+                dh,
+                self.cfg.rope_dimension_count.unwrap_or(dh),
+            )?,
         );
         let a = be.attention(&q, &k, &v, &format!("{lp}.self_attn"), ctx)?;
         let a = be.mul(&a, &be.sigmoid(&gate)?)?;

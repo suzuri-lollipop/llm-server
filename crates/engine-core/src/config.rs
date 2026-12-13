@@ -226,6 +226,10 @@ pub struct ModelConfig {
     pub rms_norm_eps: f32,
     pub rope_theta: f32,
     pub rope_type: RopeType,
+    /// Number of head dimensions that rotate (`rope.dimension_count`); the
+    /// rest pass through. `None` rotates the whole head. Qwen4 rotates a
+    /// quarter of each head.
+    pub rope_dimension_count: Option<usize>,
     pub max_position_embeddings: usize,
     /// Usually `hidden_size / num_attention_heads`; stored explicitly so that
     /// models with a different head size (e.g. some hybrid models) still work.
@@ -425,6 +429,7 @@ mod tests {
                 rms_norm_eps: 1e-5,
                 rope_theta: 10000.0,
                 rope_type: RopeType::NeoX,
+                rope_dimension_count: None,
                 max_position_embeddings: 512,
                 head_dim: 0,
                 num_experts: 0,

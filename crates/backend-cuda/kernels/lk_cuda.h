@@ -19,7 +19,7 @@ int lk_cuda_synchronize(void);
 const char * lk_cuda_last_error(void);
 
 int lk_rmsnorm(const float * x, const float * w, float * out, int rows, int cols, float eps);
-int lk_rope(float * x, const int * pos, int n_tokens, int n_heads, int head_dim, float theta, int rope_type);
+int lk_rope(float * x, const int * pos, int n_tokens, int n_heads, int head_dim, float theta, int rope_type, int rot_dim);
 int lk_silu_mul(const float * g, const float * u, float * out, int n);
 int lk_add(const float * a, const float * b, float * out, int n);
 int lk_sigmoid(const float * x, float * out, int n);
