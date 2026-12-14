@@ -3818,7 +3818,7 @@ impl CudaBackend {
         // down as streams were added; tiling keeps the step's weight traffic
         // flat in the batch size (the vLLM-style scaling).
         let max_per_expert = gpu.experts.iter().map(|e| e.2).max().unwrap_or(0);
-        if max_per_expert > 1 {
+        if max_per_expert > 16 {
             const TILE: usize = 16;
             let mut groups: Vec<(usize, usize, usize)> = Vec::new(); // (ptr, pair0, m)
             for &(ptr, first, len) in &gpu.experts {
