@@ -121,19 +121,25 @@ impl Tokenizer {
                     .unk_token(meta.tokens.first().cloned().unwrap_or_default())
                     .build()
                     .map_err(TokenizerError::Tokenizer)?;
-                let pattern = pre_regex(meta.pre.as_deref()).ok_or_else(|| {
+                let patterns = pre_regexes(meta.pre.as_deref()).ok_or_else(|| {
                     TokenizerError::Format(format!("unknown pre-tokenizer {:?}", meta.pre))
                 })?;
-                let split = Split::new(
-                    SplitPattern::Regex(pattern.to_string()),
-                    SplitDelimiterBehavior::Isolated,
-                    false,
-                )
-                .map_err(|e| TokenizerError::Format(e.to_string()))?;
-                let pre = Sequence::new(vec![
-                    PreTokenizerWrapper::Split(split),
-                    PreTokenizerWrapper::ByteLevel(ByteLevel::new(false, true, false)),
-                ]);
+                // several regexes split in turn (llama.cpp's gpt2 pre-tokenizer
+                // with more than one expression); each keeps its matches
+                let mut steps: Vec<PreTokenizerWrapper> = Vec::with_capacity(patterns.len() + 1);
+                for pattern in patterns {
+                    let split = Split::new(
+                        SplitPattern::Regex(pattern.to_string()),
+                        SplitDelimiterBehavior::Isolated,
+                        false,
+                    )
+                    .map_err(|e| TokenizerError::Format(e.to_string()))?;
+                    steps.push(PreTokenizerWrapper::Split(split));
+                }
+                steps.push(PreTokenizerWrapper::ByteLevel(ByteLevel::new(
+                    false, true, false,
+                )));
+                let pre = Sequence::new(steps);
                 let mut tok = HfTokenizer::new(ModelWrapper::BPE(bpe))
                     .with_pre_tokenizer(Some(PreTokenizerWrapper::Sequence(pre)))
                     .with_decoder(Some(DecoderWrapper::ByteLevel(ByteLevel::new(
@@ -238,7 +244,7 @@ impl Tokenizer {
             return Ok(out);
         };
         let mut env = minijinja::Environment::new();
-        let tpl = rewrite_get_calls(&rewrite_generation_tags(tpl));
+        let tpl = rewrite_format_calls(&rewrite_get_calls(&rewrite_generation_tags(tpl)));
         env.add_template("chat", &tpl)
             .map_err(|e| TokenizerError::Template(e.to_string()))?;
         // `map.get(key[, default])` of HF templates, rewritten to a call
@@ -317,6 +323,56 @@ fn rewrite_get_calls(tpl: &str) -> String {
         i = at + 5;
     }
     out.push_str(&tpl[i..]);
+    out
+}
+
+/// `'a{}b'.format(X)` -> `'a' ~ X ~ 'b'` (Hunyuan's templates build their
+/// special tokens with Python's `str.format`; minijinja has no method
+/// `format`). Literals are in single quotes and hold exactly one `{}`.
+fn rewrite_format_calls(tpl: &str) -> String {
+    let mut out = String::with_capacity(tpl.len());
+    let mut rest = tpl;
+    while let Some(i) = rest.find(".format(") {
+        let head = &rest[..i];
+        // the literal closes right before `.format(`; find both quotes
+        let Some(close_q) = head.rfind('\'') else {
+            break;
+        };
+        let Some(open) = head[..close_q].rfind('\'') else {
+            break;
+        };
+        let inner = &head[open + 1..close_q];
+        if inner.contains('\'') || !inner.contains("{}") {
+            out.push_str(&rest[..i + ".format(".len()]);
+            rest = &rest[i + ".format(".len()..];
+            continue;
+        }
+        let after = &rest[i + ".format(".len()..];
+        let Some(close) = after.find(')') else {
+            break;
+        };
+        let arg = after[..close].trim();
+        if arg.is_empty()
+            || !arg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+        {
+            out.push_str(&rest[..i + ".format(".len()]);
+            rest = &rest[i + ".format(".len()..];
+            continue;
+        }
+        let (a, b) = inner.split_once("{}").unwrap_or((inner, ""));
+        out.push_str(&rest[..open]);
+        out.push('\'');
+        out.push_str(a);
+        out.push_str("' ~ ");
+        out.push_str(arg);
+        out.push_str(" ~ '");
+        out.push_str(b);
+        out.push('\'');
+        rest = &after[close + 1..];
+    }
+    out.push_str(rest);
     out
 }
 
@@ -431,21 +487,31 @@ fn id_of(tok: &HfTokenizer, t: &serde_json::Value) -> Option<u32> {
 }
 
 /// Pre-tokenizer regex for the known `tokenizer.ggml.pre` values.
-fn pre_regex(pre: Option<&str>) -> Option<&'static str> {
+/// The regexes of a pre-tokenizer, applied to the pieces in turn.
+fn pre_regexes(pre: Option<&str>) -> Option<&'static [&'static str]> {
     Some(match pre? {
-        "qwen2" | "qwen" => {
-            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-        }
+        "qwen2" | "qwen" => &[
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        ],
         // Qwen3.5 / Qwen4: letters cover combining marks, contractions are
         // case-insensitive; the GGUF merges list carries one split per token
-        "qwen35" | "qwen4" => {
-            r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-        }
+        "qwen35" | "qwen4" => &[
+            r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        ],
         "gpt-2" | "default" => {
-            r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?'\S)|\s+"
+            &[r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?'\S)|\s+"]
         }
-        "llama-bpe" | "deepseek-llama" => {
-            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        "llama-bpe" | "deepseek-llama" => &[
+            r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        ],
+        // Hunyuan Hy4 (llama.cpp LLAMA_VOCAB_PRE_TYPE_HY_V4): numbers up to
+        // three digits, CJK runs, then the DeepSeek-V3 pattern
+        "hy_v4" => {
+            return Some(&[
+                r"\p{N}{1,3}",
+                r"[一-龥぀-ゟ゠-ヿ]+",
+                r##"[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"##,
+            ])
         }
         _ => return None,
     })
@@ -516,5 +582,20 @@ mod tests {
         let text = t.decode(&ids, true).unwrap();
         assert!(text.contains("Once upon a time"), "{text}");
         assert!(text.contains("little girl"), "{text}");
+    }
+}
+
+#[cfg(test)]
+mod format_rewrite_tests {
+    use super::*;
+
+    #[test]
+    fn format_calls_become_concatenation() {
+        let tpl = "{%- set a = '<｜hy_start{}｜>'.format(HYTK) %}\n{%- set b = 'x{}'.format(HYTK) -%}\nplain .format( text\n";
+        let out = rewrite_format_calls(tpl);
+        assert_eq!(
+            out,
+            "{%- set a = '<｜hy_start' ~ HYTK ~ '｜>' %}\n{%- set b = 'x' ~ HYTK ~ '' -%}\nplain .format( text\n"
+        );
     }
 }

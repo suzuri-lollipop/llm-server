@@ -17,7 +17,10 @@ crates/
   scheduler     Chunked Prefill (decode 優先, 予算分離), RECOMPUTE プリエンプション, KVConnector (no-op)
   engines       Engine A: LowLatencyEngine (n-gram 投機的デコード, ホットスワップ)
                 Engine B: HighThroughputEngine + ForwardStream (overlap scheduler)
-  models        Llama / Qwen3 系 dense, Qwen3-MoE / Qwen2-MoE, Qwen4 (`qwen4exp`: hyper-connections, gated DeltaNet,
+  basalt        `.basalt` v2 コンテナ (Basalt の Hy4-flash パック) のリーダ: セクション / meta / dense.index / experts.layout、
+                ゼロコピーの重み、エキスパートと Engram テーブルの RAM staging
+  models        Llama / Qwen3 系 dense, Qwen3-MoE / Qwen2-MoE, Hy4-flash (`hy4flash`: 恒等 hyper-connections, 吸収 MLA + sink,
+                pooled indexer の sparse 層 / sliding-window 層, Engram, 潜在 MoE 512 専門家; docs/hy4-flash.md), Qwen4 (`qwen4exp`: hyper-connections, gated DeltaNet,
                 gated attention, PLE n-gram 埋め込み, MoE + 共有エキスパート), 統一コンストラクタ (config, prefix)
   llm-tokenizer GGUF / tokenizer.json からのトークナイザ, Jinja チャットテンプレート
   server        OpenAI 互換 (/v1/chat/completions, /v1/completions, /v1/models) と
@@ -40,6 +43,10 @@ cargo build --release -p server -p verify -p bench --features cuda   # CUDA 有�
 ./target/release/llm-server --model models/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf --port 8080
 # GPU (24 GB): experts requantized to Q4_K so they stay resident (docs/perf.md §2)
 ./target/release/llm-server --model models/Qwen4-35B-A3B-Q8_0Q4K-00001-of-00002.gguf --backend cuda --port 8080
+
+# Hy4-flash (Basalt パック, 148 GiB): GPU にエキスパートのホットティア、残りはページロック RAM から (docs/hy4-flash.md)
+./target/release/llm-server --model models/Hy4-flash-NVFP4.basalt --backend cuda --host-experts \
+    --expert-profile refs/basalt/data/profiles/hy4flash-42x512.prof --port 8080 --max-seqs 8
 
 # サーバ (OpenAI / Anthropic 互換)
 ./target/release/llm-server --model models/your-model-Q4_K_M.gguf --port 8080
@@ -66,7 +73,7 @@ refs/oracle/llama_tokenize model.gguf                                  # llama.c
 
 ## 参照リポジトリ (gitignore)
 
-`refs/` はコミットされません。設計上の参照は vLLM / SGLang / Strata / TensorRT-LLM / TensorRT-Edge-LLM / LiteRT-LM / infr / Pyxis / ExLlamaV3 / Kapitsa / Basalt / Project Maya で、`docs/ir/` にファイル単位で抽出しています。llama.cpp は GGUF 形式とオラクル (数値の物差し) としてのみ使います (速度の比較対象ではありません)。
+`refs/` はコミットされません。設計上の参照は vLLM / SGLang / Strata / TensorRT-LLM / TensorRT-Edge-LLM / LiteRT-LM / infr / Pyxis / ExLlamaV3 / Kapitsa / Basalt / Project Maya で、`docs/ir/` にファイル単位で抽出しています (Basalt のルーティングプロファイル `data/profiles/hy4flash-42x512.prof` はエキスパートティアの事前充填に使うため `refs/basalt` のチェックアウトが必要)。llama.cpp は GGUF 形式とオラクル (数値の物差し) としてのみ使います (速度の比較対象ではありません)。
 
 ```bash
 git clone --depth 1 https://github.com/ggml-org/llama.cpp.git refs/llama.cpp
@@ -88,6 +95,7 @@ cmake -B refs/llama.cpp/build -S refs/llama.cpp -DGGML_CUDA=OFF -DLLAMA_CURL=OFF
 | 性能 (合成 MoE, 256 tok prefill + 32 tok decode) | CUDA 785 tok/s (decode), 14.3k tok/s (prefill) vs CPU 56 tok/s |
 | 性能 (実 Qwen4-35B-A3B Q8_0, CPU 44 物理コア) | decode **3.9 tok/s** (最適化前 2.0)。GPU 300 tok/s への計画は `docs/perf.md` |
 | **実 Qwen4-35B-A3B on CUDA** (RTX PRO 4000 Blackwell 24 GB, Q8_0 dense + Q4_K experts resident, PLE table on host) | `verify cross` max logit 差 **1.8e-5** vs CPU、decode **75 tok/s** (CUDA Graph 再生、Q8_0 デコード GEMV、射影 / hc ミキサー / 共有エキスパートの融合、MoE 行内積のベクトル化、デバイス側サンプリング)。Qwen4 の層 (attention head_dim 256, DeltaNet, hyper-connection, PLE, fused MoE) を CUDA に実装 |
+| **Hy4-flash (合成 `hy_v4_flash` GGUF, 全部品)** vs llama.cpp | max logit 差 **2.7e-7** (F32)、argmax 全一致。NVFP4 / E4M3 逆量子化は ggml と bit-exact。CUDA vs CPU **3.3e-7**。実パックは CUDA で Basalt (同一重み) の出力と一致 (`docs/hy4-flash.md`) |
 | **実 Qwen4-35B-A3B** (Unsloth GGUF, CPU) | F16 重みで llama.cpp と max logit 差 **4.1e-4** (8 ステップ argmax 全一致)、`verify sched` bit-identical、トークナイザ完全一致、`/v1/chat/completions` で応答 (`docs/models.md` §7) |
 
 ## 自己改善ループ (Phase 5)

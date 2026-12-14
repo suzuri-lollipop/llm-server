@@ -76,6 +76,16 @@ const CASES: &[Case] = &[
         ggml_id: 14,
         f16_at: &[208],
     },
+    Case {
+        qt: QuantType::Nvfp4,
+        ggml_id: 40,
+        f16_at: &[],
+    },
+    Case {
+        qt: QuantType::E4M3,
+        ggml_id: 43,
+        f16_at: &[],
+    },
 ];
 
 fn oracle() -> Option<std::path::PathBuf> {
@@ -110,6 +120,13 @@ fn dequantizers_match_ggml() {
         match c.qt {
             QuantType::Fp16 => bytes.chunks_mut(2).for_each(|b| b[1] &= 0x7b),
             QuantType::Bf16 => bytes.chunks_mut(2).for_each(|b| b[1] &= 0x7f),
+            // E4M3: 0x7F / 0xFF are NaN, which never compares equal
+            QuantType::E4M3 => bytes.iter_mut().for_each(|b| {
+                if *b & 0x7f == 0x7f {
+                    *b &= !0x80;
+                    *b ^= 1;
+                }
+            }),
             _ => {}
         }
         let blocks = bytes.chunks_mut(bpb);

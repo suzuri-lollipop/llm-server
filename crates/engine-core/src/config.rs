@@ -24,6 +24,14 @@ pub enum QuantType {
     /// EXL3 (Trellis-quantized, ExLlamaV3). Not yet loadable; reserved so that
     /// the config/policy layer can already express it.
     Exl3,
+    /// NVFP4 (ggml type 40): blocks of 64 values = four 16-value sub-blocks,
+    /// each an E2M1 code per value with one UE4M3 scale; 36 bytes per block.
+    /// A matrix-level FP32 scale (the "tensor scale") is applied by the
+    /// loader on top of the block scales.
+    Nvfp4,
+    /// E4M3 (ggml type 43, `F8_E4M3`): one 8-bit floating value per byte, no
+    /// scale. Used by the Hy4-flash Engram table.
+    E4M3,
 }
 
 impl QuantType {
@@ -41,6 +49,8 @@ impl QuantType {
             }
             // Trellis quantization works on groups of 16 weights.
             QuantType::Exl3 => 16,
+            QuantType::Nvfp4 => 64,
+            QuantType::E4M3 => 1,
         }
     }
 
@@ -61,6 +71,9 @@ impl QuantType {
             QuantType::Q5K => 176,
             QuantType::Q6K => 210,
             QuantType::Exl3 => return None,
+            // four UE4M3 scales + 32 bytes of packed E2M1 nibbles
+            QuantType::Nvfp4 => 36,
+            QuantType::E4M3 => 1,
         })
     }
 
@@ -102,6 +115,8 @@ impl QuantType {
             "q5k" => QuantType::Q5K,
             "q6k" => QuantType::Q6K,
             "exl3" => QuantType::Exl3,
+            "nvfp4" => QuantType::Nvfp4,
+            "e4m3" | "f8e4m3" => QuantType::E4M3,
             _ => return None,
         })
     }
@@ -125,6 +140,8 @@ impl std::fmt::Display for QuantType {
             QuantType::Q5K => "Q5_K",
             QuantType::Q6K => "Q6_K",
             QuantType::Exl3 => "EXL3",
+            QuantType::Nvfp4 => "NVFP4",
+            QuantType::E4M3 => "E4M3",
         };
         f.write_str(s)
     }
@@ -220,6 +237,168 @@ impl Qwen4Config {
     }
 }
 
+/// Hyper-parameters of Tencent Hy4-flash (`hy4flash`, the `hy_v4_flash`
+/// architecture of llama.cpp): 42 layers over `hc_count` identity
+/// hyper-connection streams, MLA over one 512-wide latent with attention
+/// sinks and a sigmoid output gate, a hybrid of sparse-attention layers
+/// (pooled indexer, `indexer_top_k` cells) and sliding-window layers, Engram
+/// n-gram hash tables, and routed experts working in a 1,536-wide latent.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hy4Config {
+    /// Identity hyper-connection streams (`hyper_connection.count`).
+    pub hc_count: usize,
+    pub hc_eps: f32,
+    pub hc_magnitude: f32,
+    /// MLA: low-rank widths (`q_lora_rank`, `kv_lora_rank`), the per-head
+    /// key size before absorption (`key_length_mla` = nope + rope), the
+    /// rope dimension, and the per-head value size (`value_length_mla`).
+    pub q_lora_rank: usize,
+    pub kv_lora_rank: usize,
+    pub key_length_mla: usize,
+    pub value_length_mla: usize,
+    pub rope_dim: usize,
+    /// Per layer: query heads (32 on sparse layers, 64 on window layers).
+    pub head_counts: Vec<usize>,
+    /// Per layer: a sliding-window layer (`sliding_window_pattern`).
+    pub is_swa: Vec<bool>,
+    /// Per layer: owns an indexer (the sparse layers).
+    pub is_indexed: Vec<bool>,
+    pub sliding_window: usize,
+    /// RoPE bases of the sparse / window layers (`rope.freq_base`,
+    /// `rope.freq_base_swa`).
+    pub rope_theta: f32,
+    pub rope_theta_swa: f32,
+    /// Indexer: heads, key length, pool size, cells kept, tail selection.
+    pub indexer_heads: usize,
+    pub indexer_key_length: usize,
+    pub indexer_kpool: usize,
+    pub indexer_top_k: usize,
+    pub indexer_select_tail: bool,
+    /// Routed experts work in this latent width (`expert_latent_length`).
+    pub expert_latent: usize,
+    /// Expert FFN width (`expert_feed_forward_length`).
+    pub expert_ffn: usize,
+    /// Router: gating (`false` = softmax, `true` = sigmoid), selection bias,
+    /// renormalize the kept weights, scale after normalization.
+    pub router_sigmoid: bool,
+    pub expert_weights_scale: f32,
+    /// SwiGLU clamp of the routed experts (`swiglu_clamp_exp`, 0 = none).
+    pub swiglu_clamp: f32,
+    /// Engram n-gram hash tables (one shared table, several layers).
+    pub engram: Option<EngramConfig>,
+    /// Layers that carry a dense FFN instead of experts (`leading_dense_block_count`).
+    pub dense_layers: usize,
+}
+
+impl Hy4Config {
+    pub fn is_swa(&self, layer: usize) -> bool {
+        self.is_swa.get(layer).copied().unwrap_or(false)
+    }
+
+    pub fn is_indexed(&self, layer: usize) -> bool {
+        self.is_indexed.get(layer).copied().unwrap_or(false)
+    }
+
+    pub fn heads(&self, layer: usize) -> usize {
+        self.head_counts.get(layer).copied().unwrap_or(0)
+    }
+
+    pub fn is_dense_ffn(&self, layer: usize) -> bool {
+        layer < self.dense_layers
+    }
+
+    /// Cache row width: the normed latent followed by the roped key part.
+    pub fn cache_row(&self) -> usize {
+        self.kv_lora_rank + self.rope_dim
+    }
+
+    pub fn is_engram(&self, layer: usize) -> bool {
+        self.engram
+            .as_ref()
+            .map(|e| e.layers.contains(&layer))
+            .unwrap_or(false)
+    }
+}
+
+/// Engram: hashed n-gram rows of one shared E4M3 table, added to the
+/// residual streams of the layers that carry the module.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngramConfig {
+    pub layers: Vec<usize>,
+    pub ngram_size: usize,
+    pub heads_per_ngram: usize,
+    /// Row width of the table (`embedding_length_per_layer`).
+    pub head_dim: usize,
+    /// Hash multipliers, one per n-gram position, repeated per module.
+    pub layer_multipliers: Vec<u64>,
+    /// Bucket offset and size of every head of every module
+    /// (`[module][column]`).
+    pub head_offsets: Vec<u64>,
+    pub head_vocab_sizes: Vec<u64>,
+    pub pad_token_id: u32,
+    /// Maps a vocabulary id to the hashed id (`engram.token_map`); tokens
+    /// outside the map cannot be hashed.
+    pub token_map: Vec<i32>,
+}
+
+impl EngramConfig {
+    /// Rows gathered per token per Engram layer.
+    pub fn num_heads(&self) -> usize {
+        (self.ngram_size - 1) * self.heads_per_ngram
+    }
+
+    /// Row ids of the `ngram_size - 1` hashed n-grams ending at `token`,
+    /// whose `ngram_size - 1` predecessors are `prev` (oldest first, padded
+    /// with the pad id when the history is short). `None` for a token that
+    /// cannot be hashed (an image position).
+    pub fn hash(&self, module: usize, token: u32, prev: &[u32]) -> (Vec<u32>, bool) {
+        let n_gram = self.ngram_size;
+        let n_head = self.heads_per_ngram;
+        let cols = self.num_heads();
+        let mult = &self.layer_multipliers[module * n_gram..(module + 1) * n_gram];
+        let offs = &self.head_offsets[module * cols..(module + 1) * cols];
+        let sizes = &self.head_vocab_sizes[module * cols..(module + 1) * cols];
+        let cid = |t: u32| -> Option<i64> {
+            self.token_map
+                .get(t as usize)
+                .copied()
+                .map(|c| c as i64)
+                .filter(|&c| c >= 0)
+        };
+        let pad = cid(self.pad_token_id).unwrap_or(0) as u64;
+        let mut toks = vec![0u64; n_gram];
+        let valid = match cid(token) {
+            Some(c) => {
+                toks[0] = c as u64;
+                true
+            }
+            None => {
+                toks[0] = pad;
+                false
+            }
+        };
+        for (s, t) in toks.iter_mut().enumerate().skip(1) {
+            // the s-th predecessor, or the pad id when the history is short
+            let idx = prev.len() as isize - s as isize;
+            *t = if idx < 0 {
+                pad
+            } else {
+                cid(prev[idx as usize]).map(|c| c as u64).unwrap_or(pad)
+            };
+        }
+        let mut rows = Vec::with_capacity(cols);
+        let mut rolling = toks[0].wrapping_mul(mult[0]);
+        for o in 1..n_gram {
+            rolling ^= toks[o].wrapping_mul(mult[o]);
+            for h in 0..n_head {
+                let col = (o - 1) * n_head + h;
+                rows.push((rolling % sizes[col] + offs[col]) as u32);
+            }
+        }
+        (rows, valid)
+    }
+}
+
 /// Transformer hyper-parameters (what a GGUF/Safetensors header describes).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelConfig {
@@ -253,6 +432,8 @@ pub struct ModelConfig {
     pub tie_word_embeddings: bool,
     /// Present for the Qwen4 `qwen4exp` architecture.
     pub qwen4: Option<Qwen4Config>,
+    /// Present for the Hy4-flash `hy4flash` architecture.
+    pub hy4: Option<Hy4Config>,
 }
 
 impl ModelConfig {
@@ -445,8 +626,48 @@ mod tests {
                 normalize_expert_weights: true,
                 tie_word_embeddings: false,
                 qwen4: None,
+                hy4: None,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hy4_tests {
+    use super::*;
+
+    #[test]
+    fn engram_hash_matches_reference_shape() {
+        // two modules, 3-gram, 2 heads per n-gram (4 columns)
+        let e = EngramConfig {
+            layers: vec![1, 3],
+            ngram_size: 3,
+            heads_per_ngram: 2,
+            head_dim: 96,
+            layer_multipliers: vec![3, 5, 7, 11, 13, 17],
+            head_offsets: vec![10, 20, 30, 40, 50, 60, 70, 80],
+            head_vocab_sizes: vec![1000; 8],
+            pad_token_id: 2,
+            token_map: (0..10).collect(),
+        };
+        // module 0, token 4 after [1, 2]: rolling = 4*3; then ^ 2*5; then ^ 1*7
+        let (rows, valid) = e.hash(0, 4, &[1, 2]);
+        assert!(valid);
+        let r1 = (4u64 * 3) ^ (2 * 5);
+        let r2 = r1 ^ 7;
+        assert_eq!(rows[0], (r1 % 1000 + 10) as u32);
+        assert_eq!(rows[1], (r1 % 1000 + 20) as u32);
+        assert_eq!(rows[2], (r2 % 1000 + 30) as u32);
+        assert_eq!(rows[3], (r2 % 1000 + 40) as u32);
+        // a token outside the map is invalid and hashed as the pad id
+        let (rows, valid) = e.hash(0, 99, &[1, 2]);
+        assert!(!valid);
+        let r1 = (2u64 * 3) ^ (2 * 5);
+        assert_eq!(rows[0], (r1 % 1000 + 10) as u32);
+        // short history pads the missing predecessors (only [9] precedes)
+        let (rows, _) = e.hash(0, 4, &[9]);
+        let r1 = (4u64 * 3) ^ (9 * 5);
+        assert_eq!(rows[0], (r1 % 1000 + 10) as u32);
     }
 }
 

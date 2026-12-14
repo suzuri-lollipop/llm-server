@@ -154,6 +154,7 @@ impl HighThroughputEngine {
             block_tables: out.block_tables.clone(),
             max_blocks_per_seq: out.max_blocks_per_seq,
             max_seq_len: out.max_seq_len,
+            block_size: self.config.scheduler.block_size,
             seq_ids: Vec::new(),
             history: Vec::new(),
         };

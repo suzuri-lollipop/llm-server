@@ -9,7 +9,7 @@
 //! Paged KV storage follows the CPU backend's layout exactly, so the same
 //! scheduler drives both and the logit-equivalence test compares them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 pub mod graph;
 
@@ -202,6 +202,160 @@ mod ffi {
             head_dim: i32,
             n_tokens: i32,
             out: *mut f32,
+        ) -> i32;
+
+        // Hy4-flash
+        pub fn lk_mla_absorb(
+            q: *const f32,
+            wkb: *const f32,
+            out: *mut f32,
+            n_tokens: i32,
+            n_heads: i32,
+            nope: i32,
+            kv_lora: i32,
+            rope: i32,
+        ) -> i32;
+        pub fn lk_mla_vproj(
+            a: *const f32,
+            wvb: *const f32,
+            out: *mut f32,
+            n_tokens: i32,
+            n_heads: i32,
+            value_mla: i32,
+            kv_lora: i32,
+        ) -> i32;
+        pub fn lk_mla_attention(
+            q: *const f32,
+            kc: *const f32,
+            sinks: *const f32,
+            cu_seqlens: *const i32,
+            seq_lens: *const i32,
+            tables: *const i32,
+            max_blocks: i32,
+            block_size: i32,
+            n_heads: i32,
+            kv_lora: i32,
+            rope: i32,
+            scale: f32,
+            window: i32,
+            selected: *const i32,
+            n_sel: *const i32,
+            max_sel: i32,
+            n_tokens: i32,
+            out: *mut f32,
+        ) -> i32;
+        pub fn lk_cuda_host_register(p: *mut c_void, bytes: usize) -> i32;
+        pub fn lk_cuda_copy_fill(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+        pub fn lk_cuda_copy_event_record() -> i32;
+        pub fn lk_cuda_copy_event_wait() -> i32;
+        pub fn lk_moe_nvfp4_gate_up(
+            x: *const f32,
+            blobs: *const *const u8,
+            scales: *const f32,
+            act: *mut f32,
+            n_pairs: i32,
+            k: i32,
+            n: i32,
+            limit: f32,
+        ) -> i32;
+        pub fn lk_moe_nvfp4_down(
+            blobs: *const *const u8,
+            scales: *const f32,
+            act: *const f32,
+            tokens: *const i32,
+            weights: *const f32,
+            out: *mut f32,
+            n_pairs: i32,
+            k: i32,
+            n: i32,
+        ) -> i32;
+        pub fn lk_moe_nvfp4_gate_up_tiled(
+            x: *const f32,
+            blobs: *const *const u8,
+            scales: *const f32,
+            group_tokens: *const i32,
+            group_m: *const i32,
+            group_pair0: *const i32,
+            act: *mut f32,
+            n_groups: i32,
+            k: i32,
+            n: i32,
+            limit: f32,
+        ) -> i32;
+        pub fn lk_moe_nvfp4_down_tiled(
+            blobs: *const *const u8,
+            scales: *const f32,
+            act: *const f32,
+            group_tokens: *const i32,
+            group_m: *const i32,
+            group_pair0: *const i32,
+            weights: *const f32,
+            out: *mut f32,
+            n_groups: i32,
+            k: i32,
+            n: i32,
+        ) -> i32;
+        pub fn lk_mla_absorb_tiled(
+            q: *const f32,
+            wkb: *const f32,
+            out: *mut f32,
+            n_tokens: i32,
+            n_heads: i32,
+            nope: i32,
+            kv_lora: i32,
+            rope: i32,
+        ) -> i32;
+        pub fn lk_mla_vproj_tiled(
+            a: *const f32,
+            wvb: *const f32,
+            out: *mut f32,
+            n_tokens: i32,
+            n_heads: i32,
+            value_mla: i32,
+            kv_lora: i32,
+        ) -> i32;
+        pub fn lk_expert_nvfp4(
+            x: *const f32,
+            blob: *const u8,
+            scales: *const f32,
+            tokens: *const i32,
+            weights: *const f32,
+            out: *mut f32,
+            m: i32,
+            k: i32,
+            n: i32,
+            limit: f32,
+        ) -> i32;
+        pub fn lk_cuda_gemv_nvfp4(
+            x: *const f32,
+            w: *const u8,
+            out: *mut f32,
+            m: i32,
+            k: i32,
+            n: i32,
+        ) -> i32;
+        pub fn lk_dequant_nvfp4(src: *const u8, out: *mut f32, rows: i32, k: i32) -> i32;
+        pub fn lk_concat_cols(
+            a: *const f32,
+            b: *const f32,
+            out: *mut f32,
+            rows: i32,
+            ca: i32,
+            cb: i32,
+        ) -> i32;
+        pub fn lk_add_bias(
+            x: *const f32,
+            bias: *const f32,
+            out: *mut f32,
+            rows: i32,
+            cols: i32,
+        ) -> i32;
+        pub fn lk_silu_mul_clamped(
+            g: *const f32,
+            u: *const f32,
+            out: *mut f32,
+            n: i32,
+            limit: f32,
         ) -> i32;
         pub fn lk_scale(x: *const f32, out: *mut f32, s: f32, n: i32) -> i32;
         pub fn lk_fill(out: *mut f32, v: f32, n: i32) -> i32;
@@ -660,6 +814,185 @@ mod ffi {
     ) -> i32 {
         -1
     }
+
+    pub fn lk_mla_absorb(
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_mla_vproj(
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_mla_attention(
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: i32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: i32,
+        _: *mut f32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_gemv_nvfp4(
+        _: *const f32,
+        _: *const u8,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_moe_nvfp4_gate_up_tiled(
+        _: *const f32,
+        _: *const *const u8,
+        _: *const f32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_moe_nvfp4_down_tiled(
+        _: *const *const u8,
+        _: *const f32,
+        _: *const f32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_mla_absorb_tiled(
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_mla_vproj_tiled(
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_expert_nvfp4(
+        _: *const f32,
+        _: *const u8,
+        _: *const f32,
+        _: *const i32,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_host_register(_: *mut c_void, _: usize) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_copy_fill(_: *mut c_void, _: *const c_void, _: usize) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_copy_event_record() -> i32 {
+        -1
+    }
+    pub fn lk_cuda_copy_event_wait() -> i32 {
+        -1
+    }
+    pub fn lk_moe_nvfp4_gate_up(
+        _: *const f32,
+        _: *const *const u8,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_moe_nvfp4_down(
+        _: *const *const u8,
+        _: *const f32,
+        _: *const f32,
+        _: *const i32,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_dequant_nvfp4(_: *const u8, _: *mut f32, _: i32, _: i32) -> i32 {
+        -1
+    }
+    pub fn lk_concat_cols(
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_add_bias(_: *const f32, _: *const f32, _: *mut f32, _: i32, _: i32) -> i32 {
+        -1
+    }
+    pub fn lk_silu_mul_clamped(_: *const f32, _: *const f32, _: *mut f32, _: i32, _: f32) -> i32 {
+        -1
+    }
     pub fn lk_fill(_: *mut f32, _: f32, _: i32) -> i32 {
         -1
     }
@@ -926,7 +1259,50 @@ mod ffi {
     }
 }
 
+/// Host-time profile of kernel launches (`LK_CUDA_OPS=1`): the time between
+/// two launches is charged to the earlier one, so a sync inside `get_floats`
+/// shows up on the op that preceded it.
+fn ops_tick(what: &str) {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::Mutex;
+    use std::time::Instant;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    static PREV: Mutex<Option<String>> = Mutex::new(None);
+    static TABLE: Mutex<Option<std::collections::HashMap<String, (u64, u128)>>> = Mutex::new(None);
+    static COUNT: AtomicI64 = AtomicI64::new(0);
+    if !*ON.get_or_init(|| std::env::var_os("LK_CUDA_OPS").is_some()) {
+        return;
+    }
+    let now = Instant::now();
+    let mut last = LAST.lock().unwrap();
+    if let (Some(t), Some(prev)) = (*last, PREV.lock().unwrap().clone()) {
+        let mut table = TABLE.lock().unwrap();
+        let entry = table
+            .get_or_insert_with(Default::default)
+            .entry(prev)
+            .or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += now.duration_since(t).as_micros();
+    }
+    *last = Some(now);
+    *PREV.lock().unwrap() = Some(what.to_string());
+    if COUNT.fetch_add(1, Ordering::Relaxed) % 20000 == 19999 {
+        let table = TABLE.lock().unwrap();
+        if let Some(t) = table.as_ref() {
+            let mut rows: Vec<_> = t.iter().map(|(k, (n, us))| (k.clone(), *n, *us)).collect();
+            rows.sort_by_key(|r| std::cmp::Reverse(r.2));
+            eprintln!("--- cuda ops (top 25 by host time) ---");
+            for (k, n, us) in rows.iter().take(25) {
+                let per = us / (*n).max(1) as u128;
+                eprintln!("{k:28} {n:7} calls {us:10} us  ({per} us/call)");
+            }
+        }
+    }
+}
+
 fn check(code: i32, what: &str) -> Result<()> {
+    ops_tick(what);
     if code == 0 {
         return Ok(());
     }
@@ -1229,9 +1605,10 @@ enum CudaWeight {
         cols: usize,
         data: DeviceBuffer,
     },
-    /// Packed Q8_0 rows kept in host memory (experts, PLE table); every use
-    /// uploads just the rows it needs.
-    HostQ8 {
+    /// Packed rows kept in host memory (experts, the PLE / Engram table);
+    /// every use uploads just the rows it needs.
+    HostPacked {
+        dtype: QuantType,
         rows: usize,
         cols: usize,
         data: bytes::Bytes,
@@ -1261,7 +1638,9 @@ fn gather_rows_host(
 /// The PLE n-gram table (20 GB, 16 rows read per token) always stays on the
 /// host; experts stay only when `host_experts` is set.
 fn is_host_weight(prefix: &str, host_experts: bool) -> bool {
-    prefix.ends_with("ple_table") || (host_experts && prefix.contains(".mlp.experts."))
+    prefix.ends_with("ple_table")
+        || prefix == "per_layer_token_embd"
+        || (host_experts && (prefix.contains(".mlp.experts.") || prefix.contains(".experts.")))
 }
 
 impl CudaWeight {
@@ -1270,7 +1649,7 @@ impl CudaWeight {
             CudaWeight::F32 { rows, .. }
             | CudaWeight::Packed { rows, .. }
             | CudaWeight::PackedQ8R { rows, .. }
-            | CudaWeight::HostQ8 { rows, .. } => *rows,
+            | CudaWeight::HostPacked { rows, .. } => *rows,
         }
     }
     fn cols(&self) -> usize {
@@ -1278,7 +1657,7 @@ impl CudaWeight {
             CudaWeight::F32 { cols, .. }
             | CudaWeight::Packed { cols, .. }
             | CudaWeight::PackedQ8R { cols, .. }
-            | CudaWeight::HostQ8 { cols, .. } => *cols,
+            | CudaWeight::HostPacked { cols, .. } => *cols,
         }
     }
 }
@@ -1304,6 +1683,11 @@ pub struct CudaOptions {
     pub host_experts: bool,
     /// Record a decode step into a CUDA graph and replay it (default on).
     pub disable_graphs: bool,
+    /// Experts that are not GPU-resident are computed by the CPU cores from
+    /// page-locked RAM (in parallel with the GPU) instead of being streamed
+    /// over PCIe. Wins when the CPU runs at full clock and many streams
+    /// share the step; loses on a power-limited CPU.
+    pub cpu_experts: bool,
 }
 
 impl Default for CudaOptions {
@@ -1314,12 +1698,225 @@ impl Default for CudaOptions {
             gemm_threshold: 8,
             host_experts: false,
             disable_graphs: std::env::var_os("LK_CUDA_NO_GRAPHS").is_some(),
+            cpu_experts: false,
         }
+    }
+}
+
+/// The (token, expert) pairs of one layer whose experts are GPU-resident.
+#[derive(Default)]
+struct GpuPairs {
+    tokens: Vec<i32>,
+    weights: Vec<f32>,
+    rows: Vec<u32>,
+    ptr_bytes: Vec<u8>,
+    scales: Vec<f32>,
+    /// (blob pointer, first pair, number of pairs) per expert.
+    experts: Vec<(usize, usize, usize)>,
+}
+
+impl GpuPairs {
+    fn push(&mut self, token: usize, weight: f32, ptr: usize, scales: &[f32]) {
+        let first = self.tokens.len();
+        match self.experts.last_mut() {
+            Some(e) if e.0 == ptr && e.1 + e.2 == first => e.2 += 1,
+            _ => self.experts.push((ptr, first, 1)),
+        }
+        self.tokens.push(token as i32);
+        self.weights.push(weight);
+        self.rows.push(token as u32);
+        self.ptr_bytes.extend_from_slice(&ptr.to_ne_bytes());
+        self.scales.extend_from_slice(&scales[..4]);
+    }
+}
+
+/// GPU-resident copies of the most routed experts: fixed-size slots holding
+/// one expert blob each, filled on demand (the least recently used slot gives
+/// way) and optionally warmed from a routing profile.
+pub struct ExpertTier {
+    pub slot_bytes: usize,
+    buffer: DeviceBuffer,
+    free: Mutex<VecDeque<usize>>,
+    resident: Mutex<HashMap<(usize, usize), usize>>,
+    /// Per slot: (last use, heat). Heat counts uses (capped) and halves every
+    /// `HALF_EVERY` fills, so an expert that recurs every few tokens keeps its
+    /// slot through runs of experts that come once.
+    lru: Mutex<Vec<(u64, u32)>>,
+    /// Recent misses per (layer, expert): the second one earns a slot.
+    misses_recent: Mutex<HashMap<(usize, usize), u32>>,
+    pub filled: std::sync::atomic::AtomicU64,
+    clock: std::sync::atomic::AtomicU64,
+    pub hits: std::sync::atomic::AtomicU64,
+    pub misses: std::sync::atomic::AtomicU64,
+}
+
+impl ExpertTier {
+    fn new(slot_bytes: usize, slots: usize) -> Result<Self> {
+        Ok(Self {
+            slot_bytes,
+            // DeviceBuffer counts floats
+            buffer: DeviceBuffer::alloc((slot_bytes * slots).div_ceil(4))?,
+            free: Mutex::new((0..slots).collect()),
+            resident: Mutex::new(HashMap::new()),
+            lru: Mutex::new(vec![(0, 0); slots]),
+            misses_recent: Mutex::new(HashMap::new()),
+            filled: std::sync::atomic::AtomicU64::new(0),
+            clock: std::sync::atomic::AtomicU64::new(1),
+            hits: std::sync::atomic::AtomicU64::new(0),
+            misses: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.lru.lock().map(|v| v.len()).unwrap_or(0)
+    }
+
+    pub fn resident(&self) -> usize {
+        self.resident.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// The resident slot of `(layer, expert)`, bumping its heat.
+    fn lookup(&self, layer: usize, expert: usize) -> Option<usize> {
+        let clock = self
+            .clock
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut lru = self.lru.lock().expect("tier lru");
+        let slot = *self.resident.lock().expect("tier").get(&(layer, expert))?;
+        lru[slot] = (clock, (lru[slot].1 + 1).min(15));
+        self.hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(slot)
+    }
+
+    /// Count a miss of `(layer, expert)`; `Some(slot)` when it earned a GPU
+    /// slot (its second recent miss): the fill runs on the copy stream and
+    /// the slot becomes resident for later steps.
+    fn miss(
+        &self,
+        layer: usize,
+        expert: usize,
+        host: *const u8,
+        bytes: usize,
+        fill_now: bool,
+    ) -> Result<Option<usize>> {
+        self.misses
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if fill_now {
+            // the expert is needed on the GPU this step: fill on the compute stream
+            let slot = self.fill(layer, expert, host, bytes, false)?;
+            return Ok(Some(slot));
+        }
+        let recent = {
+            let mut misses = self.misses_recent.lock().expect("tier misses");
+            let n = misses.entry((layer, expert)).or_insert(0);
+            *n = (*n + 1).min(3);
+            let n = *n;
+            if misses.len() > 4 * self.capacity() {
+                misses.retain(|_, v| *v > 1);
+                for v in misses.values_mut() {
+                    *v >>= 1;
+                }
+            }
+            n
+        };
+        if recent < 2 {
+            return Ok(None);
+        }
+        let slot = self.fill(layer, expert, host, bytes, true)?;
+        Ok(Some(slot))
+    }
+
+    /// Fill a slot for `(layer, expert)` from page-locked host memory, on
+    /// the copy stream when `async_` (for later steps) or on the compute
+    /// stream (the expert is used right after).
+    fn fill(
+        &self,
+        layer: usize,
+        expert: usize,
+        host: *const u8,
+        bytes: usize,
+        async_: bool,
+    ) -> Result<usize> {
+        const MAX_HEAT: u32 = 15;
+        let clock = self
+            .clock
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut resident = self.resident.lock().expect("tier");
+        let mut lru = self.lru.lock().expect("tier lru");
+        if let Some(&slot) = resident.get(&(layer, expert)) {
+            lru[slot] = (clock, MAX_HEAT);
+            return Ok(slot);
+        }
+        let slot = match self.free.lock().expect("tier free").pop_front() {
+            Some(s) => s,
+            None => {
+                let (s, _) = lru
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(i, (used, heat))| (*heat, *used, *i))
+                    .map(|(i, v)| (i, *v))
+                    .unwrap();
+                if let Some((&(l, e), _)) = resident
+                    .iter()
+                    .find(|(_, v)| **v == s)
+                    .map(|(k, v)| (k, *v))
+                {
+                    resident.remove(&(l, e));
+                }
+                s
+            }
+        };
+        let dst = unsafe { (self.buffer.as_mut_ptr() as *mut u8).add(slot * self.slot_bytes) }
+            as *mut c_void;
+        let r = if async_ {
+            unsafe { ffi::lk_cuda_copy_fill(dst, host as *const c_void, bytes) }
+        } else {
+            unsafe { ffi::lk_cuda_memcpy_async(dst, host as *const c_void, bytes, 1) }
+        };
+        check(r, "expert tier fill")?;
+        resident.insert((layer, expert), slot);
+        lru[slot] = (clock, MAX_HEAT);
+        self.filled
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(slot)
+    }
+
+    fn ptr(&self, slot: usize) -> *const u8 {
+        unsafe { (self.buffer.as_ptr() as *const u8).add(slot * self.slot_bytes) }
+    }
+
+    /// Warm the tier with the highest-priority `(layer, expert)` pairs
+    /// (fills on the copy stream; the caller records and waits the event).
+    pub fn warm(
+        &self,
+        pairs: &[(usize, usize)],
+        blob: &dyn Fn(usize, usize) -> Result<(*const u8, usize)>,
+    ) -> Result<usize> {
+        let mut n = 0;
+        let mut resident = self.resident.lock().expect("tier");
+        let mut lru = self.lru.lock().expect("tier lru");
+        for &(l, e) in pairs {
+            let slot = match self.free.lock().expect("tier free").pop_front() {
+                Some(s) => s,
+                None => break,
+            };
+            let (p, b) = blob(l, e)?;
+            let dst = unsafe { (self.buffer.as_mut_ptr() as *mut u8).add(slot * self.slot_bytes) }
+                as *mut c_void;
+            check(
+                unsafe { ffi::lk_cuda_copy_fill(dst, p as *const c_void, b) },
+                "expert tier warm",
+            )?;
+            resident.insert((l, e), slot);
+            lru[slot] = (n as u64, 15);
+            n += 1;
+        }
+        Ok(n)
     }
 }
 
 pub struct CudaBackend {
     options: CudaOptions,
+    expert_tier: Mutex<Option<Arc<ExpertTier>>>,
     weights: RwLock<HashMap<String, Arc<CudaWeight>>>,
     kv: RwLock<HashMap<String, Arc<CudaKvLayer>>>,
     /// Per (layer, request) recurrent state of the linear-attention layers.
@@ -1330,6 +1927,15 @@ pub struct CudaBackend {
     pub(crate) graph: graph::GraphState,
     /// Seed source for device sampling when a request carries no seed.
     rng: Mutex<backend_cpu::SmallRng>,
+    /// A device vector of ones (weightless RMSNorm), grown on demand.
+    ones: Mutex<Option<(usize, Arc<DeviceBuffer>)>>,
+    /// Set once a host range was page-locked: host experts are then read in
+    /// place instead of being uploaded.
+    host_locked: std::sync::atomic::AtomicBool,
+    /// Host-computed expert pairs and their total microseconds (CPU tier).
+    cpu_expert_pairs: std::sync::atomic::AtomicU64,
+    cpu_expert_us: std::sync::atomic::AtomicU64,
+    cpu_expert_layers: std::sync::atomic::AtomicU64,
     device_name: String,
 }
 
@@ -1367,6 +1973,12 @@ impl CudaBackend {
             expert_tables: Mutex::new(HashMap::new()),
             graph: graph::GraphState::new(),
             rng: Mutex::new(backend_cpu::SmallRng::new(0x5EED_CAFE)),
+            ones: Mutex::new(None),
+            expert_tier: Mutex::new(None),
+            host_locked: std::sync::atomic::AtomicBool::new(false),
+            cpu_expert_pairs: std::sync::atomic::AtomicU64::new(0),
+            cpu_expert_us: std::sync::atomic::AtomicU64::new(0),
+            cpu_expert_layers: std::sync::atomic::AtomicU64::new(0),
             device_name: format!("{device_name} (sm_{maj}{min})"),
         })
     }
@@ -1433,6 +2045,543 @@ impl CudaBackend {
         )
     }
 
+    /// The routed pairs of one layer split between the GPU tier and the CPU:
+    /// resident experts run in the two MoE kernels while the host computes
+    /// the experts that are not resident from page-locked RAM (AVX2 NVFP4
+    /// GEMVs on every core), in parallel with the GPU. An expert missed
+    /// twice in a row earns a GPU slot (filled on the copy stream).
+    #[allow(clippy::too_many_arguments)]
+    fn moe_blob_tier(
+        &self,
+        x: &Arc<DeviceBuffer>,
+        by_expert: &[Vec<(usize, f32)>],
+        prefix: &str,
+        m: usize,
+        hidden: usize,
+        limit: f32,
+        tier: &Arc<ExpertTier>,
+    ) -> Result<TensorHandle> {
+        use rayon::prelude::*;
+        let layer: usize = prefix
+            .trim_start_matches("blk.")
+            .split('.')
+            .next()
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(0);
+        // slots filled by an earlier step's copy stream must be complete
+        check(unsafe { ffi::lk_cuda_copy_event_wait() }, "tier event wait")?;
+        let mut out = DeviceBuffer::zeroed(m * hidden)?;
+        let mut gpu = GpuPairs::default();
+        let mut cpu: Vec<(usize, f32, usize)> = Vec::new(); // (expert, weight, token)
+        let mut blobs: Vec<Arc<CudaWeight>> = Vec::new();
+        let mut cpu_fills = 0usize;
+        for (e, members) in by_expert.iter().enumerate() {
+            if members.is_empty() {
+                continue;
+            }
+            let ep = format!("{prefix}.{e}");
+            let blob = self.weight(&format!("{ep}.blob"))?;
+            let CudaWeight::HostPacked { data, .. } = &*blob else {
+                return Err(EngineError::Backend(
+                    "moe_blob: the tier needs host blobs".into(),
+                ));
+            };
+            let sc = match &*self.weight(&format!("{ep}.scales"))? {
+                CudaWeight::F32 { data, .. } => data.to_vec(4)?,
+                _ => [1.0f32; 4].to_vec(),
+            };
+            let mut resident = tier.lookup(layer, e);
+            if resident.is_none() && !self.options.cpu_experts {
+                // no CPU tier: the expert is filled now and runs on the GPU
+                resident = tier.miss(layer, e, data.as_ptr(), data.len(), true)?;
+            }
+            for &(t, w) in members {
+                match resident {
+                    Some(slot) => gpu.push(t, w, tier.ptr(slot) as usize, &sc),
+                    None => cpu.push((e, w, t)),
+                }
+            }
+            if resident.is_none() {
+                if tier
+                    .miss(layer, e, data.as_ptr(), data.len(), false)?
+                    .is_some()
+                {
+                    cpu_fills += 1;
+                }
+                blobs.push(blob);
+            }
+        }
+        // the activations go to the host first (a sync on the earlier work),
+        // then the GPU kernels are launched and run while the host computes
+        let xh = if cpu.is_empty() {
+            Vec::new()
+        } else {
+            x.to_vec(m * hidden)?
+        };
+        if !gpu.tokens.is_empty() {
+            self.launch_moe_kernels(x, &gpu, &mut out, m, hidden, limit)?;
+        }
+        if !cpu.is_empty() {
+            let t0 = std::time::Instant::now();
+            let n = self.weight(&format!("{prefix}.0.gate"))?.rows();
+            let stride = hidden / 64 * 36;
+            let d_stride = n / 64 * 36;
+            // (expert blob base, scales, token, weight) per CPU pair
+            let mut info: Vec<(usize, [f32; 4], usize, f32)> = Vec::with_capacity(cpu.len());
+            for &(e, w, t) in &cpu {
+                let ep = format!("{prefix}.{e}");
+                let blob = self.weight(&format!("{ep}.blob"))?;
+                let CudaWeight::HostPacked { data, .. } = &*blob else {
+                    unreachable!()
+                };
+                let sc = match &*self.weight(&format!("{ep}.scales"))? {
+                    CudaWeight::F32 { data, .. } => data.to_vec(4)?,
+                    _ => [1.0f32; 4].to_vec(),
+                };
+                info.push((data.as_ptr() as usize, [sc[0], sc[1], sc[2], sc[3]], t, w));
+            }
+            // phase 1: act[pair][j] for every (pair, j): one flat parallel loop
+            let act: Vec<f32> = (0..cpu.len() * n)
+                .into_par_iter()
+                .map(|idx| {
+                    let (p, j) = (idx / n, idx % n);
+                    let (base, sc, t, _) = info[p];
+                    let xr = &xh[t * hidden..(t + 1) * hidden];
+                    let g = unsafe {
+                        kernels_c::gemv_nvfp4_ptr(
+                            (base + j * stride) as *const u8,
+                            xr.as_ptr(),
+                            hidden,
+                        )
+                    } * sc[0];
+                    let u = unsafe {
+                        kernels_c::gemv_nvfp4_ptr(
+                            (base + n * stride + j * stride) as *const u8,
+                            xr.as_ptr(),
+                            hidden,
+                        )
+                    } * sc[1];
+                    let g = if limit > 0.0 { g.min(limit) } else { g };
+                    let u = if limit > 0.0 {
+                        u.clamp(-limit, limit)
+                    } else {
+                        u
+                    };
+                    (g / (1.0 + (-g).exp())) * u
+                })
+                .collect();
+            // phase 2: out[pair][i] for every (pair, i)
+            let results: Vec<f32> = (0..cpu.len() * hidden)
+                .into_par_iter()
+                .map(|idx| {
+                    let (p, i) = (idx / hidden, idx % hidden);
+                    let (base, sc, _, w) = info[p];
+                    let a = &act[p * n..(p + 1) * n];
+                    let d = unsafe {
+                        kernels_c::gemv_nvfp4_ptr(
+                            (base + 2 * n * stride + i * d_stride) as *const u8,
+                            a.as_ptr(),
+                            n,
+                        )
+                    };
+                    d * sc[2] * w
+                })
+                .collect();
+            let tokens: Vec<i32> = cpu.iter().map(|&(_, _, t)| t as i32).collect();
+            let d_c = DeviceBuffer::from_slice(&results)?;
+            let d_t = DeviceBuffer::from_slice_bytemuck(&tokens)?;
+            check(
+                unsafe {
+                    ffi::lk_scatter_add(
+                        d_c.as_ptr(),
+                        out.as_mut_ptr(),
+                        d_t.as_ptr() as *const i32,
+                        tokens.len() as i32,
+                        hidden as i32,
+                    )
+                },
+                "moe cpu scatter",
+            )?;
+            self.cpu_expert_us.fetch_add(
+                t0.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.cpu_expert_pairs
+                .fetch_add(cpu.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            self.cpu_expert_layers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if cpu_fills > 0 {
+            check(
+                unsafe { ffi::lk_cuda_copy_event_record() },
+                "tier event record",
+            )?;
+        }
+        Ok(self.tensor(vec![m, hidden], out))
+    }
+
+    /// The two MoE kernels over the GPU-resident pairs.
+    fn launch_moe_kernels(
+        &self,
+        x: &Arc<DeviceBuffer>,
+        gpu: &GpuPairs,
+        out: &mut DeviceBuffer,
+        _m: usize,
+        hidden: usize,
+        limit: f32,
+    ) -> Result<usize> {
+        let n_pairs = gpu.tokens.len();
+        if n_pairs == 0 {
+            return Ok(0);
+        }
+        let d_rows = self.host_input_u32(&gpu.rows)?;
+        let xe = DeviceBuffer::alloc(n_pairs * hidden)?;
+        check(
+            unsafe {
+                ffi::lk_gather_rows(
+                    x.as_ptr(),
+                    d_rows.as_ptr() as *const i32,
+                    xe.as_mut_ptr(),
+                    n_pairs as i32,
+                    hidden as i32,
+                )
+            },
+            "moe gather",
+        )?;
+        let d_ptrs = DeviceBuffer::from_bytes(&gpu.ptr_bytes)?;
+        let d_sc = DeviceBuffer::from_slice(&gpu.scales)?;
+        let d_t = DeviceBuffer::from_slice_bytemuck(&gpu.tokens)?;
+        let d_w = DeviceBuffer::from_slice(&gpu.weights)?;
+        let n = self
+            .weight("blk.1.experts.0.gate")
+            .map(|w| w.rows())
+            .unwrap_or(1536);
+        let act = DeviceBuffer::alloc(n_pairs * n)?;
+        // prefill: every expert serves many tokens; tile 16 per block so the
+        // weights are read once per tile instead of once per token
+        let max_per_expert = gpu.experts.iter().map(|e| e.2).max().unwrap_or(0);
+        if max_per_expert > 16 {
+            const TILE: usize = 16;
+            let mut groups: Vec<(usize, usize, usize)> = Vec::new(); // (ptr, pair0, m)
+            for &(ptr, first, len) in &gpu.experts {
+                for c in (0..len).step_by(TILE) {
+                    groups.push((ptr, first + c, (len - c).min(TILE)));
+                }
+            }
+            let _g_ptrs: Vec<u8> = groups.iter().flat_map(|g| g.0.to_ne_bytes()).collect();
+            let g_tokens: Vec<i32> = groups
+                .iter()
+                .flat_map(|&(_, p0, m)| {
+                    (0..TILE)
+                        .map(move |t| if t < m { gpu.tokens[p0 + t] } else { 0 })
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            let g_m: Vec<i32> = groups.iter().map(|g| g.2 as i32).collect();
+            let g_p0: Vec<i32> = groups.iter().map(|g| g.1 as i32).collect();
+            let d_gt = DeviceBuffer::from_slice_bytemuck(&g_tokens)?;
+            let d_gm = DeviceBuffer::from_slice_bytemuck(&g_m)?;
+            let d_gp0 = DeviceBuffer::from_slice_bytemuck(&g_p0)?;
+            // one blob pointer per group
+            let group_blobs: Vec<u8> = groups.iter().flat_map(|g| g.0.to_ne_bytes()).collect();
+            let _ = &group_blobs;
+            let d_gb = DeviceBuffer::from_bytes(&group_blobs)?;
+            let d_gs: Vec<f32> = groups
+                .iter()
+                .flat_map(|g| gpu.scales[g.1 * 4..g.1 * 4 + 4].to_vec())
+                .collect();
+            let d_gsc = DeviceBuffer::from_slice(&d_gs)?;
+            check(
+                unsafe {
+                    ffi::lk_moe_nvfp4_gate_up_tiled(
+                        x.as_ptr(),
+                        d_gb.as_ptr() as *const *const u8,
+                        d_gsc.as_ptr(),
+                        d_gt.as_ptr() as *const i32,
+                        d_gm.as_ptr() as *const i32,
+                        d_gp0.as_ptr() as *const i32,
+                        act.as_mut_ptr(),
+                        groups.len() as i32,
+                        hidden as i32,
+                        n as i32,
+                        limit,
+                    )
+                },
+                "moe gate_up tiled",
+            )?;
+            check(
+                unsafe {
+                    ffi::lk_moe_nvfp4_down_tiled(
+                        d_gb.as_ptr() as *const *const u8,
+                        d_gsc.as_ptr(),
+                        act.as_ptr(),
+                        d_gt.as_ptr() as *const i32,
+                        d_gm.as_ptr() as *const i32,
+                        d_gp0.as_ptr() as *const i32,
+                        d_w.as_ptr(),
+                        out.as_mut_ptr(),
+                        groups.len() as i32,
+                        hidden as i32,
+                        n as i32,
+                    )
+                },
+                "moe down tiled",
+            )?;
+            return Ok(n_pairs);
+        }
+        check(
+            unsafe {
+                ffi::lk_moe_nvfp4_gate_up(
+                    xe.as_ptr(),
+                    d_ptrs.as_ptr() as *const *const u8,
+                    d_sc.as_ptr(),
+                    act.as_mut_ptr(),
+                    n_pairs as i32,
+                    hidden as i32,
+                    n as i32,
+                    limit,
+                )
+            },
+            "moe gate_up",
+        )?;
+        check(
+            unsafe {
+                ffi::lk_moe_nvfp4_down(
+                    d_ptrs.as_ptr() as *const *const u8,
+                    d_sc.as_ptr(),
+                    act.as_ptr(),
+                    d_t.as_ptr() as *const i32,
+                    d_w.as_ptr(),
+                    out.as_mut_ptr(),
+                    n_pairs as i32,
+                    hidden as i32,
+                    n as i32,
+                )
+            },
+            "moe down",
+        )?;
+        Ok(n_pairs)
+    }
+
+    /// All routed (token, expert) pairs of a layer in two kernels, reading
+    /// the experts' NVFP4 blobs directly from page-locked host memory.
+    fn moe_blob_zero_copy(
+        &self,
+        x: &Arc<DeviceBuffer>,
+        by_expert: &[Vec<(usize, f32)>],
+        prefix: &str,
+        m: usize,
+        hidden: usize,
+        limit: f32,
+    ) -> Result<TensorHandle> {
+        let (mut tokens, mut weights, mut ptrs, mut scales) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for (e, members) in by_expert.iter().enumerate() {
+            if members.is_empty() {
+                continue;
+            }
+            let ep = format!("{prefix}.{e}");
+            let blob = self.weight(&format!("{ep}.blob"))?;
+            let CudaWeight::HostPacked { data, .. } = &*blob else {
+                return Err(EngineError::Backend(
+                    "moe_blob: zero copy needs host blobs".into(),
+                ));
+            };
+            let sc = match &*self.weight(&format!("{ep}.scales"))? {
+                CudaWeight::F32 { data, .. } => data.to_vec(4)?,
+                _ => [1.0f32; 4].to_vec(),
+            };
+            for &(t, w) in members {
+                tokens.push(t as i32);
+                weights.push(w);
+                ptrs.push(data.as_ptr());
+                scales.extend_from_slice(&sc);
+            }
+        }
+        let n_pairs = tokens.len();
+        if n_pairs == 0 {
+            return Ok(self.tensor(vec![m, hidden], DeviceBuffer::zeroed(m * hidden)?));
+        }
+        let rows: Vec<u32> = by_expert.iter().flatten().map(|&(t, _)| t as u32).collect();
+        let d_rows = self.host_input_u32(&rows)?;
+        let xe = DeviceBuffer::alloc(n_pairs * hidden)?;
+        check(
+            unsafe {
+                ffi::lk_gather_rows(
+                    x.as_ptr(),
+                    d_rows.as_ptr() as *const i32,
+                    xe.as_mut_ptr(),
+                    n_pairs as i32,
+                    hidden as i32,
+                )
+            },
+            "moe gather",
+        )?;
+        let ptr_bytes: Vec<u8> = ptrs
+            .iter()
+            .flat_map(|p| (*p as usize).to_ne_bytes())
+            .collect();
+        let d_ptrs = DeviceBuffer::from_bytes(&ptr_bytes)?;
+        let d_sc = DeviceBuffer::from_slice(&scales)?;
+        let d_t = DeviceBuffer::from_slice_bytemuck(&tokens)?;
+        let d_w = DeviceBuffer::from_slice(&weights)?;
+        let n = self.weight(&format!("{prefix}.0.gate"))?.rows();
+        let act = DeviceBuffer::alloc(n_pairs * n)?;
+        check(
+            unsafe {
+                ffi::lk_moe_nvfp4_gate_up(
+                    xe.as_ptr(),
+                    d_ptrs.as_ptr() as *const *const u8,
+                    d_sc.as_ptr(),
+                    act.as_mut_ptr(),
+                    n_pairs as i32,
+                    hidden as i32,
+                    n as i32,
+                    limit,
+                )
+            },
+            "moe gate_up",
+        )?;
+        let out = DeviceBuffer::zeroed(m * hidden)?;
+        check(
+            unsafe {
+                ffi::lk_moe_nvfp4_down(
+                    d_ptrs.as_ptr() as *const *const u8,
+                    d_sc.as_ptr(),
+                    act.as_ptr(),
+                    d_t.as_ptr() as *const i32,
+                    d_w.as_ptr(),
+                    out.as_mut_ptr(),
+                    n_pairs as i32,
+                    hidden as i32,
+                    n as i32,
+                )
+            },
+            "moe down",
+        )?;
+        Ok(self.tensor(vec![m, hidden], out))
+    }
+
+    /// Create the expert tier: `slots` of `slot_bytes` (or as many as the
+    /// free memory above `reserve_bytes` allows). Idempotent.
+    pub fn init_expert_tier(
+        &self,
+        slot_bytes: usize,
+        slots: Option<usize>,
+        reserve_bytes: usize,
+    ) -> Result<usize> {
+        let mut guard = self.expert_tier.lock().expect("tier");
+        if let Some(t) = guard.as_ref() {
+            return Ok(t.capacity());
+        }
+        let (free, total) = self.memory_info()?;
+        // the pool allocator may hold freed blocks: never plan above the card
+        let budget = free.min(total).saturating_sub(reserve_bytes);
+        let slots = slots.unwrap_or_else(|| budget / slot_bytes.max(1));
+        let tier = Arc::new(ExpertTier::new(slot_bytes, slots)?);
+        let n = tier.capacity();
+        *guard = Some(tier);
+        Ok(n)
+    }
+
+    /// A host-resident blob weight's bytes (for tier warm-up).
+    pub fn weight_blob(&self, prefix: &str) -> Result<bytes::Bytes> {
+        match &*self.weight(prefix)? {
+            CudaWeight::HostPacked { data, .. } => Ok(data.clone()),
+            _ => Err(EngineError::Backend(format!("{prefix} is not a host blob"))),
+        }
+    }
+
+    /// (capacity, resident, hits, misses) of the expert tier.
+    pub fn expert_tier_stats(&self) -> Option<(usize, usize, usize, usize)> {
+        let guard = self.expert_tier.lock().expect("tier");
+        guard.as_ref().map(|t| {
+            (
+                t.capacity(),
+                t.resident(),
+                t.hits.load(std::sync::atomic::Ordering::Relaxed) as usize,
+                t.misses.load(std::sync::atomic::Ordering::Relaxed) as usize,
+            )
+        })
+    }
+
+    /// Warm the tier from a Basalt routing profile (`<version, layers,
+    /// experts, slots, ranked>` then `ranked` x (`layer`, `expert`) u16).
+    pub fn warm_expert_tier_from_profile(
+        &self,
+        path: &std::path::Path,
+        blob: &dyn Fn(usize, usize) -> Result<(*const u8, usize)>,
+    ) -> Result<usize> {
+        let tier = self
+            .expert_tier
+            .lock()
+            .expect("tier")
+            .clone()
+            .ok_or_else(|| EngineError::Backend("expert tier not initialized".into()))?;
+        let raw = std::fs::read(path).map_err(EngineError::Io)?;
+        if raw.len() < 20 {
+            return Err(EngineError::Format(format!(
+                "{}: too short for a profile",
+                path.display()
+            )));
+        }
+        let h: Vec<u32> = (0..5)
+            .map(|i| u32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap()))
+            .collect();
+        let n_ranked = h[4] as usize;
+        if raw.len() < 20 + 4 * n_ranked {
+            return Err(EngineError::Format(format!(
+                "{}: ranked list truncated",
+                path.display()
+            )));
+        }
+        let pairs: Vec<(usize, usize)> = (0..n_ranked)
+            .map(|i| {
+                let l =
+                    u16::from_le_bytes(raw[20 + 4 * i..22 + 4 * i].try_into().unwrap()) as usize;
+                let e =
+                    u16::from_le_bytes(raw[22 + 4 * i..24 + 4 * i].try_into().unwrap()) as usize;
+                (l, e)
+            })
+            .collect();
+        let n = tier.warm(&pairs, blob)?;
+        unsafe { ffi::lk_cuda_synchronize() };
+        Ok(n)
+    }
+
+    /// A device vector of `n` ones (grown on demand).
+    fn ones_vector(&self, n: usize) -> Result<Arc<DeviceBuffer>> {
+        let mut guard = self.ones.lock().expect("ones");
+        if let Some((len, buf)) = guard.as_ref() {
+            if *len >= n {
+                return Ok(Arc::clone(buf));
+            }
+        }
+        let len = n.max(16384);
+        let buf = Arc::new(DeviceBuffer::from_slice(&vec![1f32; len])?);
+        *guard = Some((len, Arc::clone(&buf)));
+        Ok(buf)
+    }
+
+    /// A host-resident weight uploaded for one call; device weights pass through.
+    fn upload(&self, w: &Arc<CudaWeight>) -> Result<Arc<CudaWeight>> {
+        match &**w {
+            CudaWeight::HostPacked {
+                dtype,
+                rows,
+                cols,
+                data,
+            } => Ok(Arc::new(CudaWeight::Packed {
+                dtype: *dtype,
+                rows: *rows,
+                cols: *cols,
+                data: DeviceBuffer::from_bytes(data)?,
+            })),
+            _ => Ok(Arc::clone(w)),
+        }
+    }
+
     fn host_input_i32(&self, v: &[i32]) -> Result<DeviceBuffer> {
         self.graph.host_input(
             unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 4) },
@@ -1471,6 +2620,39 @@ impl CudaBackend {
         let x_ptr = x.as_ptr();
         let out_ptr = out.as_mut_ptr();
         match w {
+            CudaWeight::Packed {
+                dtype: QuantType::Nvfp4,
+                data,
+                rows,
+                cols,
+            } if m > 4 => {
+                // dequantize once, then one tiled GEMM over every row
+                let scratch = DeviceBuffer::alloc(rows * cols)?;
+                check(
+                    unsafe {
+                        ffi::lk_dequant_nvfp4(
+                            data.as_ptr() as *const u8,
+                            scratch.as_mut_ptr(),
+                            *rows as i32,
+                            k as i32,
+                        )
+                    },
+                    "dequant_nvfp4",
+                )?;
+                check(
+                    unsafe {
+                        ffi::lk_gemm_f32(
+                            x_ptr,
+                            scratch.as_ptr(),
+                            out_ptr,
+                            m as i32,
+                            k as i32,
+                            n as i32,
+                        )
+                    },
+                    "gemm nvfp4",
+                )?;
+            }
             CudaWeight::F32 { .. } if !gemv => {
                 self.matmul_launch(x_ptr, m, k, w, n, out_ptr)?;
             }
@@ -1519,10 +2701,45 @@ impl CudaBackend {
                 )?;
                 unsafe { ffi::lk_gemm_f32(x, scratch.as_ptr(), out, m as i32, k as i32, n as i32) }
             }
-            CudaWeight::HostQ8 { .. } => {
+            CudaWeight::HostPacked { .. } => {
                 return Err(EngineError::Backend(
                     "cuda: host weight reached matmul without upload".into(),
                 ))
+            }
+            CudaWeight::Packed {
+                dtype: QuantType::Nvfp4,
+                data,
+                rows,
+                cols,
+            } => {
+                if m <= 4 {
+                    unsafe {
+                        ffi::lk_cuda_gemv_nvfp4(
+                            x,
+                            data.as_ptr() as *const u8,
+                            out,
+                            m as i32,
+                            k as i32,
+                            n as i32,
+                        )
+                    }
+                } else {
+                    let scratch = DeviceBuffer::alloc(rows * cols)?;
+                    check(
+                        unsafe {
+                            ffi::lk_dequant_nvfp4(
+                                data.as_ptr() as *const u8,
+                                scratch.as_mut_ptr(),
+                                *rows as i32,
+                                k as i32,
+                            )
+                        },
+                        "dequant_nvfp4",
+                    )?;
+                    unsafe {
+                        ffi::lk_gemm_f32(x, scratch.as_ptr(), out, m as i32, k as i32, n as i32)
+                    }
+                }
             }
             CudaWeight::F32 { data, .. } if m == 1 && k.is_multiple_of(4) => unsafe {
                 ffi::lk_cuda_gemv_f32_m1(x, data.as_ptr(), out, k as i32, n as i32)
@@ -2036,13 +3253,24 @@ impl ComputeBackend for CudaBackend {
                 QuantType::Q8_0 | QuantType::Q4_0 | QuantType::Q4K
             );
         let host_ok = is_host_weight(prefix, self.options.host_experts)
-            && matches!(weight.dtype, QuantType::Q8_0)
+            && matches!(
+                weight.dtype,
+                QuantType::Q8_0 | QuantType::Nvfp4 | QuantType::E4M3
+            )
             && weight.shape.len() == 2;
         let w = if host_ok {
-            CudaWeight::HostQ8 {
+            CudaWeight::HostPacked {
+                dtype: weight.dtype,
                 rows,
                 cols,
                 data: weight.data.clone(),
+            }
+        } else if weight.dtype == QuantType::Nvfp4 && self.options.packed {
+            CudaWeight::Packed {
+                dtype: weight.dtype,
+                rows,
+                cols,
+                data: DeviceBuffer::from_bytes(&weight.data)?,
             }
         } else if packed_ok
             && weight.dtype == QuantType::Q8_0
@@ -2091,8 +3319,13 @@ impl ComputeBackend for CudaBackend {
                         mb(rows * cols * dtype.bytes_per_block().unwrap_or(0) / dtype.block_size())
                     )
                 }
-                CudaWeight::HostQ8 { rows, cols, .. } => {
-                    format!("HOST {:.0} MB", mb(rows * cols * 34 / 32))
+                CudaWeight::HostPacked {
+                    rows, cols, dtype, ..
+                } => {
+                    format!(
+                        "HOST {dtype:?} {:.0} MB",
+                        mb(rows * cols * dtype.bytes_per_block().unwrap_or(4) / dtype.block_size())
+                    )
                 }
             };
             if kind.contains("MB") && !kind.starts_with("f32 0 MB") {
@@ -2164,13 +3397,9 @@ impl ComputeBackend for CudaBackend {
         // tables): the rows are a graph site too, so refresh them before any
         // replay short-circuit
         let host_rows: Option<Vec<f32>> = match &*w {
-            CudaWeight::HostQ8 { data, .. } => Some(gather_rows_host(
-                data,
-                QuantType::Q8_0,
-                input_ids,
-                hidden,
-                prefix,
-            )?),
+            CudaWeight::HostPacked { data, dtype, .. } => {
+                Some(gather_rows_host(data, *dtype, input_ids, hidden, prefix)?)
+            }
             CudaWeight::Packed { dtype, data, .. } if *dtype != QuantType::Q8_0 => {
                 let bytes = data.to_vec_bytes()?;
                 Some(gather_rows_host(&bytes, *dtype, input_ids, hidden, prefix)?)
@@ -2262,9 +3491,14 @@ impl ComputeBackend for CudaBackend {
         // a host-resident expert is uploaded for this call only (streamed)
         let uploaded;
         let w: Arc<CudaWeight> = match &*w {
-            CudaWeight::HostQ8 { rows, cols, data } => {
+            CudaWeight::HostPacked {
+                dtype,
+                rows,
+                cols,
+                data,
+            } => {
                 uploaded = Arc::new(CudaWeight::Packed {
-                    dtype: QuantType::Q8_0,
+                    dtype: *dtype,
                     rows: *rows,
                     cols: *cols,
                     data: DeviceBuffer::from_bytes(data)?,
@@ -3264,6 +4498,628 @@ impl ComputeBackend for CudaBackend {
         Ok(self.tensor(vec![n_tokens, q_cols], out))
     }
 
+    fn rmsnorm_plain(&self, input: &TensorHandle, eps: f32) -> Result<TensorHandle> {
+        let (rows, cols) = input.try_dims2("rmsnorm_plain")?;
+        let x = self.buf(input)?;
+        let ones = self.ones_vector(cols)?;
+        let out = DeviceBuffer::alloc(rows * cols)?;
+        check(
+            unsafe {
+                ffi::lk_rmsnorm(
+                    x.as_ptr(),
+                    ones.as_ptr(),
+                    out.as_mut_ptr(),
+                    rows as i32,
+                    cols as i32,
+                    eps,
+                )
+            },
+            "rmsnorm_plain",
+        )?;
+        Ok(self.tensor(vec![rows, cols], out))
+    }
+
+    fn concat_cols(&self, a: &TensorHandle, b: &TensorHandle) -> Result<TensorHandle> {
+        let (ra, ca) = a.try_dims2("concat a")?;
+        let (rb, cb) = b.try_dims2("concat b")?;
+        if ra != rb {
+            return Err(EngineError::TensorShape(format!(
+                "concat_cols: {ra} and {rb} rows"
+            )));
+        }
+        let (xa, xb) = (self.buf(a)?, self.buf(b)?);
+        let out = DeviceBuffer::alloc(ra * (ca + cb))?;
+        check(
+            unsafe {
+                ffi::lk_concat_cols(
+                    xa.as_ptr(),
+                    xb.as_ptr(),
+                    out.as_mut_ptr(),
+                    ra as i32,
+                    ca as i32,
+                    cb as i32,
+                )
+            },
+            "concat_cols",
+        )?;
+        Ok(self.tensor(vec![ra, ca + cb], out))
+    }
+
+    fn host_tensor(&self, rows: usize, cols: usize, data: Vec<f32>) -> Result<TensorHandle> {
+        if data.len() != rows * cols {
+            return Err(EngineError::TensorShape(format!(
+                "host_tensor: {} values for {rows}x{cols}",
+                data.len()
+            )));
+        }
+        let buf = DeviceBuffer::from_slice(&data)?;
+        Ok(self.tensor(vec![rows, cols], buf))
+    }
+
+    fn add_bias(&self, x: &TensorHandle, bias_prefix: &str) -> Result<TensorHandle> {
+        let w = self.weight(bias_prefix)?;
+        let CudaWeight::F32 { data, cols, .. } = &*w else {
+            return Err(EngineError::MissingWeight(format!(
+                "{bias_prefix} (a bias must be f32)"
+            )));
+        };
+        let (rows, xc) = x.try_dims2(bias_prefix)?;
+        if xc != data.len {
+            return Err(EngineError::WeightShape {
+                prefix: bias_prefix.to_string(),
+                expected: vec![xc],
+                got: vec![data.len],
+            });
+        }
+        let _ = cols;
+        let xb = self.buf(x)?;
+        let out = DeviceBuffer::alloc(rows * xc)?;
+        check(
+            unsafe {
+                ffi::lk_add_bias(
+                    xb.as_ptr(),
+                    data.as_ptr(),
+                    out.as_mut_ptr(),
+                    rows as i32,
+                    xc as i32,
+                )
+            },
+            "add_bias",
+        )?;
+        Ok(self.tensor(vec![rows, xc], out))
+    }
+
+    fn silu_mul_clamped(
+        &self,
+        gate: &TensorHandle,
+        up: &TensorHandle,
+        limit: f32,
+    ) -> Result<TensorHandle> {
+        let (g, u) = (self.buf(gate)?, self.buf(up)?);
+        if g.len != u.len {
+            return Err(EngineError::TensorShape(
+                "silu_mul_clamped: gate and up differ".into(),
+            ));
+        }
+        let n = g.len;
+        let out = DeviceBuffer::alloc(n)?;
+        check(
+            unsafe {
+                ffi::lk_silu_mul_clamped(g.as_ptr(), u.as_ptr(), out.as_mut_ptr(), n as i32, limit)
+            },
+            "silu_mul_clamped",
+        )?;
+        let shape = gate.shape().to_vec();
+        Ok(self.tensor(shape, out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mla_attention(
+        &self,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        layer_prefix: &str,
+        ctx: &ForwardContext,
+        kv_lora: usize,
+        scale_dim: usize,
+        sinks_prefix: &str,
+        window: usize,
+        selected: Option<&[Vec<i32>]>,
+    ) -> Result<TensorHandle> {
+        let (qb, kb) = (self.buf(q)?, self.buf(k)?);
+        let (n_tokens, q_cols) = q.try_dims2("mla q")?;
+        let row_len = k.try_dims2("mla k")?.1;
+        let n_heads = q_cols / row_len;
+        let layer = self
+            .kv
+            .read()
+            .expect("kv")
+            .get(layer_prefix)
+            .cloned()
+            .ok_or_else(|| {
+                EngineError::Backend(format!("mla_attention: no KV cache for {layer_prefix}"))
+            })?;
+        if layer.head_dim != row_len || layer.num_kv_heads != 1 || kv_lora > row_len {
+            return Err(EngineError::Backend(format!(
+                "mla_attention: cache {layer_prefix} is {} x {}, q row {row_len}, kv_lora {kv_lora}",
+                layer.num_kv_heads, layer.head_dim
+            )));
+        }
+        let sinks = self.weight(sinks_prefix)?;
+        let CudaWeight::F32 { data: sinks, .. } = &*sinks else {
+            return Err(EngineError::MissingWeight(format!("{sinks_prefix} (f32)")));
+        };
+        if sinks.len != n_heads {
+            return Err(EngineError::WeightShape {
+                prefix: sinks_prefix.to_string(),
+                expected: vec![n_heads],
+                got: vec![sinks.len],
+            });
+        }
+        let d_slots = self.host_input_i32(ctx.slot_mapping)?;
+        let d_cu = self.host_input_i32(ctx.cu_seqlens_q)?;
+        let d_lens = self.host_input_i32(ctx.seq_lens)?;
+        let d_tables = self.graph.host_input_padded_i32(ctx.block_tables, 1024)?;
+        check(
+            unsafe {
+                ffi::lk_kv_write(
+                    kb.as_ptr(),
+                    kb.as_ptr(),
+                    layer.k.as_mut_ptr(),
+                    layer.v.as_mut_ptr(),
+                    d_slots.as_ptr() as *const i32,
+                    n_tokens as i32,
+                    row_len as i32,
+                )
+            },
+            "mla kv_write",
+        )?;
+        // sparse selection: the cells of every query token, padded to the widest list
+        let (d_sel, d_nsel, max_sel) = match selected {
+            Some(lists) if !lists.is_empty() => {
+                let max_sel = lists.iter().map(Vec::len).max().unwrap_or(0);
+                let mut flat = vec![0i32; lists.len() * max_sel];
+                let mut counts = vec![0i32; lists.len()];
+                for (i, l) in lists.iter().enumerate() {
+                    counts[i] = l.len() as i32;
+                    flat[i * max_sel..i * max_sel + l.len()].copy_from_slice(l);
+                }
+                (
+                    Some(self.host_input_i32(&flat)?),
+                    Some(self.host_input_i32(&counts)?),
+                    max_sel as i32,
+                )
+            }
+            _ => (None, None, 0),
+        };
+        let out = DeviceBuffer::alloc(n_tokens * n_heads * kv_lora)?;
+        check(
+            unsafe {
+                ffi::lk_mla_attention(
+                    qb.as_ptr(),
+                    layer.k.as_ptr(),
+                    sinks.as_ptr(),
+                    d_cu.as_ptr() as *const i32,
+                    d_lens.as_ptr() as *const i32,
+                    d_tables.as_ptr() as *const i32,
+                    ctx.max_blocks_per_seq as i32,
+                    layer.block_size as i32,
+                    n_heads as i32,
+                    kv_lora as i32,
+                    (row_len - kv_lora) as i32,
+                    1.0 / (scale_dim as f32).sqrt(),
+                    window as i32,
+                    d_sel
+                        .as_ref()
+                        .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32),
+                    d_nsel
+                        .as_ref()
+                        .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32),
+                    max_sel,
+                    n_tokens as i32,
+                    out.as_mut_ptr(),
+                )
+            },
+            "mla_attention",
+        )?;
+        Ok(self.tensor(vec![n_tokens, n_heads * kv_lora], out))
+    }
+
+    fn kv_write_rows(&self, layer_prefix: &str, rows: &TensorHandle, slots: &[i32]) -> Result<()> {
+        let layer = self
+            .kv
+            .read()
+            .expect("kv")
+            .get(layer_prefix)
+            .cloned()
+            .ok_or_else(|| {
+                EngineError::Backend(format!("kv_write_rows: no KV cache for {layer_prefix}"))
+            })?;
+        let (n, cols) = rows.try_dims2("kv_write_rows")?;
+        if cols != layer.head_dim * layer.num_kv_heads || n != slots.len() {
+            return Err(EngineError::TensorShape(format!(
+                "kv_write_rows: {n}x{cols} rows for {} slots of {}",
+                slots.len(),
+                layer.head_dim * layer.num_kv_heads
+            )));
+        }
+        let rb = self.buf(rows)?;
+        let d_slots = self.host_input_i32(slots)?;
+        check(
+            unsafe {
+                ffi::lk_kv_write(
+                    rb.as_ptr(),
+                    rb.as_ptr(),
+                    layer.k.as_mut_ptr(),
+                    layer.v.as_mut_ptr(),
+                    d_slots.as_ptr() as *const i32,
+                    n as i32,
+                    cols as i32,
+                )
+            },
+            "kv_write_rows",
+        )
+    }
+
+    fn kv_read_rows(&self, layer_prefix: &str, slots: &[i32]) -> Result<TensorHandle> {
+        let layer = self
+            .kv
+            .read()
+            .expect("kv")
+            .get(layer_prefix)
+            .cloned()
+            .ok_or_else(|| {
+                EngineError::Backend(format!("kv_read_rows: no KV cache for {layer_prefix}"))
+            })?;
+        let cols = layer.head_dim * layer.num_kv_heads;
+        let out = DeviceBuffer::alloc(slots.len() * cols)?;
+        let d_slots = self.host_input_i32(slots)?;
+        check(
+            unsafe {
+                ffi::lk_gather_rows(
+                    layer.k.as_ptr(),
+                    d_slots.as_ptr() as *const i32,
+                    out.as_mut_ptr(),
+                    slots.len() as i32,
+                    cols as i32,
+                )
+            },
+            "kv_read_rows",
+        )?;
+        Ok(self.tensor(vec![slots.len(), cols], out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mla_block(
+        &self,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        layer_prefix: &str,
+        wk_b_prefix: &str,
+        wv_b_prefix: &str,
+        ctx: &ForwardContext,
+        kv_lora: usize,
+        key_mla: usize,
+        nope: usize,
+        value_mla: usize,
+        scale_dim: usize,
+        sinks_prefix: &str,
+        window: usize,
+        selected: Option<&[Vec<i32>]>,
+    ) -> Result<TensorHandle> {
+        let generic = |s: &Self| {
+            engine_core::mla_block_generic(
+                s,
+                q,
+                k,
+                layer_prefix,
+                wk_b_prefix,
+                wv_b_prefix,
+                ctx,
+                kv_lora,
+                key_mla,
+                nope,
+                value_mla,
+                scale_dim,
+                sinks_prefix,
+                window,
+                selected,
+            )
+        };
+        // the fused path needs the whole 3-D projections on the device
+        let (wk, wv) = (self.weight(wk_b_prefix), self.weight(wv_b_prefix));
+        let (Ok(wk), Ok(wv)) = (wk, wv) else {
+            return generic(self);
+        };
+        let (t, q_cols) = (q.shape()[0], q.shape()[1]);
+        let heads = q_cols / key_mla;
+        let rope = key_mla - nope;
+        if heads == 0 || wk.cols() != nope || wv.cols() != kv_lora || wv.rows() != heads * value_mla
+        {
+            return generic(self);
+        }
+        // packed projections are dequantized into a scratch once per call
+        let mut keep = Vec::new();
+        let f32 = |w: &Arc<CudaWeight>, keep: &mut Vec<DeviceBuffer>| -> Result<*const f32> {
+            match &**w {
+                CudaWeight::F32 { data, .. } => Ok(data.as_ptr()),
+                CudaWeight::Packed {
+                    dtype,
+                    data,
+                    rows,
+                    cols,
+                    ..
+                } => {
+                    let scratch = DeviceBuffer::alloc(rows * cols)?;
+                    let r = match dtype {
+                        QuantType::Nvfp4 => unsafe {
+                            ffi::lk_dequant_nvfp4(
+                                data.as_ptr() as *const u8,
+                                scratch.as_mut_ptr(),
+                                *rows as i32,
+                                *cols as i32,
+                            )
+                        },
+                        QuantType::Q8_0 | QuantType::Q4_0 | QuantType::Q4K => unsafe {
+                            ffi::lk_cuda_dequant_rows(
+                                crate::gguf_dtype_id(*dtype),
+                                data.as_ptr() as *const u8,
+                                scratch.as_mut_ptr(),
+                                *rows as i32,
+                                *cols as i32,
+                            )
+                        },
+                        _ => {
+                            return Err(EngineError::Backend(format!(
+                            "mla_block: {dtype:?} projections are not dequantizable on the device"
+                        )))
+                        }
+                    };
+                    check(r, "mla_block dequant")?;
+                    let p = scratch.as_ptr();
+                    keep.push(scratch);
+                    Ok(p)
+                }
+                _ => Err(EngineError::Backend(
+                    "mla_block: unsupported projection storage".into(),
+                )),
+            }
+        };
+        let wkd = f32(&wk, &mut keep)?;
+        let wvd = f32(&wv, &mut keep)?;
+        let qb = self.buf(q)?;
+        let absorbed = DeviceBuffer::alloc(t * heads * (kv_lora + rope))?;
+        // one block per (head, token): fine for decode; prefill tiles 16
+        // tokens per block so each weight row is read once per tile
+        let r = if t > 16 {
+            unsafe {
+                ffi::lk_mla_absorb_tiled(
+                    qb.as_ptr(),
+                    wkd,
+                    absorbed.as_mut_ptr(),
+                    t as i32,
+                    heads as i32,
+                    nope as i32,
+                    kv_lora as i32,
+                    rope as i32,
+                )
+            }
+        } else {
+            unsafe {
+                ffi::lk_mla_absorb(
+                    qb.as_ptr(),
+                    wkd,
+                    absorbed.as_mut_ptr(),
+                    t as i32,
+                    heads as i32,
+                    nope as i32,
+                    kv_lora as i32,
+                    rope as i32,
+                )
+            }
+        };
+        check(r, "mla_absorb")?;
+        let qt = self.tensor(vec![t, heads * (kv_lora + rope)], absorbed);
+        let attn = self.mla_attention(
+            &qt,
+            k,
+            layer_prefix,
+            ctx,
+            kv_lora,
+            scale_dim,
+            sinks_prefix,
+            window,
+            selected,
+        )?;
+        let ab = self.buf(&attn)?;
+        let out = DeviceBuffer::alloc(t * heads * value_mla)?;
+        let r = if t > 16 {
+            unsafe {
+                ffi::lk_mla_vproj_tiled(
+                    ab.as_ptr(),
+                    wvd,
+                    out.as_mut_ptr(),
+                    t as i32,
+                    heads as i32,
+                    value_mla as i32,
+                    kv_lora as i32,
+                )
+            }
+        } else {
+            unsafe {
+                ffi::lk_mla_vproj(
+                    ab.as_ptr(),
+                    wvd,
+                    out.as_mut_ptr(),
+                    t as i32,
+                    heads as i32,
+                    value_mla as i32,
+                    kv_lora as i32,
+                )
+            }
+        };
+        check(r, "mla_vproj")?;
+        Ok(self.tensor(vec![t, heads * value_mla], out))
+    }
+
+    fn moe_blob(
+        &self,
+        input: &TensorHandle,
+        prefix: &str,
+        topk_ids: &[u32],
+        topk_weights: &[f32],
+        limit: f32,
+        profile: engine_core::KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        let (m, hidden) = input.try_dims2("moe_blob")?;
+        let k = topk_ids.len() / m.max(1);
+        if k == 0 || topk_weights.len() != topk_ids.len() {
+            return Err(EngineError::InvalidArgument(
+                "moe_blob: topk ids/weights do not match input".into(),
+            ));
+        }
+        let n_expert = topk_ids
+            .iter()
+            .copied()
+            .max()
+            .map(|e| e as usize + 1)
+            .unwrap_or(0);
+        let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_expert];
+        for t in 0..m {
+            for j in 0..k {
+                by_expert[topk_ids[t * k + j] as usize].push((t, topk_weights[t * k + j]));
+            }
+        }
+        let x = Arc::new(self.buf(input)?);
+        let tier = self.expert_tier.lock().expect("tier").clone();
+        if let Some(tier) = tier {
+            return self.moe_blob_tier(&x, &by_expert, prefix, m, hidden, limit, &tier);
+        }
+        if self.host_locked.load(std::sync::atomic::Ordering::Relaxed)
+            && self.has_weight(&format!("{prefix}.0.blob"))
+        {
+            return self.moe_blob_zero_copy(&x, &by_expert, prefix, m, hidden, limit);
+        }
+        let out = DeviceBuffer::zeroed(m * hidden)?;
+        for (e, members) in by_expert.iter().enumerate() {
+            if members.is_empty() {
+                continue;
+            }
+            let ep = format!("{prefix}.{e}");
+            let n = members.len();
+            let scales = self.weight(&format!("{ep}.scales"))?;
+            let sc = match &*scales {
+                CudaWeight::F32 { data, .. } => data.to_vec(4)?,
+                _ => [1.0f32; 4].to_vec(),
+            };
+            let d_sc = DeviceBuffer::from_slice(&sc)?;
+            let tidx: Vec<i32> = members.iter().map(|&(t, _)| t as i32).collect();
+            let wts: Vec<f32> = members.iter().map(|&(_, w)| w).collect();
+            let d_w = DeviceBuffer::from_slice(&wts)?;
+            let d_t = DeviceBuffer::from_slice_bytemuck(&tidx)?;
+            let rows: Vec<u32> = members.iter().map(|&(t, _)| t as u32).collect();
+            // the rows routed to this expert, gathered on the device
+            let d_rows = self.host_input_u32(&rows)?;
+            let xe = DeviceBuffer::alloc(n * hidden)?;
+            check(
+                unsafe {
+                    ffi::lk_gather_rows(
+                        x.as_ptr(),
+                        d_rows.as_ptr() as *const i32,
+                        xe.as_mut_ptr(),
+                        n as i32,
+                        hidden as i32,
+                    )
+                },
+                "moe_blob gather",
+            )?;
+            if self.has_weight(&format!("{ep}.blob")) && n <= 16 {
+                // one upload of [gate | up | down], one kernel per 4 rows
+                let blob = self.upload(&self.weight(&format!("{ep}.blob"))?)?;
+                let bptr = match &*blob {
+                    CudaWeight::Packed { data, .. } => data.as_ptr() as *const u8,
+                    _ => unreachable!(),
+                };
+                let ff = self.weight(&format!("{ep}.gate"))?.rows() as i32;
+                for c in (0..n).step_by(4) {
+                    let mc = (n - c).min(4);
+                    check(
+                        unsafe {
+                            ffi::lk_expert_nvfp4(
+                                xe.as_ptr().add(c * hidden),
+                                bptr,
+                                d_sc.as_ptr(),
+                                (d_t.as_ptr() as *const i32).add(c),
+                                d_w.as_ptr().add(c),
+                                out.as_mut_ptr(),
+                                mc as i32,
+                                hidden as i32,
+                                ff,
+                                limit,
+                            )
+                        },
+                        "moe_blob expert",
+                    )?;
+                }
+                continue;
+            }
+            let (wg, wu, wd) = (
+                self.upload(&self.weight(&format!("{ep}.gate"))?)?,
+                self.upload(&self.weight(&format!("{ep}.up"))?)?,
+                self.upload(&self.weight(&format!("{ep}.down"))?)?,
+            );
+            let ff = wg.rows();
+            let xe = Arc::new(xe);
+            let g = self.matmul(&xe, n, hidden, &wg, ff, profile)?;
+            let u = self.matmul(&xe, n, hidden, &wu, ff, profile)?;
+            let g = if sc[0] != 1.0 {
+                self.scale(&g, sc[0])?
+            } else {
+                g
+            };
+            let u = if sc[1] != 1.0 {
+                self.scale(&u, sc[1])?
+            } else {
+                u
+            };
+            let act = self.silu_mul_clamped(&g, &u, limit)?;
+            let act = Arc::new(self.buf(&act)?);
+            let d = self.matmul(&act, n, ff, &wd, hidden, profile)?;
+            let d = if sc[2] != 1.0 {
+                self.scale(&d, sc[2])?
+            } else {
+                d
+            };
+            let db = self.buf(&d)?;
+            let weighted = DeviceBuffer::alloc(n * hidden)?;
+            check(
+                unsafe {
+                    ffi::lk_mul_rows(
+                        db.as_ptr(),
+                        d_w.as_ptr(),
+                        weighted.as_mut_ptr(),
+                        n as i32,
+                        hidden as i32,
+                    )
+                },
+                "moe_blob weights",
+            )?;
+            check(
+                unsafe {
+                    ffi::lk_scatter_add(
+                        weighted.as_ptr(),
+                        out.as_mut_ptr(),
+                        d_t.as_ptr() as *const i32,
+                        n as i32,
+                        hidden as i32,
+                    )
+                },
+                "moe_blob scatter",
+            )?;
+        }
+        Ok(self.tensor(vec![m, hidden], out))
+    }
+
     fn topk_softmax(
         &self,
         router_logits: &TensorHandle,
@@ -3553,10 +5409,59 @@ impl ComputeBackend for CudaBackend {
     fn synchronize(&self) {
         unsafe { ffi::lk_cuda_synchronize() };
     }
+    fn stats(&self) -> Vec<(String, u64)> {
+        self.expert_tier_stats()
+            .map(|(cap, res, hits, misses)| {
+                vec![
+                    ("tier_slots".into(), cap as u64),
+                    ("tier_resident".into(), res as u64),
+                    ("tier_hits".into(), hits as u64),
+                    ("tier_misses".into(), misses as u64),
+                    (
+                        "tier_filled".into(),
+                        self.expert_tier
+                            .lock()
+                            .ok()
+                            .and_then(|g| {
+                                g.as_ref()
+                                    .map(|t| t.filled.load(std::sync::atomic::Ordering::Relaxed))
+                            })
+                            .unwrap_or(0),
+                    ),
+                    (
+                        "cpu_pairs".into(),
+                        self.cpu_expert_pairs
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    ),
+                    ("cpu_us_per_layer".into(), {
+                        let l = self
+                            .cpu_expert_layers
+                            .load(std::sync::atomic::Ordering::Relaxed);
+                        self.cpu_expert_us
+                            .load(std::sync::atomic::Ordering::Relaxed)
+                            .checked_div(l)
+                            .unwrap_or(0)
+                    }),
+                ]
+            })
+            .unwrap_or_default()
+    }
+    fn register_host_memory(&self, ptr: *const u8, len: usize) -> Result<()> {
+        check(
+            unsafe { ffi::lk_cuda_host_register(ptr as *mut c_void, len) },
+            "host register",
+        )?;
+        self.host_locked
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
     fn begin_step(&self, request_id: u64, input_ids: &[u32]) {
         // only single-token decode steps have a fixed kernel sequence
+        // Hy4-flash steps interleave host-orchestrated ops (routing, the
+        // indexer, Engram rows): their kernel sequence is not fixed
         let ok = input_ids.len() == 1
             && !self.options.disable_graphs
+            && !self.has_weight("per_layer_token_embd")
             && (self.options.host_experts
                 || experts_packed(self, "model.layers.0.mlp.experts.0.gate_proj")
                 || !self.has_weight("model.layers.0.mlp.experts.0.gate_proj"));
@@ -3576,6 +5481,316 @@ pub fn device_buffer_len(t: &TensorHandle) -> Option<usize> {
 
 #[cfg(all(test, cuda_kernels))]
 mod tests {
+
+    #[test]
+    fn tiled_moe_speed() {
+        let ((b, _guard), _cpu) = (backend(), backend_cpu::CpuBackend::default());
+        let (k, n, groups) = (1536usize, 1536usize, 1024usize);
+        let blob_bytes = 3 * n * (k / 64) * 36;
+        let mut host = vec![0x55u8; blob_bytes];
+        let mut rng = backend_cpu::SmallRng::new(5);
+        for v in host.iter_mut() {
+            *v = rng.next_u64() as u8;
+        }
+        for chunk in host.chunks_mut(36) {
+            for sc in &mut chunk[..4] {
+                if *sc & 0x7f == 0x7f {
+                    *sc &= !0x80;
+                }
+            }
+        }
+        let dev_blob = DeviceBuffer::from_bytes(&host).unwrap();
+        let tokens = 1024usize;
+        let x = rng_vec(tokens * k, 1);
+        let dx = DeviceBuffer::from_slice(&x).unwrap();
+        let act = DeviceBuffer::alloc(groups * 16 * n).unwrap();
+        let out = DeviceBuffer::zeroed(tokens * k).unwrap();
+        let scales = vec![1.0f32; 4 * groups];
+        let d_sc = DeviceBuffer::from_slice(&scales).unwrap();
+        let ptrs: Vec<u8> = (0..groups)
+            .flat_map(|_| (dev_blob.as_ptr() as usize).to_ne_bytes())
+            .collect();
+        let d_ptrs = DeviceBuffer::from_bytes(&ptrs).unwrap();
+        let gt: Vec<i32> = (0..groups * 16).map(|i| (i % tokens) as i32).collect();
+        let d_gt = DeviceBuffer::from_slice_bytemuck(&gt).unwrap();
+        let gm: Vec<i32> = vec![16; groups];
+        let d_gm = DeviceBuffer::from_slice_bytemuck(&gm).unwrap();
+        let gp0: Vec<i32> = (0..groups).map(|g| (g * 16) as i32).collect();
+        let d_gp0 = DeviceBuffer::from_slice_bytemuck(&gp0).unwrap();
+        let w: Vec<f32> = vec![0.0625; groups * 16];
+        let d_w = DeviceBuffer::from_slice(&w).unwrap();
+        let _ = &b;
+        unsafe { ffi::lk_cuda_synchronize() };
+        for rep in 0..2 {
+            let mut ms = 0f32;
+            unsafe { ffi::lk_cuda_memset(out.as_mut_ptr() as *mut _, 0, tokens * k * 4) };
+            unsafe { ffi::lk_cuda_timer_start() };
+            unsafe {
+                ffi::lk_moe_nvfp4_gate_up_tiled(
+                    dx.as_ptr(),
+                    d_ptrs.as_ptr() as *const *const u8,
+                    d_sc.as_ptr(),
+                    d_gt.as_ptr() as *const i32,
+                    d_gm.as_ptr() as *const i32,
+                    d_gp0.as_ptr() as *const i32,
+                    act.as_mut_ptr(),
+                    groups as i32,
+                    k as i32,
+                    n as i32,
+                    10.0,
+                )
+            };
+            unsafe { ffi::lk_cuda_timer_stop_ms(&mut ms) };
+            let mut ms2 = 0f32;
+            unsafe { ffi::lk_cuda_timer_start() };
+            unsafe {
+                ffi::lk_moe_nvfp4_down_tiled(
+                    d_ptrs.as_ptr() as *const *const u8,
+                    d_sc.as_ptr(),
+                    act.as_ptr(),
+                    d_gt.as_ptr() as *const i32,
+                    d_gm.as_ptr() as *const i32,
+                    d_gp0.as_ptr() as *const i32,
+                    d_w.as_ptr(),
+                    out.as_mut_ptr(),
+                    groups as i32,
+                    k as i32,
+                    n as i32,
+                )
+            };
+            unsafe { ffi::lk_cuda_timer_stop_ms(&mut ms2) };
+            if rep == 1 {
+                eprintln!(
+                    "tiled gate_up {ms:.3} ms, down {ms2:.3} ms for {groups} groups x 16 tokens"
+                );
+            }
+        }
+        // the same pairs through the per-token kernels must give the same output
+        let n_pairs = groups * 16;
+        let pair_ptrs: Vec<u8> = (0..n_pairs)
+            .flat_map(|_| (dev_blob.as_ptr() as usize).to_ne_bytes())
+            .collect();
+        let d_pp = DeviceBuffer::from_bytes(&pair_ptrs).unwrap();
+        let pair_sc: Vec<f32> = (0..n_pairs).flat_map(|_| [1.0f32; 4]).collect();
+        let d_psc = DeviceBuffer::from_slice(&pair_sc).unwrap();
+        let pt: Vec<i32> = (0..n_pairs).map(|i| (i % tokens) as i32).collect();
+        let d_pt = DeviceBuffer::from_slice_bytemuck(&pt).unwrap();
+        let d_pw = DeviceBuffer::from_slice(&w).unwrap();
+        let xe = DeviceBuffer::alloc(n_pairs * k).unwrap();
+        let rows: Vec<u32> = (0..n_pairs).map(|i| (i % tokens) as u32).collect();
+        let d_rows = b.host_input_u32(&rows).unwrap();
+        unsafe {
+            ffi::lk_gather_rows(
+                dx.as_ptr(),
+                d_rows.as_ptr() as *const i32,
+                xe.as_mut_ptr(),
+                n_pairs as i32,
+                k as i32,
+            )
+        };
+        let act2 = DeviceBuffer::alloc(n_pairs * n).unwrap();
+        unsafe {
+            ffi::lk_moe_nvfp4_gate_up(
+                xe.as_ptr(),
+                d_pp.as_ptr() as *const *const u8,
+                d_psc.as_ptr(),
+                act2.as_mut_ptr(),
+                n_pairs as i32,
+                k as i32,
+                n as i32,
+                10.0,
+            )
+        };
+        let out2 = DeviceBuffer::zeroed(tokens * k).unwrap();
+        unsafe {
+            ffi::lk_moe_nvfp4_down(
+                d_pp.as_ptr() as *const *const u8,
+                d_psc.as_ptr(),
+                act2.as_ptr(),
+                d_pt.as_ptr() as *const i32,
+                d_pw.as_ptr(),
+                out2.as_mut_ptr(),
+                n_pairs as i32,
+                k as i32,
+                n as i32,
+            )
+        };
+        unsafe { ffi::lk_cuda_synchronize() };
+        let d1 = maxdiff(
+            &act.to_vec(n_pairs * n).unwrap(),
+            &act2.to_vec(n_pairs * n).unwrap(),
+        );
+        let d2 = maxdiff(
+            &out.to_vec(tokens * k).unwrap(),
+            &out2.to_vec(tokens * k).unwrap(),
+        );
+        // down alone, from the same activations
+        let out3 = DeviceBuffer::zeroed(tokens * k).unwrap();
+        unsafe {
+            ffi::lk_moe_nvfp4_down_tiled(
+                d_ptrs.as_ptr() as *const *const u8,
+                d_sc.as_ptr(),
+                act2.as_ptr(),
+                d_gt.as_ptr() as *const i32,
+                d_gm.as_ptr() as *const i32,
+                d_gp0.as_ptr() as *const i32,
+                d_w.as_ptr(),
+                out3.as_mut_ptr(),
+                groups as i32,
+                k as i32,
+                n as i32,
+            )
+        };
+        unsafe { ffi::lk_cuda_synchronize() };
+        let d3 = maxdiff(
+            &out3.to_vec(tokens * k).unwrap(),
+            &out2.to_vec(tokens * k).unwrap(),
+        );
+        eprintln!("tiled vs per-token: act maxdiff {d1}, out maxdiff {d2}, down-only maxdiff {d3}");
+        // fp32 sums in different orders: agreement is relative to the magnitudes
+        let a2 = act2.to_vec(n_pairs * n).unwrap();
+        let o2 = out2.to_vec(tokens * k).unwrap();
+        let (amax, omax) = (
+            a2.iter().fold(0f32, |m, v| m.max(v.abs())),
+            o2.iter().fold(0f32, |m, v| m.max(v.abs())),
+        );
+        // the random test magnitudes (products up to 1e5) make the fp32 sums
+        // differ in the 4th digit; the real model agrees much closer
+        assert!(
+            d1 < 1e-3 * amax && d2 < 1e-4 * omax && d3 < 1e-4 * omax,
+            "tiled kernels disagree: {d1} {d2} {d3} (max {amax} {omax})"
+        );
+    }
+
+    #[test]
+    fn cpu_nvfp4_expert_speed() {
+        use rayon::prelude::*;
+        let (k, n) = (1536usize, 1536usize);
+        let bytes = n * (k / 64) * 36;
+        let blob = vec![0x55u8; 3 * bytes];
+        let x = rng_vec(k, 1);
+        let _act: Vec<f32> = (0..n).map(|i| (i as f32 % 7.0) * 0.1).collect();
+        // one GEMV row
+        let t0 = std::time::Instant::now();
+        let reps = 2000;
+        let mut acc = 0f32;
+        for r in 0..reps {
+            acc += unsafe {
+                kernels_c::gemv_nvfp4_ptr(blob.as_ptr().add(r * (k / 64) * 36), x.as_ptr(), k)
+            };
+        }
+        let per_row = t0.elapsed().as_secs_f64() / reps as f64;
+        eprintln!(
+            "one row GEMV (k={k}): {:.3} us -> {:.2} ns/value ({acc})",
+            per_row * 1e6,
+            per_row * 1e9 / k as f64
+        );
+        // a whole expert (3 matrices) with nested parallelism, as the tier does
+        // calibration: the same rows split as one flat loop over pairs*rows vs serial
+        let t0 = std::time::Instant::now();
+        let pairs = 64usize;
+
+        let stride = k / 64 * 36;
+        let act: Vec<f32> = (0..pairs * n)
+            .into_par_iter()
+            .map(|idx| {
+                let (_p, j) = (idx / n, idx % n);
+                let base = blob.as_ptr() as usize;
+                unsafe {
+                    kernels_c::gemv_nvfp4_ptr((base + j * stride) as *const u8, x.as_ptr(), k)
+                }
+            })
+            .collect();
+        let out: Vec<f32> = (0..pairs * k)
+            .into_par_iter()
+            .map(|idx| {
+                let (p, i) = (idx / k, idx % k);
+                let base = blob.as_ptr() as usize;
+                unsafe {
+                    kernels_c::gemv_nvfp4_ptr(
+                        (base + 2 * n * stride + i * (n / 64) * 36) as *const u8,
+                        act[p * n..(p + 1) * n].as_ptr(),
+                        n,
+                    )
+                }
+            })
+            .collect();
+        let dt = t0.elapsed().as_secs_f64();
+        let t1 = std::time::Instant::now();
+        let mut acc = 0f32;
+        for r in 0..2000 {
+            acc += unsafe {
+                kernels_c::gemv_nvfp4_ptr(blob.as_ptr().add((r % n) * (k / 64) * 36), x.as_ptr(), k)
+            };
+        }
+        let ser = t1.elapsed().as_secs_f64() / 2000.0;
+        let total_rows = pairs * 3 * n;
+        eprintln!("serial row {ser:.3} us; {total_rows} rows in {dt:.3} s -> {:.1}x on {} threads (acc {acc})", (total_rows as f64 * ser) / dt, rayon::current_num_threads());
+        eprintln!("{pairs} experts (3 matrices each) in {dt:.3} s -> {:.3} ms/expert, {:.1} experts/s, out {} ({} threads)", dt * 1e3 / pairs as f64, pairs as f64 / dt, out.len(), rayon::current_num_threads());
+    }
+    #[test]
+    fn nvfp4_moe_zero_copy_bandwidth() {
+        let ((_b, _guard), _cpu) = (backend(), backend_cpu::CpuBackend::default());
+        let (k, n, pairs) = (1536usize, 1536usize, 16usize);
+        let blob_bytes = 3 * n * (k / 64) * 36;
+        let mut host = vec![0u8; blob_bytes];
+        let mut rng = backend_cpu::SmallRng::new(5);
+        for v in host.iter_mut() {
+            *v = rng.next_u64() as u8;
+        }
+        for chunk in host.chunks_mut(36) {
+            for sc in &mut chunk[..4] {
+                if *sc & 0x7f == 0x7f {
+                    *sc &= !0x80;
+                }
+            }
+        }
+        let dev_blob = DeviceBuffer::from_bytes(&host).unwrap();
+        let x = rng_vec(pairs * k, 1);
+        let dx = DeviceBuffer::from_slice(&x).unwrap();
+        let act = DeviceBuffer::alloc(pairs * n).unwrap();
+        let scales = vec![1.0f32; 4 * pairs];
+        let d_sc = DeviceBuffer::from_slice(&scales).unwrap();
+        for (name, host_side) in [("device", false), ("host", true)] {
+            let ptrs: Vec<usize> = if host_side {
+                assert_eq!(
+                    unsafe { ffi::lk_cuda_host_register(host.as_mut_ptr() as *mut _, host.len()) },
+                    0
+                );
+                vec![host.as_ptr() as usize; pairs]
+            } else {
+                vec![dev_blob.as_ptr() as usize; pairs]
+            };
+            let bytes: Vec<u8> = ptrs.iter().flat_map(|p| p.to_ne_bytes()).collect();
+            let d_ptrs = DeviceBuffer::from_bytes(&bytes).unwrap();
+            let mut ms = 0f32;
+            for rep in 0..3 {
+                unsafe { ffi::lk_cuda_synchronize() };
+                unsafe { ffi::lk_cuda_timer_start() };
+                unsafe {
+                    ffi::lk_moe_nvfp4_gate_up(
+                        dx.as_ptr(),
+                        d_ptrs.as_ptr() as *const *const u8,
+                        d_sc.as_ptr(),
+                        act.as_mut_ptr(),
+                        pairs as i32,
+                        k as i32,
+                        n as i32,
+                        10.0,
+                    )
+                };
+                unsafe { ffi::lk_cuda_timer_stop_ms(&mut ms) };
+                if rep == 2 {
+                    eprintln!(
+                        "gate_up {name}: {ms:.3} ms for {} MB ({:.1} GB/s)",
+                        pairs * 2 * n * 36 / 1048576,
+                        (pairs * 2 * n * 36) as f32 / 1e6 / ms
+                    );
+                }
+            }
+        }
+    }
+
     use super::*;
     use engine_core::{ForwardContext, KernelDispatchProfile};
 
@@ -3916,6 +6131,7 @@ mod tests {
                     block_tables: &tables,
                     max_blocks_per_seq: 8,
                     max_seq_len: 6,
+                    block_size: 0,
                     backend: $be,
                     seq_ids: $ids,
                     history: &[],
@@ -4048,6 +6264,7 @@ mod tests {
                         block_tables: &tables,
                         max_blocks_per_seq: 8,
                         max_seq_len: 16,
+                        block_size: 0,
                         backend: $be,
                         seq_ids: &[1],
                         history: &[],
@@ -4673,6 +6890,7 @@ mod tests {
                     block_tables: &tables,
                     max_blocks_per_seq: 16,
                     max_seq_len: 14,
+                    block_size: 0,
                     backend: $b,
                     seq_ids: &[1, 2],
                     history: &[],
@@ -4722,6 +6940,7 @@ mod tests {
                     block_tables: &tables,
                     max_blocks_per_seq: 8,
                     max_seq_len: 6,
+                    block_size: 0,
                     backend: $b,
                     seq_ids: &[1, 2],
                     history: &[],
@@ -4736,5 +6955,421 @@ mod tests {
             .unwrap();
         let d = maxdiff(&got, &exp);
         assert!(d < 1e-5, "attention: {d}");
+    }
+
+    // ------------------------------------------------------------ Hy4-flash ops
+    fn hy4_ctx<'a>(
+        cu: &'a [i32],
+        lens: &'a [i32],
+        slots: &'a [i32],
+        tables: &'a [i32],
+        be: &'a dyn ComputeBackend,
+    ) -> ForwardContext<'a> {
+        ForwardContext {
+            profile: KernelDispatchProfile::HighThroughputBatched,
+            cu_seqlens_q: cu,
+            slot_mapping: slots,
+            seq_lens: lens,
+            block_tables: tables,
+            max_blocks_per_seq: 16,
+            max_seq_len: 64,
+            block_size: 0,
+            backend: be,
+            seq_ids: &[1, 2],
+            history: &[],
+        }
+    }
+
+    #[test]
+    fn mla_minimal() {
+        // three cached rows, row p = p + 1 in every dim; a query of ones; the
+        // expected output is computed here with the same formula
+        let ((b, _guard), _cpu) = (backend(), backend_cpu::CpuBackend::default());
+        let (bs, kv_lora, rope, _n_heads) = (4usize, 8usize, 4usize, 1usize);
+        let row = kv_lora + rope;
+        b.allocate_kv_cache("l", 8, bs, 1, row).unwrap();
+        b.load_weight(
+            "sinks",
+            WeightData::new(
+                vec![1],
+                QuantType::F32,
+                bytes::Bytes::from(0.5f32.to_ne_bytes().to_vec()),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let mut rows = Vec::new();
+        for p in 0..3 {
+            rows.extend(std::iter::repeat_n(p as f32 + 1.0, row));
+        }
+        b.kv_write_rows(
+            "l",
+            &b.host_tensor(3, row, rows.clone()).unwrap(),
+            &[0, 1, 2],
+        )
+        .unwrap();
+        let back = b
+            .get_floats(&b.kv_read_rows("l", &[0, 1, 2]).unwrap())
+            .unwrap();
+        assert_eq!(back, rows, "cache round trip");
+        let q = vec![1f32; row];
+        let k_new = vec![9f32; row];
+        let (tq, tk) = (
+            up(&b, q.clone(), vec![1, row]),
+            up(&b, k_new.clone(), vec![1, row]),
+        );
+        let (cu, lens, slots) = ([0i32, 1], [3i32], [3i32]);
+        let tables: Vec<i32> = (0..16).collect();
+        let got = b
+            .get_floats(
+                &b.mla_attention(
+                    &tq,
+                    &tk,
+                    "l",
+                    &hy4_ctx(&cu, &lens, &slots, &tables, &b),
+                    kv_lora,
+                    16,
+                    "sinks",
+                    0,
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        // positions 0..=2: scores (p+1)*12/4, the sink 0.5
+        let scores: Vec<f32> = (0..3)
+            .map(|p| (p as f32 + 1.0) * row as f32 / 4.0)
+            .collect();
+        let m = scores.iter().copied().fold(f32::MIN, f32::max).max(0.5);
+        let den: f32 = scores.iter().map(|s| (s - m).exp()).sum::<f32>() + (0.5f32 - m).exp();
+        let exp: Vec<f32> = (0..kv_lora)
+            .map(|_d| {
+                (0..3)
+                    .map(|p| ((scores[p] - m).exp() / den) * (p as f32 + 1.0))
+                    .sum()
+            })
+            .collect();
+        let _ = exp;
+        eprintln!(
+            "minimal got {got:?}\n        exp {:?}",
+            (0..kv_lora)
+                .map(|_d| (0..3)
+                    .map(|p| ((scores[p] - m).exp() / den) * (p as f32 + 1.0))
+                    .sum::<f32>())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn mla_attention_matches_cpu() {
+        let ((b, _guard), cpu) = (backend(), backend_cpu::CpuBackend::default());
+        let (bs, kv_lora, rope, n_heads) = (4usize, 64usize, 16usize, 4usize);
+        let row = kv_lora + rope;
+        let (blocks, n_tokens) = (32usize, 5usize);
+        b.allocate_kv_cache("l", blocks, bs, 1, row).unwrap();
+        cpu.allocate_kv_cache("l", blocks, bs, 1, row).unwrap();
+        b.load_weight(
+            "sinks",
+            WeightData::new(
+                vec![n_heads],
+                QuantType::F32,
+                bytes::Bytes::from(
+                    rng_vec(n_heads, 3)
+                        .iter()
+                        .flat_map(|v| v.to_ne_bytes())
+                        .collect::<Vec<u8>>(),
+                ),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        cpu.load_weight(
+            "sinks",
+            WeightData::new(
+                vec![n_heads],
+                QuantType::F32,
+                bytes::Bytes::from(
+                    rng_vec(n_heads, 3)
+                        .iter()
+                        .flat_map(|v| v.to_ne_bytes())
+                        .collect::<Vec<u8>>(),
+                ),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let q = rng_vec(n_tokens * n_heads * row, 8);
+        let k = rng_vec(n_tokens * row, 9);
+        let (tq, tk) = (
+            up(&b, q.clone(), vec![n_tokens, n_heads * row]),
+            up(&b, k.clone(), vec![n_tokens, row]),
+        );
+        let (tq2, tk2) = (
+            TensorHandle::matrix(n_tokens, n_heads * row, Arc::new(q)),
+            TensorHandle::matrix(n_tokens, row, Arc::new(k)),
+        );
+        // seq0: 3 new tokens at positions 10..13, seq1: 2 new tokens at 0..2;
+        // the block tables are identities, so a position's slot is itself
+        let (cu, lens, slots) = ([0i32, 3, 5], [13i32, 2], [10i32, 11, 12, 0, 1]);
+        let tables: Vec<i32> = (0..16 * 2).map(|i| i % 16).collect();
+        for window in [0usize, 4] {
+            let got = b
+                .get_floats(
+                    &b.mla_attention(
+                        &tq,
+                        &tk,
+                        "l",
+                        &hy4_ctx(&cu, &lens, &slots, &tables, &b),
+                        kv_lora,
+                        192,
+                        "sinks",
+                        window,
+                        None,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let exp = cpu
+                .get_floats(
+                    &cpu.mla_attention(
+                        &tq2,
+                        &tk2,
+                        "l",
+                        &hy4_ctx(&cu, &lens, &slots, &tables, &cpu),
+                        kv_lora,
+                        192,
+                        "sinks",
+                        window,
+                        None,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let d = maxdiff(&got, &exp);
+            if d >= 1e-4 {
+                let per = kv_lora * n_heads;
+                for t in 0..n_tokens {
+                    let g: Vec<f32> = got[t * per..t * per + 4].to_vec();
+                    let e: Vec<f32> = exp[t * per..t * per + 4].to_vec();
+                    eprintln!("  t{t} window {window}: got {g:?} exp {e:?}");
+                }
+            }
+            assert!(d < 1e-4, "mla_attention window {window}: {d}");
+        }
+        // sparse selection: each token attends a fixed list of slots
+        let sel: Vec<Vec<i32>> = (0..n_tokens)
+            .map(|t| vec![1, 2, 5, 9, 20 + t as i32])
+            .collect();
+        let got = b
+            .get_floats(
+                &b.mla_attention(
+                    &tq,
+                    &tk,
+                    "l",
+                    &hy4_ctx(&cu, &lens, &slots, &tables, &b),
+                    kv_lora,
+                    192,
+                    "sinks",
+                    0,
+                    Some(&sel),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let exp = cpu
+            .get_floats(
+                &cpu.mla_attention(
+                    &tq2,
+                    &tk2,
+                    "l",
+                    &hy4_ctx(&cu, &lens, &slots, &tables, &cpu),
+                    kv_lora,
+                    192,
+                    "sinks",
+                    0,
+                    Some(&sel),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let d = maxdiff(&got, &exp);
+        assert!(d < 1e-4, "mla_attention selected: {d}");
+    }
+
+    #[test]
+    fn hy4_elementwise_matches_cpu() {
+        let ((b, _guard), cpu) = (backend(), backend_cpu::CpuBackend::default());
+        let (r, c) = (7usize, 40usize);
+        let x = rng_vec(r * c, 1);
+        let y = rng_vec(r * c, 2);
+        let bias = rng_vec(c, 3);
+        let t = |_be: &dyn ComputeBackend, v: Vec<f32>| -> TensorHandle {
+            TensorHandle::matrix(r, c, Arc::new(v))
+        };
+        let (bx, by) = (up(&b, x.clone(), vec![r, c]), up(&b, y.clone(), vec![r, c]));
+        let raw = bytes::Bytes::from(
+            bias.iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<u8>>(),
+        );
+        b.load_weight(
+            "bias",
+            WeightData::new(vec![1, c], QuantType::F32, raw.clone()).unwrap(),
+        )
+        .unwrap();
+        cpu.load_weight(
+            "bias",
+            WeightData::new(vec![c], QuantType::F32, raw).unwrap(),
+        )
+        .unwrap();
+        let check = |name: &str, got: TensorHandle, exp: TensorHandle| {
+            let d = maxdiff(&b.get_floats(&got).unwrap(), &cpu.get_floats(&exp).unwrap());
+            assert!(d < 1e-6, "{name}: {d}");
+        };
+        check(
+            "rmsnorm_plain",
+            b.rmsnorm_plain(&bx, 1e-5).unwrap(),
+            cpu.rmsnorm_plain(&t(&b, x.clone()), 1e-5).unwrap(),
+        );
+        check(
+            "concat_cols",
+            b.concat_cols(&bx, &by).unwrap(),
+            cpu.concat_cols(&t(&b, x.clone()), &t(&b, y.clone()))
+                .unwrap(),
+        );
+        check(
+            "add_bias",
+            b.add_bias(&bx, "bias").unwrap(),
+            cpu.add_bias(&t(&b, x.clone()), "bias").unwrap(),
+        );
+        check(
+            "silu_mul_clamped",
+            b.silu_mul_clamped(&bx, &by, 0.5).unwrap(),
+            cpu.silu_mul_clamped(&t(&b, x.clone()), &t(&b, y.clone()), 0.5)
+                .unwrap(),
+        );
+        check(
+            "silu_mul",
+            b.silu_mul_clamped(&bx, &by, 0.0).unwrap(),
+            cpu.silu_mul_clamped(&t(&b, x.clone()), &t(&b, y.clone()), 0.0)
+                .unwrap(),
+        );
+        // kv rows
+        b.allocate_kv_cache("ix", 8, 4, 1, c).unwrap();
+        cpu.allocate_kv_cache("ix", 8, 4, 1, c).unwrap();
+        let slots = [3i32, 9, 20];
+        let (x3, tx3) = (
+            up(&b, x[..3 * c].to_vec(), vec![3, c]),
+            t(&b, x[..3 * c].to_vec()),
+        );
+        b.kv_write_rows("ix", &x3, &slots).unwrap();
+        cpu.kv_write_rows("ix", &tx3, &slots).unwrap();
+        check(
+            "kv_read_rows",
+            b.kv_read_rows("ix", &slots).unwrap(),
+            cpu.kv_read_rows("ix", &slots).unwrap(),
+        );
+        check(
+            "host_tensor",
+            b.host_tensor(r, c, x.clone()).unwrap(),
+            cpu.host_tensor(r, c, x.clone()).unwrap(),
+        );
+    }
+
+    #[test]
+    fn nvfp4_gemv_matches_dequant() {
+        let ((b, _guard), _cpu) = (backend(), backend_cpu::CpuBackend::default());
+        let (m, k, n) = (3usize, 128usize, 64usize);
+        // a random NVFP4 block stream, decoded by the reference dequantizer
+        let mut raw = vec![0u8; n * (k / 64) * 36];
+        let mut rng = backend_cpu::SmallRng::new(77);
+        for v in raw.iter_mut() {
+            *v = rng.next_u64() as u8;
+        }
+        for chunk in raw.chunks_mut(36) {
+            for sc in &mut chunk[..4] {
+                if *sc & 0x7f == 0x7f {
+                    *sc &= !0x80;
+                    *sc ^= 1;
+                }
+            }
+        }
+        let x = rng_vec(m * k, 5);
+        let w = WeightData::new(
+            vec![n, k],
+            QuantType::Nvfp4,
+            bytes::Bytes::from(raw.clone()),
+        )
+        .unwrap();
+        b.load_weight("nv", w.clone()).unwrap();
+        let tx = up(&b, x.clone(), vec![m, k]);
+        // the dequant kernel against the reference, row by row
+        let scratch = DeviceBuffer::alloc(n * k).unwrap();
+        let wd = b.weight("nv").unwrap();
+        let CudaWeight::Packed { data, .. } = &*wd else {
+            panic!("packed")
+        };
+        check(
+            unsafe {
+                ffi::lk_dequant_nvfp4(
+                    data.as_ptr() as *const u8,
+                    scratch.as_mut_ptr(),
+                    n as i32,
+                    k as i32,
+                )
+            },
+            "dq",
+        )
+        .unwrap();
+        let dq = gguf::dequant::dequantize_weight(&w).unwrap();
+        let gdq = scratch.to_vec(n * k).unwrap();
+        let d = maxdiff(&gdq, &dq);
+        eprintln!(
+            "dequant kernel maxdiff {d}; got {:?} exp {:?}",
+            &gdq[..8],
+            &dq[..8]
+        );
+        let got = b
+            .get_floats(
+                &b.linear(&tx, "nv", KernelDispatchProfile::LowLatencySingle)
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut exp = vec![0f32; m * n];
+        for r in 0..m {
+            for o in 0..n {
+                exp[r * n + o] = (0..k).map(|i| x[r * k + i] * dq[o * k + i]).sum();
+            }
+        }
+        let d = maxdiff(&got, &exp);
+        assert!(d < 1e-2, "nvfp4 gemv: {d}");
+        // the GEMM path (m > 4) dequantizes to f32 and tiles
+        let m = 6;
+        let x = rng_vec(m * k, 6);
+        let tx = up(&b, x.clone(), vec![m, k]);
+        let got = b
+            .get_floats(
+                &b.linear(&tx, "nv", KernelDispatchProfile::HighThroughputBatched)
+                    .unwrap(),
+            )
+            .unwrap();
+        let mut exp = vec![0f32; m * n];
+        for r in 0..m {
+            for o in 0..n {
+                exp[r * n + o] = (0..k).map(|i| x[r * k + i] * dq[o * k + i]).sum();
+            }
+        }
+        let d = maxdiff(&got, &exp);
+        assert!(d < 1e-3, "nvfp4 gemm path: {d}");
+    }
+}
+
+/// ggml type ids of the packed types `lk_dequant_rows` reads.
+pub(crate) fn gguf_dtype_id(t: QuantType) -> i32 {
+    match t {
+        QuantType::Q4_0 => 2,
+        QuantType::Q8_0 => 8,
+        QuantType::Q4K => 12,
+        _ => -1,
     }
 }

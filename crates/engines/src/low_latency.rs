@@ -199,6 +199,7 @@ impl LowLatencyEngine {
             block_tables: tables,
             max_blocks_per_seq: max_blocks,
             max_seq_len: seq_lens.iter().copied().max().unwrap_or(0) as usize,
+            block_size: self.config.scheduler.block_size,
             backend: self.backend.as_ref(),
             seq_ids,
             history,

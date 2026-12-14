@@ -105,6 +105,9 @@ pub struct ForwardContext<'a> {
     pub block_tables: &'a [i32],
     pub max_blocks_per_seq: usize,
     pub max_seq_len: usize,
+    /// Tokens per KV block of the scheduler that built this batch (0 = the
+    /// model's configured block size).
+    pub block_size: usize,
     pub backend: &'a dyn ComputeBackend,
     /// Request id of every sequence in the batch (recurrent state is keyed
     /// by request so it survives chunked prefill and batching).
@@ -127,6 +130,7 @@ impl<'a> ForwardContext<'a> {
             block_tables: attn.block_tables,
             max_blocks_per_seq: attn.max_blocks_per_seq,
             max_seq_len: attn.max_seq_len,
+            block_size: 0,
             backend,
             seq_ids: &[],
             history: &[],
@@ -226,6 +230,17 @@ pub trait ComputeBackend: Send + Sync {
     /// `x / sqrt(mean(x^2) + eps) * w`.
     fn rmsnorm(&self, input: &TensorHandle, weight_prefix: &str, eps: f32) -> Result<TensorHandle>;
 
+    /// RMSNorm without a weight: `x / sqrt(mean(x^2) + eps)` over the last
+    /// axis (the hyper-connection and Engram norms of Hy4-flash).
+    fn rmsnorm_plain(&self, input: &TensorHandle, eps: f32) -> Result<TensorHandle>;
+
+    /// `[T, a]` and `[T, b]` side by side -> `[T, a + b]`.
+    fn concat_cols(&self, a: &TensorHandle, b: &TensorHandle) -> Result<TensorHandle>;
+
+    /// A tensor from host values, row-major `[rows, cols]` (masks, routing
+    /// results and other per-token data computed on the host).
+    fn host_tensor(&self, rows: usize, cols: usize, data: Vec<f32>) -> Result<TensorHandle>;
+
     /// Rotary position embedding on `[num_tokens, num_heads * head_dim]`.
     /// `head_dim` fixes the pairing of the rotation; `rot_dim` (<= head_dim,
     /// even) is the number of leading head dimensions that rotate, the rest
@@ -301,6 +316,144 @@ pub trait ComputeBackend: Send + Sync {
         layer_prefix: &str,
         ctx: &ForwardContext,
     ) -> Result<TensorHandle>;
+
+    /// Absorbed MLA attention of one layer (DeepSeek / Hy4 style, "MQA over
+    /// a latent"): the cache holds one row of `kv_lora + rope_dim` values per
+    /// token. `q` is `[T, H * (kv_lora + rope_dim)]`: per head the query with
+    /// its nope part already multiplied by the key up-projection, followed by
+    /// the roped part. `k` is the new cache row per token, `[T, kv_lora +
+    /// rope_dim]` = the normed latent followed by the roped key part; the
+    /// value of a row is its first `kv_lora` values.
+    ///
+    /// Scores are `q . row / sqrt(scale_dim)`. A learnable **sink** per head
+    /// (weight `sinks_prefix`, `[H]`) joins the softmax as an extra logit
+    /// that contributes to the denominator only. `window > 0` restricts the
+    /// query at position `p` to positions `> p - window`. `selected`, when
+    /// given, holds for every query token the cache slots it may attend
+    /// (sparse attention); the causal rule still applies within them.
+    ///
+    /// Returns `[T, H * kv_lora]`: the attention output in the latent space,
+    /// before the per-head value up-projection.
+    #[allow(clippy::too_many_arguments)]
+    fn mla_attention(
+        &self,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        layer_prefix: &str,
+        ctx: &ForwardContext,
+        kv_lora: usize,
+        scale_dim: usize,
+        sinks_prefix: &str,
+        window: usize,
+        selected: Option<&[Vec<i32>]>,
+    ) -> Result<TensorHandle> {
+        let _ = (
+            q,
+            k,
+            layer_prefix,
+            ctx,
+            kv_lora,
+            scale_dim,
+            sinks_prefix,
+            window,
+            selected,
+        );
+        Err(crate::EngineError::UnsupportedArchitecture(
+            "this backend has no MLA attention".into(),
+        ))
+    }
+
+    /// The whole attention block of an MLA layer, fused where the backend
+    /// can: `q` `[T, H * key_mla]` holds per head the raw nope part followed
+    /// by the roped part (`key_mla = nope + rope`); `wk_b_prefix` names the
+    /// per-head key up-projections `{wk_b_prefix}.h{h}` (`[kv_lora, nope]`)
+    /// and `wv_b_prefix` the per-head value up-projections (`[value_mla,
+    /// kv_lora]`). The block absorbs the query (`w_k_b_h . q_nope_h`), attends
+    /// as [`Self::mla_attention`], and projects the latent output back to
+    /// `[T, H * value_mla]`. Backends that store the whole 3-D tensors may
+    /// override this with fused kernels.
+    #[allow(clippy::too_many_arguments)]
+    fn mla_block(
+        &self,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        layer_prefix: &str,
+        wk_b_prefix: &str,
+        wv_b_prefix: &str,
+        ctx: &ForwardContext,
+        kv_lora: usize,
+        key_mla: usize,
+        nope: usize,
+        value_mla: usize,
+        scale_dim: usize,
+        sinks_prefix: &str,
+        window: usize,
+        selected: Option<&[Vec<i32>]>,
+    ) -> Result<TensorHandle> {
+        mla_block_generic(
+            self,
+            q,
+            k,
+            layer_prefix,
+            wk_b_prefix,
+            wv_b_prefix,
+            ctx,
+            kv_lora,
+            key_mla,
+            nope,
+            value_mla,
+            scale_dim,
+            sinks_prefix,
+            window,
+            selected,
+        )
+    }
+
+    /// `x + b` with the stored 1-D weight `bias_prefix` (`[cols]`) added to
+    /// every row of `x` (`[T, cols]`).
+    fn add_bias(&self, x: &TensorHandle, bias_prefix: &str) -> Result<TensorHandle> {
+        let _ = (x, bias_prefix);
+        Err(crate::EngineError::UnsupportedArchitecture(
+            "this backend cannot add a bias".into(),
+        ))
+    }
+
+    /// SwiGLU with a clamp on the gate (`min(g, limit)`) and the up value
+    /// (`clamp(u, -limit, limit)`): `silu(min(g, limit)) * clamp(u, -limit, limit)`.
+    fn silu_mul_clamped(
+        &self,
+        gate: &TensorHandle,
+        up: &TensorHandle,
+        limit: f32,
+    ) -> Result<TensorHandle> {
+        let _ = (gate, up, limit);
+        Err(crate::EngineError::UnsupportedArchitecture(
+            "this backend has no clamped SwiGLU".into(),
+        ))
+    }
+
+    /// Sparse MoE over experts stored as blobs under `{prefix}.{e}`:
+    /// `.gate` and `.up` are `[ffn, in]`, `.down` is `[in, ffn]`, and the
+    /// F32 weight `.scales` `[4]` holds the per-matrix scales the three
+    /// projections' outputs are multiplied by (1 for plain types). Every
+    /// expert runs once for all the rows that routed to it, so its weights
+    /// are read once per step. `limit > 0` clamps the SwiGLU.
+    fn moe_blob(
+        &self,
+        input: &TensorHandle,
+        prefix: &str,
+        topk_ids: &[u32],
+        topk_weights: &[f32],
+        limit: f32,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle>;
+
+    /// Paged rows of a cache layer: write `rows` (`[n, head_dim]`) to the
+    /// slots (one row per slot). The cache has one "head" of `head_dim`.
+    fn kv_write_rows(&self, layer_prefix: &str, rows: &TensorHandle, slots: &[i32]) -> Result<()>;
+
+    /// Read `slots` of a cache layer -> `[n, head_dim]`.
+    fn kv_read_rows(&self, layer_prefix: &str, slots: &[i32]) -> Result<TensorHandle>;
 
     /// Top-k ids and softmax weights of each router row; when `normalize` is
     /// set the k weights are renormalized to sum to one.
@@ -516,6 +669,17 @@ pub trait ComputeBackend: Send + Sync {
     /// verification harness; never on the hot path.
     fn get_floats(&self, t: &TensorHandle) -> Result<Vec<f32>>;
 
+    /// Named counters for the periodic engine log (expert tier hits, ...).
+    fn stats(&self) -> Vec<(String, u64)> {
+        Vec::new()
+    }
+
+    /// Page-lock a host range so kernels can read it directly (experts that
+    /// stay in RAM). Backends without zero-copy access ignore it.
+    fn register_host_memory(&self, _ptr: *const u8, _len: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// Block until all queued work finished.
     fn synchronize(&self) {}
 
@@ -529,4 +693,77 @@ pub trait ComputeBackend: Send + Sync {
     fn end_step(&self) -> Result<()> {
         Ok(())
     }
+}
+
+/// The generic MLA block (per-head gathers and projections around [`ComputeBackend::mla_attention`]);
+/// the trait's default and the fallback of backends without the fused kernels.
+#[allow(clippy::too_many_arguments)]
+pub fn mla_block_generic<B: ComputeBackend + ?Sized>(
+    be: &B,
+    q: &TensorHandle,
+    k: &TensorHandle,
+    layer_prefix: &str,
+    wk_b_prefix: &str,
+    wv_b_prefix: &str,
+    ctx: &ForwardContext,
+    kv_lora: usize,
+    key_mla: usize,
+    nope: usize,
+    value_mla: usize,
+    scale_dim: usize,
+    sinks_prefix: &str,
+    window: usize,
+    selected: Option<&[Vec<i32>]>,
+) -> Result<TensorHandle> {
+    let t = q.shape()[0];
+    let heads = q.shape()[1] / key_mla;
+    let _ = value_mla;
+    // per head [nope | rope] -> [T*H, key_mla]; the roped part stays as is
+    let flat = be.reshape(q, t * heads, key_mla)?;
+    let (q_nope, q_pe) = be.split_cols(&flat, nope)?;
+    let mut q_parts = Vec::with_capacity(heads);
+    for h in 0..heads {
+        let rows: Vec<u32> = (0..t).map(|i| (i * heads + h) as u32).collect();
+        let qn = be.gather_rows(&q_nope, &rows)?;
+        let qabs = be.linear(&qn, &format!("{wk_b_prefix}.h{h}"), ctx.profile)?; // [T, kv_lora]
+        let qpe = be.gather_rows(&q_pe, &rows)?;
+        q_parts.push(be.concat_cols(&qabs, &qpe)?);
+    }
+    let q = concat_parts(be, &q_parts)?;
+    let attn = be.mla_attention(
+        &q,
+        k,
+        layer_prefix,
+        ctx,
+        kv_lora,
+        scale_dim,
+        sinks_prefix,
+        window,
+        selected,
+    )?;
+    // per head back to the value space: w_v_b_h . attn_h
+    let attn = be.reshape(&attn, t * heads, kv_lora)?;
+    let mut v_parts = Vec::with_capacity(heads);
+    for h in 0..heads {
+        let rows: Vec<u32> = (0..t).map(|i| (i * heads + h) as u32).collect();
+        let a = be.gather_rows(&attn, &rows)?;
+        v_parts.push(be.linear(&a, &format!("{wv_b_prefix}.h{h}"), ctx.profile)?);
+    }
+    concat_parts(be, &v_parts)
+}
+
+/// `[T, a]`, `[T, b]`, ... side by side.
+fn concat_parts<B: ComputeBackend + ?Sized>(
+    be: &B,
+    parts: &[TensorHandle],
+) -> Result<TensorHandle> {
+    let mut it = parts.iter();
+    let mut acc = it
+        .next()
+        .cloned()
+        .ok_or_else(|| crate::EngineError::TensorShape("concat: no parts".into()))?;
+    for p in it {
+        acc = be.concat_cols(&acc, p)?;
+    }
+    Ok(acc)
 }

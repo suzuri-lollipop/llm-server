@@ -27,6 +27,8 @@ pub use sampling::SmallRng;
 pub use weights::{Weight, WeightStorage};
 
 /// Tensor payload type of this backend.
+mod hy4;
+
 pub type CpuTensor = Vec<f32>;
 
 /// One layer's paged KV cache: `[num_blocks * block_size, num_kv_heads * head_dim]`.
@@ -691,6 +693,130 @@ impl ComputeBackend for CpuBackend {
         Ok(TensorHandle::matrix(n_tokens, q_cols, Arc::new(out)))
     }
 
+    fn rmsnorm_plain(&self, input: &TensorHandle, eps: f32) -> Result<TensorHandle> {
+        let x = self.tensor(input)?;
+        let (rows, cols) = input.try_dims2("rmsnorm_plain")?;
+        let ones = vec![1f32; cols];
+        let mut out = vec![0f32; rows * cols];
+        kernels::rmsnorm_rows(x, rows, cols, &ones, eps, &mut out);
+        Ok(TensorHandle::matrix(rows, cols, Arc::new(out)))
+    }
+
+    fn concat_cols(&self, a: &TensorHandle, b: &TensorHandle) -> Result<TensorHandle> {
+        let xa = self.tensor(a)?;
+        let xb = self.tensor(b)?;
+        let (ra, ca) = a.try_dims2("concat a")?;
+        let (rb, cb) = b.try_dims2("concat b")?;
+        if ra != rb {
+            return Err(EngineError::TensorShape(format!(
+                "concat_cols: {ra} and {rb} rows"
+            )));
+        }
+        let out = hy4::concat(xa, xb, ca, cb);
+        Ok(TensorHandle::matrix(ra, ca + cb, Arc::new(out)))
+    }
+
+    fn host_tensor(&self, rows: usize, cols: usize, data: Vec<f32>) -> Result<TensorHandle> {
+        if data.len() != rows * cols {
+            return Err(EngineError::TensorShape(format!(
+                "from_host: {} values for {rows}x{cols}",
+                data.len()
+            )));
+        }
+        Ok(TensorHandle::matrix(rows, cols, Arc::new(data)))
+    }
+
+    fn add_bias(&self, x: &TensorHandle, bias_prefix: &str) -> Result<TensorHandle> {
+        let w = self.weight(bias_prefix)?;
+        let Weight::F32 { data, .. } = &*w else {
+            return Err(EngineError::MissingWeight(format!(
+                "{bias_prefix} (a bias must be f32)"
+            )));
+        };
+        let xv = self.tensor(x)?;
+        let (rows, cols) = x.try_dims2(bias_prefix)?;
+        if cols != data.len() {
+            return Err(EngineError::WeightShape {
+                prefix: bias_prefix.to_string(),
+                expected: vec![cols],
+                got: vec![data.len()],
+            });
+        }
+        let mut out = xv.clone();
+        out.par_chunks_exact_mut(cols)
+            .for_each(|r| r.iter_mut().zip(data).for_each(|(v, b)| *v += b));
+        Ok(TensorHandle::matrix(rows, cols, Arc::new(out)))
+    }
+
+    fn silu_mul_clamped(
+        &self,
+        gate: &TensorHandle,
+        up: &TensorHandle,
+        limit: f32,
+    ) -> Result<TensorHandle> {
+        let g = self.tensor(gate)?;
+        let u = self.tensor(up)?;
+        let (rows, cols) = gate.try_dims2("silu_mul_clamped")?;
+        if u.len() != g.len() {
+            return Err(EngineError::TensorShape(
+                "silu_mul_clamped: gate and up differ in size".into(),
+            ));
+        }
+        let mut out = vec![0f32; g.len()];
+        hy4::silu_mul_clamped(g, u, limit, &mut out);
+        Ok(TensorHandle::matrix(rows, cols, Arc::new(out)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mla_attention(
+        &self,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        layer_prefix: &str,
+        ctx: &ForwardContext,
+        kv_lora: usize,
+        scale_dim: usize,
+        sinks_prefix: &str,
+        window: usize,
+        selected: Option<&[Vec<i32>]>,
+    ) -> Result<TensorHandle> {
+        let sinks = self
+            .weight_f32(sinks_prefix)
+            .ok_or_else(|| EngineError::MissingWeight(sinks_prefix.to_string()))?;
+        hy4::mla_attention(
+            self,
+            q,
+            k,
+            layer_prefix,
+            ctx,
+            kv_lora,
+            scale_dim,
+            &sinks,
+            window,
+            selected,
+        )
+    }
+
+    fn moe_blob(
+        &self,
+        input: &TensorHandle,
+        prefix: &str,
+        topk_ids: &[u32],
+        topk_weights: &[f32],
+        limit: f32,
+        _profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        hy4::moe_blob(self, input, prefix, topk_ids, topk_weights, limit)
+    }
+
+    fn kv_write_rows(&self, layer_prefix: &str, rows: &TensorHandle, slots: &[i32]) -> Result<()> {
+        hy4::kv_write_rows(self, layer_prefix, rows, slots)
+    }
+
+    fn kv_read_rows(&self, layer_prefix: &str, slots: &[i32]) -> Result<TensorHandle> {
+        hy4::kv_read_rows(self, layer_prefix, slots)
+    }
+
     fn topk_softmax(
         &self,
         router_logits: &TensorHandle,
@@ -941,8 +1067,10 @@ impl ComputeBackend for CpuBackend {
                 .map(|(x, y)| x * y)
                 .sum::<f32>()
                 / (n as f32).sqrt();
+            // copysign(sqrt(max(|s|, 1e-6)), s); sign(0) = +1 as in the reference
             let mag = s.abs().max(1e-6).sqrt();
-            out[r] = 1.0 / (1.0 + (-s.signum() * mag).exp());
+            let sign = if s < 0.0 { -1.0 } else { 1.0 };
+            out[r] = 1.0 / (1.0 + (-sign * mag).exp());
         }
         Ok(TensorHandle::matrix(rows, groups, Arc::new(out)))
     }
@@ -1387,6 +1515,7 @@ mod tests {
             block_tables: &block_tables,
             max_blocks_per_seq: 2,
             max_seq_len: 3,
+            block_size: 0,
             backend: &b,
             seq_ids: &[1],
             history: &[],

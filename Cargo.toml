@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/engine-core",
     "crates/gguf",
+    "crates/basalt",
     "crates/backend-cpu",
     "crates/kv-cache",
     "crates/scheduler",
@@ -24,6 +25,7 @@ license = "MIT"
 [workspace.dependencies]
 engine-core = { path = "crates/engine-core" }
 gguf = { path = "crates/gguf" }
+basalt = { path = "crates/basalt" }
 backend-cpu = { path = "crates/backend-cpu" }
 backend-cuda = { path = "crates/backend-cuda" }
 kv-cache = { path = "crates/kv-cache" }

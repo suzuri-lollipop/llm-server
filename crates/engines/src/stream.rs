@@ -21,6 +21,7 @@ pub struct OwnedAttentionMetadata {
     pub block_tables: Vec<i32>,
     pub max_blocks_per_seq: usize,
     pub max_seq_len: usize,
+    pub block_size: usize,
     /// Request id per sequence (recurrent state key).
     pub seq_ids: Vec<u64>,
     /// Tokens preceding the batch, per sequence (n-gram lookups).
@@ -45,6 +46,7 @@ impl OwnedAttentionMetadata {
             block_tables: &self.block_tables,
             max_blocks_per_seq: self.max_blocks_per_seq,
             max_seq_len: self.max_seq_len,
+            block_size: self.block_size,
             backend,
             seq_ids: &self.seq_ids,
             history: &self.history,

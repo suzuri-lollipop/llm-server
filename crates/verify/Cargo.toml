@@ -8,6 +8,7 @@ description = "Numerical verification harness: logit equivalence against the FP3
 [dependencies]
 engine-core.workspace = true
 gguf.workspace = true
+serde_json.workspace = true
 backend-cpu.workspace = true
 models.workspace = true
 engines.workspace = true
@@ -17,6 +18,9 @@ clap.workspace = true
 anyhow.workspace = true
 
 [dev-dependencies]
+basalt.workspace = true
+llm-tokenizer.workspace = true
+
 backend-cpu.workspace = true
 
 [features]

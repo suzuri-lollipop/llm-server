@@ -12,6 +12,7 @@ extern "C" {
     fn lk_gemv_q8_0(src: *const u8, x: *const f32, k: i32) -> f32;
     fn lk_gemv_q4_0(src: *const u8, x: *const f32, k: i32) -> f32;
     fn lk_gemv_q4_k(src: *const u8, x: *const f32, k: i32) -> f32;
+    fn lk_gemv_nvfp4(src: *const u8, x: *const f32, k: i32) -> f32;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -133,5 +134,65 @@ mod tests {
         let r = reference(QuantType::Q4K, &src, &x);
         let got = unsafe { gemv_q4_k_avx2(&src, &x) };
         assert!((got - r).abs() < 1e-4 * r.abs().max(1.0), "{got} vs {r}");
+    }
+}
+
+/// Dot of one NVFP4 row (`k` values, `k / 64` 36-byte blocks) with `x` (AVX2+FMA).
+///
+/// # Safety
+/// The caller guarantees AVX2+FMA (see [`has_kernel`]) and `k % 64 == 0`.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn gemv_nvfp4_avx2(src: &[u8], x: &[f32]) -> f32 {
+    assert!(
+        x.len().is_multiple_of(64),
+        "row length must be a multiple of 64"
+    );
+    assert_eq!(src.len(), x.len() / 64 * 36, "nvfp4 row has the wrong size");
+    unsafe { lk_gemv_nvfp4(src.as_ptr(), x.as_ptr(), x.len() as i32) }
+}
+
+/// Dot of one NVFP4 row through a raw pointer (the CPU expert tier reads
+/// page-locked host memory in place).
+///
+/// # Safety
+/// `src` must hold `k / 64 * 36` readable bytes and `x` `k` floats; AVX2+FMA.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub unsafe fn gemv_nvfp4_ptr(src: *const u8, x: *const f32, k: usize) -> f32 {
+    lk_gemv_nvfp4(src, x, k as i32)
+}
+#[cfg(test)]
+mod nvfp4_tests {
+    use super::*;
+
+    #[test]
+    fn nvfp4_gemv_matches_dequant() {
+        if !cpu_supported() {
+            return;
+        }
+        let k = 192usize;
+        let mut raw = vec![0u8; k / 64 * 36];
+        let mut rng = 12345u64;
+        for v in raw.iter_mut() {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *v = (rng >> 33) as u8;
+        }
+        for chunk in raw.chunks_mut(36) {
+            for sc in &mut chunk[..4] {
+                if *sc & 0x7f == 0x7f {
+                    *sc &= !0x80;
+                }
+            }
+        }
+        let x: Vec<f32> = (0..k).map(|i| ((i * 7) % 13) as f32 / 3.0 - 2.0).collect();
+        let mut dq = vec![0f32; k];
+        gguf::dequant::dequantize_into(QuantType::Nvfp4, &raw, &mut dq).unwrap();
+        let expected: f32 = dq.iter().zip(&x).map(|(w, xi)| w * xi).sum();
+        let got = gemv_nvfp4_avx2(&raw, &x);
+        assert!(
+            (got - expected).abs() < 1e-4 * expected.abs().max(1.0),
+            "{got} vs {expected}"
+        );
     }
 }

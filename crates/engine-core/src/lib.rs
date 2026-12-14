@@ -21,11 +21,12 @@ pub mod tensor;
 pub mod weights;
 
 pub use backend::{
-    AttentionMetadata, ComputeBackend, ForwardContext, KernelDispatchProfile, MatmulKernel,
+    mla_block_generic, AttentionMetadata, ComputeBackend, ForwardContext, KernelDispatchProfile,
+    MatmulKernel,
 };
 pub use config::{
-    EngineConfig, ModelConfig, PleConfig, PreemptionMode, QuantType, Qwen4Config, RopeType,
-    SamplingParams, SchedulerConfig,
+    EngineConfig, EngramConfig, Hy4Config, ModelConfig, PleConfig, PreemptionMode, QuantType,
+    Qwen4Config, RopeType, SamplingParams, SchedulerConfig,
 };
 pub use error::EngineError;
 pub use model::{CausalLM, SupportsMTP, SupportsMoE, SupportsRecurrentState, SupportsVision};

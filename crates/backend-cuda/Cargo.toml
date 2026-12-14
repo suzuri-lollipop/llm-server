@@ -10,6 +10,8 @@ links = "lk_cuda"
 engine-core.workspace = true
 gguf.workspace = true
 backend-cpu.workspace = true
+rayon.workspace = true
+kernels-c.workspace = true
 bytes.workspace = true
 libc.workspace = true
 

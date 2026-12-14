@@ -335,6 +335,23 @@ fn dequant_block(dt: QuantType, b: &[u8], y: &mut [f32]) -> Result<(), EngineErr
                 }
             }
         }
+        QuantType::Nvfp4 => {
+            // 4 sub-blocks of 16: one UE4M3 scale byte each, then 32 bytes
+            // of E2M1 nibbles; within a sub-block the low nibbles come first
+            for s in 0..4 {
+                let d = ue4m3_to_f32(b[s]);
+                for j in 0..8 {
+                    let byte = b[4 + s * 8 + j];
+                    y[s * 16 + j] = KVALUES_FP4[(byte & 0x0f) as usize] as f32 * d;
+                    y[s * 16 + j + 8] = KVALUES_FP4[(byte >> 4) as usize] as f32 * d;
+                }
+            }
+        }
+        QuantType::E4M3 => {
+            for (o, v) in y.iter_mut().enumerate() {
+                *v = e4m3_to_f32(b[o]);
+            }
+        }
         other => {
             return Err(EngineError::Format(format!(
                 "{other} dequantization is not implemented"
@@ -342,6 +359,43 @@ fn dequant_block(dt: QuantType, b: &[u8], y: &mut [f32]) -> Result<(), EngineErr
         }
     }
     Ok(())
+}
+
+/// E2M1 codebook of MXFP4 / NVFP4 (ggml `kvalues_fp4`).
+pub const KVALUES_FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// UE4M3 block scale as ggml reads it (`ggml_ue4m3_to_fp32`): unsigned, 4
+/// exponent bits with bias 7 and 3 mantissa bits; 0 and the NaN code give 0,
+/// every other value is halved (ggml's NVFP4 convention).
+pub fn ue4m3_to_f32(x: u8) -> f32 {
+    if x == 0 || x == 0x7f {
+        return 0.0;
+    }
+    let exp = (x >> 3) & 0xf;
+    let man = (x & 7) as f32;
+    let raw = if exp == 0 {
+        man * 2.0f32.powi(-9)
+    } else {
+        (1.0 + man / 8.0) * 2.0f32.powi(exp as i32 - 7)
+    };
+    raw * 0.5
+}
+
+/// OCP FP8 E4M3 (ggml `ggml_f8_e4m3_to_fp32`): bias 7, no infinities, both
+/// 0x7F and 0xFF are NaN.
+pub fn e4m3_to_f32(x: u8) -> f32 {
+    let ax = x & 0x7f;
+    if ax == 0x7f {
+        return f32::NAN;
+    }
+    let exp = ((ax >> 3) & 0xf) as u32;
+    let man = (ax & 7) as u32;
+    let value = if exp == 0 {
+        man as f32 * (1.0 / 512.0)
+    } else {
+        f32::from_bits(((exp + 120) << 23) | (man << 20))
+    };
+    f32::from_bits(value.to_bits() | ((x & 0x80) as u32) << 24)
 }
 
 /// Unpack the 6-bit scale/min pair `j` from the 12 packed bytes of Q4_K/Q5_K.

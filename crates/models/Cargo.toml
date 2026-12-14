@@ -6,4 +6,5 @@ license.workspace = true
 description = "Model implementations: Llama-style dense and Qwen3-MoE style sparse models with the unified (config, prefix) constructor"
 
 [dependencies]
+rayon.workspace = true
 engine-core.workspace = true

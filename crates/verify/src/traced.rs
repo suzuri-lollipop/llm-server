@@ -105,6 +105,58 @@ impl ComputeBackend for Traced {
     fn silu_mul(&self, g: &TensorHandle, u: &TensorHandle) -> Result<TensorHandle> {
         tr!(self, "silu_mul", g, u => self.inner.silu_mul(g, u))
     }
+    fn rmsnorm_plain(&self, x: &TensorHandle, e: f32) -> Result<TensorHandle> {
+        tr!(self, "rmsnorm_plain", x => self.inner.rmsnorm_plain(x, e))
+    }
+    fn concat_cols(&self, a: &TensorHandle, b: &TensorHandle) -> Result<TensorHandle> {
+        self.inner.concat_cols(a, b)
+    }
+    fn host_tensor(&self, rows: usize, cols: usize, data: Vec<f32>) -> Result<TensorHandle> {
+        self.inner.host_tensor(rows, cols, data)
+    }
+    fn add_bias(&self, x: &TensorHandle, p: &str) -> Result<TensorHandle> {
+        tr!(self, "add_bias", x, p => self.inner.add_bias(x, p))
+    }
+    fn silu_mul_clamped(
+        &self,
+        g: &TensorHandle,
+        u: &TensorHandle,
+        limit: f32,
+    ) -> Result<TensorHandle> {
+        tr!(self, "silu_mul_clamped", g, u => self.inner.silu_mul_clamped(g, u, limit))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn mla_attention(
+        &self,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        layer_prefix: &str,
+        ctx: &ForwardContext,
+        kv_lora: usize,
+        scale_dim: usize,
+        sinks_prefix: &str,
+        window: usize,
+        selected: Option<&[Vec<i32>]>,
+    ) -> Result<TensorHandle> {
+        tr!(self, "mla_attention", q, k, layer_prefix => self.inner.mla_attention(q, k, layer_prefix, ctx, kv_lora, scale_dim, sinks_prefix, window, selected))
+    }
+    fn moe_blob(
+        &self,
+        input: &TensorHandle,
+        prefix: &str,
+        topk_ids: &[u32],
+        topk_weights: &[f32],
+        limit: f32,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        tr!(self, "moe_blob", input, prefix => self.inner.moe_blob(input, prefix, topk_ids, topk_weights, limit, profile))
+    }
+    fn kv_write_rows(&self, layer_prefix: &str, rows: &TensorHandle, slots: &[i32]) -> Result<()> {
+        self.inner.kv_write_rows(layer_prefix, rows, slots)
+    }
+    fn kv_read_rows(&self, layer_prefix: &str, slots: &[i32]) -> Result<TensorHandle> {
+        self.inner.kv_read_rows(layer_prefix, slots)
+    }
     fn attention(
         &self,
         q: &TensorHandle,

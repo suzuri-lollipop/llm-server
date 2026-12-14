@@ -5,6 +5,7 @@
 //! stays below the threshold for every step of a fixed token sequence.
 
 pub mod synthetic;
+pub mod synthetic_hy4;
 pub mod traced;
 
 use std::path::{Path, PathBuf};

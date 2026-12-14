@@ -1,0 +1,15 @@
+[package]
+name = "basalt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reader for the .basalt model-file container (weights, experts, Engram table, tokenizer) used by the Hy4-flash packs"
+
+[dependencies]
+engine-core.workspace = true
+thiserror.workspace = true
+bytes.workspace = true
+memmap2.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+gguf.workspace = true

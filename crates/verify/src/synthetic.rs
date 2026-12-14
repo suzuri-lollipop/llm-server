@@ -127,6 +127,7 @@ impl Spec {
             normalize_expert_weights: self.arch != "qwen2moe",
             tie_word_embeddings: false,
             qwen4: None,
+            hy4: None,
         }
     }
 
@@ -172,7 +173,7 @@ fn ggml_type_id(t: QuantType) -> u32 {
     }
 }
 
-fn write_tokenizer(w: &mut GgufWriter, vocab: usize) {
+pub(crate) fn write_tokenizer(w: &mut GgufWriter, vocab: usize) {
     w.add_str("tokenizer.ggml.model", "llama");
     let tokens: Vec<String> = (0..vocab).map(|i| format!("<t{i}>")).collect();
     w.add_strings("tokenizer.ggml.tokens", &tokens);

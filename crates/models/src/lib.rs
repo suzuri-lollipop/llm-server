@@ -11,8 +11,10 @@
 
 use std::sync::Arc;
 
+pub mod hy4;
 pub mod qwen4;
 
+pub use hy4::Hy4ForCausalLM;
 pub use qwen4::Qwen4ForCausalLM;
 
 /// Factory for Qwen4 (`qwen4exp`).
@@ -24,6 +26,11 @@ pub fn qwen4_factory(config: &EngineConfig, prefix: &str) -> Arc<dyn CausalLM> {
 /// at position 0 and drafting must not skip state updates).
 pub fn model_is_recurrent(model: &dyn CausalLM) -> bool {
     model.architecture() == "qwen4exp"
+}
+
+/// Factory for Hy4-flash (`hy4flash`).
+pub fn hy4_factory(config: &EngineConfig, prefix: &str) -> Arc<dyn CausalLM> {
+    Arc::new(Hy4ForCausalLM::new(config, prefix))
 }
 
 use engine_core::{
@@ -360,6 +367,8 @@ pub fn register_all(registry: &mut ModelRegistry) {
     }
     registry.register_model("qwen4exp", qwen4_factory);
     registry.register_model("qwen4", qwen4_factory);
+    registry.register_model("hy4flash", hy4_factory);
+    registry.register_model("hy_v4_flash", hy4_factory);
 }
 
 /// Convenience for binaries: register into the global registry once.

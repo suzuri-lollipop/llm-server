@@ -127,6 +127,33 @@ impl ComputeBackend for Timed {
     fn rmsnorm(&self, x: &TensorHandle, p: &str, eps: f32) -> Result<TensorHandle> {
         timed!(self, "rmsnorm", x, p => self.inner.rmsnorm(x, p, eps))
     }
+    fn rmsnorm_plain(&self, x: &TensorHandle, e: f32) -> Result<TensorHandle> {
+        self.inner.rmsnorm_plain(x, e)
+    }
+    fn concat_cols(&self, a: &TensorHandle, b: &TensorHandle) -> Result<TensorHandle> {
+        self.inner.concat_cols(a, b)
+    }
+    fn host_tensor(&self, rows: usize, cols: usize, data: Vec<f32>) -> Result<TensorHandle> {
+        self.inner.host_tensor(rows, cols, data)
+    }
+    fn moe_blob(
+        &self,
+        input: &TensorHandle,
+        prefix: &str,
+        ids: &[u32],
+        weights: &[f32],
+        limit: f32,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        self.inner
+            .moe_blob(input, prefix, ids, weights, limit, profile)
+    }
+    fn kv_write_rows(&self, layer_prefix: &str, rows: &TensorHandle, slots: &[i32]) -> Result<()> {
+        self.inner.kv_write_rows(layer_prefix, rows, slots)
+    }
+    fn kv_read_rows(&self, layer_prefix: &str, slots: &[i32]) -> Result<TensorHandle> {
+        self.inner.kv_read_rows(layer_prefix, slots)
+    }
     fn rope(
         &self,
         x: &TensorHandle,

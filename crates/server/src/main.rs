@@ -58,6 +58,23 @@ struct Args {
     /// Dequantize all weights to FP32 at load.
     #[arg(long)]
     f32_weights: bool,
+    /// Do not copy a pack's experts into page-locked RAM (they are then
+    /// uploaded per use).
+    #[arg(long)]
+    no_stage_experts: bool,
+    /// GPU slots for resident experts (default: all that fit above the reserve).
+    #[arg(long)]
+    expert_slots: Option<usize>,
+    /// MiB of GPU memory to leave free when sizing the expert tier.
+    #[arg(long, default_value_t = 4096)]
+    vram_reserve_mib: usize,
+    /// Basalt routing profile (.prof) to warm the expert tier with.
+    #[arg(long)]
+    expert_profile: Option<String>,
+    /// CUDA: the CPU computes the experts that are not GPU-resident (from
+    /// page-locked RAM) instead of streaming them over PCIe.
+    #[arg(long)]
+    cpu_experts: bool,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 8080)]
@@ -79,18 +96,22 @@ fn main() -> anyhow::Result<()> {
         .init();
     let args = Args::parse();
     models::install_global();
+    #[cfg(feature = "cuda")]
+    let mut cuda_backend: Option<Arc<backend_cuda::CudaBackend>> = None;
     let backend: Arc<dyn engine_core::ComputeBackend> = match args.backend.as_str() {
         "cuda" => {
             #[cfg(feature = "cuda")]
             {
-                let b = backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+                let b = Arc::new(backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
                     device: args.device,
                     host_experts: args.host_experts,
+                    cpu_experts: args.cpu_experts,
                     ..Default::default()
-                })?;
+                })?);
                 use engine_core::ComputeBackend as _;
                 tracing::info!("backend: {}", b.device_description());
-                Arc::new(b)
+                cuda_backend = Some(b.clone());
+                b
             }
             #[cfg(not(feature = "cuda"))]
             {
@@ -112,13 +133,97 @@ fn main() -> anyhow::Result<()> {
         other => anyhow::bail!("unknown backend {other}"),
     };
     let t0 = std::time::Instant::now();
-    let loader = gguf::GgufLoader::new(&args.model);
-    let info = loader.inspect()?;
-    let model = engine_core::registry::build_global(&info.config, "")?;
-    let n = loader.load(&info, backend.as_ref())?;
+    // a .basalt pack (Hy4-flash) carries its own metadata; GGUF files go
+    // through the GGUF loader
+    let is_basalt = args.model.ends_with(".basalt");
+    let (mut config, model, mut tokenizer) = if is_basalt {
+        let mut pack = basalt::Pack::open(&args.model)?;
+        let config = pack.config()?;
+        // the GPU reads experts directly from page-locked RAM (zero copy)
+        if args.backend == "cuda" && !args.no_stage_experts {
+            let t = std::time::Instant::now();
+            let bytes = pack.stage_experts_in_ram()?;
+            if let Some(ram) = pack.experts_ram() {
+                backend.register_host_memory(ram.as_ptr(), ram.len())?;
+            }
+            tracing::info!(
+                gib = bytes as f64 / 1073741824.0,
+                secs = t.elapsed().as_secs_f64(),
+                "experts staged in RAM and page-locked"
+            );
+            // the Engram table is read by random rows: keep it in RAM too
+            let t = std::time::Instant::now();
+            let bytes = pack.stage_engram_in_ram()?;
+            tracing::info!(
+                gib = bytes as f64 / 1073741824.0,
+                secs = t.elapsed().as_secs_f64(),
+                "engram table staged in RAM"
+            );
+        }
+        let model = engine_core::registry::build_global(&config, "")?;
+        let report = pack.load_weights(backend.as_ref())?;
+        // the GPU keeps the most routed experts resident (a fixed slot pool)
+        #[cfg(feature = "cuda")]
+        if let Some(cuda) = cuda_backend.clone() {
+            use engine_core::ComputeBackend as _;
+            let slot_bytes = cuda
+                .weight_shape("blk.1.experts.0.blob")
+                .map(|s| s[1])
+                .unwrap_or(0);
+            if slot_bytes > 0 {
+                let (free, total) = cuda.memory_info()?;
+                tracing::info!(
+                    free_gib = free as f64 / 1073741824.0,
+                    total_gib = total as f64 / 1073741824.0,
+                    slot_bytes,
+                    "gpu memory before the expert tier"
+                );
+                let slots = cuda.init_expert_tier(
+                    slot_bytes,
+                    args.expert_slots,
+                    args.vram_reserve_mib * 1048576,
+                )?;
+                tracing::info!(
+                    slots,
+                    gib = (slots * slot_bytes) as f64 / 1073741824.0,
+                    "expert tier on the GPU"
+                );
+                if let Some(prof) = &args.expert_profile {
+                    let w =
+                        cuda.warm_expert_tier_from_profile(std::path::Path::new(prof), &|l, e| {
+                            let b = cuda.weight_blob(&format!("blk.{}.experts.{e}.blob", l + 1))?;
+                            Ok((b.as_ptr(), b.len()))
+                        })?;
+                    tracing::info!(warmed = w, "expert tier warmed from the routing profile");
+                }
+            }
+        }
+        tracing::info!(
+            arch = %config.model.architecture,
+            tensors = report.tensors,
+            expert_matrices = report.expert_matrices,
+            "pack opened: {} sections, {} tensors, {} expert layers",
+            pack.file.sections().len(),
+            pack.tensors.len(),
+            pack.experts_layout.len()
+        );
+        let meta = pack.tokenizer_meta()?;
+        let tokenizer = llm_tokenizer::Tokenizer::from_gguf(&meta, &args.model)?;
+        (config, model, tokenizer)
+    } else {
+        let loader = gguf::GgufLoader::new(&args.model);
+        let info = loader.inspect()?;
+        let model = engine_core::registry::build_global(&info.config, "")?;
+        let n = loader.load(&info, backend.as_ref())?;
+        tracing::info!(arch = %info.config.model.architecture, weights = n, "model loaded from {}", args.model);
+        let tokenizer = match &args.tokenizer {
+            Some(dir) => llm_tokenizer::Tokenizer::from_hf_dir(dir)?,
+            None => llm_tokenizer::Tokenizer::from_gguf(&info.tokenizer, &args.model)?,
+        };
+        (info.config.clone(), model, tokenizer)
+    };
     let secs = t0.elapsed().as_secs_f64();
-    tracing::info!(arch = %info.config.model.architecture, weights = n, secs, "model loaded from {}", args.model);
-    let mut config = info.config.clone();
+    tracing::info!(secs, "model loaded from {}", args.model);
     if let Some(b) = args.kv_blocks {
         config.scheduler.num_kv_blocks = b;
     }
@@ -144,10 +249,11 @@ fn main() -> anyhow::Result<()> {
     if let Some(t) = args.chunk_cap {
         config.scheduler.per_request_chunk_cap = t;
     }
-    let mut tokenizer = match &args.tokenizer {
-        Some(dir) => llm_tokenizer::Tokenizer::from_hf_dir(dir)?,
-        None => llm_tokenizer::Tokenizer::from_gguf(&info.tokenizer, &args.model)?,
-    };
+    if !is_basalt {
+        if let Some(dir) = &args.tokenizer {
+            tokenizer = llm_tokenizer::Tokenizer::from_hf_dir(dir)?;
+        }
+    }
     if let Some(t) = &args.chat_template {
         tokenizer.chat_template = Some(t.clone());
     }
@@ -155,7 +261,7 @@ fn main() -> anyhow::Result<()> {
     tracing::info!(
         "tokenizer: {} tokens, model {:?}, bos {:?} eos {:?}",
         tokenizer.inner.get_vocab_size(false),
-        info.tokenizer.model,
+        tokenizer.model_name,
         tokenizer.bos_token_id,
         tokenizer.eos_token_id
     );

@@ -15,6 +15,7 @@ gguf.workspace = true
 backend-cpu.workspace = true
 backend-cuda = { workspace = true, optional = true }
 models.workspace = true
+basalt.workspace = true
 engines.workspace = true
 scheduler.workspace = true
 llm-tokenizer.workspace = true

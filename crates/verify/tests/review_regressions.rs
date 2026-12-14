@@ -28,6 +28,7 @@ fn gated_delta_net_decay_order() {
         block_tables: &[0],
         max_blocks_per_seq: 1,
         max_seq_len: 2,
+        block_size: 0,
         backend: &be,
         seq_ids: &[42],
         history: &[],

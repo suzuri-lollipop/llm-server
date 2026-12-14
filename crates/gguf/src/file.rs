@@ -108,6 +108,8 @@ pub enum GgmlType {
     I64,
     F64,
     Bf16,
+    Nvfp4,
+    E4M3,
     Other(u32),
 }
 
@@ -134,6 +136,8 @@ impl GgmlType {
             27 => GgmlType::I64,
             28 => GgmlType::F64,
             30 => GgmlType::Bf16,
+            40 => GgmlType::Nvfp4,
+            43 => GgmlType::E4M3,
             other => GgmlType::Other(other),
         }
     }
@@ -160,6 +164,8 @@ impl GgmlType {
             GgmlType::I64 => 27,
             GgmlType::F64 => 28,
             GgmlType::Bf16 => 30,
+            GgmlType::Nvfp4 => 40,
+            GgmlType::E4M3 => 43,
             GgmlType::Other(v) => v,
         }
     }
@@ -179,6 +185,8 @@ impl GgmlType {
             GgmlType::Q4K => QuantType::Q4K,
             GgmlType::Q5K => QuantType::Q5K,
             GgmlType::Q6K => QuantType::Q6K,
+            GgmlType::Nvfp4 => QuantType::Nvfp4,
+            GgmlType::E4M3 => QuantType::E4M3,
             _ => return None,
         })
     }
@@ -538,6 +546,27 @@ impl GgufValue {
         match self {
             GgufValue::String(s) => Some(s),
             _ => None,
+        }
+    }
+
+    /// A boolean (or an integer 0 / 1).
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            GgufValue::Bool(b) => Some(*b),
+            GgufValue::U8(v) => Some(*v != 0),
+            GgufValue::U32(v) => Some(*v != 0),
+            other => other.as_u64().map(|v| v != 0),
+        }
+    }
+
+    /// A signed integer of any width.
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            GgufValue::I8(v) => Some(*v as i64),
+            GgufValue::I16(v) => Some(*v as i64),
+            GgufValue::I32(v) => Some(*v as i64),
+            GgufValue::I64(v) => Some(*v),
+            other => other.as_u64().map(|v| v as i64),
         }
     }
 

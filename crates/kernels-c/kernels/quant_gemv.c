@@ -10,6 +10,7 @@
 #include "lk_kernels.h"
 
 #include <immintrin.h>
+#include <math.h>
 
 __attribute__((target("avx2,fma")))
 static inline float hsum8(__m256 v) {
@@ -151,4 +152,61 @@ float lk_gemv_q4_k(const uint8_t * src, const float * x, int k) {
         }
     }
     return hsum8(acc);
+}
+
+// E2M1 codebook (low nibble: indices 0..7, high nibble: 8..15)
+static const int8_t nvfp4_codes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+// UE4M3 block scale as ggml reads it (0 and the NaN code give 0; halved),
+// tabulated: a lookup per sub-block instead of an ldexpf
+static float ue4m3_table[256];
+__attribute__((constructor)) static void ue4m3_init(void) {
+    for (int v = 0; v < 256; ++v) {
+        float r = 0.0f;
+        if ((v & 0x7f) != 0 && (v & 0x7f) != 0x7f) {
+            int e = (v >> 3) & 0xf;
+            int m = v & 7;
+            r = (e == 0) ? ldexpf((float)m, -9) : ldexpf(1.0f + m / 8.0f, e - 7);
+            r *= 0.5f;
+        }
+        ue4m3_table[v] = r;
+    }
+}
+static inline float ue4m3_f32(uint8_t v) {
+    return ue4m3_table[v];
+}
+
+// NVFP4 row (k values, blocks of 64: 4 UE4M3 scales then 32 code bytes) dot x.
+// Dequantize in registers: nibbles index the codebook with a byte shuffle.
+__attribute__((target("avx2,fma")))
+float lk_gemv_nvfp4(const uint8_t * src, const float * x, int k) {
+    const __m128i table = _mm_loadu_si128((const __m128i *) nvfp4_codes);
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (int b = 0; b < k / 64; ++b) {
+        const uint8_t * blk = src + b * 36;
+        const uint8_t * codes = blk + 4;
+        const float * xb = x + b * 64;
+        for (int s = 0; s < 4; ++s) {
+            const __m128i c = _mm_loadl_epi64((const __m128i *) (codes + s * 8));
+            const __m128i lo = _mm_and_si128(c, mask);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(c, 4), mask);
+            __m128i vlo = _mm_shuffle_epi8(table, lo);
+            __m128i vhi = _mm_shuffle_epi8(table, hi);
+            __m256 d = _mm256_set1_ps(ue4m3_f32(blk[s]));
+            // low nibbles are values 0..7, high nibbles 8..15 of the sub-block
+            __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vlo));
+            __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(vhi));
+            acc0 = _mm256_fmadd_ps(_mm256_mul_ps(w0, d), _mm256_loadu_ps(xb + s * 16), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_mul_ps(w1, d), _mm256_loadu_ps(xb + s * 16 + 8), acc1);
+        }
+    }
+    return hsum8(_mm256_add_ps(acc0, acc1));
+}
+
+__attribute__((target("avx2,fma")))
+void lk_expert_nvfp4_row(const uint8_t * gate, const uint8_t * up, const uint8_t * down, const float * x, const float * act,
+                         float * out, int k, int n) {
+    (void) gate; (void) up; (void) down; (void) x; (void) act; (void) out; (void) k; (void) n;
 }

@@ -6,6 +6,28 @@
 
 #ifdef __cplusplus
 extern "C" {
+/* Hy4-flash: absorbed MLA, NVFP4 experts, element-wise helpers */
+int lk_mla_absorb(const float * q, const float * wkb, float * out, int n_tokens, int n_heads, int nope, int kv_lora, int rope);
+int lk_mla_vproj(const float * a, const float * wvb, float * out, int n_tokens, int n_heads, int value_mla, int kv_lora);
+int lk_mla_attention(const float * q, const float * kc, const float * sinks, const int * cu_seqlens, const int * seq_lens,
+                     const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
+                     const int * selected, const int * n_sel, int max_sel, int n_tokens, float * out);
+int lk_cuda_host_register(void * p, size_t bytes);
+int lk_cuda_copy_fill(void * dst, const void * src, size_t bytes);
+int lk_cuda_copy_event_record();
+int lk_cuda_copy_event_wait();
+int lk_moe_nvfp4_gate_up(const float * x, const uint8_t * const * blobs, const float * scales, float * act, int n_pairs, int k, int n, float limit);
+int lk_moe_nvfp4_down(const uint8_t * const * blobs, const float * scales, const float * act, const int * tokens, const float * weights, float * out, int n_pairs, int k, int n);
+int lk_moe_nvfp4_gate_up_tiled(const float * x, const uint8_t * const * blobs, const float * scales, const int * group_tokens, const int * group_m, const int * group_pair0, float * act, int n_groups, int k, int n, float limit);
+int lk_moe_nvfp4_down_tiled(const uint8_t * const * blobs, const float * scales, const float * act, const int * group_tokens, const int * group_m, const int * group_pair0, const float * weights, float * out, int n_groups, int k, int n);
+int lk_mla_absorb_tiled(const float * q, const float * wkb, float * out, int n_tokens, int n_heads, int nope, int kv_lora, int rope);
+int lk_mla_vproj_tiled(const float * a, const float * wvb, float * out, int n_tokens, int n_heads, int value_mla, int kv_lora);
+int lk_expert_nvfp4(const float * x, const uint8_t * blob, const float * scales, const int * tokens, const float * weights, float * out, int m, int k, int n, float limit);
+int lk_cuda_gemv_nvfp4(const float * x, const uint8_t * w, float * out, int m, int k, int n);
+int lk_dequant_nvfp4(const uint8_t * src, float * out, int rows, int k);
+int lk_concat_cols(const float * a, const float * b, float * out, int rows, int ca, int cb);
+int lk_add_bias(const float * x, const float * bias, float * out, int rows, int cols);
+int lk_silu_mul_clamped(const float * g, const float * u, float * out, int n, float limit);
 #endif
 
 int lk_cuda_init(int device, int * cc_major, int * cc_minor, char * name, int name_len);
@@ -79,6 +101,28 @@ int lk_attention_hd(const float * q, const float * kc, const float * vc, const i
 
 #ifdef __cplusplus
 }
+/* Hy4-flash: absorbed MLA, NVFP4 experts, element-wise helpers */
+int lk_mla_absorb(const float * q, const float * wkb, float * out, int n_tokens, int n_heads, int nope, int kv_lora, int rope);
+int lk_mla_vproj(const float * a, const float * wvb, float * out, int n_tokens, int n_heads, int value_mla, int kv_lora);
+int lk_mla_attention(const float * q, const float * kc, const float * sinks, const int * cu_seqlens, const int * seq_lens,
+                     const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
+                     const int * selected, const int * n_sel, int max_sel, int n_tokens, float * out);
+int lk_cuda_gemv_nvfp4(const float * x, const uint8_t * w, float * out, int m, int k, int n);
+int lk_dequant_nvfp4(const uint8_t * src, float * out, int rows, int k);
+int lk_concat_cols(const float * a, const float * b, float * out, int rows, int ca, int cb);
+int lk_add_bias(const float * x, const float * bias, float * out, int rows, int cols);
+int lk_silu_mul_clamped(const float * g, const float * u, float * out, int n, float limit);
 #endif
 
+/* Hy4-flash: absorbed MLA, NVFP4 experts, element-wise helpers */
+int lk_mla_absorb(const float * q, const float * wkb, float * out, int n_tokens, int n_heads, int nope, int kv_lora, int rope);
+int lk_mla_vproj(const float * a, const float * wvb, float * out, int n_tokens, int n_heads, int value_mla, int kv_lora);
+int lk_mla_attention(const float * q, const float * kc, const float * sinks, const int * cu_seqlens, const int * seq_lens,
+                     const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
+                     const int * selected, const int * n_sel, int max_sel, int n_tokens, float * out);
+int lk_cuda_gemv_nvfp4(const float * x, const uint8_t * w, float * out, int m, int k, int n);
+int lk_dequant_nvfp4(const uint8_t * src, float * out, int rows, int k);
+int lk_concat_cols(const float * a, const float * b, float * out, int rows, int ca, int cb);
+int lk_add_bias(const float * x, const float * bias, float * out, int rows, int cols);
+int lk_silu_mul_clamped(const float * g, const float * u, float * out, int n, float limit);
 #endif

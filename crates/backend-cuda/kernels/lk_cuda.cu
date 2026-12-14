@@ -2041,3 +2041,745 @@ extern "C" int lk_cuda_stream_read(const void * src, size_t bytes, int iters, fl
     cudaEventDestroy(a); cudaEventDestroy(b);
     return 0;
 }
+
+// ---------------------------------------------------------------- Hy4-flash MLA
+// Absorbed query: q_abs[t, h, :] (kv_lora) = wk_b[h] (kv_lora x nope) . q_nope[t, h, :] (nope),
+// followed by the roped part: out[t, h, 0..kv_lora) = q_abs, out[t, h, kv_lora..kv_lora+rope) = q_pe.
+__global__ void k_mla_absorb(const float * __restrict__ q, const float * __restrict__ wkb, float * __restrict__ out,
+                             int n_heads, int nope, int kv_lora, int rope) {
+    int t = blockIdx.x;
+    int h = blockIdx.y;
+    int key_mla = nope + rope;
+    const float *qh = q + ((size_t) t * n_heads + h) * key_mla;
+    const float *w = wkb + ((size_t) h * kv_lora) * nope; // [kv_lora][nope], row-major
+    float *o = out + ((size_t) t * n_heads + h) * (kv_lora + rope);
+    __shared__ float sq[256];
+    for (int i = threadIdx.x; i < nope; i += blockDim.x) sq[i] = qh[i];
+    __syncthreads();
+    for (int r = threadIdx.x; r < kv_lora; r += blockDim.x) {
+        float acc = 0.f;
+        const float *wr = w + (size_t) r * nope;
+        #pragma unroll 4
+        for (int i = 0; i < nope; ++i) acc += wr[i] * sq[i];
+        o[r] = acc;
+    }
+    for (int i = threadIdx.x; i < rope; i += blockDim.x) o[kv_lora + i] = qh[nope + i];
+}
+
+extern "C" int lk_mla_absorb(const float * q, const float * wkb, float * out, int n_tokens, int n_heads, int nope, int kv_lora, int rope) {
+    if (trace_enabled()) trace_pending("lk_mla_absorb");
+    dim3 grid(n_tokens, n_heads);
+    k_mla_absorb<<<grid, 256, 0, g_stream>>>(q, wkb, out, n_heads, nope, kv_lora, rope);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Value up-projection after the latent attention: out[t, h, :] (value_mla) = wv_b[h] (value_mla x kv_lora) . attn[t, h, :] (kv_lora)
+__global__ void k_mla_vproj(const float * __restrict__ a, const float * __restrict__ wvb, float * __restrict__ out,
+                            int n_heads, int value_mla, int kv_lora) {
+    int t = blockIdx.x;
+    int h = blockIdx.y;
+    const float *ah = a + ((size_t) t * n_heads + h) * kv_lora;
+    const float *w = wvb + ((size_t) h * value_mla) * kv_lora; // [value_mla][kv_lora]
+    float *o = out + ((size_t) t * n_heads + h) * value_mla;
+    __shared__ float sa[512];
+    for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) sa[i] = ah[i];
+    __syncthreads();
+    for (int r = threadIdx.x; r < value_mla; r += blockDim.x) {
+        float acc = 0.f;
+        const float *wr = w + (size_t) r * kv_lora;
+        #pragma unroll 4
+        for (int i = 0; i < kv_lora; ++i) acc += wr[i] * sa[i];
+        o[r] = acc;
+    }
+}
+
+extern "C" int lk_mla_vproj(const float * a, const float * wvb, float * out, int n_tokens, int n_heads, int value_mla, int kv_lora) {
+    if (trace_enabled()) trace_pending("lk_mla_vproj");
+    dim3 grid(n_tokens, n_heads);
+    k_mla_vproj<<<grid, 256, 0, g_stream>>>(a, wvb, out, n_heads, value_mla, kv_lora);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Absorbed MLA over paged rows of row_len = kv_lora + rope (the row is [c_kv | k_pe], the value
+// is its first kv_lora values). Scores q . row / sqrt(scale_dim); a learnable sink per head
+// joins the softmax as an extra logit. window > 0 restricts the query to positions > pos - window.
+// selected (optional): per query token, n_sel[t] cache slots it may attend (sparse selection).
+__global__ void k_mla_attention(const float * __restrict__ q, const float * __restrict__ kc, const float * __restrict__ sinks,
+                                const int * __restrict__ cu_seqlens, const int * __restrict__ seq_lens, const int * __restrict__ tables,
+                                int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
+                                const int * __restrict__ selected, const int * __restrict__ n_sel, int max_sel, int n_tokens,
+                                float * __restrict__ out) {
+    extern __shared__ float sm[]; // part[8][kv_lora], dots[8], q[row_len]
+    float *part = sm;
+    float *dots = sm + 8 * kv_lora;
+    float *qv = dots + 8;
+    const int row_len = kv_lora + rope;
+    int t = blockIdx.x;
+    int h = blockIdx.y;
+    int lane = threadIdx.x % 32;
+    int warp = threadIdx.x / 32;
+    int seq = 0;
+    while (cu_seqlens[seq + 1] <= t) seq++;
+    int kv_len = seq_lens[seq];
+    int n_new = cu_seqlens[seq + 1] - cu_seqlens[seq];
+    int pos = kv_len - n_new + (t - cu_seqlens[seq]);
+    const int *table = tables + seq * max_blocks;
+    const float *qrow = q + ((size_t) t * n_heads + h) * row_len;
+    for (int i = threadIdx.x; i < row_len; i += blockDim.x) qv[i] = qrow[i];
+    float sink = sinks[h];
+    int lo = window > 0 ? max(0, pos - window + 1) : 0;
+    int n_count = selected ? n_sel[t] : (pos - lo + 1);
+    const int *sel = selected ? selected + (size_t) t * max_sel : nullptr;
+    __syncthreads();
+    // output dims of this thread: threadIdx.x, + blockDim.x, ... (two for kv_lora = 512)
+    const int ND = 2;
+    int dpos[ND];
+    int nd = 0;
+    for (int d = threadIdx.x; d < kv_lora && nd < ND; d += blockDim.x) dpos[nd++] = d;
+    for (int i = nd; i < ND; ++i) dpos[i] = -1;
+    float oacc[ND] = {0.f, 0.f};
+    float m = -INFINITY, l = 0.f;
+    for (int base = 0; base < n_count; base += 8) {
+        int i = base + warp;
+        float dot = -INFINITY;
+        int slot = -1;
+        if (i < n_count) {
+            slot = selected ? sel[i] : table[(lo + i) / block_size] * block_size + (lo + i) % block_size;
+            const float *kr = kc + (size_t) slot * row_len;
+            dot = 0.f;
+            for (int d = lane; d < row_len; d += 32) dot += qv[d] * kr[d];
+            for (int off = 16; off > 0; off >>= 1) dot += __shfl_down_sync(0xffffffffu, dot, off);
+            if (lane == 0) dots[warp] = dot * scale;
+        }
+        __syncwarp();
+        if (slot >= 0) {
+            // the warp that scored the position loads its value row; the lanes
+            // cover kv_lora (the output dims belong to other threads)
+            const float *vr = kc + (size_t) slot * row_len;
+            for (int d = lane; d < kv_lora; d += 32) part[warp * kv_lora + d] = vr[d];
+        }
+        __syncthreads();
+        float tile_max = m;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (base + w < n_count) tile_max = fmaxf(tile_max, dots[w]);
+        }
+        float alpha = __expf(m - tile_max);
+        float on[ND] = {0.f, 0.f};
+        float l_new = 0.f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            if (base + w >= n_count) break;
+            float pj = __expf(dots[w] - tile_max);
+            for (int i = 0; i < nd; ++i) on[i] += pj * part[w * kv_lora + dpos[i]];
+            l_new += pj;
+        }
+        for (int i = 0; i < ND; ++i) oacc[i] = oacc[i] * alpha + on[i];
+        l = l * alpha + l_new;
+        m = tile_max;
+        __syncthreads();
+    }
+    // the sink joins the denominator only
+    float sink_m = fmaxf(m, sink);
+    float inv = 1.f / (l * __expf(m - sink_m) + __expf(sink - sink_m));
+    float *o = out + ((size_t) t * n_heads + h) * kv_lora;
+    for (int i = 0; i < nd; ++i) o[dpos[i]] = oacc[i] * __expf(m - sink_m) * inv;
+}
+
+extern "C" int lk_mla_attention(const float * q, const float * kc, const float * sinks, const int * cu_seqlens, const int * seq_lens,
+                                const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
+                                const int * selected, const int * n_sel, int max_sel, int n_tokens, float * out) {
+    if (trace_enabled()) trace_pending("lk_mla_attention");
+    dim3 grid(n_tokens, n_heads);
+    size_t smem = (8 * kv_lora + 8 + kv_lora + rope) * sizeof(float);
+    k_mla_attention<<<grid, 256, smem, g_stream>>>(q, kc, sinks, cu_seqlens, seq_lens, tables, max_blocks, block_size, n_heads,
+                                                   kv_lora, rope, scale, window, selected, n_sel, max_sel, n_tokens, out);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------- NVFP4 experts
+// NVFP4 row: blocks of 64 values, each 4 UE4M3 scale bytes then 32 E2M1 code bytes
+// (low nibble = value j, high nibble = value j + 8 of each sub-block of 16).
+// UE4M3 block scale as ggml reads it (see gguf::dequant::ue4m3_to_f32)
+__device__ __forceinline__ float ue4m3(uint8_t x) {
+    if (x == 0 || x == 0x7f) return 0.f;
+    int e = (x >> 3) & 0xf;
+    int m = x & 7;
+    float raw = (e == 0) ? ldexpf((float) m, -9) : ldexpf(1.f + m / 8.f, e - 7);
+    return raw * 0.5f;
+}
+
+__global__ void k_gemv_nvfp4(const float * __restrict__ x, const uint8_t * __restrict__ w, float * __restrict__ out, int m, int k, int n) {
+    // one warp per output row; each lane handles two values per 64-block
+    int row = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (row >= n) return;
+    int lane = threadIdx.x % 32;
+    const uint8_t *wr = w + (size_t) row * (k / 64) * 36;
+    float acc[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.f;
+    static const float codes[16] = {0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f, 0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f};
+    for (int b = 0; b < k / 64; ++b) {
+        const uint8_t *blk = wr + b * 36;
+        // 9 words per block: lanes 0..8 load them, shuffle to all
+        uint32_t word = 0;
+        if (lane < 9) word = ((const uint32_t *) blk)[lane];
+        uint32_t scale_word = __shfl_sync(0xffffffffu, word, 0);
+        int sub = lane / 8;                  // sub-block of this lane
+        int j = lane % 8;                    // code byte within the sub-block
+        // the 32 code bytes are 8 words; sub-block s owns bytes 8s..8s+8 = words 2s+1, 2s+2
+        uint32_t code_word = __shfl_sync(0xffffffffu, word, 1 + 2 * sub + j / 4);
+        int sc = (scale_word >> (8 * sub)) & 0xff;
+        float d = ue4m3(sc);
+        uint8_t c = (code_word >> (8 * (j % 4))) & 0xff;
+        float v0 = codes[c & 0x0f] * d;
+        float v1 = codes[c >> 4] * d;
+        int base = b * 64 + sub * 16 + j;
+        for (int r = 0; r < m; ++r) {
+            const float *xr = x + (size_t) r * k;
+            acc[r] += xr[base] * v0 + xr[base + 8] * v1;
+        }
+    }
+    for (int r = 0; r < m; ++r) {
+        float s = acc[r];
+        for (int off = 16; off > 0; off >>= 1) s += __shfl_down_sync(0xffffffffu, s, off);
+        if (lane == 0) out[(size_t) r * n + row] = s;
+    }
+}
+
+extern "C" int lk_cuda_gemv_nvfp4(const float * x, const uint8_t * w, float * out, int m, int k, int n) {
+    if (trace_enabled()) trace_pending("lk_cuda_gemv_nvfp4");
+    int warps = 8;
+    k_gemv_nvfp4<<<(n + warps - 1) / warps, 32 * warps, 0, g_stream>>>(x, w, out, m, k, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Dequantize NVFP4 rows to f32 (prefill path): one thread per value.
+__global__ void k_dequant_nvfp4(const uint8_t * __restrict__ src, float * __restrict__ out, int rows, int k) {
+    static const float codes[16] = {0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f, 0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f};
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * k;
+    if (idx >= total) return;
+    int row = idx / k;
+    int col = idx % k;
+    const uint8_t *blk = src + ((size_t) row * (k / 64) + col / 64) * 36;
+    int sub = (col % 64) / 16;
+    float d = ue4m3(blk[sub]);
+    uint8_t c = blk[4 + sub * 8 + (col % 16) % 8];
+    float v = ((col % 16) < 8) ? codes[c & 0x0f] : codes[c >> 4];
+    out[idx] = v * d;
+}
+
+extern "C" int lk_dequant_nvfp4(const uint8_t * src, float * out, int rows, int k) {
+    if (trace_enabled()) trace_pending("lk_dequant_nvfp4");
+    int total = rows * k;
+    int t = 256;
+    k_dequant_nvfp4<<<(total + t - 1) / t, t, 0, g_stream>>>(src, out, rows, k);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------- small element-wise ops
+__global__ void k_concat_cols(const float * __restrict__ a, const float * __restrict__ b, float * __restrict__ out, int rows, int ca, int cb) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int total = rows * (ca + cb);
+    if (i >= total) return;
+    int r = i / (ca + cb);
+    int c = i % (ca + cb);
+    out[i] = c < ca ? a[(size_t) r * ca + c] : b[(size_t) r * cb + c - ca];
+}
+
+extern "C" int lk_concat_cols(const float * a, const float * b, float * out, int rows, int ca, int cb) {
+    if (trace_enabled()) trace_pending("lk_concat_cols");
+    int n = rows * (ca + cb);
+    int t = 256;
+    k_concat_cols<<<(n + t - 1) / t, t, 0, g_stream>>>(a, b, out, rows, ca, cb);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+__global__ void k_add_bias(const float * __restrict__ x, const float * __restrict__ bias, float * __restrict__ out, int rows, int cols) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * cols) return;
+    out[i] = x[i] + bias[i % cols];
+}
+
+extern "C" int lk_add_bias(const float * x, const float * bias, float * out, int rows, int cols) {
+    if (trace_enabled()) trace_pending("lk_add_bias");
+    int n = rows * cols;
+    int t = 256;
+    k_add_bias<<<(n + t - 1) / t, t, 0, g_stream>>>(x, bias, out, rows, cols);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// silu(min(g, limit)) * clamp(u, -limit, limit); limit <= 0 disables the clamp
+__global__ void k_silu_mul_clamped(const float * __restrict__ g, const float * __restrict__ u, float * __restrict__ out, int n, float limit) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float gv = g[i], uv = u[i];
+    if (limit > 0.f) {
+        gv = fminf(gv, limit);
+        uv = fminf(fmaxf(uv, -limit), limit);
+    }
+    out[i] = gv / (1.f + __expf(-gv)) * uv;
+}
+
+extern "C" int lk_silu_mul_clamped(const float * g, const float * u, float * out, int n, float limit) {
+    if (trace_enabled()) trace_pending("lk_silu_mul_clamped");
+    int t = 256;
+    k_silu_mul_clamped<<<(n + t - 1) / t, t, 0, g_stream>>>(g, u, out, n, limit);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// One NVFP4 expert for up to 4 rows: the blob is [gate | up | down] (rows of
+// 36-byte blocks), the FP32 scales {s_gate, s_up, s_down}. act = silu(min(g, limit)) *
+// clamp(u, -limit, limit) with g = s_gate * gate . x, u = s_up * up . x; out[t] += w * s_down * down . act.
+__global__ void k_expert_nvfp4(const float * __restrict__ x, const uint8_t * __restrict__ blob, const float * __restrict__ scales,
+                               const int * __restrict__ tokens, const float * __restrict__ weights, float * __restrict__ out,
+                               int m, int k, int n, float limit) {
+    extern __shared__ float sm[]; // x[m][k], act[m][n]
+    float *sx = sm;
+    float *act = sm + m * k;
+    const uint8_t *wg = blob;
+    const uint8_t *wu = blob + (size_t) n * (k / 64) * 36;
+    const uint8_t *wd = wu + (size_t) n * (k / 64) * 36;
+    for (int i = threadIdx.x; i < m * k; i += blockDim.x) sx[i] = x[i];
+    __syncthreads();
+    static const float codes[16] = {0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f, 0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f};
+    // phase 1: every thread computes act[r][j] for its share of (r, j)
+    for (int idx = threadIdx.x; idx < m * n; idx += blockDim.x) {
+        int r = idx / n;
+        int j = idx % n;
+        const uint8_t *rg = wg + (size_t) j * (k / 64) * 36;
+        const uint8_t *ru = wu + (size_t) j * (k / 64) * 36;
+        const float *xr = sx + r * k;
+        float g = 0.f, u = 0.f;
+        for (int b = 0; b < k / 64; ++b) {
+            const uint8_t *bg = rg + b * 36;
+            const uint8_t *bu = ru + b * 36;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                float dg = ue4m3(bg[s]);
+                float du = ue4m3(bu[s]);
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    int c0 = b * 64 + s * 16 + t;
+                    float xg0 = xr[c0], xg1 = xr[c0 + 8];
+                    uint8_t cg = bg[4 + s * 8 + t];
+                    uint8_t cu = bu[4 + s * 8 + t];
+                    g += xg0 * (codes[cg & 0x0f] * dg) + xg1 * (codes[cg >> 4] * dg);
+                    u += xg0 * (codes[cu & 0x0f] * du) + xg1 * (codes[cu >> 4] * du);
+                }
+            }
+        }
+        g *= scales[0];
+        u *= scales[1];
+        if (limit > 0.f) {
+            g = fminf(g, limit);
+            u = fminf(fmaxf(u, -limit), limit);
+        }
+        act[r * n + j] = g / (1.f + __expf(-g)) * u;
+    }
+    __syncthreads();
+    // phase 2: out[tokens[r]] += weights[r] * s_down * down . act[r]
+    for (int idx = threadIdx.x; idx < m * k; idx += blockDim.x) {
+        int r = idx / k;
+        int i = idx % k;
+        const uint8_t *rd = wd + (size_t) i * (n / 64) * 36;
+        const float *a = act + r * n;
+        float d = 0.f;
+        for (int b = 0; b < n / 64; ++b) {
+            const uint8_t *bd = rd + b * 36;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) {
+                float dd = ue4m3(bd[s]);
+                #pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    int c0 = b * 64 + s * 16 + t;
+                    uint8_t c = bd[4 + s * 8 + t];
+                    d += a[c0] * (codes[c & 0x0f] * dd) + a[c0 + 8] * (codes[c >> 4] * dd);
+                }
+            }
+        }
+        atomicAdd(out + (size_t) tokens[r] * k + i, d * scales[2] * weights[r]);
+    }
+}
+
+extern "C" int lk_expert_nvfp4(const float * x, const uint8_t * blob, const float * scales, const int * tokens, const float * weights,
+                               float * out, int m, int k, int n, float limit) {
+    if (trace_enabled()) trace_pending("lk_expert_nvfp4");
+    size_t smem = (size_t) m * (k + n) * sizeof(float);
+    k_expert_nvfp4<<<1, 256, smem, g_stream>>>(x, blob, scales, tokens, weights, out, m, k, n, limit);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Page-lock host memory so kernels can read it directly over PCIe.
+extern "C" int lk_cuda_host_register(void * p, size_t bytes) {
+    if (trace_enabled()) trace_pending("lk_cuda_host_register");
+    cudaError_t e = cudaHostRegister(p, bytes, cudaHostRegisterDefault);
+    if (e != cudaSuccess) {
+        snprintf(last_error, sizeof(last_error), "host register %zu bytes: %s", bytes, cudaGetErrorString(e));
+        return 1;
+    }
+    return 0;
+}
+
+// Routed experts of one layer for a decode step: every (token, expert) pair is
+// a row of x [n_pairs, k]; blob_ptrs[pair] is the expert's [gate | up | down]
+// (host or device memory), scales[pair] its 4 FP32 scales. Two kernels:
+//   gate_up: act[pair][j] = silu(min(g, limit)) * clamp(u, -limit, limit)
+//   down:    out[token[pair]] += weight[pair] * s_down * down_i . act[pair]
+// One warp per output value; a lane covers one 64-value NVFP4 block (24 of 32
+// lanes), loaded as 9 words.
+
+// dot of x over one 36-byte block (9 words: 4 scales, 32 code bytes)
+__device__ __forceinline__ float nvfp4_block_dot(const uint32_t * __restrict__ w, const float * __restrict__ x) {
+    static const float codes[16] = {0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f, 0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f};
+    uint32_t sc = w[0];
+    float acc = 0.f;
+    #pragma unroll
+    for (int s = 0; s < 4; ++s) {
+        float d = ue4m3((sc >> (8 * s)) & 0xff);
+        uint32_t cw = w[1 + 2 * s];        // bytes 0..3 of the sub-block
+        uint32_t cw2 = w[2 + 2 * s];     // bytes 4..7
+        const float *xb = x + s * 16;
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            uint8_t c = (cw >> (8 * t)) & 0xff;
+            acc += xb[t] * codes[c & 0x0f] * d + xb[t + 8] * codes[c >> 4] * d;
+        }
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+            uint8_t c = (cw2 >> (8 * t)) & 0xff;
+            acc += xb[4 + t] * codes[c & 0x0f] * d + xb[4 + t + 8] * codes[c >> 4] * d;
+        }
+    }
+    return acc;
+}
+
+__global__ void k_moe_nvfp4_gate_up(const float * __restrict__ x, const uint8_t * const * __restrict__ blobs, const float * __restrict__ scales,
+                                    float * __restrict__ act, int n_pairs, int k, int n, float limit) {
+    int pair = blockIdx.x;
+    int j = blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32; // output of gate / up
+    int lane = threadIdx.x % 32;
+    if (j >= n) return;
+    const uint8_t *blob = blobs[pair];
+    const uint32_t *rg = (const uint32_t *) (blob + (size_t) j * (k / 64) * 36);
+    const uint32_t *ru = (const uint32_t *) (blob + (size_t) n * (k / 64) * 36 + (size_t) j * (k / 64) * 36);
+    const float *xr = x + (size_t) pair * k;
+    float g = 0.f, u = 0.f;
+    if (lane < k / 64) {
+        g = nvfp4_block_dot(rg + lane * 9, xr + lane * 64);
+        u = nvfp4_block_dot(ru + lane * 9, xr + lane * 64);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        g += __shfl_down_sync(0xffffffffu, g, off);
+        u += __shfl_down_sync(0xffffffffu, u, off);
+    }
+    if (lane == 0) {
+        g *= scales[pair * 4];
+        u *= scales[pair * 4 + 1];
+        if (limit > 0.f) {
+            g = fminf(g, limit);
+            u = fminf(fmaxf(u, -limit), limit);
+        }
+        act[(size_t) pair * n + j] = g / (1.f + __expf(-g)) * u;
+    }
+}
+
+__global__ void k_moe_nvfp4_down(const uint8_t * const * __restrict__ blobs, const float * __restrict__ scales, const float * __restrict__ act,
+                                 const int * __restrict__ tokens, const float * __restrict__ weights, float * __restrict__ out,
+                                 int n_pairs, int k, int n) {
+    int pair = blockIdx.x;
+    int i = blockIdx.y * (blockDim.x / 32) + threadIdx.x / 32; // output of down
+    int lane = threadIdx.x % 32;
+    if (i >= k) return;
+    const uint32_t *rd = (const uint32_t *) (blobs[pair] + (size_t) 2 * n * (k / 64) * 36 + (size_t) i * (n / 64) * 36);
+    const float *a = act + (size_t) pair * n;
+    float d = 0.f;
+    if (lane < n / 64) d = nvfp4_block_dot(rd + lane * 9, a + lane * 64);
+    for (int off = 16; off > 0; off >>= 1) d += __shfl_down_sync(0xffffffffu, d, off);
+    if (lane == 0) atomicAdd(out + (size_t) tokens[pair] * k + i, d * scales[pair * 4 + 2] * weights[pair]);
+}
+
+extern "C" int lk_moe_nvfp4_gate_up(const float * x, const uint8_t * const * blobs, const float * scales, float * act, int n_pairs, int k, int n, float limit) {
+    if (trace_enabled()) trace_pending("lk_moe_nvfp4_gate_up");
+    int warps = 8;
+    dim3 grid(n_pairs, (n + warps - 1) / warps);
+    k_moe_nvfp4_gate_up<<<grid, 32 * warps, 0, g_stream>>>(x, blobs, scales, act, n_pairs, k, n, limit);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int lk_moe_nvfp4_down(const uint8_t * const * blobs, const float * scales, const float * act, const int * tokens, const float * weights,
+                                 float * out, int n_pairs, int k, int n) {
+    if (trace_enabled()) trace_pending("lk_moe_nvfp4_down");
+    int warps = 8;
+    dim3 grid(n_pairs, (k + warps - 1) / warps);
+    k_moe_nvfp4_down<<<grid, 32 * warps, 0, g_stream>>>(blobs, scales, act, tokens, weights, out, n_pairs, k, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// ---------------------------------------------------------------- expert tier fills on a copy stream
+// Fills of GPU expert slots run on their own stream so PCIe transfers overlap
+// with compute; the compute stream waits on one event per step before it
+// reads slots the copy stream filled.
+static cudaStream_t g_copy_stream = nullptr;
+static cudaEvent_t g_copy_event = nullptr;
+extern "C" int lk_cuda_copy_fill(void * dst, const void * src, size_t bytes) {
+    if (trace_enabled()) trace_pending("lk_cuda_copy_fill");
+    if (!g_copy_stream) {
+        if (cudaStreamCreate(&g_copy_stream) != cudaSuccess) return 1;
+        if (cudaEventCreateWithFlags(&g_copy_event, cudaEventDisableTiming) != cudaSuccess) return 1;
+    }
+    if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, g_copy_stream) != cudaSuccess) return 1;
+    return 0;
+}
+extern "C" int lk_cuda_copy_event_record() {
+    if (!g_copy_stream || !g_copy_event) return 0;
+    return cudaEventRecord(g_copy_event, g_copy_stream) == cudaSuccess ? 0 : 1;
+}
+extern "C" int lk_cuda_copy_event_wait() {
+    if (!g_copy_stream || !g_copy_event) return 0;
+    return cudaStreamWaitEvent(g_stream, g_copy_event, 0) == cudaSuccess ? 0 : 1;
+}
+
+// Prefill MoE: the same experts for many tokens. Groups are the (expert,
+// token-block) pairs of a layer: group g reads blob g's weights once and
+// applies them to its m <= 16 tokens (x rows in shared memory), so the
+// weight traffic per layer falls by the token count per block.
+#define MOE_TILE 16
+__device__ __forceinline__ float codes_f(uint8_t c) {
+    static const float codes[16] = {0.f, 1.f, 2.f, 3.f, 4.f, 6.f, 8.f, 12.f, 0.f, -1.f, -2.f, -3.f, -4.f, -6.f, -8.f, -12.f};
+    return codes[c];
+}
+
+// Prefill MoE tile: one block per (expert, up to 16 tokens). The activations
+// sit in shared memory as [token][k + 1] (the pad keeps the banks apart); a
+// lane owns (token t = lane % 16, half h = lane / 16) of every weight row, so
+// each row costs one pass over the weights and 32 fused multiply-adds per lane.
+#define MOE_TILE 16
+#define MOE_ROW_PAD 1
+__global__ void k_moe_nvfp4_gate_up_tiled(const float * __restrict__ x, const uint8_t * const * __restrict__ blobs, const float * __restrict__ scales,
+                                          const int * __restrict__ group_tokens, const int * __restrict__ group_m, const int * __restrict__ group_pair0,
+                                          float * __restrict__ act, int k, int n, float limit) {
+    extern __shared__ float sx[]; // [MOE_TILE][k + MOE_ROW_PAD]
+    int g = blockIdx.x;
+    int m = group_m[g];
+    const uint8_t *blob = blobs[g];
+    const float *sc = scales + (size_t) g * 4;
+    for (int i = threadIdx.x; i < m * k; i += blockDim.x) {
+        int t = i / k;
+        sx[t * (k + MOE_ROW_PAD) + i % k] = x[(size_t) group_tokens[g * MOE_TILE + t] * k + i % k];
+    }
+    __syncthreads();
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    int t = lane % MOE_TILE;
+    int half = lane / MOE_TILE;
+    for (int j = warp; j < n; j += blockDim.x / 32) {
+        const uint32_t *rg = (const uint32_t *) (blob + (size_t) j * (k / 64) * 36);
+        const uint32_t *ru = (const uint32_t *) (blob + (size_t) n * (k / 64) * 36 + (size_t) j * (k / 64) * 36);
+        const float *xg = sx + t * (k + MOE_ROW_PAD);
+        float gsum = 0.f, usum = 0.f;
+        if (t < m) {
+            for (int blk = 0; blk < k / 64; ++blk) {
+                // half 0: sub-blocks 0, 1 (values 0..31); half 1: sub-blocks 2, 3
+                const uint32_t *bg = rg + blk * 9;
+                const uint32_t *bu = ru + blk * 9;
+                int s0 = half * 2;
+                float dg0 = ue4m3((bg[0] >> (8 * s0)) & 0xff), dg1 = ue4m3((bg[0] >> (8 * (s0 + 1))) & 0xff);
+                float du0 = ue4m3((bu[0] >> (8 * s0)) & 0xff), du1 = ue4m3((bu[0] >> (8 * (s0 + 1))) & 0xff);
+                const int c = blk * 64 + s0 * 16;
+                uint32_t ga = bg[1 + 2 * s0], gb = bg[2 + 2 * s0], gc = bg[3 + 2 * s0], gd = bg[4 + 2 * s0];
+                uint32_t ua = bu[1 + 2 * s0], ub = bu[2 + 2 * s0], uc = bu[3 + 2 * s0], ud = bu[4 + 2 * s0];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float x0 = xg[c + q], x1 = xg[c + 8 + q], x2 = xg[c + 4 + q], x3 = xg[c + 12 + q];
+                    float x4 = xg[c + 16 + q], x5 = xg[c + 24 + q], x6 = xg[c + 20 + q], x7 = xg[c + 28 + q];
+                    uint8_t a = (ga >> (8 * q)) & 0xff, b = (gb >> (8 * q)) & 0xff, cc = (gc >> (8 * q)) & 0xff, d = (gd >> (8 * q)) & 0xff;
+                    gsum += (x0 * codes_f(a & 0x0f) + x1 * codes_f(a >> 4) + x2 * codes_f(b & 0x0f) + x3 * codes_f(b >> 4)) * dg0
+                          + (x4 * codes_f(cc & 0x0f) + x5 * codes_f(cc >> 4) + x6 * codes_f(d & 0x0f) + x7 * codes_f(d >> 4)) * dg1;
+                    a = (ua >> (8 * q)) & 0xff; b = (ub >> (8 * q)) & 0xff; cc = (uc >> (8 * q)) & 0xff; d = (ud >> (8 * q)) & 0xff;
+                    usum += (x0 * codes_f(a & 0x0f) + x1 * codes_f(a >> 4) + x2 * codes_f(b & 0x0f) + x3 * codes_f(b >> 4)) * du0
+                          + (x4 * codes_f(cc & 0x0f) + x5 * codes_f(cc >> 4) + x6 * codes_f(d & 0x0f) + x7 * codes_f(d >> 4)) * du1;
+                }
+            }
+        }
+        // the two halves of a token add
+        gsum += __shfl_xor_sync(0xffffffffu, gsum, MOE_TILE);
+        usum += __shfl_xor_sync(0xffffffffu, usum, MOE_TILE);
+        if (half == 0 && t < m) {
+            float gv = gsum * sc[0], uv = usum * sc[1];
+            if (limit > 0.f) {
+                gv = fminf(gv, limit);
+                uv = fminf(fmaxf(uv, -limit), limit);
+            }
+            act[(size_t) (group_pair0[g] + t) * n + j] = gv / (1.f + __expf(-gv)) * uv;
+        }
+    }
+}
+
+__global__ void k_moe_nvfp4_down_tiled(const uint8_t * const * __restrict__ blobs, const float * __restrict__ scales, const float * __restrict__ act,
+                                        const int * __restrict__ group_tokens, const int * __restrict__ group_m, const int * __restrict__ group_pair0,
+                                        const float * __restrict__ weights, float * __restrict__ out, int k, int n) {
+    extern __shared__ float sa[]; // [MOE_TILE][n + MOE_ROW_PAD]
+    int g = blockIdx.x;
+    int m = group_m[g];
+    const uint8_t *blob = blobs[g];
+    const float *sc = scales + (size_t) g * 4;
+    for (int i = threadIdx.x; i < m * n; i += blockDim.x) {
+        int t = i / n;
+        sa[t * (n + MOE_ROW_PAD) + i % n] = act[(size_t) (group_pair0[g] + t) * n + i % n];
+    }
+    __syncthreads();
+    int warp = threadIdx.x / 32;
+    int lane = threadIdx.x % 32;
+    int t = lane % MOE_TILE;
+    int half = lane / MOE_TILE;
+    for (int i = warp; i < k; i += blockDim.x / 32) {
+        const uint32_t *rd = (const uint32_t *) (blob + (size_t) 2 * n * (k / 64) * 36 + (size_t) i * (n / 64) * 36);
+        const float *av = sa + t * (n + MOE_ROW_PAD);
+        float dsum = 0.f;
+        if (t < m) {
+            for (int blk = 0; blk < n / 64; ++blk) {
+                const uint32_t *bd = rd + blk * 9;
+                int s0 = half * 2;
+                float d0 = ue4m3((bd[0] >> (8 * s0)) & 0xff), d1 = ue4m3((bd[0] >> (8 * (s0 + 1))) & 0xff);
+                const int c = blk * 64 + s0 * 16;
+                uint32_t wa = bd[1 + 2 * s0], wb = bd[2 + 2 * s0], wc = bd[3 + 2 * s0], wd = bd[4 + 2 * s0];
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    float a0 = av[c + q], a1 = av[c + 8 + q], a2 = av[c + 4 + q], a3 = av[c + 12 + q];
+                    float a4 = av[c + 16 + q], a5 = av[c + 24 + q], a6 = av[c + 20 + q], a7 = av[c + 28 + q];
+                    uint8_t p = (wa >> (8 * q)) & 0xff, r = (wb >> (8 * q)) & 0xff, u = (wc >> (8 * q)) & 0xff, v = (wd >> (8 * q)) & 0xff;
+                    dsum += (a0 * codes_f(p & 0x0f) + a1 * codes_f(p >> 4) + a2 * codes_f(r & 0x0f) + a3 * codes_f(r >> 4)) * d0
+                          + (a4 * codes_f(u & 0x0f) + a5 * codes_f(u >> 4) + a6 * codes_f(v & 0x0f) + a7 * codes_f(v >> 4)) * d1;
+                }
+            }
+        }
+        dsum += __shfl_xor_sync(0xffffffffu, dsum, MOE_TILE);
+        if (half == 0 && t < m) {
+            int pair = group_pair0[g] + t;
+            atomicAdd(out + (size_t) group_tokens[g * MOE_TILE + t] * k + i, dsum * sc[2] * weights[pair]);
+        }
+    }
+}
+
+extern "C" int lk_moe_nvfp4_gate_up_tiled(const float * x, const uint8_t * const * blobs, const float * scales, const int * group_tokens, const int * group_m,
+                                          const int * group_pair0, float * act, int n_groups, int k, int n, float limit) {
+    if (trace_enabled()) trace_pending("lk_moe_nvfp4_gate_up_tiled");
+    int warps = 8;
+    size_t smem = (size_t) MOE_TILE * (k + MOE_ROW_PAD) * sizeof(float);
+    static bool attr_set = false;
+    if (!attr_set) {
+        int dev = 0, optin = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        int want = optin > 0 && optin < 200 * 1024 ? optin : 200 * 1024;
+        cudaError_t e1 = cudaFuncSetAttribute((const void *) k_moe_nvfp4_gate_up_tiled, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
+        cudaError_t e2 = cudaFuncSetAttribute((const void *) k_moe_nvfp4_down_tiled, cudaFuncAttributeMaxDynamicSharedMemorySize, want);
+        if (e1 != cudaSuccess || e2 != cudaSuccess) {
+            snprintf(last_error, sizeof(last_error), "tiled MoE shared memory: %s", cudaGetErrorString(e1 != cudaSuccess ? e1 : e2));
+            return 1;
+        }
+        attr_set = true;
+    }
+    k_moe_nvfp4_gate_up_tiled<<<n_groups, 32 * warps, smem, g_stream>>>(x, blobs, scales, group_tokens, group_m, group_pair0, act, k, n, limit);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int lk_moe_nvfp4_down_tiled(const uint8_t * const * blobs, const float * scales, const float * act, const int * group_tokens, const int * group_m,
+                                       const int * group_pair0, const float * weights, float * out, int n_groups, int k, int n) {
+    if (trace_enabled()) trace_pending("lk_moe_nvfp4_down_tiled");
+    int warps = 8;
+    size_t smem = (size_t) MOE_TILE * (n + MOE_ROW_PAD) * sizeof(float);
+    k_moe_nvfp4_down_tiled<<<n_groups, 32 * warps, smem, g_stream>>>(blobs, scales, act, group_tokens, group_m, group_pair0, weights, out, k, n);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+// Prefill MLA projections: one block per (head, 16 tokens); the block's
+// weight rows are streamed once and applied to every token of the block.
+#define MLA_TILE 16
+__global__ void k_mla_absorb_tiled(const float * __restrict__ q, const float * __restrict__ wkb, float * __restrict__ out,
+                                   int n_tokens, int n_heads, int nope, int kv_lora, int rope) {
+    extern __shared__ float sq[]; // [MLA_TILE][nope]
+    int h = blockIdx.x;
+    int t0 = blockIdx.y * MLA_TILE;
+    int key_mla = nope + rope;
+    int m = min(MLA_TILE, n_tokens - t0);
+    for (int i = threadIdx.x; i < m * nope; i += blockDim.x) {
+        int t = i / nope;
+        sq[i] = q[((size_t) (t0 + t) * n_heads + h) * key_mla + i % nope];
+    }
+    __syncthreads();
+    const float *w = wkb + (size_t) h * kv_lora * nope;
+    // thread (tk, quarter): token tk = threadIdx.x / 16, outputs r = threadIdx.x % 16, +16, +32, ...
+    int tk = threadIdx.x / 16;
+    int rq = threadIdx.x % 16;
+    if (tk >= m) return;
+    float *o = out + ((size_t) (t0 + tk) * n_heads + h) * (kv_lora + rope);
+    for (int r0 = 0; r0 < kv_lora; r0 += 16) {
+        int r = r0 + rq;
+        float acc = 0.f;
+        const float *wr = w + (size_t) r * nope;
+        #pragma unroll 8
+        for (int i = 0; i < nope; ++i) acc += wr[i] * sq[tk * nope + i];
+        o[r] = acc;
+    }
+    for (int i = threadIdx.x; i < rope; i += blockDim.x) o[kv_lora + i] = q[((size_t) (t0 + tk) * n_heads + h) * key_mla + nope + i];
+}
+
+__global__ void k_mla_vproj_tiled(const float * __restrict__ a, const float * __restrict__ wvb, float * __restrict__ out,
+                                  int n_tokens, int n_heads, int value_mla, int kv_lora) {
+    extern __shared__ float sa[]; // [MLA_TILE][kv_lora]
+    int h = blockIdx.x;
+    int t0 = blockIdx.y * MLA_TILE;
+    int m = min(MLA_TILE, n_tokens - t0);
+    for (int i = threadIdx.x; i < m * kv_lora; i += blockDim.x) {
+        int t = i / kv_lora;
+        sa[i] = a[((size_t) (t0 + t) * n_heads + h) * kv_lora + i % kv_lora];
+    }
+    __syncthreads();
+    const float *w = wvb + (size_t) h * value_mla * kv_lora;
+    int tk = threadIdx.x / 16;
+    int rq = threadIdx.x % 16;
+    if (tk >= m) return;
+    float *o = out + ((size_t) (t0 + tk) * n_heads + h) * value_mla;
+    for (int r0 = 0; r0 < value_mla; r0 += 16) {
+        int r = r0 + rq;
+        float acc = 0.f;
+        const float *wr = w + (size_t) r * kv_lora;
+        #pragma unroll 8
+        for (int i = 0; i < kv_lora; ++i) acc += wr[i] * sa[tk * kv_lora + i];
+        o[r] = acc;
+    }
+}
+
+extern "C" int lk_mla_absorb_tiled(const float * q, const float * wkb, float * out, int n_tokens, int n_heads, int nope, int kv_lora, int rope) {
+    if (trace_enabled()) trace_pending("lk_mla_absorb_tiled");
+    size_t smem = (size_t) MLA_TILE * nope * sizeof(float);
+    dim3 grid(n_heads, (n_tokens + MLA_TILE - 1) / MLA_TILE);
+    k_mla_absorb_tiled<<<grid, 256, smem, g_stream>>>(q, wkb, out, n_tokens, n_heads, nope, kv_lora, rope);
+    CHECK(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int lk_mla_vproj_tiled(const float * a, const float * wvb, float * out, int n_tokens, int n_heads, int value_mla, int kv_lora) {
+    if (trace_enabled()) trace_pending("lk_mla_vproj_tiled");
+    size_t smem = (size_t) MLA_TILE * kv_lora * sizeof(float);
+    dim3 grid(n_heads, (n_tokens + MLA_TILE - 1) / MLA_TILE);
+    k_mla_vproj_tiled<<<grid, 256, smem, g_stream>>>(a, wvb, out, n_tokens, n_heads, value_mla, kv_lora);
+    CHECK(cudaGetLastError());
+    return 0;
+}

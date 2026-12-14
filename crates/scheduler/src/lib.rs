@@ -423,6 +423,12 @@ impl Scheduler {
             .max(1);
         let needed = (matched + n).div_ceil(bs).saturating_sub(e.blocks.len());
         if self.pool.num_free_blocks() < needed + self.watermark_blocks {
+            // cold cached prefixes give way before the request waits: nothing
+            // else may run to evict them
+            let short = needed + self.watermark_blocks - self.pool.num_free_blocks();
+            self.cache.evict(short, &mut self.pool);
+        }
+        if self.pool.num_free_blocks() < needed + self.watermark_blocks {
             // Not enough room without disturbing running sequences: put it back.
             self.cache.release_match(
                 &e.seq.prompt_tokens[..matched],
@@ -823,6 +829,34 @@ mod tests {
             }
         }
         assert!(emitted.iter().all(|&e| e >= 4), "emitted {emitted:?}");
+    }
+
+    #[test]
+    fn admission_evicts_cold_prefixes() {
+        // 8 blocks of 4: a finished request leaves its prefix cached; a new
+        // 20-token prompt needs 5 blocks and must evict that prefix (nothing
+        // else runs to do it) instead of waiting forever
+        let mut s = Scheduler::new(cfg(8, 4, 32, 32, 32));
+        s.set_num_blocks(8);
+        // the first request generates one token and retires (its blocks stay cached)
+        s.add_request(
+            SequenceRequest::new(1, vec![1; 16])
+                .with_sampling(engine_core::SamplingParams::greedy(1)),
+        )
+        .unwrap();
+        let out = s.schedule().unwrap();
+        s.update_after_forward(&out, &[0]);
+        assert_eq!(s.num_running(), 0);
+        assert!(s.num_free_blocks() < 6, "the cached prefix holds blocks");
+        s.add_request(SequenceRequest::new(2, vec![2; 20])).unwrap();
+        let out = s.schedule().unwrap();
+        assert_eq!(
+            out.scheduled.len(),
+            1,
+            "the second request must be admitted"
+        );
+        assert_eq!(out.scheduled[0].request_id, 2);
+        assert_eq!(out.num_tokens(), 20);
     }
 
     #[test]

@@ -5,6 +5,7 @@
 
 pub mod dequant;
 pub mod file;
+pub mod hy4;
 pub mod loader;
 pub mod writer;
 

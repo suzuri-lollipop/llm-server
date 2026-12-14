@@ -150,7 +150,26 @@ fn run(
             Some(t) => match engine.collect_step(t) {
                 Ok(o) => o,
                 Err(err) => {
+                    // the batch is lost: fail its requests instead of leaving
+                    // clients waiting for tokens that never come
                     tracing::error!("forward failed: {err}");
+                    let ids: Vec<u64> = engine
+                        .scheduler()
+                        .running
+                        .iter()
+                        .map(|e| e.seq.request_id)
+                        .collect();
+                    for id in ids {
+                        engine.scheduler_mut().abort(id);
+                        if let Some(a) = active.remove(&id) {
+                            let _ = a.reply.blocking_send(StreamEvent::Done {
+                                reason: StopReason::Cancelled,
+                                text: format!("error: {err}"),
+                                prompt_tokens: a.prompt_len,
+                                completion_tokens: a.ids.len(),
+                            });
+                        }
+                    }
                     Vec::new()
                 }
             },
@@ -158,6 +177,25 @@ fn run(
         };
         let sched = engine.scheduler();
         if sched.metrics.steps % 50 == 0 && !outputs.is_empty() {
+            let stats = engine.backend().stats();
+            if !stats.is_empty() {
+                let hit = stats
+                    .iter()
+                    .find(|s| s.0 == "tier_hits")
+                    .map(|s| s.1)
+                    .unwrap_or(0);
+                let miss = stats
+                    .iter()
+                    .find(|s| s.0 == "tier_misses")
+                    .map(|s| s.1)
+                    .unwrap_or(0);
+                let parts: Vec<String> = stats.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                tracing::info!(
+                    "tier hit rate {:.1}%  {}",
+                    100.0 * hit as f64 / (hit + miss).max(1) as f64,
+                    parts.join(" ")
+                );
+            }
             tracing::debug!(
                 "step {}: running {} waiting {} cache hit {:.1}%",
                 sched.metrics.steps,
