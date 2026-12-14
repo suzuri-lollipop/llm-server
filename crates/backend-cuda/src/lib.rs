@@ -39,6 +39,14 @@ mod ffi {
         pub fn lk_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn lk_cuda_memset(dst: *mut c_void, value: i32, bytes: usize) -> i32;
         pub fn lk_cuda_synchronize() -> i32;
+        pub fn lk_cuda_stream_synchronize() -> i32;
+        pub fn lk_cuda_copy_auto(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
+        pub fn lk_cuda_malloc_on(device: i32, bytes: usize) -> *mut c_void;
+        pub fn lk_cuda_free_on(device: i32, p: *mut c_void) -> i32;
+        pub fn lk_cuda_enable_peer(from: i32, to: i32) -> i32;
+        pub fn lk_cuda_peer_selftest(peer_dev: i32) -> i32;
+        pub fn lk_cuda_peer_free(device: i32, free: *mut usize, total: *mut usize) -> i32;
+        pub fn lk_cuda_memcpy_to_peer(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn lk_cuda_last_error() -> *const c_char;
         pub fn lk_rmsnorm(
             x: *const f32,
@@ -637,6 +645,30 @@ mod ffi {
         -1
     }
     pub fn lk_cuda_synchronize() -> i32 {
+        -1
+    }
+    pub fn lk_cuda_stream_synchronize() -> i32 {
+        -1
+    }
+    pub fn lk_cuda_copy_auto(_: *mut c_void, _: *const c_void, _: usize) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_malloc_on(_: i32, _: usize) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    pub fn lk_cuda_free_on(_: i32, _: *mut c_void) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_enable_peer(_: i32, _: i32) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_peer_selftest(_: i32) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_peer_free(_: i32, _: *mut usize, _: *mut usize) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_memcpy_to_peer(_: *mut c_void, _: *const c_void, _: usize) -> i32 {
         -1
     }
     pub fn lk_cuda_last_error() -> *const c_char {
@@ -1393,6 +1425,70 @@ fn size_class(len: usize) -> usize {
     len.max(256).next_power_of_two()
 }
 
+/// Small uploads go through a pinned arena copied asynchronously on the work
+/// stream; a synchronous pageable memcpy would drain the pipeline per call.
+const UPLOAD_ASYNC_MAX: usize = 256 << 10;
+const UPLOAD_ARENA_BYTES: usize = 8 << 20;
+
+fn bytemuck_bytes<T>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
+}
+
+struct UploadArena {
+    ptr: *mut c_void,
+    used: usize,
+    live: Vec<Arc<DeviceBuffer>>,
+}
+unsafe impl Send for UploadArena {}
+unsafe impl Sync for UploadArena {}
+
+static UPLOAD_ARENA: Mutex<Option<UploadArena>> = Mutex::new(None);
+
+fn upload_async(data: &[u8], floats: usize) -> Result<DeviceBuffer> {
+    let mut guard = UPLOAD_ARENA.lock().expect("upload arena");
+    if guard.is_none() {
+        let mut p: *mut c_void = std::ptr::null_mut();
+        check(
+            unsafe { ffi::lk_cuda_pinned_alloc(&mut p, UPLOAD_ARENA_BYTES) },
+            "upload pinned",
+        )?;
+        *guard = Some(UploadArena {
+            ptr: p,
+            used: 0,
+            live: Vec::new(),
+        });
+    }
+    let arena = guard.as_mut().unwrap();
+    if arena.used + data.len() > UPLOAD_ARENA_BYTES {
+        check(
+            unsafe { ffi::lk_cuda_stream_synchronize() },
+            "upload arena sync",
+        )?;
+        arena.used = 0;
+        arena.live.clear();
+    }
+    let at = arena.used;
+    unsafe {
+        std::ptr::copy_nonoverlapping(data.as_ptr(), (arena.ptr as *mut u8).add(at), data.len())
+    };
+    arena.used = (at + data.len() + 15) & !15;
+    let b = Arc::new(DeviceBuffer::alloc(floats)?);
+    check(
+        unsafe {
+            ffi::lk_cuda_memcpy_async(
+                b.as_mut_ptr() as *mut c_void,
+                (arena.ptr as *const u8).add(at) as *const c_void,
+                data.len(),
+                1,
+            )
+        },
+        "upload async",
+    )?;
+    let out = b.view(0, floats);
+    arena.live.push(b);
+    Ok(out)
+}
+
 impl DeviceBuffer {
     /// `len` zeroed floats.
     fn zeroed(len: usize) -> Result<Self> {
@@ -1471,6 +1567,9 @@ impl DeviceBuffer {
 
     /// Upload f32 values.
     fn from_slice(data: &[f32]) -> Result<Self> {
+        if data.len() * 4 <= UPLOAD_ASYNC_MAX {
+            return upload_async(bytemuck_bytes(data), data.len());
+        }
         let b = Self::alloc(data.len())?;
         check(
             unsafe { ffi::lk_cuda_memcpy_h2d(b.ptr, data.as_ptr() as *const _, data.len() * 4) },
@@ -1491,6 +1590,9 @@ impl DeviceBuffer {
 
     /// Upload i32 values.
     fn from_slice_bytemuck(v: &[i32]) -> Result<Self> {
+        if v.len() * 4 <= UPLOAD_ASYNC_MAX {
+            return upload_async(bytemuck_bytes(v), v.len());
+        }
         let b = Self::alloc(v.len())?;
         check(
             unsafe { ffi::lk_cuda_memcpy_h2d(b.ptr, v.as_ptr() as *const _, v.len() * 4) },
@@ -1503,6 +1605,9 @@ impl DeviceBuffer {
     fn from_bytes(data: &[u8]) -> Result<Self> {
         // 8 bytes of slack: the GEMV's unaligned 4-byte reads of the last
         // Q8_0 block may touch up to 2 bytes past the last row
+        if data.len() <= UPLOAD_ASYNC_MAX {
+            return upload_async(data, data.len().div_ceil(4) + 2);
+        }
         let b = Self::alloc(data.len().div_ceil(4) + 2)?;
         check(
             unsafe { ffi::lk_cuda_memcpy_h2d(b.ptr, data.as_ptr() as *const _, data.len()) },
@@ -1733,9 +1838,34 @@ impl GpuPairs {
 /// GPU-resident copies of the most routed experts: fixed-size slots holding
 /// one expert blob each, filled on demand (the least recently used slot gives
 /// way) and optionally warmed from a routing profile.
+/// Round-robin local slots that stage peer-resident experts for the kernels.
+struct PeerScratch {
+    buf: DeviceBuffer,
+    slot_bytes: usize,
+    slots: usize,
+    next: usize,
+}
+
+/// Slots on a second GPU, read by the work GPU's kernels over P2P (measured
+/// ~59 GB/s vs ~6 GB/s for pinned-host reads, ~160 GB/s local).
+struct PeerSlots {
+    ptr: *mut c_void,
+    device: i32,
+    slots: usize,
+}
+unsafe impl Send for PeerSlots {}
+unsafe impl Sync for PeerSlots {}
+impl Drop for PeerSlots {
+    fn drop(&mut self) {
+        unsafe { ffi::lk_cuda_free_on(self.device, self.ptr) };
+    }
+}
+
 pub struct ExpertTier {
     pub slot_bytes: usize,
     buffer: DeviceBuffer,
+    local_slots: usize,
+    peer: Option<PeerSlots>,
     free: Mutex<VecDeque<usize>>,
     resident: Mutex<HashMap<(usize, usize), usize>>,
     /// Per slot: (last use, heat). Heat counts uses (capped) and halves every
@@ -1751,20 +1881,34 @@ pub struct ExpertTier {
 }
 
 impl ExpertTier {
-    fn new(slot_bytes: usize, slots: usize) -> Result<Self> {
+    fn new(slot_bytes: usize, slots: usize, peer: Option<PeerSlots>) -> Result<Self> {
+        let peer_slots = peer.as_ref().map(|p| p.slots).unwrap_or(0);
+        let total = slots + peer_slots;
         Ok(Self {
             slot_bytes,
             // DeviceBuffer counts floats
             buffer: DeviceBuffer::alloc((slot_bytes * slots).div_ceil(4))?,
-            free: Mutex::new((0..slots).collect()),
+            local_slots: slots,
+            peer,
+            free: Mutex::new((0..total).collect()),
             resident: Mutex::new(HashMap::new()),
-            lru: Mutex::new(vec![(0, 0); slots]),
+            lru: Mutex::new(vec![(0, 0); total]),
             misses_recent: Mutex::new(HashMap::new()),
             filled: std::sync::atomic::AtomicU64::new(0),
             clock: std::sync::atomic::AtomicU64::new(1),
             hits: std::sync::atomic::AtomicU64::new(0),
             misses: std::sync::atomic::AtomicU64::new(0),
         })
+    }
+
+    /// Device pointer of a slot (local HBM or the peer GPU over P2P).
+    fn slot_ptr(&self, slot: usize) -> *mut u8 {
+        if slot < self.local_slots {
+            unsafe { (self.buffer.as_mut_ptr() as *mut u8).add(slot * self.slot_bytes) }
+        } else {
+            let p = self.peer.as_ref().expect("peer slot");
+            unsafe { (p.ptr as *mut u8).add((slot - self.local_slots) * self.slot_bytes) }
+        }
     }
 
     pub fn capacity(&self) -> usize {
@@ -1865,12 +2009,11 @@ impl ExpertTier {
                 s
             }
         };
-        let dst = unsafe { (self.buffer.as_mut_ptr() as *mut u8).add(slot * self.slot_bytes) }
-            as *mut c_void;
+        let dst = self.slot_ptr(slot) as *mut c_void;
         let r = if async_ {
             unsafe { ffi::lk_cuda_copy_fill(dst, host as *const c_void, bytes) }
         } else {
-            unsafe { ffi::lk_cuda_memcpy_async(dst, host as *const c_void, bytes, 1) }
+            unsafe { ffi::lk_cuda_copy_auto(dst, host as *const c_void, bytes) }
         };
         check(r, "expert tier fill")?;
         resident.insert((layer, expert), slot);
@@ -1881,7 +2024,11 @@ impl ExpertTier {
     }
 
     fn ptr(&self, slot: usize) -> *const u8 {
-        unsafe { (self.buffer.as_ptr() as *const u8).add(slot * self.slot_bytes) }
+        self.slot_ptr(slot) as *const u8
+    }
+
+    fn is_peer(&self, slot: usize) -> bool {
+        slot >= self.local_slots
     }
 
     /// Warm the tier with the highest-priority `(layer, expert)` pairs
@@ -1900,8 +2047,7 @@ impl ExpertTier {
                 None => break,
             };
             let (p, b) = blob(l, e)?;
-            let dst = unsafe { (self.buffer.as_mut_ptr() as *mut u8).add(slot * self.slot_bytes) }
-                as *mut c_void;
+            let dst = self.slot_ptr(slot) as *mut c_void;
             check(
                 unsafe { ffi::lk_cuda_copy_fill(dst, p as *const c_void, b) },
                 "expert tier warm",
@@ -1932,6 +2078,10 @@ pub struct CudaBackend {
     /// Set once a host range was page-locked: host experts are then read in
     /// place instead of being uploaded.
     host_locked: std::sync::atomic::AtomicBool,
+    /// Local staging slots for peer-resident experts: kernels cannot read the
+    /// peer GPU directly on this platform, so a peer hit is copied here (D2D
+    /// over P2P, ~59 GB/s) before the MoE kernel reads it.
+    peer_scratch: Mutex<Option<PeerScratch>>,
     /// Host-computed expert pairs and their total microseconds (CPU tier).
     cpu_expert_pairs: std::sync::atomic::AtomicU64,
     cpu_expert_us: std::sync::atomic::AtomicU64,
@@ -1976,6 +2126,7 @@ impl CudaBackend {
             ones: Mutex::new(None),
             expert_tier: Mutex::new(None),
             host_locked: std::sync::atomic::AtomicBool::new(false),
+            peer_scratch: Mutex::new(None),
             cpu_expert_pairs: std::sync::atomic::AtomicU64::new(0),
             cpu_expert_us: std::sync::atomic::AtomicU64::new(0),
             cpu_expert_layers: std::sync::atomic::AtomicU64::new(0),
@@ -2096,9 +2247,13 @@ impl CudaBackend {
                 // no CPU tier: the expert is filled now and runs on the GPU
                 resident = tier.miss(layer, e, data.as_ptr(), data.len(), true)?;
             }
+            let ptr = match resident {
+                Some(slot) => Some(self.stage_slot(tier, slot)? as usize),
+                None => None,
+            };
             for &(t, w) in members {
-                match resident {
-                    Some(slot) => gpu.push(t, w, tier.ptr(slot) as usize, &sc),
+                match ptr {
+                    Some(p) => gpu.push(t, w, p, &sc),
                     None => cpu.push((e, w, t)),
                 }
             }
@@ -2258,10 +2413,13 @@ impl CudaBackend {
             .map(|w| w.rows())
             .unwrap_or(1536);
         let act = DeviceBuffer::alloc(n_pairs * n)?;
-        // prefill: every expert serves many tokens; tile 16 per block so the
-        // weights are read once per tile instead of once per token
+        // Any batch (and prefill): an expert serves several tokens, so tile
+        // them per block and read its weights ONCE. The per-pair kernel would
+        // re-read the same expert for every token, which is why decode slowed
+        // down as streams were added; tiling keeps the step's weight traffic
+        // flat in the batch size (the vLLM-style scaling).
         let max_per_expert = gpu.experts.iter().map(|e| e.2).max().unwrap_or(0);
-        if max_per_expert > 16 {
+        if max_per_expert > 1 {
             const TILE: usize = 16;
             let mut groups: Vec<(usize, usize, usize)> = Vec::new(); // (ptr, pair0, m)
             for &(ptr, first, len) in &gpu.experts {
@@ -2479,10 +2637,96 @@ impl CudaBackend {
         // the pool allocator may hold freed blocks: never plan above the card
         let budget = free.min(total).saturating_sub(reserve_bytes);
         let slots = slots.unwrap_or_else(|| budget / slot_bytes.max(1));
-        let tier = Arc::new(ExpertTier::new(slot_bytes, slots)?);
+        // a second GPU becomes a peer tier: its slots are read over P2P, which
+        // is ~10x faster than reading pinned host memory from a kernel
+        let peer = self.alloc_peer_tier(slot_bytes, reserve_bytes.min(512 << 20));
+        let peer_slots = peer.as_ref().map(|p| p.slots).unwrap_or(0);
+        let tier = Arc::new(ExpertTier::new(slot_bytes, slots, peer)?);
         let n = tier.capacity();
+        eprintln!("expert tier: local {slots} slots + peer {peer_slots} slots");
         *guard = Some(tier);
         Ok(n)
+    }
+
+    /// A local-readable pointer for a tier slot: local slots pass through;
+    /// peer slots are copied into a round-robin local scratch slot first (the
+    /// copy is stream-ordered before the MoE kernel that reads it).
+    fn stage_slot(&self, tier: &ExpertTier, slot: usize) -> Result<*const u8> {
+        if !tier.is_peer(slot) {
+            return Ok(tier.ptr(slot));
+        }
+        let mut guard = self.peer_scratch.lock().expect("scratch");
+        if guard.is_none() {
+            let slots = 64usize;
+            let sb = tier.slot_bytes;
+            *guard = Some(PeerScratch {
+                buf: DeviceBuffer::alloc((sb * slots).div_ceil(4))?,
+                slot_bytes: sb,
+                slots,
+                next: 0,
+            });
+        }
+        let sc = guard.as_mut().unwrap();
+        let idx = sc.next % sc.slots;
+        sc.next = sc.next.wrapping_add(1);
+        let dst = unsafe { (sc.buf.as_mut_ptr() as *mut u8).add(idx * sc.slot_bytes) };
+        check(
+            unsafe {
+                ffi::lk_cuda_copy_auto(
+                    dst as *mut c_void,
+                    tier.ptr(slot) as *const c_void,
+                    sc.slot_bytes,
+                )
+            },
+            "peer stage",
+        )?;
+        Ok(dst as *const u8)
+    }
+
+    /// Try to allocate expert slots on another GPU (P2P). Returns None when
+    /// there is no second device or peer access is unavailable.
+    fn alloc_peer_tier(&self, slot_bytes: usize, reserve_bytes: usize) -> Option<PeerSlots> {
+        // Kernels read peer experts through local staging copies (direct P2P
+        // loads were unreliable here); LK_NO_PEER disables the peer tier.
+        if std::env::var_os("LK_NO_PEER").is_some() {
+            return None;
+        }
+        let dev = self.options.device;
+        for peer in 0..8i32 {
+            if peer == dev {
+                continue;
+            }
+            let (mut free, mut total) = (0usize, 0usize);
+            if unsafe { ffi::lk_cuda_peer_free(peer, &mut free, &mut total) } != 0 || total == 0 {
+                continue;
+            }
+            if unsafe { ffi::lk_cuda_enable_peer(dev, peer) } != 0 {
+                continue;
+            }
+            // the driver may report peer access OK while the IOMMU/topology
+            // blocks actual device-to-device reads; verify a kernel read
+            if unsafe { ffi::lk_cuda_peer_selftest(peer) } != 0 {
+                eprintln!(
+                    "peer GPU {peer}: P2P kernel read self-test FAILED (IOMMU/PCIe topology blocks \
+                     device-to-device traffic); falling back to a single-GPU expert tier"
+                );
+                continue;
+            }
+            let slots = free.saturating_sub(reserve_bytes) / slot_bytes.max(1);
+            if slots == 0 {
+                continue;
+            }
+            let ptr = unsafe { ffi::lk_cuda_malloc_on(peer, slots * slot_bytes) };
+            if ptr.is_null() {
+                continue;
+            }
+            return Some(PeerSlots {
+                ptr,
+                device: peer,
+                slots,
+            });
+        }
+        None
     }
 
     /// A host-resident blob weight's bytes (for tier warm-up).
@@ -5402,7 +5646,8 @@ impl ComputeBackend for CudaBackend {
 
     fn get_floats(&self, t: &TensorHandle) -> Result<Vec<f32>> {
         let b = self.buf(t)?;
-        check(unsafe { ffi::lk_cuda_synchronize() }, "sync")?;
+        // only the work stream: expert fills on the copy stream keep running
+        check(unsafe { ffi::lk_cuda_stream_synchronize() }, "sync")?;
         b.to_vec(b.len)
     }
 
@@ -5481,6 +5726,244 @@ pub fn device_buffer_len(t: &TensorHandle) -> Option<usize> {
 
 #[cfg(all(test, cuda_kernels))]
 mod tests {
+
+    #[test]
+    fn tiled_moe_all_m() {
+        let ((b, _guard), _cpu) = (backend(), backend_cpu::CpuBackend::default());
+        let (k, n) = (1536usize, 1536usize);
+        let blob_bytes = 3 * n * (k / 64) * 36;
+        let mut host = vec![0u8; blob_bytes];
+        let mut rng = backend_cpu::SmallRng::new(9);
+        for v in host.iter_mut() {
+            *v = rng.next_u64() as u8;
+        }
+        for chunk in host.chunks_mut(36) {
+            for sc in &mut chunk[..4] {
+                if *sc & 0x7f == 0x7f {
+                    *sc &= !0x80;
+                }
+            }
+        }
+        let dev = DeviceBuffer::from_bytes(&host).unwrap();
+        for m in [1usize, 2, 3, 4, 5, 8, 16] {
+            let tokens = m;
+            let x = rng_vec(tokens * k, 3);
+            let dx = DeviceBuffer::from_slice(&x).unwrap();
+            let scales = vec![1.0f32; 4];
+            let d_sc = DeviceBuffer::from_slice(&scales).unwrap();
+            let ptrs: Vec<u8> = (dev.as_ptr() as usize).to_ne_bytes().to_vec();
+            let d_p = DeviceBuffer::from_bytes(&ptrs).unwrap();
+            let gt: Vec<i32> = (0..16).map(|t| if t < m { t as i32 } else { 0 }).collect();
+            let d_gt = DeviceBuffer::from_slice_bytemuck(&gt).unwrap();
+            let gm = vec![m as i32];
+            let d_gm = DeviceBuffer::from_slice_bytemuck(&gm).unwrap();
+            let gp0 = vec![0i32];
+            let d_gp0 = DeviceBuffer::from_slice_bytemuck(&gp0).unwrap();
+            let w: Vec<f32> = vec![0.5; m];
+            let d_w = DeviceBuffer::from_slice(&w).unwrap();
+            let act_t = DeviceBuffer::alloc(m * n).unwrap();
+            let out_t = DeviceBuffer::zeroed(tokens * k).unwrap();
+            unsafe {
+                ffi::lk_moe_nvfp4_gate_up_tiled(
+                    dx.as_ptr(),
+                    d_p.as_ptr() as *const *const u8,
+                    d_sc.as_ptr(),
+                    d_gt.as_ptr() as *const i32,
+                    d_gm.as_ptr() as *const i32,
+                    d_gp0.as_ptr() as *const i32,
+                    act_t.as_mut_ptr(),
+                    1,
+                    k as i32,
+                    n as i32,
+                    10.0,
+                )
+            };
+            unsafe {
+                ffi::lk_moe_nvfp4_down_tiled(
+                    d_p.as_ptr() as *const *const u8,
+                    d_sc.as_ptr(),
+                    act_t.as_ptr(),
+                    d_gt.as_ptr() as *const i32,
+                    d_gm.as_ptr() as *const i32,
+                    d_gp0.as_ptr() as *const i32,
+                    d_w.as_ptr(),
+                    out_t.as_mut_ptr(),
+                    1,
+                    k as i32,
+                    n as i32,
+                )
+            };
+            // per-pair reference
+            let pp: Vec<u8> = (0..m)
+                .flat_map(|_| (dev.as_ptr() as usize).to_ne_bytes())
+                .collect();
+            let d_pp = DeviceBuffer::from_bytes(&pp).unwrap();
+            let psc: Vec<f32> = (0..m).flat_map(|_| [1.0f32; 4]).collect();
+            let d_psc = DeviceBuffer::from_slice(&psc).unwrap();
+            let pt: Vec<i32> = (0..m).map(|t| t as i32).collect();
+            let d_pt = DeviceBuffer::from_slice_bytemuck(&pt).unwrap();
+            let rows: Vec<u32> = (0..m).map(|t| t as u32).collect();
+            let d_rows = b.host_input_u32(&rows).unwrap();
+            let xe = DeviceBuffer::alloc(m * k).unwrap();
+            unsafe {
+                ffi::lk_gather_rows(
+                    dx.as_ptr(),
+                    d_rows.as_ptr() as *const i32,
+                    xe.as_mut_ptr(),
+                    m as i32,
+                    k as i32,
+                )
+            };
+            let act_p = DeviceBuffer::alloc(m * n).unwrap();
+            unsafe {
+                ffi::lk_moe_nvfp4_gate_up(
+                    xe.as_ptr(),
+                    d_pp.as_ptr() as *const *const u8,
+                    d_psc.as_ptr(),
+                    act_p.as_mut_ptr(),
+                    m as i32,
+                    k as i32,
+                    n as i32,
+                    10.0,
+                )
+            };
+            let out_p = DeviceBuffer::zeroed(tokens * k).unwrap();
+            unsafe {
+                ffi::lk_moe_nvfp4_down(
+                    d_pp.as_ptr() as *const *const u8,
+                    d_psc.as_ptr(),
+                    act_p.as_ptr(),
+                    d_pt.as_ptr() as *const i32,
+                    d_w.as_ptr(),
+                    out_p.as_mut_ptr(),
+                    m as i32,
+                    k as i32,
+                    n as i32,
+                )
+            };
+            unsafe { ffi::lk_cuda_stream_synchronize() };
+            let da = maxdiff(&act_t.to_vec(m * n).unwrap(), &act_p.to_vec(m * n).unwrap());
+            let do_ = maxdiff(
+                &out_t.to_vec(tokens * k).unwrap(),
+                &out_p.to_vec(tokens * k).unwrap(),
+            );
+            let amax = act_p
+                .to_vec(m * n)
+                .unwrap()
+                .iter()
+                .fold(0f32, |a, v| a.max(v.abs()));
+            let omax = out_p
+                .to_vec(tokens * k)
+                .unwrap()
+                .iter()
+                .fold(0f32, |a, v| a.max(v.abs()));
+            eprintln!("m={m}: act {da:.4} (max {amax:.1}), out {do_:.4} (max {omax:.1})");
+            assert!(
+                da < 1e-3 * amax.max(1.0) && do_ < 1e-3 * omax.max(1.0),
+                "m={m} mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn peer_expert_bandwidth() {
+        let ((b, _guard), _cpu) = (backend(), backend_cpu::CpuBackend::default());
+        let (k, n, pairs) = (1536usize, 1536usize, 16usize);
+        let blob_bytes = 3 * n * (k / 64) * 36;
+        let mut host = vec![0x55u8; blob_bytes];
+        let mut rng = backend_cpu::SmallRng::new(5);
+        for v in host.iter_mut() {
+            *v = rng.next_u64() as u8;
+        }
+        for chunk in host.chunks_mut(36) {
+            for sc in &mut chunk[..4] {
+                if *sc & 0x7f == 0x7f {
+                    *sc &= !0x80;
+                }
+            }
+        }
+        let x = rng_vec(pairs * k, 1);
+        let dx = DeviceBuffer::from_slice(&x).unwrap();
+        let act = DeviceBuffer::alloc(pairs * n).unwrap();
+        let scales = vec![1.0f32; 4 * pairs];
+        let d_sc = DeviceBuffer::from_slice(&scales).unwrap();
+        // register host
+        assert_eq!(
+            unsafe { ffi::lk_cuda_host_register(host.as_mut_ptr() as *mut _, host.len()) },
+            0
+        );
+        // peer device 1
+        let peer_ok = unsafe { ffi::lk_cuda_enable_peer(0, 1) } == 0;
+        let peer_ptr = if peer_ok {
+            unsafe { ffi::lk_cuda_malloc_on(1, blob_bytes) }
+        } else {
+            std::ptr::null_mut()
+        };
+        if !peer_ptr.is_null() {
+            assert_eq!(
+                unsafe {
+                    ffi::lk_cuda_memcpy_to_peer(peer_ptr, host.as_ptr() as *const _, blob_bytes)
+                },
+                0
+            );
+            unsafe { ffi::lk_cuda_synchronize() };
+            let mut back = vec![0u8; blob_bytes];
+            assert_eq!(
+                unsafe {
+                    ffi::lk_cuda_memcpy_d2h(back.as_mut_ptr() as *mut _, peer_ptr, blob_bytes)
+                },
+                0
+            );
+            let same = back == host;
+            eprintln!("peer readback matches host: {same}");
+        }
+        let dev_blob = DeviceBuffer::from_bytes(&host).unwrap();
+        let mut ref_act: Vec<f32> = Vec::new();
+        for (name, ptr) in [
+            ("device0", dev_blob.as_ptr() as usize),
+            ("host", host.as_ptr() as usize),
+            ("peer1", peer_ptr as usize),
+        ] {
+            if ptr == 0 {
+                eprintln!("gate_up {name}: unavailable");
+                continue;
+            }
+            let bytes: Vec<u8> = (0..pairs).flat_map(|_| ptr.to_ne_bytes()).collect();
+            let d_ptrs = DeviceBuffer::from_bytes(&bytes).unwrap();
+            let mut ms = 0f32;
+            for rep in 0..3 {
+                unsafe { ffi::lk_cuda_stream_synchronize() };
+                unsafe { ffi::lk_cuda_timer_start() };
+                unsafe {
+                    ffi::lk_moe_nvfp4_gate_up(
+                        dx.as_ptr(),
+                        d_ptrs.as_ptr() as *const *const u8,
+                        d_sc.as_ptr(),
+                        act.as_mut_ptr(),
+                        pairs as i32,
+                        k as i32,
+                        n as i32,
+                        10.0,
+                    )
+                };
+                unsafe { ffi::lk_cuda_timer_stop_ms(&mut ms) };
+            }
+            let mb = (pairs * 2 * n * (k / 64) * 36) as f32 / 1e6;
+            eprintln!(
+                "gate_up {name}: {ms:.3} ms for {mb:.1} MB ({:.1} GB/s)",
+                mb / ms
+            );
+            unsafe { ffi::lk_cuda_stream_synchronize() };
+            let a = act.to_vec(pairs * n).unwrap();
+            if name == "device0" {
+                ref_act = a;
+            } else if !ref_act.is_empty() {
+                let d = maxdiff(&a, &ref_act);
+                eprintln!("  {name} vs device0 act maxdiff {d}");
+            }
+        }
+        let _ = b;
+    }
 
     #[test]
     fn tiled_moe_speed() {

@@ -53,6 +53,18 @@ impl PinnedBuffer {
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr as *mut u8, src.len()) };
     }
 
+    /// Copy host bytes at `offset` into the pinned buffer.
+    pub fn write_at(&self, src: &[u8], offset: usize) {
+        assert!(offset + src.len() <= self.bytes, "pinned arena overflow");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                (self.ptr as *mut u8).add(offset),
+                src.len(),
+            )
+        };
+    }
+
     pub fn as_ptr(&self) -> *const c_void {
         self.ptr
     }
@@ -68,6 +80,40 @@ impl Drop for PinnedBuffer {
 struct Site {
     pinned: PinnedBuffer,
     device: std::sync::Arc<DeviceBuffer>,
+}
+
+/// Idle-mode staging: one pinned arena shared by every small upload, copied
+/// asynchronously on the work stream. A synchronous pageable `cudaMemcpy`
+/// would drain the whole pipeline on every call (the work stream is blocking
+/// w.r.t. the legacy stream), which serialized decode into ~200 stalls per
+/// token. The arena is recycled only after a stream sync, so a staged slice
+/// stays valid until its copy ran. Identical bytes (the attention metadata is
+/// the same for every layer of a step) upload once and are served from a
+/// verified content cache.
+const ARENA_BYTES: usize = 8 << 20;
+const CACHE_MAX_BYTES: usize = 64 << 10;
+const CACHE_MAX_ENTRIES: usize = 512;
+
+#[derive(Default)]
+struct Arena {
+    pinned: Option<PinnedBuffer>,
+    used: usize,
+    /// Buffers handed out since the last recycle (keep-alive for the copies).
+    live: Vec<std::sync::Arc<DeviceBuffer>>,
+    /// Verified content cache: hash -> (bytes, device buffer).
+    cache: HashMap<u64, (Vec<u8>, std::sync::Arc<DeviceBuffer>)>,
+    cache_bytes: usize,
+}
+
+fn hash_bytes(src: &[u8]) -> u64 {
+    // FNV-1a; a hit is verified against the stored bytes, so a collision
+    // costs a re-upload, never wrong data.
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in src {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h ^ (src.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
 }
 
 /// A recorded CUDA graph.
@@ -113,6 +159,8 @@ pub struct GraphState {
     outputs: Mutex<Vec<engine_core::TensorHandle>>,
     /// Next output index for the replay in progress.
     out_idx: std::sync::atomic::AtomicUsize,
+    /// Idle-mode pinned staging arena.
+    arena: Mutex<Arena>,
 }
 
 impl GraphState {
@@ -126,6 +174,7 @@ impl GraphState {
             warmups: AtomicU8::new(0),
             outputs: Mutex::new(Vec::new()),
             out_idx: std::sync::atomic::AtomicUsize::new(0),
+            arena: Mutex::new(Arena::default()),
         }
     }
 
@@ -236,18 +285,13 @@ impl GraphState {
                 Ok(site.device.view(0, capacity))
             }
             Mode::Idle => {
-                let device = DeviceBuffer::alloc(capacity)?;
-                check(
-                    unsafe {
-                        ffi::lk_cuda_memcpy_h2d(
-                            device.as_mut_ptr() as *mut c_void,
-                            v.as_ptr() as *const c_void,
-                            v.len() * 4,
-                        )
-                    },
-                    "h2d",
-                )?;
-                Ok(device)
+                let mut padded = vec![0i32; capacity];
+                let n = v.len().min(capacity);
+                padded[..n].copy_from_slice(&v[..n]);
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(padded.as_ptr() as *const u8, capacity * 4)
+                };
+                self.arena_input(bytes, capacity)
             }
         }
     }
@@ -322,22 +366,58 @@ impl GraphState {
                 site.pinned.write(src);
                 Ok(site.device.view(0, len))
             }
-            Mode::Idle => {
-                // eager path: plain synchronous upload
-                let device = DeviceBuffer::alloc(len)?;
-                check(
-                    unsafe {
-                        ffi::lk_cuda_memcpy_h2d(
-                            device.as_mut_ptr() as *mut c_void,
-                            src.as_ptr() as *const c_void,
-                            src.len(),
-                        )
-                    },
-                    "h2d",
-                )?;
-                Ok(device)
+            Mode::Idle => self.arena_input(src, len),
+        }
+    }
+
+    /// Idle-mode upload through the pinned arena (asynchronous, stream-ordered).
+    fn arena_input(&self, src: &[u8], len: usize) -> Result<DeviceBuffer> {
+        let mut arena = self.arena.lock().expect("arena");
+        let h = hash_bytes(src);
+        if let Some((bytes, dev)) = arena.cache.get(&h) {
+            if bytes == src {
+                return Ok(dev.view(0, len));
             }
         }
+        if arena.pinned.is_none() {
+            arena.pinned = Some(PinnedBuffer::alloc(ARENA_BYTES)?);
+        }
+        let cap = arena.pinned.as_ref().unwrap().bytes;
+        if arena.used + src.len() > cap
+            || arena.cache.len() >= CACHE_MAX_ENTRIES
+            || arena.cache_bytes >= CACHE_MAX_BYTES
+        {
+            // every queued copy ran before the staging memory is recycled
+            check(unsafe { ffi::lk_cuda_stream_synchronize() }, "arena sync")?;
+            arena.used = 0;
+            arena.live.clear();
+            arena.cache.clear();
+            arena.cache_bytes = 0;
+        }
+        let at = arena.used;
+        arena.pinned.as_ref().unwrap().write_at(src, at);
+        arena.used = (at + src.len() + 15) & !15;
+        let device = std::sync::Arc::new(DeviceBuffer::alloc(len)?);
+        check(
+            unsafe {
+                ffi::lk_cuda_memcpy_async(
+                    device.as_mut_ptr() as *mut c_void,
+                    arena.pinned.as_ref().unwrap().as_ptr().add(at),
+                    src.len(),
+                    1,
+                )
+            },
+            "h2d async",
+        )?;
+        let out = device.view(0, len);
+        if src.len() <= CACHE_MAX_BYTES {
+            arena.cache_bytes += src.len();
+            arena
+                .cache
+                .insert(h, (src.to_vec(), std::sync::Arc::clone(&device)));
+        }
+        arena.live.push(device);
+        Ok(out)
     }
 
     /// Record an op output while capturing.

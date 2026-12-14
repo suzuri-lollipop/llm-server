@@ -66,7 +66,7 @@ struct Args {
     #[arg(long)]
     expert_slots: Option<usize>,
     /// MiB of GPU memory to leave free when sizing the expert tier.
-    #[arg(long, default_value_t = 4096)]
+    #[arg(long, default_value_t = 3072)]
     vram_reserve_mib: usize,
     /// Basalt routing profile (.prof) to warm the expert tier with.
     #[arg(long)]

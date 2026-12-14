@@ -1,0 +1,123 @@
+# GPU P2P が「有効に見えるのに壊れる」問題 — 原因と有効化手順
+
+対象機: RTX PRO 4000 Blackwell (sm_120) ×2、PCIe `0000:84:00.0` / `0000:88:00.0`、
+Intel VT-d 有効、カーネル `7.0.0-44-generic`。
+
+## 症状
+
+- `nvidia-smi topo -p2p r` → `OK`、`cudaDeviceCanAccessPeer` → 1、
+  `cudaDeviceEnablePeerAccess` → `no error`、`nvidia-smi -q` の Peer Type → `Direct Connected`。
+- しかし **GPU0 のカーネルが GPU1 のメモリを読むと garbage**（帯域は ~59 GB/s 出る）。
+- `cudaMemcpyPeer` / `cudaMemcpyAsync(D2D, Default)` も garbage。
+- **host ↔ peer の memcpy だけは正常**（copy engine 経由）。
+
+このためピアエキスパートティア（GPU1 に置いた重みを GPU0 のカーネルが直接読む）は
+出力を破損する。本エンジンは起動時の **P2P カーネル読み取りセルフテスト**
+（`lk_cuda_peer_selftest`）でこれを実測し、失敗したら単一 GPU ティアへ自動フォールバックする
+（ログ: `P2P kernel read self-test FAILED ... falling back`）。
+
+## 原因（実機で確定）
+
+`tools/diag/p2p_probe.cu` の結果:
+
+```
+canAccessPeer 0->1=1 1->0=1
+enablePeer(0->1)=no error
+sync H2D->d1 then D2H readback: bad=0      ← host↔peer memcpy は正常
+KERNEL peer read (d1->d0): bad=1047527     ← カーネル直接読み取りは garbage
+async D2D Default peer->local: bad=1047527
+cudaMemcpyPeer explicit: bad=1047527
+async H2D->peer (dev0 stream): bad=0
+```
+
+システム側:
+
+```
+/proc/cmdline: iommu 無指定（カーネル既定）
+/sys/class/iommu: dmar0 dmar1                 ← Intel VT-d 有効
+/sys/kernel/iommu_groups: 132 グループ
+GPU 84:00.0 → group 19 type DMA-FQ           ← strict translated（identity ではない）
+GPU 88:00.0 → group 20 type DMA-FQ
+/boot/config: CONFIG_INTEL_IOMMU_DEFAULT_ON=y, CONFIG_IOMMU_DEFAULT_DMA_LAZY=y
+nvidia-smi topo -m: GPU0↔GPU1 = PHB（CPU ホストブリッジ経由）
+PCIe ツリー: [0000:80]─02.0─[84]─00.0 / [0000:80]─03.0─[88]─00.0
+```
+
+**結論**: IOMMU が translated mode（DMA-FQ）で動作しており、別 IOMMU グループ間の
+P2P トランザクションが正しくマッピング／ルーティングされない。`canAccessPeer` は
+トポロジベースの判定で、実際の DMA ルーティングを保証しない。host↔peer memcpy は
+ドライバが copy engine 用に正しく DMA マップするため動くが、カーネルのピア直接ロードや
+D2D コピーは IOMMU に遮断され garbage になる。PHB 接続（ルートコンプレックス経由）も
+P2P が成立しにくい要因。
+
+## 有効化手順（root + 再起動が必要）
+
+### 方法 A（推奨）: IOMMU を passthrough にする
+
+DMA を identity マップにし、P2P を可能にする。仮想化用 IOMMU は残る。
+
+```sh
+sudo sed -i 's/GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"/GRUB_CMDLINE_LINUX_DEFAULT="quiet splash iommu=pt"/' /etc/default/grub
+sudo update-grub
+sudo reboot
+```
+
+### 方法 B: IOMMU を完全に無効化
+
+```sh
+# /etc/default/grub の GRUB_CMDLINE_LINUX_DEFAULT に intel_iommu=off を追加
+sudo sed -i 's/GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"/GRUB_CMDLINE_LINUX_DEFAULT="quiet splash intel_iommu=off"/' /etc/default/grub
+sudo update-grub
+sudo reboot
+```
+
+> 注意: IOMMU 無効化は DMA 保護・VFIO/仮想化に影響する。常用マシンでは方法 A を推奨。
+
+### 再起動後の検証
+
+```sh
+# 1) IOMMU ドメインが identity/passthrough になったか
+cat /sys/kernel/iommu_groups/*/type | sort | uniq -c
+#    DMA-FQ が消え identity（またはグループ自体が削減）になれば OK
+
+# 2) P2P プローブ（カーネル直接読み取りが bad=0 になるか）
+bash tools/diag/build_p2p_probe.sh
+/tmp/p2p_probe
+#    "KERNEL peer read (d1->d0): bad=0" かつ "cudaMemcpyPeer explicit: bad=0" なら成功
+
+# 3) エンジンのセルフテスト（起動ログ）
+#    "P2P kernel read self-test FAILED" が出なければピアティアが有効になる
+```
+
+### まだ bad=0 にならない場合: ACS を無効化
+
+ブリッジの ACS (Access Control Services) が P2P を上流にリダイレクトしている可能性。
+GPU 直上のブリッジ `0000:80:02.0` / `0000:80:03.0` の ACS Control をクリア:
+
+```sh
+# ACS Capability の Control レジスタ（ECAP_ACS+0x6）を 0 に
+sudo setpci -s 0000:80:02.0 ECAP_ACS+0x6.w=0000
+sudo setpci -s 0000:80:03.0 ECAP_ACS+0x6.w=0000
+# ルートポート側も必要なら
+sudo setpci -s 0000:80:00.0 ECAP_ACS+0x6.w=0000
+/tmp/p2p_probe   # 再検証
+```
+
+ACS 無効化は再起動で戻る（永続化は GRUB の `pcie_acs_override=downstream` 等。
+Ubuntu generic カーネルは未対応の場合あり）。
+
+> ルートコンプレックス自体が P2P 転送に対応しない芯片の場合、IOMMU/ACS を変えても
+> 成立しないことがある。その場合は NVLink（本機は無し）か、host 経由ステージングになる。
+
+## 本エンジンでの扱い
+
+- ピアティアは `lk_cuda_peer_selftest` が **実際にカーネルでピアメモリを読んで検証**し、
+  合格したときのみ有効化。不合格なら単一 GPU に自動フォールバック（出力破損を防ぐ）。
+- 手動で無効化: 環境変数 `LK_NO_PEER=1`。
+- P2P が成立するマシンでは、ピアヒットをローカルスクラッチへ D2D コピーしてから
+  カーネルが読む（`stage_slot`）。直接カーネル読み取りが garbage になる環境への保険。
+
+## 再現プローブ
+
+`tools/diag/p2p_probe.cu`（ビルド: `tools/diag/build_p2p_probe.sh`）。
+カーネル直接読み取り・各種 memcpy・ポインタ属性を一段ずつ検証し、bad 件数を出力する。

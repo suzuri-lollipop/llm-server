@@ -38,6 +38,14 @@ int lk_cuda_memcpy_h2d(void * dst, const void * src, size_t bytes);
 int lk_cuda_memcpy_d2h(void * dst, const void * src, size_t bytes);
 int lk_cuda_memset(void * dst, int value, size_t bytes);
 int lk_cuda_synchronize(void);
+int lk_cuda_stream_synchronize(void);
+int lk_cuda_copy_auto(void * dst, const void * src, size_t bytes);
+void * lk_cuda_malloc_on(int device, size_t bytes);
+int lk_cuda_free_on(int device, void * p);
+int lk_cuda_enable_peer(int from, int to);
+int lk_cuda_peer_selftest(int peer_dev);
+int lk_cuda_peer_free(int device, size_t * free_bytes, size_t * total_bytes);
+int lk_cuda_memcpy_to_peer(void * dst, const void * src, size_t bytes);
 const char * lk_cuda_last_error(void);
 
 int lk_rmsnorm(const float * x, const float * w, float * out, int rows, int cols, float eps);

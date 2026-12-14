@@ -160,6 +160,16 @@ int lk_cuda_memcpy_h2d(void * dst, const void * src, size_t bytes) { CHECK(cudaM
 int lk_cuda_memcpy_d2h(void * dst, const void * src, size_t bytes) { CHECK(cudaMemcpy(dst, src, bytes, cudaMemcpyDeviceToHost)); return 0; }
 int lk_cuda_memset(void * dst, int value, size_t bytes) { CHECK(cudaMemset(dst, value, bytes)); return 0; }
 int lk_cuda_synchronize(void) { CHECK(cudaDeviceSynchronize()); return 0; }
+// Copy with the kind inferred from the pointers: a peer-GPU destination is
+// device memory, so an explicit HostToDevice kind would misroute the copy.
+int lk_cuda_copy_auto(void * dst, const void * src, size_t bytes) {
+    work_stream();
+    CHECK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, g_stream));
+    return 0;
+}
+// Wait only for the work stream: a device-wide sync would also drain the
+// expert-copy stream and serialize fills that are meant to overlap.
+int lk_cuda_stream_synchronize(void) { work_stream(); CHECK(cudaStreamSynchronize(g_stream)); return 0; }
 
 // ---------------------------------------------------------------- helpers
 
@@ -2540,7 +2550,7 @@ extern "C" int lk_cuda_copy_fill(void * dst, const void * src, size_t bytes) {
         if (cudaStreamCreate(&g_copy_stream) != cudaSuccess) return 1;
         if (cudaEventCreateWithFlags(&g_copy_event, cudaEventDisableTiming) != cudaSuccess) return 1;
     }
-    if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, g_copy_stream) != cudaSuccess) return 1;
+    if (cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, g_copy_stream) != cudaSuccess) return 1;
     return 0;
 }
 extern "C" int lk_cuda_copy_event_record() {
@@ -2583,47 +2593,62 @@ __global__ void k_moe_nvfp4_gate_up_tiled(const float * __restrict__ x, const ui
     __syncthreads();
     int warp = threadIdx.x / 32;
     int lane = threadIdx.x % 32;
-    int t = lane % MOE_TILE;
-    int half = lane / MOE_TILE;
+    // Each lane owns a stride of the 64-value blocks of the weight row and
+    // loads them ONCE, then applies them to every token of the group: the
+    // expert's weights cross PCIe/HBM once per row regardless of the batch.
     for (int j = warp; j < n; j += blockDim.x / 32) {
         const uint32_t *rg = (const uint32_t *) (blob + (size_t) j * (k / 64) * 36);
         const uint32_t *ru = (const uint32_t *) (blob + (size_t) n * (k / 64) * 36 + (size_t) j * (k / 64) * 36);
-        const float *xg = sx + t * (k + MOE_ROW_PAD);
-        float gsum = 0.f, usum = 0.f;
-        if (t < m) {
-            for (int blk = 0; blk < k / 64; ++blk) {
-                // half 0: sub-blocks 0, 1 (values 0..31); half 1: sub-blocks 2, 3
-                const uint32_t *bg = rg + blk * 9;
-                const uint32_t *bu = ru + blk * 9;
-                int s0 = half * 2;
-                float dg0 = ue4m3((bg[0] >> (8 * s0)) & 0xff), dg1 = ue4m3((bg[0] >> (8 * (s0 + 1))) & 0xff);
-                float du0 = ue4m3((bu[0] >> (8 * s0)) & 0xff), du1 = ue4m3((bu[0] >> (8 * (s0 + 1))) & 0xff);
-                const int c = blk * 64 + s0 * 16;
-                uint32_t ga = bg[1 + 2 * s0], gb = bg[2 + 2 * s0], gc = bg[3 + 2 * s0], gd = bg[4 + 2 * s0];
-                uint32_t ua = bu[1 + 2 * s0], ub = bu[2 + 2 * s0], uc = bu[3 + 2 * s0], ud = bu[4 + 2 * s0];
+        float gs[MOE_TILE], us[MOE_TILE];
+        #pragma unroll
+        for (int t = 0; t < MOE_TILE; ++t) { gs[t] = 0.f; us[t] = 0.f; }
+        for (int blk = lane; blk < k / 64; blk += 32) {
+            const uint32_t *bg = rg + blk * 9;
+            const uint32_t *bu = ru + blk * 9;
+            float dg[4], du[4];
+            uint64_t gw[4], uw[4];
+            #pragma unroll
+            for (int sb = 0; sb < 4; ++sb) {
+                dg[sb] = ue4m3((bg[0] >> (8 * sb)) & 0xff);
+                du[sb] = ue4m3((bu[0] >> (8 * sb)) & 0xff);
+                gw[sb] = (uint64_t) bg[1 + 2 * sb] | ((uint64_t) bg[2 + 2 * sb] << 32);
+                uw[sb] = (uint64_t) bu[1 + 2 * sb] | ((uint64_t) bu[2 + 2 * sb] << 32);
+            }
+            // gw[sb] holds the 4 code bytes of sub-block sb (values q,q+8,q+4,q+12)
+            for (int t = 0; t < m; ++t) {
+                const float *xg = sx + t * (k + MOE_ROW_PAD) + blk * 64;
+                float gacc = 0.f, uacc = 0.f;
                 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    float x0 = xg[c + q], x1 = xg[c + 8 + q], x2 = xg[c + 4 + q], x3 = xg[c + 12 + q];
-                    float x4 = xg[c + 16 + q], x5 = xg[c + 24 + q], x6 = xg[c + 20 + q], x7 = xg[c + 28 + q];
-                    uint8_t a = (ga >> (8 * q)) & 0xff, b = (gb >> (8 * q)) & 0xff, cc = (gc >> (8 * q)) & 0xff, d = (gd >> (8 * q)) & 0xff;
-                    gsum += (x0 * codes_f(a & 0x0f) + x1 * codes_f(a >> 4) + x2 * codes_f(b & 0x0f) + x3 * codes_f(b >> 4)) * dg0
-                          + (x4 * codes_f(cc & 0x0f) + x5 * codes_f(cc >> 4) + x6 * codes_f(d & 0x0f) + x7 * codes_f(d >> 4)) * dg1;
-                    a = (ua >> (8 * q)) & 0xff; b = (ub >> (8 * q)) & 0xff; cc = (uc >> (8 * q)) & 0xff; d = (ud >> (8 * q)) & 0xff;
-                    usum += (x0 * codes_f(a & 0x0f) + x1 * codes_f(a >> 4) + x2 * codes_f(b & 0x0f) + x3 * codes_f(b >> 4)) * du0
-                          + (x4 * codes_f(cc & 0x0f) + x5 * codes_f(cc >> 4) + x6 * codes_f(d & 0x0f) + x7 * codes_f(d >> 4)) * du1;
+                for (int sb = 0; sb < 4; ++sb) {
+                    const float *xb = xg + sb * 16;
+                    uint64_t gcode = gw[sb], ucode = uw[sb];
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        float x0 = xb[q], x1 = xb[q + 8], x2 = xb[q + 4], x3 = xb[q + 12];
+                        uint8_t a = (gcode >> (8 * q)) & 0xff, b = (gcode >> (8 * (q + 4))) & 0xff;
+                        gacc += (x0 * codes_f(a & 0x0f) + x1 * codes_f(a >> 4) + x2 * codes_f(b & 0x0f) + x3 * codes_f(b >> 4)) * dg[sb];
+                        a = (ucode >> (8 * q)) & 0xff; b = (ucode >> (8 * (q + 4))) & 0xff;
+                        uacc += (x0 * codes_f(a & 0x0f) + x1 * codes_f(a >> 4) + x2 * codes_f(b & 0x0f) + x3 * codes_f(b >> 4)) * du[sb];
+                    }
                 }
+                gs[t] += gacc; us[t] += uacc;
             }
         }
-        // the two halves of a token add
-        gsum += __shfl_xor_sync(0xffffffffu, gsum, MOE_TILE);
-        usum += __shfl_xor_sync(0xffffffffu, usum, MOE_TILE);
-        if (half == 0 && t < m) {
-            float gv = gsum * sc[0], uv = usum * sc[1];
-            if (limit > 0.f) {
-                gv = fminf(gv, limit);
-                uv = fminf(fmaxf(uv, -limit), limit);
+        // reduce each token's partials across the lanes (blocks)
+        #pragma unroll
+        for (int t = 0; t < MOE_TILE; ++t) {
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                gs[t] += __shfl_down_sync(0xffffffffu, gs[t], off);
+                us[t] += __shfl_down_sync(0xffffffffu, us[t], off);
             }
-            act[(size_t) (group_pair0[g] + t) * n + j] = gv / (1.f + __expf(-gv)) * uv;
+        }
+        if (lane == 0) {
+            for (int t = 0; t < m; ++t) {
+                float gv = gs[t] * sc[0], uv = us[t] * sc[1];
+                if (limit > 0.f) { gv = fminf(gv, limit); uv = fminf(fmaxf(uv, -limit), limit); }
+                act[(size_t) (group_pair0[g] + t) * n + j] = gv / (1.f + __expf(-gv)) * uv;
+            }
         }
     }
 }
@@ -2643,33 +2668,46 @@ __global__ void k_moe_nvfp4_down_tiled(const uint8_t * const * __restrict__ blob
     __syncthreads();
     int warp = threadIdx.x / 32;
     int lane = threadIdx.x % 32;
-    int t = lane % MOE_TILE;
-    int half = lane / MOE_TILE;
     for (int i = warp; i < k; i += blockDim.x / 32) {
         const uint32_t *rd = (const uint32_t *) (blob + (size_t) 2 * n * (k / 64) * 36 + (size_t) i * (n / 64) * 36);
-        const float *av = sa + t * (n + MOE_ROW_PAD);
-        float dsum = 0.f;
-        if (t < m) {
-            for (int blk = 0; blk < n / 64; ++blk) {
-                const uint32_t *bd = rd + blk * 9;
-                int s0 = half * 2;
-                float d0 = ue4m3((bd[0] >> (8 * s0)) & 0xff), d1 = ue4m3((bd[0] >> (8 * (s0 + 1))) & 0xff);
-                const int c = blk * 64 + s0 * 16;
-                uint32_t wa = bd[1 + 2 * s0], wb = bd[2 + 2 * s0], wc = bd[3 + 2 * s0], wd = bd[4 + 2 * s0];
+        float ds[MOE_TILE];
+        #pragma unroll
+        for (int t = 0; t < MOE_TILE; ++t) ds[t] = 0.f;
+        for (int blk = lane; blk < n / 64; blk += 32) {
+            const uint32_t *bd = rd + blk * 9;
+            float dd[4]; uint64_t dw[4];
+            #pragma unroll
+            for (int sb = 0; sb < 4; ++sb) {
+                dd[sb] = ue4m3((bd[0] >> (8 * sb)) & 0xff);
+                dw[sb] = (uint64_t) bd[1 + 2 * sb] | ((uint64_t) bd[2 + 2 * sb] << 32);
+            }
+            for (int t = 0; t < m; ++t) {
+                const float *av = sa + t * (n + MOE_ROW_PAD) + blk * 64;
+                float acc = 0.f;
                 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    float a0 = av[c + q], a1 = av[c + 8 + q], a2 = av[c + 4 + q], a3 = av[c + 12 + q];
-                    float a4 = av[c + 16 + q], a5 = av[c + 24 + q], a6 = av[c + 20 + q], a7 = av[c + 28 + q];
-                    uint8_t p = (wa >> (8 * q)) & 0xff, r = (wb >> (8 * q)) & 0xff, u = (wc >> (8 * q)) & 0xff, v = (wd >> (8 * q)) & 0xff;
-                    dsum += (a0 * codes_f(p & 0x0f) + a1 * codes_f(p >> 4) + a2 * codes_f(r & 0x0f) + a3 * codes_f(r >> 4)) * d0
-                          + (a4 * codes_f(u & 0x0f) + a5 * codes_f(u >> 4) + a6 * codes_f(v & 0x0f) + a7 * codes_f(v >> 4)) * d1;
+                for (int sb = 0; sb < 4; ++sb) {
+                    const float *ab = av + sb * 16;
+                    uint64_t code = dw[sb];
+                    #pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        float a0 = ab[q], a1 = ab[q + 8], a2 = ab[q + 4], a3 = ab[q + 12];
+                        uint8_t p = (code >> (8 * q)) & 0xff, r = (code >> (8 * (q + 4))) & 0xff;
+                        acc += (a0 * codes_f(p & 0x0f) + a1 * codes_f(p >> 4) + a2 * codes_f(r & 0x0f) + a3 * codes_f(r >> 4)) * dd[sb];
+                    }
                 }
+                ds[t] += acc;
             }
         }
-        dsum += __shfl_xor_sync(0xffffffffu, dsum, MOE_TILE);
-        if (half == 0 && t < m) {
-            int pair = group_pair0[g] + t;
-            atomicAdd(out + (size_t) group_tokens[g * MOE_TILE + t] * k + i, dsum * sc[2] * weights[pair]);
+        #pragma unroll
+        for (int t = 0; t < MOE_TILE; ++t) {
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) ds[t] += __shfl_down_sync(0xffffffffu, ds[t], off);
+        }
+        if (lane == 0) {
+            for (int t = 0; t < m; ++t) {
+                int pair = group_pair0[g] + t;
+                atomicAdd(out + (size_t) group_tokens[g * MOE_TILE + t] * k + i, ds[t] * sc[2] * weights[pair]);
+            }
         }
     }
 }
@@ -2782,4 +2820,79 @@ extern "C" int lk_mla_vproj_tiled(const float * a, const float * wvb, float * ou
     k_mla_vproj_tiled<<<grid, 256, smem, g_stream>>>(a, wvb, out, n_tokens, n_heads, value_mla, kv_lora);
     CHECK(cudaGetLastError());
     return 0;
+}
+
+// ---------------------------------------------------------------- peer GPU memory
+// Allocate on another device (the expert tier's peer slots). The caller must
+// enable peer access from the work device before kernels dereference it.
+extern "C" void * lk_cuda_malloc_on(int device, size_t bytes) {
+    int cur = 0;
+    cudaGetDevice(&cur);
+    if (cudaSetDevice(device) != cudaSuccess) return nullptr;
+    void * p = nullptr;
+    if (cudaMalloc(&p, bytes ? bytes : 4) != cudaSuccess) p = nullptr;
+    cudaSetDevice(cur);
+    return p;
+}
+extern "C" int lk_cuda_free_on(int device, void * p) {
+    int cur = 0;
+    cudaGetDevice(&cur);
+    cudaSetDevice(device);
+    cudaError_t e = cudaFree(p);
+    cudaSetDevice(cur);
+    return e == cudaSuccess ? 0 : 1;
+}
+extern "C" int lk_cuda_enable_peer(int from, int to) {
+    int cur = 0, can = 0;
+    cudaGetDevice(&cur);
+    if (cudaDeviceCanAccessPeer(&can, from, to) != cudaSuccess || !can) return 1;
+    cudaSetDevice(from);
+    cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
+    cudaSetDevice(cur);
+    return (e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled) ? 0 : 1;
+}
+extern "C" int lk_cuda_peer_free(int device, size_t * free_bytes, size_t * total_bytes) {
+    int cur = 0;
+    cudaGetDevice(&cur);
+    if (cudaSetDevice(device) != cudaSuccess) return 1;
+    cudaError_t e = cudaMemGetInfo(free_bytes, total_bytes);
+    cudaSetDevice(cur);
+    return e == cudaSuccess ? 0 : 1;
+}
+// Copy host -> a peer device buffer (staged through the work device's stream).
+extern "C" int lk_cuda_memcpy_to_peer(void * dst, const void * src, size_t bytes) {
+    return cudaMemcpy(dst, src, bytes, cudaMemcpyDefault) == cudaSuccess ? 0 : 1;
+}
+
+// ---------------------------------------------------------------- P2P self-test
+// cudaDeviceCanAccessPeer / EnablePeerAccess can report success while the
+// IOMMU (VT-d in translated mode) or the PCIe topology (PHB) silently blocks
+// device-to-device transactions: host<->peer memcpy still works through the
+// copy engine, but a kernel on the work device reading peer memory returns
+// garbage. Validate an actual kernel read before trusting a peer tier.
+__global__ void k_peer_probe(const float * __restrict__ src, float * __restrict__ dst, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+extern "C" int lk_cuda_peer_selftest(int peer_dev) {
+    const int N = 256;
+    float *loc = nullptr, *rem = nullptr;
+    if (cudaMalloc(&loc, N * sizeof(float)) != cudaSuccess) return 1;
+    rem = (float *) lk_cuda_malloc_on(peer_dev, N * sizeof(float));
+    if (!rem) { cudaFree(loc); return 1; }
+    float h[N], out[N];
+    for (int i = 0; i < N; ++i) h[i] = (float) i * 1.5f - 100.f;
+    int ok = 0;
+    if (cudaMemcpy(rem, h, N * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess) {
+        cudaMemset(loc, 0, N * sizeof(float));
+        k_peer_probe<<<1, N>>>(rem, loc, N);
+        if (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
+            cudaMemcpy(out, loc, N * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            ok = 1;
+            for (int i = 0; i < N; ++i) if (out[i] != h[i]) { ok = 0; break; }
+        }
+    }
+    cudaFree(loc);
+    lk_cuda_free_on(peer_dev, rem);
+    return ok ? 0 : 1;
 }
