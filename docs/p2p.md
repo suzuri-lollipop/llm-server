@@ -121,3 +121,62 @@ Ubuntu generic カーネルは未対応の場合あり）。
 
 `tools/diag/p2p_probe.cu`（ビルド: `tools/diag/build_p2p_probe.sh`）。
 カーネル直接読み取り・各種 memcpy・ポインタ属性を一段ずつ検証し、bad 件数を出力する。
+
+---
+
+## 第2の原因: BAR1 = 256MB（Resizable BAR 未有効）
+
+`intel_iommu=off` で P2P カーネル読み取り自体は正常化した（probe bad=0）。しかし
+**大きなピアティアは依然破損**する。追加調査で判明:
+
+```
+/sys/bus/pci/devices/0000:84:00.0/resource1_resize = 0x000000000000ffc0
+  → サポートサイズ bit6..15 = 64MB,128MB,256MB,512MB,1GB,2GB,4GB,8GB,16GB,32GB
+現在 BAR1 (Region 1) = 256MB
+/proc/driver/nvidia/params: EnableResizableBar: 0   ← ドライバの ReBAR 無効
+```
+
+実測（`tools/diag/p2p_bar.cu` / `p2p_large.cu`）:
+- 256MB のピア割り当て: 全オフセットでカーネル読み取り bad=0
+- 1GB 以上のピア割り当て: `cudaMalloc` が out of memory、または確保できても
+  256MB を超えるオフセットの読み取りが garbage
+
+**結論**: P2P でピア VRAM を読むには相手 GPU の BAR1 窓にマップできる必要がある。
+BAR1 が 256MB だと、ピアエキスパートティア（24GB）の大部分が窓外になり garbage。
+isolated な 4MB テストが通ったのは窓内だったため。
+
+### 有効化（Resizable BAR）
+
+GPU は 32GB まで BAR1 拡大に対応（resource1_resize）。以下で全 VRAM を P2P マップ可能に:
+
+1. **BIOS**: `Above 4G Decoding` を有効（あれば `Re-Size BAR Support` も有効）。
+2. **NVIDIA ドライバパラメータ**:
+   ```sh
+   echo 'options nvidia NVreg_EnableResizableBar=1' | sudo tee /etc/modprobe.d/nvidia-rebar.conf
+   sudo update-initramfs -u   # nvidia が initramfs に含まれる場合
+   sudo reboot
+   ```
+3. **検証**:
+   ```sh
+   grep EnableResizableBar /proc/driver/nvidia/params   # → 1
+   nvidia-smi -q | grep -A3 "BAR1 Memory"               # Total が ~24GB になれば成功
+   bash tools/diag/build_p2p_probe.sh
+   /tmp/p2p_bar    # 20GB peer malloc OK、全オフセット bad=0 なら成功
+   ```
+
+BIOS の Above 4G Decoding が無い/変更できない場合、runtime に BAR1 を書き換える方法もあるが
+（`echo 32768 > /sys/bus/pci/devices/0000:84:00.0/resource1_resize`、要 root・GPU unbind）、
+nvidia ドライバが BAR を保持中は通常 -EBUSY で失敗するため推奨しない。
+
+### ReBAR が使えない場合の代替
+
+- ピアティアを BAR1 窓内（~200MB ≈ 50 エキスパート）に制限する（効果は僅少）。
+- ピア VRAM をティアに使わず、**GPU1 を独立した計算デバイスとして層分割実行**する
+  （各 GPU が自分のローカル VRAM を読むので P2P 不要）。要 refactor。
+- 単一 GPU + host RAM エキスパート（現状の安全なフォールバック）。
+
+### エンジンの自動保護
+
+`lk_cuda_peer_selftest` は小さなカーネル読み取りを検証するが、**BAR1 窓の問題は
+大容量割り当てでのみ顕在化**するため、セルフテスト合格でも大容量ピアは破損しうる。
+ReBAR 未有効が検出された場合（BAR1 < ピアティア必要量）はピアティアを無効化するのが安全。

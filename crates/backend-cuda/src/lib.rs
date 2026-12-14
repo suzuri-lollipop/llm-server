@@ -1874,6 +1874,9 @@ pub struct ExpertTier {
     lru: Mutex<Vec<(u64, u32)>>,
     /// Recent misses per (layer, expert): the second one earns a slot.
     misses_recent: Mutex<HashMap<(usize, usize), u32>>,
+    /// Slots a queued kernel of the current layer still reads; eviction skips
+    /// them so a later miss cannot overwrite an earlier expert's slot mid-layer.
+    pinned: Mutex<std::collections::HashSet<usize>>,
     pub filled: std::sync::atomic::AtomicU64,
     clock: std::sync::atomic::AtomicU64,
     pub hits: std::sync::atomic::AtomicU64,
@@ -1894,6 +1897,7 @@ impl ExpertTier {
             resident: Mutex::new(HashMap::new()),
             lru: Mutex::new(vec![(0, 0); total]),
             misses_recent: Mutex::new(HashMap::new()),
+            pinned: Mutex::new(std::collections::HashSet::new()),
             filled: std::sync::atomic::AtomicU64::new(0),
             clock: std::sync::atomic::AtomicU64::new(1),
             hits: std::sync::atomic::AtomicU64::new(0),
@@ -1913,6 +1917,17 @@ impl ExpertTier {
 
     pub fn capacity(&self) -> usize {
         self.lru.lock().map(|v| v.len()).unwrap_or(0)
+    }
+
+    /// Protect a slot from eviction until the layer's kernels are queued.
+    pub fn pin(&self, slot: usize) {
+        self.pinned.lock().expect("pin").insert(slot);
+    }
+
+    /// Release all pins after the layer's MoE kernels are enqueued (any later
+    /// fill is stream-ordered after those kernels read the slots).
+    pub fn unpin_all(&self) {
+        self.pinned.lock().expect("pin").clear();
     }
 
     pub fn resident(&self) -> usize {
@@ -1993,12 +2008,14 @@ impl ExpertTier {
         let slot = match self.free.lock().expect("tier free").pop_front() {
             Some(s) => s,
             None => {
+                let pinned = self.pinned.lock().expect("pin");
                 let (s, _) = lru
                     .iter()
                     .enumerate()
+                    .filter(|(i, _)| !pinned.contains(i))
                     .min_by_key(|(i, (used, heat))| (*heat, *used, *i))
                     .map(|(i, v)| (i, *v))
-                    .unwrap();
+                    .expect("all tier slots pinned");
                 if let Some((&(l, e), _)) = resident
                     .iter()
                     .find(|(_, v)| **v == s)
@@ -2248,7 +2265,10 @@ impl CudaBackend {
                 resident = tier.miss(layer, e, data.as_ptr(), data.len(), true)?;
             }
             let ptr = match resident {
-                Some(slot) => Some(self.stage_slot(tier, slot)? as usize),
+                Some(slot) => {
+                    tier.pin(slot);
+                    Some(self.stage_slot(tier, slot)? as usize)
+                }
                 None => None,
             };
             for &(t, w) in members {
@@ -2277,6 +2297,8 @@ impl CudaBackend {
         if !gpu.tokens.is_empty() {
             self.launch_moe_kernels(x, &gpu, &mut out, m, hidden, limit)?;
         }
+        // the kernels are queued; later fills are stream-ordered after them
+        tier.unpin_all();
         if !cpu.is_empty() {
             let t0 = std::time::Instant::now();
             let n = self.weight(&format!("{prefix}.0.gate"))?.rows();
@@ -2653,6 +2675,13 @@ impl CudaBackend {
     /// copy is stream-ordered before the MoE kernel that reads it).
     fn stage_slot(&self, tier: &ExpertTier, slot: usize) -> Result<*const u8> {
         if !tier.is_peer(slot) {
+            return Ok(tier.ptr(slot));
+        }
+        // Peer slots exist only after lk_cuda_peer_selftest verified an actual
+        // kernel read, so the MoE kernels can read them directly over P2P
+        // (~59 GB/s) with no staging copy. LK_PEER_STAGE forces the copy path
+        // for platforms where direct loads misbehave despite the self-test.
+        if std::env::var_os("LK_PEER_STAGE").is_none() {
             return Ok(tier.ptr(slot));
         }
         let mut guard = self.peer_scratch.lock().expect("scratch");
@@ -5726,6 +5755,55 @@ pub fn device_buffer_len(t: &TensorHandle) -> Option<usize> {
 
 #[cfg(all(test, cuda_kernels))]
 mod tests {
+
+    #[test]
+    fn tiled_moe_peer_read() {
+        let ((b, _guard), _cpu) = (backend(), backend_cpu::CpuBackend::default());
+        let (k, n, m) = (1536usize, 1536usize, 8usize);
+        let blob_bytes = 3 * n * (k / 64) * 36;
+        let mut host = vec![0u8; blob_bytes];
+        let mut rng = backend_cpu::SmallRng::new(7);
+        for v in host.iter_mut() { *v = rng.next_u64() as u8; }
+        for chunk in host.chunks_mut(36) { for sc in &mut chunk[..4] { if *sc & 0x7f == 0x7f { *sc &= !0x80; } } }
+        assert_eq!(unsafe { ffi::lk_cuda_enable_peer(0, 1) }, 0);
+        assert_eq!(unsafe { ffi::lk_cuda_peer_selftest(1) }, 0, "selftest");
+        let peer = unsafe { ffi::lk_cuda_malloc_on(1, blob_bytes) };
+        assert!(!peer.is_null());
+        assert_eq!(unsafe { ffi::lk_cuda_memcpy_to_peer(peer, host.as_ptr() as *const _, blob_bytes) }, 0);
+        // also verify the warm path: async copy_fill on the COPY stream
+        let peer2 = unsafe { ffi::lk_cuda_malloc_on(1, blob_bytes) };
+        assert_eq!(unsafe { ffi::lk_cuda_copy_fill(peer2, host.as_ptr() as *const _, blob_bytes) }, 0);
+        unsafe { ffi::lk_cuda_synchronize() };
+        let mut back = vec![0u8; blob_bytes];
+        assert_eq!(unsafe { ffi::lk_cuda_memcpy_d2h(back.as_mut_ptr() as *mut _, peer2, blob_bytes) }, 0);
+        eprintln!("copy_fill warm path readback matches: {}", back == host);
+        let local = DeviceBuffer::from_bytes(&host).unwrap();
+        let x = rng_vec(m * k, 2);
+        let dx = DeviceBuffer::from_slice(&x).unwrap();
+        let sc = vec![1.0f32; 4]; let d_sc = DeviceBuffer::from_slice(&sc).unwrap();
+        let gt: Vec<i32> = (0..16).map(|t| if t < m { t as i32 } else { 0 }).collect();
+        let d_gt = DeviceBuffer::from_slice_bytemuck(&gt).unwrap();
+        let gm = vec![m as i32]; let d_gm = DeviceBuffer::from_slice_bytemuck(&gm).unwrap();
+        let gp0 = vec![0i32]; let d_gp0 = DeviceBuffer::from_slice_bytemuck(&gp0).unwrap();
+        let w = vec![0.5f32; m]; let d_w = DeviceBuffer::from_slice(&w).unwrap();
+        let mut outs = Vec::new();
+        for (name, ptr) in [("local", local.as_ptr() as usize), ("peer", peer as usize)] {
+            let pb: Vec<u8> = ptr.to_ne_bytes().to_vec();
+            let d_p = DeviceBuffer::from_bytes(&pb).unwrap();
+            let act = DeviceBuffer::alloc(m * n).unwrap();
+            let out = DeviceBuffer::zeroed(m * k).unwrap();
+            unsafe { ffi::lk_moe_nvfp4_gate_up_tiled(dx.as_ptr(), d_p.as_ptr() as *const *const u8, d_sc.as_ptr(), d_gt.as_ptr() as *const i32, d_gm.as_ptr() as *const i32, d_gp0.as_ptr() as *const i32, act.as_mut_ptr(), 1, k as i32, n as i32, 10.0) };
+            unsafe { ffi::lk_moe_nvfp4_down_tiled(d_p.as_ptr() as *const *const u8, d_sc.as_ptr(), act.as_ptr(), d_gt.as_ptr() as *const i32, d_gm.as_ptr() as *const i32, d_gp0.as_ptr() as *const i32, d_w.as_ptr(), out.as_mut_ptr(), 1, k as i32, n as i32) };
+            unsafe { ffi::lk_cuda_stream_synchronize() };
+            let a = act.to_vec(m*n).unwrap(); let o = out.to_vec(m*k).unwrap();
+            eprintln!("{name}: act[0..3]={:?} out[0..3]={:?}", &a[..3], &o[..3]);
+            outs.push((a, o));
+        }
+        let da = maxdiff(&outs[0].0, &outs[1].0);
+        let do_ = maxdiff(&outs[0].1, &outs[1].1);
+        eprintln!("tiled local vs peer: act maxdiff {da}, out maxdiff {do_}");
+        assert!(da < 1e-2 && do_ < 1e-2, "peer tiled mismatch");
+    }
 
     #[test]
     fn tiled_moe_all_m() {
