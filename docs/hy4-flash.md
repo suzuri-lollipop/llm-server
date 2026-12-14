@@ -70,9 +70,9 @@ Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NV
 
 | 項目 | 結果 |
 | :-- | :-- |
-| decode, 1 ストリーム | **16.4 tok/s** |
+| decode, 1 ストリーム | **16.4 tok/s**（lossy routing 有効で **~26–28**） |
 | decode, 4 ストリーム | 集計 **42.9 tok/s** (要求ごと 10.7) |
-| decode, 8 ストリーム | 集計 **68.6 tok/s** (要求ごと 8.6) |
+| decode, 8 ストリーム | 集計 **68.6 tok/s** (要求ごと 8.6)、lossy routing 有効で **77.6 / 9.7** |
 | 投機的デコード | accept 49.8%、平均 2.14 トークン/ラウンド |
 | プロンプト到着時の既存ストリーム | decode 優先 + chunked prefill で停止しない。decode 同居時の piggyback prefill は 256 トークンに制限 (tail ITL 維持)、単独 prefill は full chunk |
 
@@ -88,6 +88,28 @@ Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NV
 * `verify cross` (CUDA vs CPU): PASS。CI 全ゲート PASS。
 * 実パック出力は Basalt greedy と一致 ("The user is asking for the capital of France ... The capital of France is Paris")。
 
+### Basalt lossy decode routing の採用 (`docs/p2p.md` と併読)
+
+本家 Basalt の `route_lossy.hpp` / `route_tail_skip.cu` / `router.cu` を採用し、decode 窓限定で
+「少しの精度と引き換えに miss エキスパートを大幅削減」する 2 つの opt-in ルーティングを実装:
+
+* `--route-tail-skip R` (`LK_ROUTE_TAIL_SKIP`): あるエキスパートが GPU 非駐留で、かつ窓内でそのエキスパートを
+  名指す全エントリがルーター重み順位 R 以下（0 始まり、top-k 中）ならスキップ（重み 0）。
+  `hy4_moe_ffn` でホスト側フィルタ（ids/weights は既にホスト）。top-16 なら R=8〜15 が目安。
+* `--route-prior L` (`LK_ROUTE_PRIOR`): 駐留エキスパートの選択スコアに L を加算して top-k が駐留を優先
+  （重みはルーター本来のまま）。`k_hy4_route_topk` で実装、decode/verify (t≤32) 限定、prefill は厳密ルーティング。
+
+実測（`--route-tail-skip 8`）: 単体 ~26–28 tok/s（従来 22）、8 ストリーム集計 77.6 / 要求ごと 9.7。
+ティアヒット率 86–95%、CPU miss 計算ほぼ半減。品質は維持（17×23=391、フランスの首都、俳句とも正常）。
+`--route-prior` はヒット率を 95% まで上げるが、decode は NVFP4 エキスパート計算自体（ffn ~49ms）が
+律速になるため速度はほぼ変わらず、opt-in とした。
+
+**50 tok/s への残ギャップ**: dense Q8_0 GEMV は既に 597–894 GB/s（ピーク 621 GB/s 付近）で律速でない。
+律速は **NVFP4 エキスパート計算**（ffn ~49ms、CUDA コアのスカラー逆量子化）。本家 Basalt は
+`nvfp4_grouped_mma.cuh`（テンソルコア MMA）を使う。次の高速化は (1) NVFP4 MoE のテンソルコア化、
+(2) ドラフターヘッドの 2-bit スクリーニング（`q80_screen.hpp`、drafter head 8ms→~1ms）、
+(3) より速い HBM/CPU（本家 5090 は 1.79 TB/s）。本機（621 GB/s、Xeon 2.5GHz）では ~28 tok/s が現状の実用上限に近い。
+
 ## 6. 使い方
 
 ```sh
@@ -96,8 +118,10 @@ cargo build --release -p server --features cuda
     --expert-profile refs/basalt/data/profiles/hy4flash-42x512.prof --context-len 8192 --kv-blocks 512 --max-seqs 8
 ```
 
-`--spec N` (投機ドラフト数、既定 5、0 で無効)、`--expert-slots N`、`--vram-reserve-mib`、`--no-stage-experts`、
-`--cpu-experts`、`LK_NO_PEER=1` (compute peer 無効)。CPU 参照は `--backend cpu`。
+`--spec N` (投機ドラフト数、既定 5、0 で無効)、`--route-tail-skip R` / `--route-prior L` (lossy decode routing、既定 off)、
+`--expert-slots N`、`--vram-reserve-mib`、`--no-stage-experts`、`--cpu-experts` / `--no-cpu-experts`、`--pin-experts`、
+`LK_NO_PEER=1` (compute peer 無効)。CPU 参照は `--backend cpu`。
+速度優先の推奨: `--host-experts --route-tail-skip 8`（品質わずかにトレード）。
 
 ## 7. 未対応 / 既知の制限
 
