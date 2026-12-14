@@ -429,8 +429,28 @@ impl HighThroughputEngine {
     /// nothing is runnable (idle).
     pub fn submit_step(&mut self) -> Result<Option<StepTicket>> {
         let round_start = Instant::now();
+        if std::env::var_os("LK_SPEC_TIMING").is_some() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static LAST: AtomicU64 = AtomicU64::new(0);
+            static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let ep = EPOCH.get_or_init(Instant::now);
+            let now_us = ep.elapsed().as_micros() as u64;
+            let prev = LAST.swap(now_us, Ordering::Relaxed);
+            if prev > 0 {
+                eprintln!(
+                    "[period] submit_gap={:.2}ms",
+                    (now_us - prev) as f64 / 1000.0
+                );
+            }
+        }
         let (draft_map, draft_confs) = self.draft_for_decode_step()?;
         let draft_batch_size = draft_map.len();
+        if std::env::var_os("LK_SPEC_TIMING").is_some() {
+            eprintln!(
+                "[round] draft={:.2}ms",
+                round_start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         let out = self.scheduler.schedule_with_drafts(&draft_map)?;
         for id in &out.preempted {
             self.dfly_states.remove(id);
@@ -618,8 +638,15 @@ impl HighThroughputEngine {
                 round_start,
                 draft_batch_size,
             }) => {
+                let fw0 = Instant::now();
                 let export = ticket.wait()?;
+                let forward_ms = fw0.elapsed().as_secs_f64() * 1000.0;
                 let round_ms = round_start.elapsed().as_secs_f64() * 1000.0;
+                if std::env::var_os("LK_SPEC_TIMING").is_some() {
+                    eprintln!(
+                        "[round] forward_wait={forward_ms:.2}ms round_so_far={round_ms:.2}ms"
+                    );
+                }
                 self.last_logits = Some(export.logits.clone());
                 self.last_logits_rows = out.scheduled.iter().map(|s| s.request_id).collect();
 
@@ -721,6 +748,13 @@ impl HighThroughputEngine {
                 }
 
                 let results = self.scheduler.update_after_verify(&out, &committed);
+                if std::env::var_os("LK_SPEC_TIMING").is_some() {
+                    eprintln!(
+                        "[round] FULL={:.2}ms (post-forward host={:.2}ms)",
+                        round_start.elapsed().as_secs_f64() * 1000.0,
+                        round_start.elapsed().as_secs_f64() * 1000.0 - forward_ms
+                    );
+                }
 
                 // Extract per-request carried DFly2 hidden state and sparse selections
                 // for sequences that are still running after this step.

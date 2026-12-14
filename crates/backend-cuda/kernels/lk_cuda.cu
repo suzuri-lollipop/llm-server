@@ -3295,7 +3295,8 @@ extern "C" int lk_hy4_hc_pre_f32(const float * x, const float * w_fn, const floa
 // Device-side Hy4 router top-k (E <= 1024, k <= 32).
 __global__ void k_hy4_route_topk(const float * __restrict__ logits, const float * __restrict__ bias,
                                  int n_experts, int k, int router_sigmoid, int normalize, float scale,
-                                 uint32_t * __restrict__ out_ids, float * __restrict__ out_weights) {
+                                 uint32_t * __restrict__ out_ids, float * __restrict__ out_weights,
+                                 const int * __restrict__ held, float prior) {
     __shared__ float s_prob[1024];
     __shared__ float s_score[1024];
     __shared__ float s_bval[8];
@@ -3313,7 +3314,7 @@ __global__ void k_hy4_route_topk(const float * __restrict__ logits, const float 
         for (int e = tid; e < n_experts; e += blockDim.x) {
             float p = 1.f / (1.f + expf(-row[e]));
             s_prob[e] = p;
-            s_score[e] = p + (bias ? bias[e] : 0.f);
+            s_score[e] = p + (bias ? bias[e] : 0.f) + ((held && held[e] >= 0) ? prior : 0.f);
         }
         __syncthreads();
     } else {
@@ -3348,7 +3349,7 @@ __global__ void k_hy4_route_topk(const float * __restrict__ logits, const float 
         for (int e = tid; e < n_experts; e += blockDim.x) {
             float p = s_prob[e] * inv_sum;
             s_prob[e] = p;
-            s_score[e] = p + (bias ? bias[e] : 0.f);
+            s_score[e] = p + (bias ? bias[e] : 0.f) + ((held && held[e] >= 0) ? prior : 0.f);
         }
         __syncthreads();
     }
@@ -3409,10 +3410,11 @@ __global__ void k_hy4_route_topk(const float * __restrict__ logits, const float 
 }
 
 extern "C" int lk_hy4_route_topk(const float * logits, const float * bias, int n_tokens, int n_experts, int k,
-                                 int router_sigmoid, int normalize, float scale, uint32_t * out_ids, float * out_weights) {
+                                 int router_sigmoid, int normalize, float scale, uint32_t * out_ids, float * out_weights,
+                                 const int * held, float prior) {
     if (trace_enabled()) trace_pending("lk_hy4_route_topk");
     if (n_experts > 1024 || k > 32) return 1;
-    k_hy4_route_topk<<<n_tokens, 256, 0, g_stream>>>(logits, bias, n_experts, k, router_sigmoid, normalize, scale, out_ids, out_weights);
+    k_hy4_route_topk<<<n_tokens, 256, 0, g_stream>>>(logits, bias, n_experts, k, router_sigmoid, normalize, scale, out_ids, out_weights, held, prior);
     CHECK(cudaGetLastError());
     return 0;
 }

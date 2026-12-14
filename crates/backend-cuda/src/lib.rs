@@ -668,6 +668,8 @@ mod ffi {
             scale: f32,
             out_ids: *mut u32,
             out_weights: *mut f32,
+            held: *const i32,
+            prior: f32,
         ) -> i32;
         pub fn lk_mla_absorb_q8(
             q: *const f32,
@@ -1589,6 +1591,8 @@ mod ffi {
         _: f32,
         _: *mut u32,
         _: *mut f32,
+        _: *const i32,
+        _: f32,
     ) -> i32 {
         -1
     }
@@ -3020,6 +3024,18 @@ impl ExpertTier {
 
     fn is_peer(&self, slot: usize) -> bool {
         slot >= self.local_slots
+    }
+
+    /// Residency of every expert of a layer (true = held in local or peer tier).
+    fn held_experts(&self, layer: usize, n_expert: usize) -> Vec<bool> {
+        let res = self.resident.lock().expect("tier");
+        let mut held = vec![false; n_expert];
+        for &(l, e) in res.keys() {
+            if l == layer && e < n_expert {
+                held[e] = true;
+            }
+        }
+        held
     }
 
     fn peer_device(&self) -> Option<i32> {
@@ -5563,6 +5579,34 @@ impl ComputeBackend for CudaBackend {
             _ => std::ptr::null(),
         };
         let n_out = t * k;
+        // Lossy decode routing (Basalt --route-prior): bias the selection score
+        // of resident experts by `prior` so top-k prefers held experts (higher
+        // tier hit rate); the weights stay the router's own. Decode only.
+        let prior = std::env::var("LK_ROUTE_PRIOR")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let held_buf;
+        let held_ptr = if prior > 0.0 && t <= 32 {
+            let layer: usize = bias_prefix
+                .trim_start_matches("blk.")
+                .split('.')
+                .next()
+                .and_then(|x| x.parse().ok())
+                .unwrap_or(0);
+            let tier = self.expert_tier.lock().expect("tier").clone();
+            match tier {
+                Some(tier) => {
+                    let held = tier.held_experts(layer, e);
+                    let hi: Vec<i32> = held.iter().map(|&h| if h { 1 } else { -1 }).collect();
+                    held_buf = self.host_input_i32(&hi)?;
+                    held_buf.as_ptr() as *const i32
+                }
+                None => std::ptr::null(),
+            }
+        } else {
+            std::ptr::null()
+        };
         // Pack ids [0..n_out) and weights [n_out..2*n_out) into one buffer for a single D2H sync.
         let d_both = DeviceBuffer::alloc(2 * n_out)?;
         check(
@@ -5578,6 +5622,8 @@ impl ComputeBackend for CudaBackend {
                     scale,
                     d_both.as_mut_ptr() as *mut u32,
                     d_both.as_mut_ptr().add(n_out),
+                    held_ptr,
+                    prior,
                 )
             },
             "hy4_route_topk",
@@ -5627,10 +5673,59 @@ impl ComputeBackend for CudaBackend {
                 .max()
                 .map(|e| e as usize + 1)
                 .unwrap_or(0);
+            // Lossy decode routing (Basalt --route-tail-skip): an expert no GPU
+            // holds is skipped when every window entry naming it ranks R or
+            // lower by router weight in its token. Trades a little accuracy for
+            // far fewer missed experts (the dominant decode cost). Decode only.
+            let tail_skip = std::env::var("LK_ROUTE_TAIL_SKIP")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+            let mut ids: Vec<u32> = topk_ids.to_vec();
+            let mut wts: Vec<f32> = topk_weights.to_vec();
+            if tail_skip >= 1 && tail_skip < k && m * k <= 128 {
+                let layer: usize = experts_prefix
+                    .trim_start_matches("blk.")
+                    .split('.')
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let held = tier.held_experts(layer, n_expert);
+                // weight rank of each entry within its token (heavier first)
+                let mut tail = vec![false; m * k];
+                for t in 0..m {
+                    for j in 0..k {
+                        let i = t * k + j;
+                        let wi = wts[i];
+                        let rank = (0..k)
+                            .filter(|&jj| {
+                                let wj = wts[t * k + jj];
+                                wj > wi || (wj == wi && t * k + jj < i)
+                            })
+                            .count();
+                        tail[i] = rank >= tail_skip;
+                    }
+                }
+                // drop a non-resident expert only if EVERY entry naming it is tail
+                for i in 0..m * k {
+                    let e = ids[i] as usize;
+                    if e >= n_expert || held[e] {
+                        continue;
+                    }
+                    let all_tail = (0..m * k).filter(|&j| ids[j] == ids[i]).all(|j| tail[j]);
+                    if all_tail {
+                        ids[i] = u32::MAX;
+                        wts[i] = 0.0;
+                    }
+                }
+            }
             let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_expert];
             for t in 0..m {
                 for j in 0..k {
-                    by_expert[topk_ids[t * k + j] as usize].push((t, topk_weights[t * k + j]));
+                    let e = ids[t * k + j] as usize;
+                    if e < n_expert {
+                        by_expert[e].push((t, wts[t * k + j]));
+                    }
                 }
             }
             let x = Arc::new(self.buf(latent)?);
@@ -7961,6 +8056,37 @@ pub fn device_buffer_len(t: &TensorHandle) -> Option<usize> {
 
 #[cfg(all(test, cuda_kernels))]
 mod tests {
+
+    #[test]
+    fn bench_q8_0_gemv_bw() {
+        let ((_b, _guard), _cpu) = (backend(), backend_cpu::CpuBackend::default());
+        for (n, k) in [(4096usize, 3072usize), (120832, 3072), (1536, 3072)] {
+            let bytes = n * (k / 32) * 34;
+            let host = vec![0x35u8; bytes]; // arbitrary q8_0 blocks
+            let w = DeviceBuffer::from_bytes(&host).unwrap();
+            let x = vec![0.01f32; k];
+            let dx = DeviceBuffer::from_slice(&x).unwrap();
+            let out = DeviceBuffer::alloc(n).unwrap();
+            let mut ms = 0f32;
+            let r = unsafe {
+                ffi::lk_cuda_bench_gemv_q8_0(
+                    dx.as_ptr(),
+                    w.as_ptr() as *const u8,
+                    out.as_mut_ptr(),
+                    k as i32,
+                    n as i32,
+                    20,
+                    &mut ms,
+                )
+            };
+            assert_eq!(r, 0);
+            let gbps = (bytes as f64) / 1e9 / (ms as f64 / 1e3);
+            eprintln!(
+                "q8_0 gemv m=1 n={n} k={k}: {ms:.3} ms, {gbps:.1} GB/s (weight {} MB)",
+                bytes >> 20
+            );
+        }
+    }
 
     #[test]
     fn peer_compute_moe_matches_local() {

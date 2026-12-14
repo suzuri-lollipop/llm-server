@@ -89,6 +89,17 @@ struct Args {
     /// CUDA: disable the NUMA CPU expert tier (stream misses over PCIe instead).
     #[arg(long)]
     no_cpu_experts: bool,
+    /// CUDA: lossy decode routing (Basalt --route-tail-skip R). Skip a non-resident
+    /// expert when every window entry naming it ranks R or lower by router weight
+    /// (0-based of top-k). Fewer missed experts -> faster decode, small accuracy
+    /// trade. 0 = off; try 8..15 for top-16. Decode windows only.
+    #[arg(long, default_value_t = 0)]
+    route_tail_skip: usize,
+    /// CUDA: lossy decode routing (Basalt --route-prior L). Add L to the selection
+    /// score of GPU-resident experts so top-k prefers them (higher tier hit rate);
+    /// weights stay the router's own. 0 = off. Decode windows only.
+    #[arg(long, default_value_t = 0.0)]
+    route_prior: f32,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 8080)]
@@ -113,6 +124,14 @@ fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
     let args = Args::parse();
+    // Lossy decode routing knobs read by the CUDA backend per step.
+    if args.route_tail_skip > 0 {
+        std::env::set_var("LK_ROUTE_TAIL_SKIP", args.route_tail_skip.to_string());
+    }
+    if args.route_prior > 0.0 {
+        std::env::set_var("LK_ROUTE_PRIOR", args.route_prior.to_string());
+    }
+
     models::install_global();
     #[cfg(feature = "cuda")]
     let mut cuda_backend: Option<Arc<backend_cuda::CudaBackend>> = None;

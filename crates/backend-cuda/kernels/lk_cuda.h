@@ -35,7 +35,7 @@ int lk_hy4_hc_pre_f32(const float * x, const float * w_fn, const float * base_pr
                       float s_pre, float s_post, float magnitude, float hc_eps, float rms_eps,
                       int n_tokens, int hc, int n, float * scratch, float * cur, float * post);
 int lk_hy4_route_topk(const float * logits, const float * bias, int n_tokens, int n_experts, int k,
-                      int router_sigmoid, int normalize, float scale, uint32_t * out_ids, float * out_weights);
+                      int router_sigmoid, int normalize, float scale, uint32_t * out_ids, float * out_weights, const int * held, float prior);
 int lk_mla_absorb_q8(const float * q, const uint8_t * wkb, float * out, int n_tokens, int n_heads, int nope, int kv_lora, int rope);
 int lk_mla_vproj_q8(const float * a, const uint8_t * wvb, float * out, int n_tokens, int n_heads, int value_mla, int kv_lora);
 int lk_kv_write_single(const float * k, float * kc, const int * slots, int n_tokens, int row_len);
