@@ -44,6 +44,8 @@ void * lk_cuda_malloc_on(int device, size_t bytes);
 int lk_cuda_free_on(int device, void * p);
 int lk_cuda_enable_peer(int from, int to);
 int lk_cuda_peer_selftest(int peer_dev);
+int lk_cuda_peer_verify_tail(const void * peer_ptr, size_t bytes);
+int lk_cuda_pci_bus_id(int device, char * buf, int len);
 int lk_cuda_peer_free(int device, size_t * free_bytes, size_t * total_bytes);
 int lk_cuda_memcpy_to_peer(void * dst, const void * src, size_t bytes);
 const char * lk_cuda_last_error(void);

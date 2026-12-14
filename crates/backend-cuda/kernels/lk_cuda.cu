@@ -2875,6 +2875,10 @@ __global__ void k_peer_probe(const float * __restrict__ src, float * __restrict_
     if (i < n) dst[i] = src[i];
 }
 extern "C" int lk_cuda_peer_selftest(int peer_dev) {
+    // Two checks: (1) a small kernel read validates basic P2P routing;
+    // (2) a large allocation read near its end validates that the peer BAR1
+    // window covers the whole tier (with BAR1=256MB and no Resizable BAR,
+    // reads beyond the window return garbage even though small reads pass).
     const int N = 256;
     float *loc = nullptr, *rem = nullptr;
     if (cudaMalloc(&loc, N * sizeof(float)) != cudaSuccess) return 1;
@@ -2894,5 +2898,58 @@ extern "C" int lk_cuda_peer_selftest(int peer_dev) {
     }
     cudaFree(loc);
     lk_cuda_free_on(peer_dev, rem);
+    if (!ok) return 1;
+
+    // large-allocation check: 512MB, read the last 256 floats (offset 512MB-1KB)
+    const size_t BIG = 512UL << 20;
+    float *big = (float *) lk_cuda_malloc_on(peer_dev, BIG);
+    if (!big) return 1; // cannot even allocate beyond the BAR1 window
+    float *bl = nullptr;
+    if (cudaMalloc(&bl, N * sizeof(float)) != cudaSuccess) { lk_cuda_free_on(peer_dev, big); return 1; }
+    long tail = (long) (BIG / sizeof(float)) - N;
+    for (int i = 0; i < N; ++i) h[i] = (float) i * 0.75f + 3.f;
+    ok = 0;
+    if (cudaMemcpy(big + tail, h, N * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess) {
+        cudaMemset(bl, 0, N * sizeof(float));
+        k_peer_probe<<<1, N>>>(big + tail, bl, N);
+        if (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
+            cudaMemcpy(out, bl, N * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            ok = 1;
+            for (int i = 0; i < N; ++i) if (out[i] != h[i]) { ok = 0; break; }
+        }
+    }
+    cudaFree(bl);
+    lk_cuda_free_on(peer_dev, big);
     return ok ? 0 : 1;
+}
+
+// Verify a kernel can read the TAIL of an existing peer allocation: write a
+// pattern there via the copy engine, read it back with a kernel, compare.
+// Detects the BAR1-window limit on the actual tier buffer (small reads pass
+// while reads beyond the window return garbage).
+extern "C" int lk_cuda_peer_verify_tail(const void * peer_ptr, size_t bytes) {
+    const int N = 256;
+    if (bytes < (size_t) N * sizeof(float)) return 1;
+    float *loc = nullptr;
+    if (cudaMalloc(&loc, N * sizeof(float)) != cudaSuccess) return 1;
+    float h[N], out[N];
+    for (int i = 0; i < N; ++i) h[i] = (float) i * 0.75f + 3.f;
+    const float *tail = (const float *) ((const uint8_t *) peer_ptr + bytes - (size_t) N * sizeof(float));
+    int ok = 0;
+    if (cudaMemcpy((void *) tail, h, N * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess) {
+        cudaMemset(loc, 0, N * sizeof(float));
+        k_peer_probe<<<1, N>>>(tail, loc, N);
+        if (cudaGetLastError() == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess &&
+            cudaMemcpy(out, loc, N * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            ok = 1;
+            for (int i = 0; i < N; ++i) if (out[i] != h[i]) { ok = 0; break; }
+        }
+    }
+    cudaFree(loc);
+    return ok ? 0 : 1;
+}
+
+// PCI bus id of a CUDA device (for reading its BAR1 size from sysfs).
+extern "C" int lk_cuda_pci_bus_id(int device, char * buf, int len) {
+    return cudaDeviceGetPCIBusId(buf, len, device) == cudaSuccess ? 0 : 1;
 }

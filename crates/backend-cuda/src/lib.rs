@@ -45,6 +45,8 @@ mod ffi {
         pub fn lk_cuda_free_on(device: i32, p: *mut c_void) -> i32;
         pub fn lk_cuda_enable_peer(from: i32, to: i32) -> i32;
         pub fn lk_cuda_peer_selftest(peer_dev: i32) -> i32;
+        pub fn lk_cuda_peer_verify_tail(peer_ptr: *const c_void, bytes: usize) -> i32;
+        pub fn lk_cuda_pci_bus_id(device: i32, buf: *mut i8, len: i32) -> i32;
         pub fn lk_cuda_peer_free(device: i32, free: *mut usize, total: *mut usize) -> i32;
         pub fn lk_cuda_memcpy_to_peer(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn lk_cuda_last_error() -> *const c_char;
@@ -663,6 +665,12 @@ mod ffi {
         -1
     }
     pub fn lk_cuda_peer_selftest(_: i32) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_peer_verify_tail(_: *const c_void, _: usize) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_pci_bus_id(_: i32, _: *mut i8, _: i32) -> i32 {
         -1
     }
     pub fn lk_cuda_peer_free(_: i32, _: *mut usize, _: *mut usize) -> i32 {
@@ -2712,6 +2720,31 @@ impl CudaBackend {
         Ok(dst as *const u8)
     }
 
+    /// BAR1 size of a device from sysfs (the P2P-mappable window).
+    fn peer_bar1_bytes(&self, device: i32) -> Option<usize> {
+        let mut buf = [0i8; 64];
+        if unsafe { ffi::lk_cuda_pci_bus_id(device, buf.as_mut_ptr(), buf.len() as i32) } != 0 {
+            return None;
+        }
+        let id: String = buf
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8 as char)
+            .collect();
+        let id = id.trim().to_lowercase();
+        let path = format!("/sys/bus/pci/devices/{id}/resource");
+        let text = std::fs::read_to_string(path).ok()?;
+        // line 1 (0-based) is BAR1: start end flags
+        let line = text.lines().nth(1)?;
+        let mut it = line.split_whitespace();
+        let start = usize::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+        let end = usize::from_str_radix(it.next()?.trim_start_matches("0x"), 16).ok()?;
+        if end < start || end == 0 {
+            return None;
+        }
+        Some(end - start + 1)
+    }
+
     /// Try to allocate expert slots on another GPU (P2P). Returns None when
     /// there is no second device or peer access is unavailable.
     fn alloc_peer_tier(&self, slot_bytes: usize, reserve_bytes: usize) -> Option<PeerSlots> {
@@ -2741,12 +2774,39 @@ impl CudaBackend {
                 );
                 continue;
             }
-            let slots = free.saturating_sub(reserve_bytes) / slot_bytes.max(1);
+            let mut slots = free.saturating_sub(reserve_bytes) / slot_bytes.max(1);
+            // P2P reads only cover the peer's BAR1 window; without Resizable
+            // BAR that is ~256MB, so a larger tier reads garbage beyond it.
+            // Cap the tier to BAR1 (full VRAM once ReBAR is enabled).
+            if let Some(bar1) = self.peer_bar1_bytes(peer) {
+                let cap = (bar1 / 10 * 9) / slot_bytes.max(1);
+                if cap < slots {
+                    eprintln!("peer GPU {peer}: BAR1 {} MiB caps the peer tier to {cap} slots (enable Resizable BAR for the full tier)", bar1 >> 20);
+                    slots = cap;
+                }
+            }
+            if let Ok(v) = std::env::var("LK_PEER_SLOTS") {
+                if let Ok(n) = v.parse::<usize>() {
+                    slots = slots.min(n);
+                }
+            }
             if slots == 0 {
                 continue;
             }
-            let ptr = unsafe { ffi::lk_cuda_malloc_on(peer, slots * slot_bytes) };
+            let bytes = slots * slot_bytes;
+            let ptr = unsafe { ffi::lk_cuda_malloc_on(peer, bytes) };
             if ptr.is_null() {
+                continue;
+            }
+            // verify a kernel can read the TAIL of the actual tier buffer:
+            // without Resizable BAR the BAR1 window covers only the first
+            // ~256MB and reads beyond it return garbage
+            if unsafe { ffi::lk_cuda_peer_verify_tail(ptr as *const c_void, bytes) } != 0 {
+                eprintln!(
+                    "peer GPU {peer}: kernel read of the tier tail FAILED (BAR1 window too small; \
+                     enable Resizable BAR / NVreg_EnableResizableBar=1); disabling the peer tier"
+                );
+                unsafe { ffi::lk_cuda_free_on(peer, ptr) };
                 continue;
             }
             return Some(PeerSlots {
@@ -5763,39 +5823,94 @@ mod tests {
         let blob_bytes = 3 * n * (k / 64) * 36;
         let mut host = vec![0u8; blob_bytes];
         let mut rng = backend_cpu::SmallRng::new(7);
-        for v in host.iter_mut() { *v = rng.next_u64() as u8; }
-        for chunk in host.chunks_mut(36) { for sc in &mut chunk[..4] { if *sc & 0x7f == 0x7f { *sc &= !0x80; } } }
+        for v in host.iter_mut() {
+            *v = rng.next_u64() as u8;
+        }
+        for chunk in host.chunks_mut(36) {
+            for sc in &mut chunk[..4] {
+                if *sc & 0x7f == 0x7f {
+                    *sc &= !0x80;
+                }
+            }
+        }
         assert_eq!(unsafe { ffi::lk_cuda_enable_peer(0, 1) }, 0);
-        assert_eq!(unsafe { ffi::lk_cuda_peer_selftest(1) }, 0, "selftest");
+        // Without Resizable BAR the large-allocation self-test fails (BAR1
+        // window); peer tier is unusable there, so skip the peer comparison.
+        if unsafe { ffi::lk_cuda_peer_selftest(1) } != 0 {
+            eprintln!("peer self-test failed (BAR1 window / no ReBAR); skipping peer read test");
+            return;
+        }
         let peer = unsafe { ffi::lk_cuda_malloc_on(1, blob_bytes) };
         assert!(!peer.is_null());
-        assert_eq!(unsafe { ffi::lk_cuda_memcpy_to_peer(peer, host.as_ptr() as *const _, blob_bytes) }, 0);
+        assert_eq!(
+            unsafe { ffi::lk_cuda_memcpy_to_peer(peer, host.as_ptr() as *const _, blob_bytes) },
+            0
+        );
         // also verify the warm path: async copy_fill on the COPY stream
         let peer2 = unsafe { ffi::lk_cuda_malloc_on(1, blob_bytes) };
-        assert_eq!(unsafe { ffi::lk_cuda_copy_fill(peer2, host.as_ptr() as *const _, blob_bytes) }, 0);
+        assert_eq!(
+            unsafe { ffi::lk_cuda_copy_fill(peer2, host.as_ptr() as *const _, blob_bytes) },
+            0
+        );
         unsafe { ffi::lk_cuda_synchronize() };
         let mut back = vec![0u8; blob_bytes];
-        assert_eq!(unsafe { ffi::lk_cuda_memcpy_d2h(back.as_mut_ptr() as *mut _, peer2, blob_bytes) }, 0);
+        assert_eq!(
+            unsafe { ffi::lk_cuda_memcpy_d2h(back.as_mut_ptr() as *mut _, peer2, blob_bytes) },
+            0
+        );
         eprintln!("copy_fill warm path readback matches: {}", back == host);
         let local = DeviceBuffer::from_bytes(&host).unwrap();
         let x = rng_vec(m * k, 2);
         let dx = DeviceBuffer::from_slice(&x).unwrap();
-        let sc = vec![1.0f32; 4]; let d_sc = DeviceBuffer::from_slice(&sc).unwrap();
+        let sc = vec![1.0f32; 4];
+        let d_sc = DeviceBuffer::from_slice(&sc).unwrap();
         let gt: Vec<i32> = (0..16).map(|t| if t < m { t as i32 } else { 0 }).collect();
         let d_gt = DeviceBuffer::from_slice_bytemuck(&gt).unwrap();
-        let gm = vec![m as i32]; let d_gm = DeviceBuffer::from_slice_bytemuck(&gm).unwrap();
-        let gp0 = vec![0i32]; let d_gp0 = DeviceBuffer::from_slice_bytemuck(&gp0).unwrap();
-        let w = vec![0.5f32; m]; let d_w = DeviceBuffer::from_slice(&w).unwrap();
+        let gm = vec![m as i32];
+        let d_gm = DeviceBuffer::from_slice_bytemuck(&gm).unwrap();
+        let gp0 = vec![0i32];
+        let d_gp0 = DeviceBuffer::from_slice_bytemuck(&gp0).unwrap();
+        let w = vec![0.5f32; m];
+        let d_w = DeviceBuffer::from_slice(&w).unwrap();
         let mut outs = Vec::new();
         for (name, ptr) in [("local", local.as_ptr() as usize), ("peer", peer as usize)] {
             let pb: Vec<u8> = ptr.to_ne_bytes().to_vec();
             let d_p = DeviceBuffer::from_bytes(&pb).unwrap();
             let act = DeviceBuffer::alloc(m * n).unwrap();
             let out = DeviceBuffer::zeroed(m * k).unwrap();
-            unsafe { ffi::lk_moe_nvfp4_gate_up_tiled(dx.as_ptr(), d_p.as_ptr() as *const *const u8, d_sc.as_ptr(), d_gt.as_ptr() as *const i32, d_gm.as_ptr() as *const i32, d_gp0.as_ptr() as *const i32, act.as_mut_ptr(), 1, k as i32, n as i32, 10.0) };
-            unsafe { ffi::lk_moe_nvfp4_down_tiled(d_p.as_ptr() as *const *const u8, d_sc.as_ptr(), act.as_ptr(), d_gt.as_ptr() as *const i32, d_gm.as_ptr() as *const i32, d_gp0.as_ptr() as *const i32, d_w.as_ptr(), out.as_mut_ptr(), 1, k as i32, n as i32) };
+            unsafe {
+                ffi::lk_moe_nvfp4_gate_up_tiled(
+                    dx.as_ptr(),
+                    d_p.as_ptr() as *const *const u8,
+                    d_sc.as_ptr(),
+                    d_gt.as_ptr() as *const i32,
+                    d_gm.as_ptr() as *const i32,
+                    d_gp0.as_ptr() as *const i32,
+                    act.as_mut_ptr(),
+                    1,
+                    k as i32,
+                    n as i32,
+                    10.0,
+                )
+            };
+            unsafe {
+                ffi::lk_moe_nvfp4_down_tiled(
+                    d_p.as_ptr() as *const *const u8,
+                    d_sc.as_ptr(),
+                    act.as_ptr(),
+                    d_gt.as_ptr() as *const i32,
+                    d_gm.as_ptr() as *const i32,
+                    d_gp0.as_ptr() as *const i32,
+                    d_w.as_ptr(),
+                    out.as_mut_ptr(),
+                    1,
+                    k as i32,
+                    n as i32,
+                )
+            };
             unsafe { ffi::lk_cuda_stream_synchronize() };
-            let a = act.to_vec(m*n).unwrap(); let o = out.to_vec(m*k).unwrap();
+            let a = act.to_vec(m * n).unwrap();
+            let o = out.to_vec(m * k).unwrap();
             eprintln!("{name}: act[0..3]={:?} out[0..3]={:?}", &a[..3], &o[..3]);
             outs.push((a, o));
         }
