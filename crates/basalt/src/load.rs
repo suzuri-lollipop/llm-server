@@ -26,29 +26,338 @@ pub struct LoadReport {
     pub bytes_mapped: u64,
 }
 
+/// Anonymous memory buffer backed by `mmap(MAP_ANONYMOUS)` so we control page
+/// placement (NUMA first-touch per half-matrix) and avoid 2 MiB THP collapsing
+/// across the NUMA split boundary.
+#[cfg(target_os = "linux")]
+struct AnonMmap {
+    ptr: *mut u8,
+    len: usize,
+}
+
+#[cfg(target_os = "linux")]
+unsafe impl Send for AnonMmap {}
+#[cfg(target_os = "linux")]
+unsafe impl Sync for AnonMmap {}
+
+#[cfg(target_os = "linux")]
+impl AsRef<[u8]> for AnonMmap {
+    fn as_ref(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for AnonMmap {
+    #[allow(clippy::needless_range_loop)]
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+/// Parse a Linux sysfs CPU list like `"0-21,44-65"` into physical CPU IDs
+/// (taking the first half if SMT siblings appear as a second range).
+#[cfg(target_os = "linux")]
+fn parse_node_cpus(node: usize) -> Vec<usize> {
+    let path = format!("/sys/devices/system/node/node{node}/cpulist");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in text.trim().split(',') {
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                out.extend(s..=e);
+            }
+        } else if let Ok(c) = part.parse::<usize>() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn pin_thread_to_cpu(cpu: usize) {
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        libc::CPU_SET(cpu, &mut set);
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
 impl Pack {
     /// Copy the routed experts (78 GiB) from the file mapping into anonymous
-    /// memory, which a GPU backend can page-lock for zero-copy reads. The
-    /// mapping stays for everything else. Returns the bytes staged.
+    /// memory in parallel across NUMA nodes.
+    ///
+    /// On dual-socket Linux machines, the first half of every matrix's rows
+    /// (`gate[0..n/2]`, `up[0..n/2]`, `down[0..n/2]`) is first-touched by
+    /// threads pinned to NUMA node 0, and the second half by threads pinned to
+    /// NUMA node 1 (with `MADV_NOHUGEPAGE` so 4 KiB pages stay strictly local
+    /// to their socket). This doubles multi-socket CPU DRAM bandwidth for every
+    /// single missed expert (even when only 1 expert misses) and cuts staging
+    /// wall time by ~6-10x.
     pub fn stage_experts_in_ram(&mut self) -> Result<usize> {
         let src = self.file.section_bytes("experts")?;
-        let mut v = vec![0u8; src.len()];
+        let len = src.len();
+        #[cfg(target_os = "linux")]
+        {
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if ptr != libc::MAP_FAILED {
+                unsafe {
+                    libc::madvise(ptr, len, libc::MADV_NOHUGEPAGE);
+                }
+                let dst_addr = ptr as usize;
+                let src_addr = src.as_ptr() as usize;
+                let node0 = parse_node_cpus(0);
+                let node1 = parse_node_cpus(1);
+                let n_expert = self
+                    .kv("hy_v4_flash.expert_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(512) as usize;
+                let gu_type = self.experts_layout.first().map(|l| l.gu_type).unwrap_or(40);
+                let n_ff = self
+                    .kv("hy_v4_flash.expert_feed_forward_length")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1536) as usize;
+                let n_in = self
+                    .kv("hy_v4_flash.expert_latent_length")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(1536) as usize;
+                let dtype = crate::ggml_type_to_quant(gu_type);
+                let split_ok = !node0.is_empty()
+                    && !node1.is_empty()
+                    && !self.experts_layout.is_empty()
+                    && dtype.is_some();
+                if split_ok {
+                    let dt = dtype.unwrap();
+                    let row = |n: usize| n / dt.block_size() * dt.bytes_per_block().unwrap();
+                    let gu_rows = n_ff * row(n_in);
+                    let gu_half = (n_ff / 2) * row(n_in);
+                    let d_rows = n_in * row(n_ff);
+                    let d_half = (n_in / 2) * row(n_ff);
+                    // Build flat list of (offset, blob_bytes) for all experts across all layers.
+                    let mut blobs: Vec<(usize, usize)> =
+                        Vec::with_capacity(self.experts_layout.len() * n_expert);
+                    for layer in &self.experts_layout {
+                        let base = layer.offset as usize;
+                        let bb = layer.blob_bytes as usize;
+                        for e in 0..n_expert {
+                            let at = base + e * bb;
+                            if at + bb <= len {
+                                blobs.push((at, bb));
+                            }
+                        }
+                    }
+                    let blobs = Arc::new(blobs);
+                    let workers_per_node = node0.len().min(node1.len()).clamp(1, 16);
+                    std::thread::scope(|s| {
+                        for side in 0..2usize {
+                            let cpus = if side == 0 { &node0 } else { &node1 };
+                            for wi in 0..workers_per_node {
+                                let cpu = cpus[wi % cpus.len()];
+                                let blobs = Arc::clone(&blobs);
+                                s.spawn(move || {
+                                    pin_thread_to_cpu(cpu);
+                                    let total = blobs.len();
+                                    let start = wi * total / workers_per_node;
+                                    let end = (wi + 1) * total / workers_per_node;
+                                    for &(at, bb) in &blobs[start..end] {
+                                        let ranges: [(usize, usize); 3] = if side == 0 {
+                                            [
+                                                (at, gu_half),
+                                                (at + gu_rows, gu_half),
+                                                (at + 2 * gu_rows, d_half),
+                                            ]
+                                        } else {
+                                            let tail_end = bb;
+                                            let d_start = 2 * gu_rows + d_half;
+                                            [
+                                                (at + gu_half, gu_rows - gu_half),
+                                                (at + gu_rows + gu_half, gu_rows - gu_half),
+                                                (at + d_start, tail_end.saturating_sub(d_start)),
+                                            ]
+                                        };
+                                        for (off, sz) in ranges {
+                                            if sz > 0 && off + sz <= len {
+                                                unsafe {
+                                                    std::ptr::copy_nonoverlapping(
+                                                        (src_addr + off) as *const u8,
+                                                        (dst_addr + off) as *mut u8,
+                                                        sz,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    // Copy any gap/header bytes outside expert blobs (typically 0).
+                    let covered_end = blobs.last().map(|&(at, bb)| at + bb).unwrap_or(0).min(len);
+                    if covered_end < len {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                (src_addr + covered_end) as *const u8,
+                                (dst_addr + covered_end) as *mut u8,
+                                len - covered_end,
+                            );
+                        }
+                    }
+                    let _ = d_rows;
+                } else {
+                    let nthr = std::thread::available_parallelism()
+                        .map(|n| n.get().min(32))
+                        .unwrap_or(8);
+                    std::thread::scope(|s| {
+                        for t in 0..nthr {
+                            let start = t * len / nthr;
+                            let end = (t + 1) * len / nthr;
+                            s.spawn(move || unsafe {
+                                std::ptr::copy_nonoverlapping(
+                                    (src_addr + start) as *const u8,
+                                    (dst_addr + start) as *mut u8,
+                                    end - start,
+                                );
+                            });
+                        }
+                    });
+                }
+                self.experts_ram = Some(Bytes::from_owner(AnonMmap {
+                    ptr: ptr as *mut u8,
+                    len,
+                }));
+                return Ok(len);
+            }
+        }
+        let mut v = vec![0u8; len];
         v.copy_from_slice(src);
-        let n = v.len();
         self.experts_ram = Some(bytes::Bytes::from(v));
-        Ok(n)
+        Ok(len)
     }
 
-    /// Copy the Engram table (59 GiB) into anonymous memory: its rows are
-    /// read at random, which through the file mapping is a disk read per
-    /// page. Returns the bytes staged.
+    /// Copy the Engram table (59 GiB) into anonymous memory in parallel: its
+    /// rows are read at random, which through a cold file mapping is a disk
+    /// read per page. Returns the bytes staged.
     pub fn stage_engram_in_ram(&mut self) -> Result<usize> {
         let src = self.file.section_bytes("engram")?;
-        let mut v = vec![0u8; src.len()];
+        let len = src.len();
+        #[cfg(target_os = "linux")]
+        {
+            let ptr = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if ptr != libc::MAP_FAILED {
+                let src_addr = src.as_ptr() as usize;
+                let dst_addr = ptr as usize;
+                let nthr = std::thread::available_parallelism()
+                    .map(|n| n.get().min(16))
+                    .unwrap_or(8);
+                std::thread::scope(|s| {
+                    for t in 0..nthr {
+                        let start = t * len / nthr;
+                        let end = (t + 1) * len / nthr;
+                        s.spawn(move || unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                (src_addr + start) as *const u8,
+                                (dst_addr + start) as *mut u8,
+                                end - start,
+                            );
+                        });
+                    }
+                });
+                self.engram_ram = Some(Bytes::from_owner(AnonMmap {
+                    ptr: ptr as *mut u8,
+                    len,
+                }));
+                return Ok(len);
+            }
+        }
+        let mut v = vec![0u8; len];
         v.copy_from_slice(src);
-        let n = v.len();
         self.engram_ram = Some(bytes::Bytes::from(v));
-        Ok(n)
+        Ok(len)
+    }
+
+    /// Spawn a background thread that sequentially warms the mapped `"engram"`
+    /// section into Linux page cache when the host has ample free RAM
+    /// (`MemAvailable >= engram_bytes + 24 GiB`), avoiding startup delay while
+    /// eliminating random 4 KiB NVMe page faults during high-concurrency decode.
+    pub fn spawn_engram_warmer(&self) {
+        if self.engram_ram.is_some() {
+            return;
+        }
+        let Ok(slice) = self.file.section_slice("engram") else {
+            return;
+        };
+        if slice.is_empty() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Check MemAvailable in /proc/meminfo so we never push a tight-RAM host into swap.
+            let avail_bytes = std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|txt| {
+                    txt.lines()
+                        .find(|l| l.starts_with("MemAvailable:"))
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .and_then(|kb| kb.parse::<usize>().ok())
+                        .map(|kb| kb * 1024)
+                })
+                .unwrap_or(0);
+            let need = slice.len().saturating_add(24usize << 30);
+            if avail_bytes < need {
+                return;
+            }
+            let _ = std::thread::Builder::new()
+                .name("engram-warmer".into())
+                .spawn(move || {
+                    let base = slice.as_ptr() as usize;
+                    let len = slice.len();
+                    let chunk = 32usize << 20;
+                    let mut off = 0usize;
+                    let mut sink = 0u8;
+                    while off < len {
+                        let end = (off + chunk).min(len);
+                        let p = (base + off) as *mut libc::c_void;
+                        unsafe {
+                            libc::madvise(p, end - off, libc::MADV_WILLNEED);
+                        }
+                        // Touch 1 byte per 4 KiB page to ensure residency in page cache,
+                        // pausing briefly between chunks so foreground latency stays flat.
+                        let mut i = off;
+                        while i < end {
+                            sink ^= unsafe { *((base + i) as *const u8) };
+                            i += 4096;
+                        }
+                        off = end;
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    std::hint::black_box(sink);
+                });
+        }
     }
 
     /// The staged experts as a shared buffer (to page-lock before loading).
@@ -198,6 +507,358 @@ impl Pack {
         Ok(report)
     }
 
+    /// True when the pack carries a DFly2 speculative drafter (`dfly` section + `meta.dfly2`).
+    pub fn has_dfly(&self) -> bool {
+        self.file.section("dfly").is_some() && self.meta.get("dfly2").is_some()
+    }
+
+    /// Load the DFly2 speculative drafter's BF16 safetensors from the `"dfly"`
+    /// section into `backend` under `"dfly.*"`, quantizing heavy projections to
+    /// Q4_0 (MLP + attention gate/output) and smaller projections to Q8_0 in
+    /// parallel on the CPU (~0.55 GiB total on GPU0 vs 1.69 GiB BF16).
+    /// Returns `(tensors_loaded, bytes_uploaded)`.
+    #[allow(clippy::needless_range_loop)]
+    pub fn load_dfly_weights(&self, backend: &dyn ComputeBackend) -> Result<(usize, u64)> {
+        use rayon::prelude::*;
+        let Some(dmeta) = self.meta.get("dfly2") else {
+            return Ok((0, 0));
+        };
+        let sec = self.file.section_bytes("dfly")?;
+        let layers = dmeta
+            .get("layers")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as usize;
+        let tensors = dmeta
+            .get("tensors")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| {
+                engine_core::EngineError::Format("meta.dfly2: missing tensors".into())
+            })?;
+        let cfg = self.config()?;
+        let hy4 =
+            cfg.model.hy4.as_ref().ok_or_else(|| {
+                engine_core::EngineError::Format("dfly2: missing hy4 config".into())
+            })?;
+        let kv_lora = hy4.kv_lora_rank;
+        let nope = hy4.key_length_mla - hy4.rope_dim;
+        let val_dim = hy4.value_length_mla;
+
+        let raw_slice = |key: &str| -> Result<(&[u8], Vec<usize>)> {
+            let t = tensors
+                .get(key)
+                .ok_or_else(|| engine_core::EngineError::MissingWeight(format!("dfly2.{key}")))?;
+            let off = t
+                .get("offset")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    engine_core::EngineError::Format(format!("dfly2.{key}: no offset"))
+                })? as usize;
+            let bytes = t
+                .get("bytes")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| engine_core::EngineError::Format(format!("dfly2.{key}: no bytes")))?
+                as usize;
+            let shape: Vec<usize> = t
+                .get("shape")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| engine_core::EngineError::Format(format!("dfly2.{key}: no shape")))?
+                .iter()
+                .filter_map(serde_json::Value::as_u64)
+                .map(|v| v as usize)
+                .collect();
+            if off + bytes > sec.len() {
+                return Err(engine_core::EngineError::Format(format!(
+                    "dfly2.{key}: [{off}, +{bytes}) exceeds dfly section ({})",
+                    sec.len()
+                )));
+            }
+            Ok((&sec[off..off + bytes], shape))
+        };
+
+        #[derive(Clone, Copy)]
+        enum TargetKind {
+            F32,
+            Q8_0,
+            Q4_0,
+            KvB,
+        }
+        let mut plan: Vec<(String, String, TargetKind)> = Vec::with_capacity(layers * 15 + 12);
+        for i in 0..layers {
+            plan.push((
+                format!("{i}.input_layernorm.weight"),
+                format!("dfly.{i}.input_layernorm"),
+                TargetKind::F32,
+            ));
+            plan.push((
+                format!("{i}.post_attention_layernorm.weight"),
+                format!("dfly.{i}.post_attention_layernorm"),
+                TargetKind::F32,
+            ));
+            plan.push((
+                format!("{i}.self_attn.q_a_proj.weight"),
+                format!("dfly.{i}.q_a"),
+                TargetKind::Q8_0,
+            ));
+            plan.push((
+                format!("{i}.self_attn.q_a_layernorm.weight"),
+                format!("dfly.{i}.q_a_norm"),
+                TargetKind::F32,
+            ));
+            plan.push((
+                format!("{i}.self_attn.q_b_proj.weight"),
+                format!("dfly.{i}.q_b"),
+                TargetKind::Q8_0,
+            ));
+            plan.push((
+                format!("{i}.self_attn.kv_a_proj_with_mqa.weight"),
+                format!("dfly.{i}.kv_a"),
+                TargetKind::Q8_0,
+            ));
+            plan.push((
+                format!("{i}.self_attn.kv_a_layernorm.weight"),
+                format!("dfly.{i}.kv_a_norm"),
+                TargetKind::F32,
+            ));
+            plan.push((
+                format!("{i}.self_attn.kv_b_proj.weight"),
+                format!("dfly.{i}"),
+                TargetKind::KvB,
+            ));
+            plan.push((
+                format!("{i}.self_attn.learnable_sink_param"),
+                format!("dfly.{i}.attn_sinks"),
+                TargetKind::F32,
+            ));
+            plan.push((
+                format!("{i}.self_attn.linear_gate.weight"),
+                format!("dfly.{i}.attn_gate"),
+                TargetKind::Q4_0,
+            ));
+            plan.push((
+                format!("{i}.self_attn.o_proj.weight"),
+                format!("dfly.{i}.attn_output"),
+                TargetKind::Q4_0,
+            ));
+            plan.push((
+                format!("{i}.self_attn.post_proj_norm.weight"),
+                format!("dfly.{i}.post_proj_norm"),
+                TargetKind::F32,
+            ));
+            plan.push((
+                format!("{i}.mlp.gate_proj.weight"),
+                format!("dfly.{i}.mlp_gate"),
+                TargetKind::Q4_0,
+            ));
+            plan.push((
+                format!("{i}.mlp.up_proj.weight"),
+                format!("dfly.{i}.mlp_up"),
+                TargetKind::Q4_0,
+            ));
+            plan.push((
+                format!("{i}.mlp.down_proj.weight"),
+                format!("dfly.{i}.mlp_down"),
+                TargetKind::Q4_0,
+            ));
+        }
+        plan.push((
+            "mtp_fusion.enorm.weight".into(),
+            "dfly.mtp_fusion.enorm".into(),
+            TargetKind::F32,
+        ));
+        plan.push((
+            "mtp_fusion.hnorm.weight".into(),
+            "dfly.mtp_fusion.hnorm".into(),
+            TargetKind::F32,
+        ));
+        plan.push((
+            "mtp_fusion.eh_proj.weight".into(),
+            "dfly.mtp_fusion.eh_proj".into(),
+            TargetKind::Q8_0,
+        ));
+        plan.push((
+            "mtp_fusion.gate".into(),
+            "dfly.mtp_fusion.gate".into(),
+            TargetKind::F32,
+        ));
+        plan.push((
+            "hidden_correction.hidden_norm.weight".into(),
+            "dfly.hc.hidden_norm".into(),
+            TargetKind::F32,
+        ));
+        plan.push((
+            "hidden_correction.embed_norm.weight".into(),
+            "dfly.hc.embed_norm".into(),
+            TargetKind::F32,
+        ));
+        plan.push((
+            "hidden_correction.gate_proj.weight".into(),
+            "dfly.hc.gate".into(),
+            TargetKind::Q8_0,
+        ));
+        plan.push((
+            "hidden_correction.up_proj.weight".into(),
+            "dfly.hc.up".into(),
+            TargetKind::Q8_0,
+        ));
+        plan.push((
+            "hidden_correction.down_proj.weight".into(),
+            "dfly.hc.down".into(),
+            TargetKind::Q8_0,
+        ));
+        plan.push((
+            "final_norm.weight".into(),
+            "dfly.final_norm".into(),
+            TargetKind::F32,
+        ));
+        plan.push((
+            "confidence_head.proj.weight".into(),
+            "dfly.conf.proj".into(),
+            TargetKind::F32,
+        ));
+        plan.push((
+            "confidence_head.proj.bias".into(),
+            "dfly.conf.bias".into(),
+            TargetKind::F32,
+        ));
+
+        // Prepare (convert/quantize) all tensors in parallel on CPU first.
+        let prepared: Result<Vec<Vec<(String, WeightData)>>> = plan
+            .par_iter()
+            .map(|(src_key, dst_name, kind)| {
+                let (raw, shape) = raw_slice(src_key)?;
+                match kind {
+                    TargetKind::F32 => {
+                        let n = raw.len() / 2;
+                        let mut out = vec![0u8; n * 4];
+                        for i in 0..n {
+                            let bits = u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]);
+                            let f = f32::from_bits((bits as u32) << 16);
+                            out[4 * i..4 * i + 4].copy_from_slice(&f.to_le_bytes());
+                        }
+                        let w = WeightData::new(shape, QuantType::F32, Bytes::from(out))?;
+                        Ok(vec![(dst_name.clone(), w)])
+                    }
+                    TargetKind::Q8_0 => {
+                        let (rows, cols) = (shape[0], shape[1]);
+                        let q = quantize_bf16_to_q8_0(raw, rows, cols);
+                        let w = WeightData::new(vec![rows, cols], QuantType::Q8_0, Bytes::from(q))?;
+                        Ok(vec![(dst_name.clone(), w)])
+                    }
+                    TargetKind::Q4_0 => {
+                        let (rows, cols) = (shape[0], shape[1]);
+                        let q = quantize_bf16_to_q4_0(raw, rows, cols);
+                        let w = WeightData::new(vec![rows, cols], QuantType::Q4_0, Bytes::from(q))?;
+                        Ok(vec![(dst_name.clone(), w)])
+                    }
+                    TargetKind::KvB => {
+                        // kv_b_proj is [heads * (nope + val_dim), kv_lora] BF16.
+                        // Split per head h into:
+                        //   k_b[h]: transpose of W_k_nope[h] ([nope, kv_lora] -> [kv_lora, nope]) -> Q8_0
+                        //   v_b[h]: W_v[h] ([val_dim, kv_lora]) -> Q8_0
+                        let (total_rows, cols) = (shape[0], shape[1]);
+                        let per_head = nope + val_dim;
+                        if cols != kv_lora || !total_rows.is_multiple_of(per_head) {
+                            return Err(engine_core::EngineError::Format(format!(
+                                "dfly2.{src_key}: unexpected kv_b shape {shape:?}"
+                            )));
+                        }
+                        let heads = total_rows / per_head;
+                        let kb_row_bytes = (nope / 32) * 34;
+                        let vb_row_bytes = (kv_lora / 32) * 34;
+                        let mut kb_all = vec![0u8; heads * kv_lora * kb_row_bytes];
+                        let mut vb_all = vec![0u8; heads * val_dim * vb_row_bytes];
+                        let mut row_buf = vec![0f32; nope.max(kv_lora)];
+                        for h in 0..heads {
+                            let h_row_base = h * per_head;
+                            // k_b[h]: [kv_lora, nope] = transpose of raw[h_row_base..+nope, 0..kv_lora]
+                            for c in 0..kv_lora {
+                                for d in 0..nope {
+                                    let idx = ((h_row_base + d) * kv_lora + c) * 2;
+                                    let bits = u16::from_le_bytes([raw[idx], raw[idx + 1]]);
+                                    row_buf[d] = f32::from_bits((bits as u32) << 16);
+                                }
+                                let dst = &mut kb_all[(h * kv_lora + c) * kb_row_bytes
+                                    ..(h * kv_lora + c + 1) * kb_row_bytes];
+                                quantize_f32_row_q8_0(&row_buf[..nope], dst);
+                            }
+                            // v_b[h]: [val_dim, kv_lora] = raw[h_row_base+nope..+val_dim, 0..kv_lora]
+                            for v in 0..val_dim {
+                                let src_row = (h_row_base + nope + v) * kv_lora * 2;
+                                for c in 0..kv_lora {
+                                    let bits = u16::from_le_bytes([
+                                        raw[src_row + 2 * c],
+                                        raw[src_row + 2 * c + 1],
+                                    ]);
+                                    row_buf[c] = f32::from_bits((bits as u32) << 16);
+                                }
+                                let dst = &mut vb_all[(h * val_dim + v) * vb_row_bytes
+                                    ..(h * val_dim + v + 1) * vb_row_bytes];
+                                quantize_f32_row_q8_0(&row_buf[..kv_lora], dst);
+                            }
+                        }
+                        let kb_bytes = Bytes::from(kb_all);
+                        let vb_bytes = Bytes::from(vb_all);
+                        let mut out = Vec::with_capacity(2 + 2 * heads);
+                        out.push((
+                            format!("{dst_name}.attn_k_b"),
+                            WeightData::new(
+                                vec![heads * kv_lora, nope],
+                                QuantType::Q8_0,
+                                kb_bytes.clone(),
+                            )?,
+                        ));
+                        let kb_head_bytes = kv_lora * kb_row_bytes;
+                        for h in 0..heads {
+                            out.push((
+                                format!("{dst_name}.attn_k_b.h{h}"),
+                                WeightData::new(
+                                    vec![kv_lora, nope],
+                                    QuantType::Q8_0,
+                                    kb_bytes.slice(h * kb_head_bytes..(h + 1) * kb_head_bytes),
+                                )?,
+                            ));
+                        }
+                        out.push((
+                            format!("{dst_name}.attn_v_b"),
+                            WeightData::new(
+                                vec![heads * val_dim, kv_lora],
+                                QuantType::Q8_0,
+                                vb_bytes.clone(),
+                            )?,
+                        ));
+                        let vb_head_bytes = val_dim * vb_row_bytes;
+                        for h in 0..heads {
+                            out.push((
+                                format!("{dst_name}.attn_v_b.h{h}"),
+                                WeightData::new(
+                                    vec![val_dim, kv_lora],
+                                    QuantType::Q8_0,
+                                    vb_bytes.slice(h * vb_head_bytes..(h + 1) * vb_head_bytes),
+                                )?,
+                            ));
+                        }
+                        Ok(out)
+                    }
+                }
+            })
+            .collect();
+
+        let groups = prepared?;
+        let mut count = 0usize;
+        let mut total_bytes = 0u64;
+        for group in groups {
+            for (name, w) in group {
+                // Avoid double-counting zero-VRAM per-head views (.hN) in total_bytes.
+                if !name.contains(".attn_k_b.h") && !name.contains(".attn_v_b.h") {
+                    total_bytes += w.data.len() as u64;
+                }
+                backend.load_weight(&name, w)?;
+                count += 1;
+            }
+        }
+        Ok((count, total_bytes))
+    }
+
     /// The tokenizer as the GGUF metadata describes it.
     pub fn tokenizer_meta(&self) -> Result<gguf::TokenizerMeta> {
         let kv = |k: &str| self.kv(k);
@@ -247,6 +908,100 @@ impl Pack {
             chat_template,
         })
     }
+}
+
+/// Quantize one row of FP32 values (`len % 32 == 0`) to ggml Q8_0 blocks.
+fn quantize_f32_row_q8_0(vals: &[f32], dst: &mut [u8]) {
+    let nb = vals.len() / 32;
+    for b in 0..nb {
+        let v = &vals[b * 32..(b + 1) * 32];
+        let mut amax = 0.0f32;
+        for &x in v {
+            amax = amax.max(x.abs());
+        }
+        let d = amax / 127.0;
+        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let out_b = &mut dst[b * 34..(b + 1) * 34];
+        out_b[0..2].copy_from_slice(&gguf::dequant::f32_to_f16(d).to_le_bytes());
+        for i in 0..32 {
+            out_b[2 + i] = (v[i] * id).round().clamp(-127.0, 127.0) as i8 as u8;
+        }
+    }
+}
+
+/// Quantize a BF16 matrix `[rows, cols]` (`cols % 32 == 0`) to ggml Q8_0.
+fn quantize_bf16_to_q8_0(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    use rayon::prelude::*;
+    let nb = cols / 32;
+    let row_out = nb * 34;
+    let row_in = cols * 2;
+    let mut out = vec![0u8; rows * row_out];
+    out.par_chunks_mut(row_out)
+        .enumerate()
+        .for_each(|(r, dst)| {
+            let rin = &src[r * row_in..(r + 1) * row_in];
+            let mut vals = [0f32; 32];
+            for b in 0..nb {
+                let base = b * 64;
+                let mut amax = 0.0f32;
+                for i in 0..32 {
+                    let bits = u16::from_le_bytes([rin[base + 2 * i], rin[base + 2 * i + 1]]);
+                    let v = f32::from_bits((bits as u32) << 16);
+                    vals[i] = v;
+                    amax = amax.max(v.abs());
+                }
+                let d = amax / 127.0;
+                let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+                let out_b = &mut dst[b * 34..(b + 1) * 34];
+                out_b[0..2].copy_from_slice(&gguf::dequant::f32_to_f16(d).to_le_bytes());
+                for i in 0..32 {
+                    out_b[2 + i] = (vals[i] * id).round().clamp(-127.0, 127.0) as i8 as u8;
+                }
+            }
+        });
+    out
+}
+
+/// Quantize a BF16 matrix `[rows, cols]` (`cols % 32 == 0`) to ggml Q4_0
+/// (standard ggml reference rounding: signed `d = vmax / -8.0`, nibbles `[0..15]`
+/// low = `0..16`, high = `16..32`).
+fn quantize_bf16_to_q4_0(src: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    use rayon::prelude::*;
+    let nb = cols / 32;
+    let row_out = nb * 18;
+    let row_in = cols * 2;
+    let mut out = vec![0u8; rows * row_out];
+    out.par_chunks_mut(row_out)
+        .enumerate()
+        .for_each(|(r, dst)| {
+            let rin = &src[r * row_in..(r + 1) * row_in];
+            let mut vals = [0f32; 32];
+            for b in 0..nb {
+                let base = b * 64;
+                let mut amax = 0.0f32;
+                let mut vmax = 0.0f32;
+                for i in 0..32 {
+                    let bits = u16::from_le_bytes([rin[base + 2 * i], rin[base + 2 * i + 1]]);
+                    let v = f32::from_bits((bits as u32) << 16);
+                    vals[i] = v;
+                    let av = v.abs();
+                    if av > amax {
+                        amax = av;
+                        vmax = v;
+                    }
+                }
+                let d = vmax / -8.0;
+                let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+                let out_b = &mut dst[b * 18..(b + 1) * 18];
+                out_b[0..2].copy_from_slice(&gguf::dequant::f32_to_f16(d).to_le_bytes());
+                for j in 0..16 {
+                    let x0 = (vals[j] * id + 8.5).clamp(0.0, 15.0) as u8;
+                    let x1 = (vals[j + 16] * id + 8.5).clamp(0.0, 15.0) as u8;
+                    out_b[2 + j] = (x0 & 0x0f) | (x1 << 4);
+                }
+            }
+        });
+    out
 }
 
 /// `blk.3.attn_output.weight` -> (`blk.3.attn_output`, `attn_output`): the

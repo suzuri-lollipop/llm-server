@@ -18,6 +18,22 @@ float lk_gemv_q4_k(const uint8_t * src, const float * x, int k);
 /* NVFP4 row (blocks of 64: 4 UE4M3 scales, 32 E2M1 codes) dot x. */
 float lk_gemv_nvfp4(const uint8_t * src, const float * x, int k);
 
+/* Batched NVFP4 expert kernels for NUMA-partitioned row ranges [row_start..row_end).
+ * Reads each NVFP4 weight row ONCE across all m <= 8 tokens in the chunk.
+ *   gate_up: act_out[t * n + j] = silu(min(g, limit)) * clamp(u, -limit, limit)
+ *   down:    out_acc[tok_idx[t] * hidden + i] += d * s_down * weights[t]
+ */
+void lk_nvfp4_gate_up_rows(const uint8_t * gate, const uint8_t * up,
+                           float s_gate, float s_up, float limit,
+                           const float * x_mat, int m, int k, int n,
+                           int row_start, int row_end, float * act_out);
+
+void lk_nvfp4_down_rows(const uint8_t * down, float s_down,
+                        const float * weights, const float * act_mat,
+                        int m, int n, int hidden,
+                        int row_start, int row_end,
+                        const int * tok_idx, float * out_acc);
+
 #ifdef __cplusplus
 }
 #endif

@@ -287,6 +287,40 @@ pub trait ComputeBackend: Send + Sync {
     /// `x * s`, element-wise.
     fn scale(&self, x: &TensorHandle, s: f32) -> Result<TensorHandle>;
 
+    /// `x + s`, element-wise.
+    fn add_scalar(&self, x: &TensorHandle, s: f32) -> Result<TensorHandle> {
+        if s == 0.0 {
+            return Ok(x.clone());
+        }
+        let (r, c) = (x.shape()[0], x.shape()[1]);
+        self.add(x, &self.host_tensor(r, c, vec![s; r * c])?)
+    }
+
+    /// Rotary position embedding on the trailing `rot_dim` of every `head_dim`
+    /// head in `x` `[T, heads * head_dim]` using `RopeType::Norm`; the leading
+    /// `head_dim - rot_dim` channels pass through unchanged.
+    #[allow(clippy::too_many_arguments)]
+    fn rope_tail(
+        &self,
+        x: &TensorHandle,
+        positions: &[u32],
+        heads: usize,
+        head_dim: usize,
+        rot_dim: usize,
+        theta: f32,
+    ) -> Result<TensorHandle> {
+        let t = x.shape()[0];
+        let flat = self.reshape(x, t * heads, head_dim)?;
+        let (front, back) = self.split_cols(&flat, head_dim - rot_dim)?;
+        let tail_pos: Vec<u32> = positions
+            .iter()
+            .flat_map(|&p| std::iter::repeat_n(p, heads))
+            .collect();
+        let rotated = self.rope(&back, &tail_pos, theta, RopeType::Norm, rot_dim, rot_dim)?;
+        let both = self.concat_cols(&front, &rotated)?;
+        self.reshape(&both, t, heads * head_dim)
+    }
+
     /// Gated DeltaNet log decay per head: `a_log * softplus(alpha + dt_bias)`
     /// for `alpha` `[T, H]` and the per-head vectors `dt_bias`, `a_log`
     /// (`[H]` or `[1, H]`). Keeping this on the device avoids a host round
@@ -513,6 +547,83 @@ pub trait ComputeBackend: Send + Sync {
         Ok(None)
     }
 
+    /// Fused Hy4-flash identity hyper-connection pre-mixer:
+    /// `flat = rmsnorm_plain(x, rms_eps)`, `mixes = linear(flat, fn_prefix)`,
+    /// `pre = sigmoid(mixes[:hc] * s_pre + base_pre) + hc_eps`,
+    /// `post = magnitude * sigmoid(mixes[hc:] * s_post + base_post) + hc_eps`,
+    /// `cur = sum_i x_i * pre_i`.
+    /// Returns `None` when the backend cannot fuse it.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_hc_pre(
+        &self,
+        x: &TensorHandle,
+        fn_prefix: &str,
+        base_pre: &str,
+        base_post: &str,
+        s_pre: f32,
+        s_post: f32,
+        hc: usize,
+        magnitude: f32,
+        hc_eps: f32,
+        rms_eps: f32,
+        profile: KernelDispatchProfile,
+    ) -> Result<Option<(TensorHandle, TensorHandle)>> {
+        let _ = (
+            x, fn_prefix, base_pre, base_post, s_pre, s_post, hc, magnitude, hc_eps, rms_eps,
+            profile,
+        );
+        Ok(None)
+    }
+
+    /// Hy4-flash router top-k on the device: sigmoid/softmax probabilities,
+    /// additive selection bias (from `bias_prefix`), top-k selection, optional
+    /// normalization and scaling. Returns `(ids, weights)` of length `T * k`.
+    /// Returns `None` to fall back to host routing.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_route_topk(
+        &self,
+        logits: &TensorHandle,
+        bias_prefix: &str,
+        k: usize,
+        router_sigmoid: bool,
+        normalize: bool,
+        scale: f32,
+    ) -> Result<Option<(Vec<u32>, Vec<f32>)>> {
+        let _ = (logits, bias_prefix, k, router_sigmoid, normalize, scale);
+        Ok(None)
+    }
+
+    /// Hy4-flash latent MoE combined with the data-independent shared expert
+    /// (`routed_up(moe_blob(latent)) + shared_down(silu_mul(g_sh, u_sh))`).
+    /// Backends override this to overlap GPU0 local experts, GPU1 peer experts,
+    /// GPU0 shared expert, and NUMA CPU missed experts concurrently.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_moe_ffn(
+        &self,
+        latent: &TensorHandle,
+        g_sh: &TensorHandle,
+        u_sh: &TensorHandle,
+        experts_prefix: &str,
+        routed_up_prefix: &str,
+        shared_down_prefix: &str,
+        topk_ids: &[u32],
+        topk_weights: &[f32],
+        limit: f32,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        let moe = self.moe_blob(
+            latent,
+            experts_prefix,
+            topk_ids,
+            topk_weights,
+            limit,
+            profile,
+        )?;
+        let moe = self.linear(&moe, routed_up_prefix, profile)?;
+        let shared = self.linear(&self.silu_mul(g_sh, u_sh)?, shared_down_prefix, profile)?;
+        self.add(&moe, &shared)
+    }
+
     /// Routed MoE plus the layer's shared expert: `routed + sigmoid(g) *
     /// down(silu(gate(x)) * up(x))` where `g = shared_gate_prefix . x` is the
     /// `[num_tokens, 1]` pre-activation. Backends that fuse the shared
@@ -645,6 +756,115 @@ pub trait ComputeBackend: Send + Sync {
         ctx: &ForwardContext,
     ) -> Result<TensorHandle>;
 
+    /// Optional GPU-side Hy4 sparse indexer key pooling over `cache_prefix`
+    /// (`pool_slots` length `n_pool * kpool`, `ape_prefix` `[kpool, idx_dim]`).
+    /// Returns `Ok(Some(pooled))` `[n_pool, idx_dim]` on GPU when supported.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_indexer_pool(
+        &self,
+        _cache_prefix: &str,
+        _pool_slots: &[i32],
+        _ape_prefix: &str,
+        _n_pool: usize,
+        _kpool: usize,
+        _idx_dim: usize,
+    ) -> Result<Option<TensorHandle>> {
+        Ok(None)
+    }
+
+    /// Optional GPU-side Hy4 sparse indexer scoring and exact top-`keep_pools`
+    /// selection. Returns `Ok(Some(selected_pools))` where each element is the
+    /// list of global pool indices selected for that query token.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_indexer_topk(
+        &self,
+        _iq: &TensorHandle,
+        _w: &TensorHandle,
+        _pooled: &TensorHandle,
+        _tok_seq: &[i32],
+        _tok_visible: &[i32],
+        _seq_pool_off: &[i32],
+        _heads: usize,
+        _idx_dim: usize,
+        _keep_pools: usize,
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        Ok(None)
+    }
+
+    /// Assemble a DFly2 input block `[bsz * width, hidden]` where row `b * width`
+    /// comes from `slot0[b]` and rows `b * width + 1 .. (b + 1) * width` come from
+    /// `mask_emb[0]`.
+    fn dfly_build_block(
+        &self,
+        slot0: &TensorHandle,
+        mask_emb: &TensorHandle,
+        width: usize,
+    ) -> Result<TensorHandle> {
+        let (bsz, hidden) = slot0.try_dims2("dfly slot0")?;
+        let s0 = self.get_floats(slot0)?;
+        let mk = self.get_floats(mask_emb)?;
+        let mut out = vec![0f32; bsz * width * hidden];
+        for b in 0..bsz {
+            let base = b * width * hidden;
+            out[base..base + hidden].copy_from_slice(&s0[b * hidden..(b + 1) * hidden]);
+            for r in 1..width {
+                let dst = base + r * hidden;
+                out[dst..dst + hidden].copy_from_slice(&mk[..hidden]);
+            }
+        }
+        self.host_tensor(bsz * width, hidden, out)
+    }
+
+    /// Read-only MLA attention block for DFly2 drafting: absorbs `q` through
+    /// `wk_b_prefix`, attends target layer `target_layer_prefix`'s KV cache
+    /// read-only (using `selected[b]` when non-empty, else `0..prefix_lens[b]`
+    /// via `block_tables`) PLUS the drafter's own `k_block` rows causally
+    /// (`0..=r`), and projects output through `wv_b_prefix`.
+    #[allow(clippy::too_many_arguments)]
+    fn dfly_mla_block(
+        &self,
+        q: &TensorHandle,
+        k_block: &TensorHandle,
+        target_layer_prefix: &str,
+        wk_b_prefix: &str,
+        wv_b_prefix: &str,
+        sinks_prefix: &str,
+        prefix_lens: &[i32],
+        block_tables: &[i32],
+        max_blocks_per_seq: usize,
+        block_size: usize,
+        selected: Option<&[Vec<i32>]>,
+        bsz: usize,
+        width: usize,
+        kv_lora: usize,
+        key_mla: usize,
+        nope: usize,
+        value_mla: usize,
+        scale_dim: usize,
+    ) -> Result<TensorHandle> {
+        dfly_mla_block_generic(
+            self,
+            q,
+            k_block,
+            target_layer_prefix,
+            wk_b_prefix,
+            wv_b_prefix,
+            sinks_prefix,
+            prefix_lens,
+            block_tables,
+            max_blocks_per_seq,
+            block_size,
+            selected,
+            bsz,
+            width,
+            kv_lora,
+            key_mla,
+            nope,
+            value_mla,
+            scale_dim,
+        )
+    }
+
     // --------------------------------------------------------------- KV cache
     /// Create (or resize) the paged KV cache of one layer.
     fn allocate_kv_cache(
@@ -748,6 +968,129 @@ pub fn mla_block_generic<B: ComputeBackend + ?Sized>(
         let rows: Vec<u32> = (0..t).map(|i| (i * heads + h) as u32).collect();
         let a = be.gather_rows(&attn, &rows)?;
         v_parts.push(be.linear(&a, &format!("{wv_b_prefix}.h{h}"), ctx.profile)?);
+    }
+    concat_parts(be, &v_parts)
+}
+
+/// Generic reference implementation of [`ComputeBackend::dfly_mla_block`]
+/// (reads target KV cache via `kv_read_rows` without writing to it, attends
+/// prefix + causal block rows in FP32, and applies per-head projections).
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::needless_range_loop)]
+pub fn dfly_mla_block_generic<B: ComputeBackend + ?Sized>(
+    be: &B,
+    q: &TensorHandle,
+    k_block: &TensorHandle,
+    target_layer_prefix: &str,
+    wk_b_prefix: &str,
+    wv_b_prefix: &str,
+    sinks_prefix: &str,
+    prefix_lens: &[i32],
+    block_tables: &[i32],
+    max_blocks_per_seq: usize,
+    block_size: usize,
+    selected: Option<&[Vec<i32>]>,
+    bsz: usize,
+    width: usize,
+    kv_lora: usize,
+    key_mla: usize,
+    nope: usize,
+    _value_mla: usize,
+    scale_dim: usize,
+) -> Result<TensorHandle> {
+    let t = bsz * width;
+    let heads = q.shape()[1] / key_mla;
+    let rope = key_mla - nope;
+    let row_len = kv_lora + rope;
+    let profile = KernelDispatchProfile::LowLatencySingle;
+    // Absorb q_nope per head -> [t, heads * row_len]
+    let flat = be.reshape(q, t * heads, key_mla)?;
+    let (q_nope, q_pe) = be.split_cols(&flat, nope)?;
+    let mut q_parts = Vec::with_capacity(heads);
+    for h in 0..heads {
+        let rows: Vec<u32> = (0..t).map(|i| (i * heads + h) as u32).collect();
+        let qn = be.gather_rows(&q_nope, &rows)?;
+        let qabs = be.linear(&qn, &format!("{wk_b_prefix}.h{h}"), profile)?;
+        let qpe = be.gather_rows(&q_pe, &rows)?;
+        q_parts.push(be.concat_cols(&qabs, &qpe)?);
+    }
+    let q_abs = concat_parts(be, &q_parts)?;
+    let q_f = be.get_floats(&q_abs)?;
+    let kb_f = be.get_floats(k_block)?;
+    let sinks_f = be.get_floats(&be.embedding(&[0], sinks_prefix)?)?;
+    let scale = 1.0f32 / (scale_dim as f32).sqrt();
+    let mut out_lat = vec![0f32; t * heads * kv_lora];
+    for b in 0..bsz {
+        let slots: Vec<i32> = match selected.and_then(|s| s.get(b)).filter(|v| !v.is_empty()) {
+            Some(sel) => sel.clone(),
+            None => {
+                let plen = prefix_lens[b].max(0) as usize;
+                let table = &block_tables[b * max_blocks_per_seq..];
+                (0..plen)
+                    .map(|pos| {
+                        table[pos / block_size] * block_size as i32 + (pos % block_size) as i32
+                    })
+                    .collect()
+            }
+        };
+        let pref_f = if slots.is_empty() {
+            Vec::new()
+        } else {
+            be.get_floats(&be.kv_read_rows(target_layer_prefix, &slots)?)?
+        };
+        let n_pref = slots.len();
+        for r in 0..width {
+            let ti = b * width + r;
+            let n_own = r + 1;
+            let n_tot = n_pref + n_own;
+            for h in 0..heads {
+                let qr = &q_f[(ti * heads + h) * row_len..(ti * heads + h + 1) * row_len];
+                let mut scores = Vec::with_capacity(n_tot);
+                let mut max_s = sinks_f[h];
+                for i in 0..n_tot {
+                    let kr = if i < n_pref {
+                        &pref_f[i * row_len..(i + 1) * row_len]
+                    } else {
+                        let bi = b * width + (i - n_pref);
+                        &kb_f[bi * row_len..(bi + 1) * row_len]
+                    };
+                    let mut dot = 0f32;
+                    for d in 0..row_len {
+                        dot += qr[d] * kr[d];
+                    }
+                    let sc = dot * scale;
+                    max_s = max_s.max(sc);
+                    scores.push(sc);
+                }
+                let mut denom = (sinks_f[h] - max_s).exp();
+                let mut acc = vec![0f32; kv_lora];
+                for (i, &sc) in scores.iter().enumerate() {
+                    let p = (sc - max_s).exp();
+                    denom += p;
+                    let kr = if i < n_pref {
+                        &pref_f[i * row_len..i * row_len + kv_lora]
+                    } else {
+                        let bi = b * width + (i - n_pref);
+                        &kb_f[bi * row_len..bi * row_len + kv_lora]
+                    };
+                    for d in 0..kv_lora {
+                        acc[d] += p * kr[d];
+                    }
+                }
+                let inv = 1.0 / denom;
+                let dst = &mut out_lat[(ti * heads + h) * kv_lora..(ti * heads + h + 1) * kv_lora];
+                for d in 0..kv_lora {
+                    dst[d] = acc[d] * inv;
+                }
+            }
+        }
+    }
+    let attn = be.host_tensor(t * heads, kv_lora, out_lat)?;
+    let mut v_parts = Vec::with_capacity(heads);
+    for h in 0..heads {
+        let rows: Vec<u32> = (0..t).map(|i| (i * heads + h) as u32).collect();
+        let a = be.gather_rows(&attn, &rows)?;
+        v_parts.push(be.linear(&a, &format!("{wv_b_prefix}.h{h}"), profile)?);
     }
     concat_parts(be, &v_parts)
 }

@@ -288,6 +288,22 @@ pub struct Hy4Config {
     pub engram: Option<EngramConfig>,
     /// Layers that carry a dense FFN instead of experts (`leading_dense_block_count`).
     pub dense_layers: usize,
+    /// Checkpoint-native DFly2 speculative drafter (`meta.dfly2`), if present in the pack.
+    pub dfly2: Option<Dfly2Config>,
+}
+
+/// Checkpoint-native DFly2 block drafter configuration (Hy4-flash).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dfly2Config {
+    pub num_layers: usize,
+    pub mask_token_id: u32,
+    /// Target attention layers whose KV caches the drafter reads read-only.
+    pub target_kv_layers: Vec<usize>,
+    /// Target sparse layers whose indexer selections the drafter reuses.
+    pub target_index_layers: Vec<usize>,
+    pub target_index_topk: usize,
+    /// Maximum draft tokens per block (default 5).
+    pub max_draft_tokens: usize,
 }
 
 impl Hy4Config {

@@ -13,6 +13,33 @@ extern "C" {
     fn lk_gemv_q4_0(src: *const u8, x: *const f32, k: i32) -> f32;
     fn lk_gemv_q4_k(src: *const u8, x: *const f32, k: i32) -> f32;
     fn lk_gemv_nvfp4(src: *const u8, x: *const f32, k: i32) -> f32;
+    fn lk_nvfp4_gate_up_rows(
+        gate: *const u8,
+        up: *const u8,
+        s_gate: f32,
+        s_up: f32,
+        limit: f32,
+        x_mat: *const f32,
+        m: i32,
+        k: i32,
+        n: i32,
+        row_start: i32,
+        row_end: i32,
+        act_out: *mut f32,
+    );
+    fn lk_nvfp4_down_rows(
+        down: *const u8,
+        s_down: f32,
+        weights: *const f32,
+        act_mat: *const f32,
+        m: i32,
+        n: i32,
+        hidden: i32,
+        row_start: i32,
+        row_end: i32,
+        tok_idx: *const i32,
+        out_acc: *mut f32,
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -159,6 +186,79 @@ pub fn gemv_nvfp4_avx2(src: &[u8], x: &[f32]) -> f32 {
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub unsafe fn gemv_nvfp4_ptr(src: *const u8, x: *const f32, k: usize) -> f32 {
     lk_gemv_nvfp4(src, x, k as i32)
+}
+
+/// Batched NVFP4 gate+up+SwiGLU over row range `[row_start..row_end)` for `m`
+/// tokens (`x_mat` is `[m, k]`, `act_out` is `[m, n]`). Reads weights once for
+/// up to 8 tokens.
+///
+/// # Safety
+/// Pointers must be valid for the given shapes and AVX2+FMA must be available.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn nvfp4_gate_up_rows(
+    gate: *const u8,
+    up: *const u8,
+    s_gate: f32,
+    s_up: f32,
+    limit: f32,
+    x_mat: *const f32,
+    m: usize,
+    k: usize,
+    n: usize,
+    row_start: usize,
+    row_end: usize,
+    act_out: *mut f32,
+) {
+    lk_nvfp4_gate_up_rows(
+        gate,
+        up,
+        s_gate,
+        s_up,
+        limit,
+        x_mat,
+        m as i32,
+        k as i32,
+        n as i32,
+        row_start as i32,
+        row_end as i32,
+        act_out,
+    );
+}
+
+/// Batched NVFP4 down projection + weighted accumulation over row range
+/// `[row_start..row_end)` for `m` tokens (`act_mat` is `[m, n]`, `out_acc` is
+/// `[total_tokens, hidden]`). Disjoint `[row_start..row_end)` ranges are safe
+/// across threads without atomics.
+///
+/// # Safety
+/// Pointers must be valid for the given shapes and AVX2+FMA must be available.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn nvfp4_down_rows(
+    down: *const u8,
+    s_down: f32,
+    weights: *const f32,
+    act_mat: *const f32,
+    m: usize,
+    n: usize,
+    hidden: usize,
+    row_start: usize,
+    row_end: usize,
+    tok_idx: *const i32,
+    out_acc: *mut f32,
+) {
+    lk_nvfp4_down_rows(
+        down,
+        s_down,
+        weights,
+        act_mat,
+        m as i32,
+        n as i32,
+        hidden as i32,
+        row_start as i32,
+        row_end as i32,
+        tok_idx,
+        out_acc,
+    );
 }
 #[cfg(test)]
 mod nvfp4_tests {

@@ -1,0 +1,23 @@
+{
+  "agentMode": "auto",
+  "toolPermission": "always-proceed",
+  "enableTerminalSandbox": false,
+  "allowNonWorkspaceAccess": true,
+  "model": "Gemini 4 Neon (XHigh)",
+  "colorScheme": "tokyo night",
+  "trustedWorkspaces": [
+    "/home/suzuri/projects/llm-server"
+  ],
+  "permissions": {
+    "allow": [
+      "command(*)",
+      "read_file(*)",
+      "write_file(*)",
+      "read_url(*)",
+      "execute_url(*)",
+      "mcp(*)"
+    ],
+    "ask": [],
+    "deny": []
+  }
+}

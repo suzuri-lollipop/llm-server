@@ -21,15 +21,18 @@ pub mod tensor;
 pub mod weights;
 
 pub use backend::{
-    mla_block_generic, AttentionMetadata, ComputeBackend, ForwardContext, KernelDispatchProfile,
-    MatmulKernel,
+    dfly_mla_block_generic, mla_block_generic, AttentionMetadata, ComputeBackend, ForwardContext,
+    KernelDispatchProfile, MatmulKernel,
 };
 pub use config::{
-    EngineConfig, EngramConfig, Hy4Config, ModelConfig, PleConfig, PreemptionMode, QuantType,
-    Qwen4Config, RopeType, SamplingParams, SchedulerConfig,
+    Dfly2Config, EngineConfig, EngramConfig, Hy4Config, ModelConfig, PleConfig, PreemptionMode,
+    QuantType, Qwen4Config, RopeType, SamplingParams, SchedulerConfig,
 };
 pub use error::EngineError;
-pub use model::{CausalLM, SupportsMTP, SupportsMoE, SupportsRecurrentState, SupportsVision};
+pub use model::{
+    CausalLM, DraftProposal, SupportsMTP, SupportsMoE, SupportsRecurrentState, SupportsVision,
+    VerifyForwardOutput,
+};
 pub use registry::{ModelFactory, ModelRegistry};
 pub use sequence::{SequenceRequest, SequenceStatus, StopReason};
 pub use tensor::{TensorHandle, TensorId};

@@ -142,6 +142,7 @@ pub fn read_config(file: &GgufFile) -> Result<EngineConfig> {
         dense_layers: ak("leading_dense_block_count")
             .and_then(GgufValue::as_u64)
             .unwrap_or(0) as usize,
+        dfly2: None,
     };
     let max_heads = head_counts.iter().copied().max().unwrap_or(1);
     let model = ModelConfig {

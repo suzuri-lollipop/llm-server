@@ -124,6 +124,14 @@ impl ForwardStream {
         StreamTicket { rx }
     }
 
+    /// Run an arbitrary closure serialized on the forward stream thread.
+    pub fn run<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&dyn ComputeBackend) -> Result<T> + Send + 'static,
+    ) -> StreamTicket<T> {
+        self.submit(f)
+    }
+
     /// Queue a model forward. `attn` must already carry `seq_ids` / `history`.
     pub fn submit_forward(
         &self,
@@ -134,6 +142,26 @@ impl ForwardStream {
         low_latency: bool,
     ) -> StreamTicket<TensorHandle> {
         self.submit(move |b| model.forward(&input_ids, &positions, &attn.context(b, low_latency)))
+    }
+
+    /// Queue an export/verify forward (for DFly2 speculative decoding).
+    pub fn submit_forward_export(
+        &self,
+        model: Arc<dyn engine_core::CausalLM>,
+        input_ids: Vec<u32>,
+        positions: Vec<u32>,
+        attn: OwnedAttentionMetadata,
+        logit_rows: Vec<u32>,
+        low_latency: bool,
+    ) -> StreamTicket<engine_core::VerifyForwardOutput> {
+        self.submit(move |b| {
+            model.forward_export(
+                &input_ids,
+                &positions,
+                &attn.context(b, low_latency),
+                &logit_rows,
+            )
+        })
     }
 
     pub fn submit_sample(

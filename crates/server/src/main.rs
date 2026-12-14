@@ -58,23 +58,37 @@ struct Args {
     /// Dequantize all weights to FP32 at load.
     #[arg(long)]
     f32_weights: bool,
-    /// Do not copy a pack's experts into page-locked RAM (they are then
-    /// uploaded per use).
+    /// Do not copy a pack's experts into RAM (read from mmap instead).
     #[arg(long)]
     no_stage_experts: bool,
+    /// Stage the 59 GiB Engram table into anonymous RAM at startup (default:
+    /// off — warms asynchronously into page cache in the background when RAM allows).
+    #[arg(long)]
+    stage_engram: bool,
+    /// Disable background page-cache warming of the 59 GiB Engram table.
+    #[arg(long)]
+    no_warm_engram: bool,
+    /// Page-lock the full 78 GiB experts buffer with cudaHostRegister at
+    /// startup (off by default to avoid a ~30s startup stall).
+    #[arg(long)]
+    pin_experts: bool,
     /// GPU slots for resident experts (default: all that fit above the reserve).
     #[arg(long)]
     expert_slots: Option<usize>,
     /// MiB of GPU memory to leave free when sizing the expert tier.
-    #[arg(long, default_value_t = 3072)]
+    #[arg(long, default_value_t = 2560)]
     vram_reserve_mib: usize,
     /// Basalt routing profile (.prof) to warm the expert tier with.
     #[arg(long)]
     expert_profile: Option<String>,
     /// CUDA: the CPU computes the experts that are not GPU-resident (from
-    /// page-locked RAM) instead of streaming them over PCIe.
+    /// NUMA-striped RAM) instead of streaming them over PCIe. Auto-enabled for
+    /// `.basalt` models with `--host-experts` unless `--no-cpu-experts` is set.
     #[arg(long)]
     cpu_experts: bool,
+    /// CUDA: disable the NUMA CPU expert tier (stream misses over PCIe instead).
+    #[arg(long)]
+    no_cpu_experts: bool,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
     #[arg(long, default_value_t = 8080)]
@@ -85,6 +99,10 @@ struct Args {
     /// Run forwards on a dedicated stream thread (overlap scheduler).
     #[arg(long, default_value_t = true)]
     overlap: bool,
+    /// Maximum DFly2 speculative draft tokens per round (default: 5 when the
+    /// `.basalt` pack includes a DFly2 drafter; pass `--spec 0` to disable).
+    #[arg(long)]
+    spec: Option<usize>,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -102,14 +120,21 @@ fn main() -> anyhow::Result<()> {
         "cuda" => {
             #[cfg(feature = "cuda")]
             {
+                let is_basalt_model = args.model.ends_with(".basalt");
+                let use_cpu_experts = !args.no_cpu_experts
+                    && (args.cpu_experts || (args.host_experts && is_basalt_model));
                 let b = Arc::new(backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
                     device: args.device,
                     host_experts: args.host_experts,
-                    cpu_experts: args.cpu_experts,
+                    cpu_experts: use_cpu_experts,
                     ..Default::default()
                 })?);
                 use engine_core::ComputeBackend as _;
-                tracing::info!("backend: {}", b.device_description());
+                tracing::info!(
+                    cpu_experts = use_cpu_experts,
+                    "backend: {}",
+                    b.device_description()
+                );
                 cuda_backend = Some(b.clone());
                 b
             }
@@ -139,29 +164,49 @@ fn main() -> anyhow::Result<()> {
     let (mut config, model, mut tokenizer) = if is_basalt {
         let mut pack = basalt::Pack::open(&args.model)?;
         let config = pack.config()?;
-        // the GPU reads experts directly from page-locked RAM (zero copy)
+        // Stage routed experts into NUMA-striped anonymous RAM in parallel.
         if args.backend == "cuda" && !args.no_stage_experts {
             let t = std::time::Instant::now();
             let bytes = pack.stage_experts_in_ram()?;
-            if let Some(ram) = pack.experts_ram() {
-                backend.register_host_memory(ram.as_ptr(), ram.len())?;
+            if args.pin_experts {
+                if let Some(ram) = pack.experts_ram() {
+                    backend.register_host_memory(ram.as_ptr(), ram.len())?;
+                }
             }
             tracing::info!(
                 gib = bytes as f64 / 1073741824.0,
                 secs = t.elapsed().as_secs_f64(),
-                "experts staged in RAM and page-locked"
+                pinned = args.pin_experts,
+                "experts staged in NUMA-striped RAM"
             );
-            // the Engram table is read by random rows: keep it in RAM too
-            let t = std::time::Instant::now();
-            let bytes = pack.stage_engram_in_ram()?;
-            tracing::info!(
-                gib = bytes as f64 / 1073741824.0,
-                secs = t.elapsed().as_secs_f64(),
-                "engram table staged in RAM"
-            );
+            if args.stage_engram {
+                let t = std::time::Instant::now();
+                let bytes = pack.stage_engram_in_ram()?;
+                tracing::info!(
+                    gib = bytes as f64 / 1073741824.0,
+                    secs = t.elapsed().as_secs_f64(),
+                    "engram table staged in RAM"
+                );
+            } else if !args.no_warm_engram {
+                pack.spawn_engram_warmer();
+            }
         }
         let model = engine_core::registry::build_global(&config, "")?;
         let report = pack.load_weights(backend.as_ref())?;
+        let want_spec = args
+            .spec
+            .unwrap_or_else(|| if pack.has_dfly() { 5 } else { 0 });
+        if want_spec > 0 && pack.has_dfly() {
+            let td = std::time::Instant::now();
+            let (dtensors, dbytes) = pack.load_dfly_weights(backend.as_ref())?;
+            tracing::info!(
+                tensors = dtensors,
+                gib = dbytes as f64 / 1073741824.0,
+                secs = td.elapsed().as_secs_f64(),
+                max_draft = want_spec,
+                "DFly2 speculative drafter loaded (Q8_0/Q4_0 projections)"
+            );
+        }
         // the GPU keeps the most routed experts resident (a fixed slot pool)
         #[cfg(feature = "cuda")]
         if let Some(cuda) = cuda_backend.clone() {
@@ -191,7 +236,9 @@ fn main() -> anyhow::Result<()> {
                 if let Some(prof) = &args.expert_profile {
                     let w =
                         cuda.warm_expert_tier_from_profile(std::path::Path::new(prof), &|l, e| {
-                            let b = cuda.weight_blob(&format!("blk.{}.experts.{e}.blob", l + 1))?;
+                            // l is already the blk index (warm_expert_tier_from_profile
+                            // converts the profile's 0-based MoE layer to blk index)
+                            let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
                             Ok((b.as_ptr(), b.len()))
                         })?;
                     tracing::info!(warmed = w, "expert tier warmed from the routing profile");
@@ -266,12 +313,20 @@ fn main() -> anyhow::Result<()> {
         tokenizer.eos_token_id
     );
     let eos = tokenizer.eos_token_id;
+    let spec_k = args.spec.unwrap_or_else(|| {
+        if is_basalt && model.supports_dfly2(backend.as_ref()) {
+            5
+        } else {
+            0
+        }
+    });
     let handle = engine_thread::EngineHandle::spawn(
         config,
         model,
         backend,
         eos,
         args.overlap,
+        spec_k,
         Arc::clone(&tokenizer),
     )?;
     let state = Arc::new(http::AppState {

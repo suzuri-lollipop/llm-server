@@ -58,6 +58,75 @@ pub trait CausalLM: Send + Sync {
     fn head_dim(&self) -> usize {
         self.config().head_dim()
     }
+
+    /// True when the model has a checkpoint-native DFly2 speculative drafter loaded.
+    fn supports_dfly2(&self, _backend: &dyn ComputeBackend) -> bool {
+        false
+    }
+
+    /// Maximum number of draft tokens per DFly2 block (0 if unsupported).
+    fn dfly2_max_draft_tokens(&self) -> usize {
+        0
+    }
+
+    /// Forward pass returning logits, post-final-norm hidden states, and target
+    /// sparse selections for `logit_rows` (indices into the flattened batch).
+    /// Used for DFly2 speculative decoding (both prefill-end export and
+    /// multi-token verification).
+    fn forward_export(
+        &self,
+        _input_ids: &[u32],
+        _positions: &[u32],
+        _ctx: &ForwardContext,
+        _logit_rows: &[u32],
+    ) -> Result<VerifyForwardOutput> {
+        Err(crate::EngineError::UnsupportedArchitecture(
+            "this model does not support export/verify forward".into(),
+        ))
+    }
+
+    /// Run one DFly2 block draft pass for a batch of `B = seeds.len()` decoding
+    /// sequences, reading the target KV caches read-only.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_dfly2(
+        &self,
+        _backend: &dyn ComputeBackend,
+        _seeds: &[u32],
+        _positions: &[u32],
+        _target_hidden: &TensorHandle,
+        _prefix_lens: &[i32],
+        _block_tables: &[i32],
+        _max_blocks_per_seq: usize,
+        _block_size: usize,
+        _target_selections: &[Vec<Vec<i32>>],
+        _max_k: usize,
+        _conf_threshold: f32,
+    ) -> Result<DraftProposal> {
+        Err(crate::EngineError::UnsupportedArchitecture(
+            "this model does not support DFly2 drafting".into(),
+        ))
+    }
+}
+
+/// Output of [`CausalLM::forward_export`] for speculative decoding.
+#[derive(Clone)]
+pub struct VerifyForwardOutput {
+    /// Vocabulary logits for the requested `logit_rows`, `[logit_rows.len(), vocab]`.
+    pub logits: TensorHandle,
+    /// Post-final-norm hidden states for `logit_rows`, `[logit_rows.len(), hidden]`.
+    pub hidden: TensorHandle,
+    /// Per DFly2 target index layer, per requested row: selected physical KV slots
+    /// (empty inner `Vec` means dense: attend all prefix positions `0..=pos`).
+    pub target_selections: Vec<Vec<Vec<i32>>>,
+}
+
+/// Draft tokens and confidence scores produced by one DFly2 block pass.
+#[derive(Clone, Debug, Default)]
+pub struct DraftProposal {
+    /// Proposed draft tokens per sequence (`tokens[b].len() <= max_k`).
+    pub tokens: Vec<Vec<u32>>,
+    /// Sigmoid acceptance probability from `confidence_head` per drafted token.
+    pub confidences: Vec<Vec<f32>>,
 }
 
 /// Image input for multimodal models.

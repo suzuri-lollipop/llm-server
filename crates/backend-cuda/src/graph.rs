@@ -372,6 +372,20 @@ impl GraphState {
 
     /// Idle-mode upload through the pinned arena (asynchronous, stream-ordered).
     fn arena_input(&self, src: &[u8], len: usize) -> Result<DeviceBuffer> {
+        if src.len() > ARENA_BYTES {
+            let device = DeviceBuffer::alloc(len)?;
+            check(
+                unsafe {
+                    ffi::lk_cuda_memcpy_h2d(
+                        device.as_mut_ptr() as *mut c_void,
+                        src.as_ptr() as *const c_void,
+                        src.len(),
+                    )
+                },
+                "h2d large input",
+            )?;
+            return Ok(device);
+        }
         let mut arena = self.arena.lock().expect("arena");
         let h = hash_bytes(src);
         if let Some((bytes, dev)) = arena.cache.get(&h) {

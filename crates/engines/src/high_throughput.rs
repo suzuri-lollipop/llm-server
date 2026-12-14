@@ -4,15 +4,58 @@
 //! A. `submit_step` / `collect_step` split a step so that the caller can
 //! overlap host-side post-processing of step N-1 (detokenization, HTTP
 //! streaming) with the forward of step N on the [`ForwardStream`].
+//!
+//! When a checkpoint-native DFly2 speculative drafter is loaded and enabled
+//! (`with_spec_k(k)` with `k > 0`), decoding steps automatically draft up to
+//! `k` candidate tokens per active sequence using read-only target KV caches
+//! and verify them losslessly in one batched target forward pass.
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use engine_core::{
-    CausalLM, ComputeBackend, EngineConfig, Result, SamplingParams, SequenceRequest,
+    CausalLM, ComputeBackend, EngineConfig, Result, SamplingParams, SequenceRequest, TensorHandle,
+    VerifyForwardOutput,
 };
+use models::dfly2::DraftPolicy;
 use scheduler::{Scheduler, SchedulerOutput, StepOutput};
 
 use crate::stream::{ForwardStream, OwnedAttentionMetadata, StreamTicket};
+
+/// Aggregate speculative decoding metrics.
+#[derive(Clone, Debug, Default)]
+pub struct SpecMetrics {
+    pub rounds: u64,
+    pub drafted: u64,
+    pub accepted: u64,
+    pub committed: u64,
+}
+
+impl SpecMetrics {
+    pub fn mean_committed(&self) -> f64 {
+        if self.rounds == 0 {
+            0.0
+        } else {
+            self.committed as f64 / self.rounds as f64
+        }
+    }
+
+    pub fn accept_rate(&self) -> f64 {
+        if self.drafted == 0 {
+            0.0
+        } else {
+            self.accepted as f64 / self.drafted as f64
+        }
+    }
+}
+
+struct SeqDflyState {
+    /// Post-`output_norm` hidden state `[1, hidden]` at the last accepted/prompt position.
+    last_hidden: TensorHandle,
+    /// Per DFly2 target index layer: sparse physical KV slots (empty = dense).
+    last_selections: Vec<Vec<i32>>,
+}
 
 pub struct HighThroughputEngine {
     config: EngineConfig,
@@ -21,17 +64,44 @@ pub struct HighThroughputEngine {
     scheduler: Scheduler,
     stream: Option<Arc<ForwardStream>>,
     /// Logits of the most recent collected step (`[n_seqs, vocab]`).
-    pub last_logits: Option<engine_core::TensorHandle>,
+    pub last_logits: Option<TensorHandle>,
     pending_batch_tokens: usize,
     /// Request ids in row order of `last_logits`.
     pub last_logits_rows: Vec<u64>,
+    /// Maximum DFly2 draft tokens per round (0 = disabled).
+    spec_k: usize,
+    /// Maximum concurrent decoding sequences to run DFly2 drafting on.
+    spec_max_batch: usize,
+    /// Per-sequence DFly2 carried state (post-norm hidden + sparse selections).
+    dfly_states: HashMap<u64, SeqDflyState>,
+    /// Online expected-tokens-per-ms draft policy for single-stream drafting.
+    draft_policy: DraftPolicy,
+    /// Speculative decoding telemetry.
+    spec_metrics: SpecMetrics,
+    /// PRNG state for lossless stochastic rejection sampling.
+    rng_state: u64,
+}
+
+enum ForwardResult {
+    Standard(StreamTicket<TensorHandle>),
+    Export {
+        ticket: StreamTicket<VerifyForwardOutput>,
+        /// For each scheduled sequence: `(start_row_in_logits, num_rows_in_logits)`.
+        row_ranges: Vec<(usize, usize)>,
+        /// Stated confidence scores of drafted tokens per request_id.
+        draft_confs: HashMap<u64, Vec<f32>>,
+        /// Wall-clock start of the round (includes draft + verify) for DraftPolicy.
+        round_start: Instant,
+        /// Number of drafting sequences in this step (1 => update single-stream policy).
+        draft_batch_size: usize,
+    },
 }
 
 /// A step that has been submitted to the stream but not collected.
 pub struct StepTicket {
     out: SchedulerOutput,
     params: Vec<SamplingParams>,
-    forward: Option<StreamTicket<engine_core::TensorHandle>>,
+    forward: Option<ForwardResult>,
 }
 
 impl HighThroughputEngine {
@@ -54,6 +124,15 @@ impl HighThroughputEngine {
         let mut scheduler = Scheduler::new(config.scheduler.clone());
         scheduler.recurrent = models::model_is_recurrent(model.as_ref());
         scheduler.set_num_blocks(blocks);
+        let spec_max_batch = std::env::var("LK_SPEC_MAX_BATCH")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(4);
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            | 1;
         Ok(Self {
             config,
             model,
@@ -63,6 +142,12 @@ impl HighThroughputEngine {
             last_logits: None,
             last_logits_rows: Vec::new(),
             pending_batch_tokens: 0,
+            spec_k: 0,
+            spec_max_batch,
+            dfly_states: HashMap::new(),
+            draft_policy: DraftPolicy::new(),
+            spec_metrics: SpecMetrics::default(),
+            rng_state: seed,
         })
     }
 
@@ -70,6 +155,30 @@ impl HighThroughputEngine {
     pub fn with_stream(mut self, stream: Arc<ForwardStream>) -> Self {
         self.stream = Some(stream);
         self
+    }
+
+    /// Enable checkpoint-native DFly2 speculative decoding up to `spec_k` draft
+    /// tokens per round (0 disables speculative decoding).
+    pub fn with_spec_k(mut self, spec_k: usize) -> Self {
+        let cap = self.model.dfly2_max_draft_tokens();
+        self.spec_k = if self.model.supports_dfly2(self.backend.as_ref()) && cap > 0 {
+            spec_k.min(cap)
+        } else {
+            0
+        };
+        self
+    }
+
+    pub fn spec_k(&self) -> usize {
+        self.spec_k
+    }
+
+    pub fn spec_metrics(&self) -> &SpecMetrics {
+        &self.spec_metrics
+    }
+
+    fn dfly_active(&self) -> bool {
+        self.spec_k > 0
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -100,6 +209,13 @@ impl HighThroughputEngine {
         self.scheduler.has_work()
     }
 
+    /// Abort a request and release its KV, recurrent, and speculative state.
+    pub fn abort(&mut self, request_id: u64) -> bool {
+        self.dfly_states.remove(&request_id);
+        self.backend.reset_recurrent_state(request_id);
+        self.scheduler.abort(request_id)
+    }
+
     /// Hot-swap the model (prefix cache must be dropped).
     pub fn swap_model(&mut self, model: Arc<dyn CausalLM>) -> Result<()> {
         if model.num_layers() != self.model.num_layers()
@@ -117,14 +233,208 @@ impl HighThroughputEngine {
             }
         }
         self.scheduler.clear_prefix_cache();
+        self.dfly_states.clear();
         self.model = model;
+        if !self.model.supports_dfly2(self.backend.as_ref()) {
+            self.spec_k = 0;
+        }
         Ok(())
+    }
+
+    /// Execute a backend closure on the forward stream (when configured) so all
+    /// CUDA ops share one thread and never race KV operations.
+    fn run_on_backend<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&dyn ComputeBackend) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        match &self.stream {
+            Some(stream) => stream.run(f).wait(),
+            None => f(self.backend.as_ref()),
+        }
+    }
+
+    /// Run DFly2 drafting for eligible decoding sequences before scheduling.
+    #[allow(clippy::type_complexity)]
+    #[allow(clippy::needless_range_loop)]
+    fn draft_for_decode_step(
+        &mut self,
+    ) -> Result<(HashMap<u64, Vec<u32>>, HashMap<u64, Vec<f32>>)> {
+        let mut draft_map = HashMap::new();
+        let mut conf_map = HashMap::new();
+        if !self.dfly_active() {
+            return Ok((draft_map, conf_map));
+        }
+        // Skip drafting when prefill work is pending in this step so prefill chunks stay full-speed.
+        let any_prefill = !self.scheduler.waiting.is_empty()
+            || self
+                .scheduler
+                .running
+                .iter()
+                .any(|e| !e.seq.is_finished() && e.seq.remaining_prefill_tokens() > 0);
+        if any_prefill {
+            return Ok((draft_map, conf_map));
+        }
+        // Collect eligible decoding sequences that have carried DFly2 hidden state.
+        let ctx_len = self.scheduler.config.context_len;
+        let pool_cap = self.scheduler.pool.num_blocks() * self.scheduler.config.block_size;
+        let mut eligible: Vec<usize> = Vec::new();
+        for (idx, e) in self.scheduler.running.iter().enumerate() {
+            if !e.seq.is_decoding() || e.seq.is_finished() {
+                continue;
+            }
+            if !self.dfly_states.contains_key(&e.seq.request_id) {
+                continue;
+            }
+            let start = e.seq.num_computed_tokens;
+            let rem_ctx = ctx_len.saturating_sub(start);
+            let rem_pool = pool_cap.saturating_sub(start);
+            let rem_max = if e.seq.sampling.max_tokens > 0 {
+                e.seq
+                    .sampling
+                    .max_tokens
+                    .saturating_sub(e.seq.generated_tokens.len())
+            } else {
+                usize::MAX
+            };
+            if rem_ctx >= 2 && rem_pool >= 2 && rem_max >= 2 {
+                eligible.push(idx);
+            }
+        }
+        let bsz = eligible.len();
+        if bsz == 0 || bsz > self.spec_max_batch {
+            return Ok((draft_map, conf_map));
+        }
+        // Scale draft window with concurrent decode batch size so total verify
+        // tokens stay in the sweet spot of GPU/CPU MoE amortization.
+        let k_cap = match bsz {
+            1 => self.spec_k,
+            2 => self.spec_k.min(4),
+            3 | 4 => self.spec_k.min(3),
+            _ => self.spec_k.min(2),
+        };
+        if k_cap == 0 {
+            return Ok((draft_map, conf_map));
+        }
+
+        let bs = self.scheduler.config.block_size;
+        let mut req_ids = Vec::with_capacity(bsz);
+        let mut seeds = Vec::with_capacity(bsz);
+        let mut positions = Vec::with_capacity(bsz);
+        let mut prefix_lens = Vec::with_capacity(bsz);
+        let mut max_blocks = 0usize;
+        let mut per_seq_k = Vec::with_capacity(bsz);
+        for &idx in &eligible {
+            let e = &self.scheduler.running[idx];
+            let start = e.seq.num_computed_tokens;
+            req_ids.push(e.seq.request_id);
+            seeds.push(e.seq.last_token());
+            positions.push(start as u32);
+            prefix_lens.push(start as i32);
+            max_blocks = max_blocks.max(e.blocks.len());
+            let rem_ctx = ctx_len.saturating_sub(start + 1);
+            let rem_pool = pool_cap.saturating_sub(start + 1);
+            let rem_max = if e.seq.sampling.max_tokens > 0 {
+                e.seq
+                    .sampling
+                    .max_tokens
+                    .saturating_sub(e.seq.generated_tokens.len() + 1)
+            } else {
+                usize::MAX
+            };
+            per_seq_k.push(k_cap.min(rem_ctx).min(rem_pool).min(rem_max));
+        }
+        let max_k = per_seq_k.iter().copied().max().unwrap_or(0);
+        if max_k == 0 {
+            return Ok((draft_map, conf_map));
+        }
+
+        let mut block_tables = vec![0i32; bsz * max_blocks];
+        for (row, &idx) in eligible.iter().enumerate() {
+            if max_blocks > 0 {
+                self.scheduler.running[idx]
+                    .blocks
+                    .write_table(&mut block_tables[row * max_blocks..(row + 1) * max_blocks]);
+            }
+        }
+        let n_sel_layers = req_ids
+            .first()
+            .and_then(|id| self.dfly_states.get(id))
+            .map(|st| st.last_selections.len())
+            .unwrap_or(0);
+        let mut target_selections: Vec<Vec<Vec<i32>>> = vec![Vec::with_capacity(bsz); n_sel_layers];
+        let mut hiddens: Vec<TensorHandle> = Vec::with_capacity(bsz);
+        for id in &req_ids {
+            let st = &self.dfly_states[id];
+            hiddens.push(st.last_hidden.clone());
+            for l in 0..n_sel_layers {
+                target_selections[l].push(st.last_selections.get(l).cloned().unwrap_or_default());
+            }
+        }
+
+        let conf_threshold = std::env::var("LK_SPEC_CONF_THRESH")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok())
+            .unwrap_or(0.25);
+        let model = Arc::clone(&self.model);
+        let proposal = self.run_on_backend(move |be| {
+            let target_hidden = if hiddens.len() == 1 {
+                hiddens[0].clone()
+            } else {
+                let cols = hiddens[0].shape()[1];
+                let mut stacked = Vec::with_capacity(hiddens.len() * cols);
+                for h in &hiddens {
+                    stacked.extend_from_slice(&be.get_floats(h)?);
+                }
+                be.host_tensor(hiddens.len(), cols, stacked)?
+            };
+            model.draft_dfly2(
+                be,
+                &seeds,
+                &positions,
+                &target_hidden,
+                &prefix_lens,
+                &block_tables,
+                max_blocks,
+                bs,
+                &target_selections,
+                max_k,
+                conf_threshold,
+            )
+        })?;
+
+        let fixed_k = std::env::var_os("LK_SPEC_FIXED_K").is_some();
+        for b in 0..bsz {
+            let id = req_ids[b];
+            let mut toks = proposal.tokens[b].clone();
+            let mut confs = proposal.confidences[b].clone();
+            let cap_b = per_seq_k[b];
+            if toks.len() > cap_b {
+                toks.truncate(cap_b);
+                confs.truncate(cap_b);
+            }
+            if bsz == 1 && !fixed_k && !confs.is_empty() {
+                let pick = self.draft_policy.choose_k(&confs);
+                toks.truncate(pick);
+                confs.truncate(pick);
+            }
+            if !toks.is_empty() {
+                draft_map.insert(id, toks);
+                conf_map.insert(id, confs);
+            }
+        }
+        Ok((draft_map, conf_map))
     }
 
     /// Plan the step and hand the forward to the stream. Returns `None` when
     /// nothing is runnable (idle).
     pub fn submit_step(&mut self) -> Result<Option<StepTicket>> {
-        let out = self.scheduler.schedule()?;
+        let round_start = Instant::now();
+        let (draft_map, draft_confs) = self.draft_for_decode_step()?;
+        let draft_batch_size = draft_map.len();
+        let out = self.scheduler.schedule_with_drafts(&draft_map)?;
+        for id in &out.preempted {
+            self.dfly_states.remove(id);
+        }
         if out.input_ids.is_empty() && out.failed.is_empty() {
             return Ok(None);
         }
@@ -158,7 +468,11 @@ impl HighThroughputEngine {
             seq_ids: Vec::new(),
             history: Vec::new(),
         };
-        // per-sequence batch context: request ids and the tokens before the batch
+        // Per-sequence batch context: request ids and only the small trailing
+        // window of prior tokens needed by n-gram modules (Engram / PLE look
+        // back at most `ngram_size - 1`, <= 8 tokens). Avoids O(L^2) cloning
+        // of full multi-K prompts on every decode step.
+        const HISTORY_WINDOW: usize = 16;
         let mut seq_ids = Vec::with_capacity(out.scheduled.len());
         let mut history: Vec<Vec<u32>> = Vec::with_capacity(out.scheduled.len());
         for s in &out.scheduled {
@@ -167,9 +481,17 @@ impl HighThroughputEngine {
                 .scheduler
                 .running_entry(s.running_index)
                 .map(|e| {
-                    let mut t = e.seq.prompt_tokens.clone();
-                    t.extend_from_slice(&e.seq.generated_tokens);
-                    t.truncate(e.seq.num_computed_tokens);
+                    let n = e.seq.num_computed_tokens;
+                    let start = n.saturating_sub(HISTORY_WINDOW);
+                    let plen = e.seq.prompt_tokens.len();
+                    let mut t = Vec::with_capacity(n - start);
+                    for p in start..n {
+                        if p < plen {
+                            t.push(e.seq.prompt_tokens[p]);
+                        } else if let Some(&tok) = e.seq.generated_tokens.get(p - plen) {
+                            t.push(tok);
+                        }
+                    }
                     t
                 })
                 .unwrap_or_default();
@@ -183,23 +505,78 @@ impl HighThroughputEngine {
         let mut attn = attn;
         attn.seq_ids = seq_ids;
         attn.history = history;
-        let forward = match &self.stream {
-            Some(stream) => stream.submit_forward(
-                Arc::clone(&self.model),
-                out.input_ids.clone(),
-                out.positions.clone(),
-                attn,
-                false,
-            ),
-            None => {
-                // Run inline on the calling thread but keep the ticket API.
-                let result = self.model.forward(
-                    &out.input_ids,
-                    &out.positions,
-                    &attn.context(self.backend.as_ref(), false),
-                );
-                StreamTicket::from_result(result)
+
+        let forward = if self.dfly_active() {
+            // Compute which flattened rows need logits + exported hidden/selections:
+            // - speculative decode seqs need ALL `1 + k` verify rows
+            // - normal emitting seqs (prefill end or non-spec decode) need only their last row
+            // - non-emitting prefill chunks need 0 rows
+            let mut logit_rows: Vec<u32> = Vec::new();
+            let mut row_ranges: Vec<(usize, usize)> = Vec::with_capacity(out.scheduled.len());
+            for s in &out.scheduled {
+                if !s.emits {
+                    row_ranges.push((0, 0));
+                } else if s.is_decode && !s.spec_drafts.is_empty() {
+                    let start = logit_rows.len();
+                    for j in 0..s.num_new_tokens {
+                        logit_rows.push((s.batch_offset + j) as u32);
+                    }
+                    row_ranges.push((start, s.num_new_tokens));
+                } else {
+                    let start = logit_rows.len();
+                    logit_rows.push((s.batch_offset + s.num_new_tokens - 1) as u32);
+                    row_ranges.push((start, 1));
+                }
             }
+            if logit_rows.is_empty() {
+                logit_rows.push((out.num_tokens() - 1) as u32);
+            }
+            let ticket = match &self.stream {
+                Some(stream) => stream.submit_forward_export(
+                    Arc::clone(&self.model),
+                    out.input_ids.clone(),
+                    out.positions.clone(),
+                    attn,
+                    logit_rows,
+                    false,
+                ),
+                None => {
+                    let result = self.model.forward_export(
+                        &out.input_ids,
+                        &out.positions,
+                        &attn.context(self.backend.as_ref(), false),
+                        &logit_rows,
+                    );
+                    StreamTicket::from_result(result)
+                }
+            };
+            ForwardResult::Export {
+                ticket,
+                row_ranges,
+                draft_confs,
+                round_start,
+                draft_batch_size,
+            }
+        } else {
+            let ticket = match &self.stream {
+                Some(stream) => stream.submit_forward(
+                    Arc::clone(&self.model),
+                    out.input_ids.clone(),
+                    out.positions.clone(),
+                    attn,
+                    false,
+                ),
+                None => {
+                    // Run inline on the calling thread but keep the ticket API.
+                    let result = self.model.forward(
+                        &out.input_ids,
+                        &out.positions,
+                        &attn.context(self.backend.as_ref(), false),
+                    );
+                    StreamTicket::from_result(result)
+                }
+            };
+            ForwardResult::Standard(ticket)
         };
         Ok(Some(StepTicket {
             out,
@@ -208,7 +585,16 @@ impl HighThroughputEngine {
         }))
     }
 
-    /// Wait for the forward, sample and advance the scheduler.
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.rng_state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Wait for the forward, verify/sample and advance the scheduler.
     pub fn collect_step(&mut self, ticket: StepTicket) -> Result<Vec<StepOutput>> {
         let StepTicket {
             out,
@@ -216,7 +602,7 @@ impl HighThroughputEngine {
             forward,
         } = ticket;
         let mut results = match forward {
-            Some(f) => {
+            Some(ForwardResult::Standard(f)) => {
                 let logits = f.wait()?;
                 self.last_logits = Some(logits.clone());
                 self.last_logits_rows = out.scheduled.iter().map(|s| s.request_id).collect();
@@ -225,12 +611,162 @@ impl HighThroughputEngine {
                         .sample_next_tokens(&logits, out.scheduled.len(), &params)?;
                 self.scheduler.update_after_forward(&out, &sampled)
             }
+            Some(ForwardResult::Export {
+                ticket,
+                row_ranges,
+                draft_confs,
+                round_start,
+                draft_batch_size,
+            }) => {
+                let export = ticket.wait()?;
+                let round_ms = round_start.elapsed().as_secs_f64() * 1000.0;
+                self.last_logits = Some(export.logits.clone());
+                self.last_logits_rows = out.scheduled.iter().map(|s| s.request_id).collect();
+
+                let total_rows = export.logits.shape()[0];
+                let vocab = export.logits.shape()[1];
+                let all_greedy = out
+                    .scheduled
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.emits)
+                    .all(|(i, _)| params[i].is_greedy());
+
+                // Fast path: GPU argmax over all exported rows (only 4*rows bytes D2H!)
+                let argmax_ids: Option<Vec<u32>> = if all_greedy {
+                    let logits_t = export.logits.clone();
+                    Some(self.run_on_backend(move |be| be.argmax(&logits_t))?)
+                } else {
+                    None
+                };
+                // Host floats only needed when at least one emitting sequence is stochastic.
+                let host_logits: Option<Vec<f32>> = if !all_greedy {
+                    let logits_t = export.logits.clone();
+                    Some(self.run_on_backend(move |be| be.get_floats(&logits_t))?)
+                } else {
+                    None
+                };
+
+                let mut committed: Vec<Vec<u32>> = Vec::with_capacity(out.scheduled.len());
+                let mut keep_rows: Vec<(u64, usize)> = Vec::new();
+                for (seq_i, s) in out.scheduled.iter().enumerate() {
+                    if !s.emits {
+                        committed.push(Vec::new());
+                        continue;
+                    }
+                    let (r0, rcnt) = row_ranges[seq_i];
+                    if s.spec_drafts.is_empty() {
+                        let tok = if let Some(ref am) = argmax_ids {
+                            am[r0]
+                        } else {
+                            let row = &host_logits.as_ref().unwrap()[r0 * vocab..(r0 + 1) * vocab];
+                            let seed = params[seq_i].seed.unwrap_or_else(|| self.next_u64());
+                            sample_row(row, &params[seq_i], seed)
+                        };
+                        committed.push(vec![tok]);
+                        keep_rows.push((s.request_id, r0));
+                        if s.is_decode && draft_batch_size == 0 && out.scheduled.len() == 1 {
+                            // Record baseline 1-token round cost for DraftPolicy.
+                            self.draft_policy.observe(&[], 0, round_ms);
+                        }
+                    } else {
+                        let k = s.spec_drafts.len();
+                        debug_assert_eq!(rcnt, 1 + k);
+                        let (toks, accepted) = if let Some(ref am) = argmax_ids {
+                            let mut a = 0usize;
+                            let mut out_toks = Vec::with_capacity(1 + k);
+                            while a < k && am[r0 + a] == s.spec_drafts[a] {
+                                out_toks.push(s.spec_drafts[a]);
+                                a += 1;
+                            }
+                            out_toks.push(am[r0 + a]);
+                            (out_toks, a)
+                        } else if params[seq_i].is_greedy() {
+                            let hl = host_logits.as_ref().unwrap();
+                            let mut a = 0usize;
+                            let mut out_toks = Vec::with_capacity(1 + k);
+                            while a < k {
+                                let row = &hl[(r0 + a) * vocab..(r0 + a + 1) * vocab];
+                                let best = argmax_slice(row);
+                                if best == s.spec_drafts[a] {
+                                    out_toks.push(s.spec_drafts[a]);
+                                    a += 1;
+                                } else {
+                                    out_toks.push(best);
+                                    break;
+                                }
+                            }
+                            if out_toks.len() == k {
+                                let row = &hl[(r0 + k) * vocab..(r0 + k + 1) * vocab];
+                                out_toks.push(argmax_slice(row));
+                            }
+                            (out_toks, a)
+                        } else {
+                            let hl = host_logits.as_ref().unwrap();
+                            let seed = params[seq_i].seed.unwrap_or_else(|| self.next_u64());
+                            verify_stochastic(hl, r0, vocab, &s.spec_drafts, &params[seq_i], seed)
+                        };
+                        self.spec_metrics.rounds += 1;
+                        self.spec_metrics.drafted += k as u64;
+                        self.spec_metrics.accepted += accepted as u64;
+                        self.spec_metrics.committed += toks.len() as u64;
+                        if draft_batch_size == 1 {
+                            if let Some(confs) = draft_confs.get(&s.request_id) {
+                                self.draft_policy.observe(confs, accepted, round_ms);
+                            }
+                        }
+                        committed.push(toks);
+                        keep_rows.push((s.request_id, r0 + accepted));
+                    }
+                }
+
+                let results = self.scheduler.update_after_verify(&out, &committed);
+
+                // Extract per-request carried DFly2 hidden state and sparse selections
+                // for sequences that are still running after this step.
+                let finished_ids: Vec<u64> = results
+                    .iter()
+                    .filter_map(|r| match r {
+                        StepOutput::Finished { request_id, .. } => Some(*request_id),
+                        _ => None,
+                    })
+                    .collect();
+                for id in &finished_ids {
+                    self.dfly_states.remove(id);
+                }
+                for (req_id, row_idx) in keep_rows {
+                    if finished_ids.contains(&req_id) {
+                        continue;
+                    }
+                    let hidden_row = if total_rows == 1 && row_idx == 0 {
+                        export.hidden.clone()
+                    } else {
+                        let h = export.hidden.clone();
+                        let r = row_idx as u32;
+                        self.run_on_backend(move |be| be.gather_rows(&h, &[r]))?
+                    };
+                    let sels: Vec<Vec<i32>> = export
+                        .target_selections
+                        .iter()
+                        .map(|layer_sels| layer_sels.get(row_idx).cloned().unwrap_or_default())
+                        .collect();
+                    self.dfly_states.insert(
+                        req_id,
+                        SeqDflyState {
+                            last_hidden: hidden_row,
+                            last_selections: sels,
+                        },
+                    );
+                }
+                results
+            }
             None => Vec::new(),
         };
         // Requests that failed admission (e.g. KV pool too small) must still
         // terminate so callers do not hang waiting for tokens.
         for (id, _why) in &out.failed {
             self.backend.reset_recurrent_state(*id);
+            self.dfly_states.remove(id);
             results.push(StepOutput::Finished {
                 request_id: *id,
                 reason: engine_core::StopReason::Cancelled,
@@ -242,6 +778,7 @@ impl HighThroughputEngine {
         for r in &results {
             if let StepOutput::Finished { request_id, .. } = r {
                 self.backend.reset_recurrent_state(*request_id);
+                self.dfly_states.remove(request_id);
             }
         }
         Ok(results)
@@ -264,4 +801,152 @@ impl HighThroughputEngine {
         }
         Ok(())
     }
+}
+
+#[inline]
+fn argmax_slice(row: &[f32]) -> u32 {
+    let mut best = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in row.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best = i;
+        }
+    }
+    best as u32
+}
+
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self(seed.max(1))
+    }
+    fn next_f32(&mut self) -> f32 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        let v = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        (v >> 40) as f32 / (1u64 << 24) as f32
+    }
+}
+
+/// Build the normalized target probability distribution `(token_id, prob)` for
+/// one logit row under `params` (temperature, top-k, top-p).
+fn target_probs(row: &[f32], params: &SamplingParams) -> Vec<(usize, f32)> {
+    let mut cands: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+    if params.top_k > 0 && params.top_k < cands.len() {
+        cands.select_nth_unstable_by(params.top_k - 1, |a, b| b.1.total_cmp(&a.1));
+        cands.truncate(params.top_k);
+    }
+    if params.top_p < 1.0 {
+        cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+        let max = cands[0].1;
+        let exp: f32 = cands.iter().map(|(_, v)| (v - max).exp()).sum();
+        let mut cum = 0.0f32;
+        let mut keep = cands.len();
+        for (i, (_, v)) in cands.iter().enumerate() {
+            cum += (v - max).exp() / exp;
+            if cum > params.top_p {
+                keep = i + 1;
+                break;
+            }
+        }
+        cands.truncate(keep);
+    }
+    let max = cands
+        .iter()
+        .map(|(_, v)| *v)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let temp = params.temperature.max(1e-6);
+    let mut sum = 0.0f32;
+    for (_, v) in &mut cands {
+        let w = ((*v - max) / temp).exp();
+        *v = w;
+        sum += w;
+    }
+    let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+    for (_, v) in &mut cands {
+        *v *= inv;
+    }
+    cands
+}
+
+fn draw_from_probs(probs: &[(usize, f32)], rng: &mut XorShift64) -> u32 {
+    let r = rng.next_f32();
+    let mut acc = 0.0f32;
+    for &(id, p) in probs {
+        acc += p;
+        if acc >= r {
+            return id as u32;
+        }
+    }
+    probs.last().map(|&(id, _)| id as u32).unwrap_or(0)
+}
+
+fn sample_row(row: &[f32], params: &SamplingParams, seed: u64) -> u32 {
+    if params.is_greedy() {
+        return argmax_slice(row);
+    }
+    let probs = target_probs(row, params);
+    let mut rng = XorShift64::new(seed);
+    draw_from_probs(&probs, &mut rng)
+}
+
+/// Lossless Leviathan/Chen rejection sampling for greedy drafts `q(x) = 1[x == d]`
+/// against stochastic target distribution `p(x)`:
+/// - accept `d` with probability `p(d)`
+/// - on rejection, sample from exact residual `p'(x) = p(x) / (1 - p(d))` for `x != d`
+/// - if all `k` drafts accepted, sample bonus token from `p_k`.
+fn verify_stochastic(
+    host_logits: &[f32],
+    r0: usize,
+    vocab: usize,
+    drafts: &[u32],
+    params: &SamplingParams,
+    seed: u64,
+) -> (Vec<u32>, usize) {
+    let mut rng = XorShift64::new(seed);
+    let k = drafts.len();
+    let mut out = Vec::with_capacity(1 + k);
+    let mut accepted = 0usize;
+    for (j, &d) in drafts.iter().enumerate() {
+        let row = &host_logits[(r0 + j) * vocab..(r0 + j + 1) * vocab];
+        let mut probs = target_probs(row, params);
+        let p_d = probs
+            .iter()
+            .find(|&&(id, _)| id == d as usize)
+            .map(|&(_, p)| p)
+            .unwrap_or(0.0);
+        if rng.next_f32() < p_d {
+            out.push(d);
+            accepted += 1;
+        } else {
+            // Exact residual distribution: zero out `d` and renormalize.
+            let mut rem = 0.0f32;
+            for (id, p) in &mut probs {
+                if *id == d as usize {
+                    *p = 0.0;
+                } else {
+                    rem += *p;
+                }
+            }
+            if rem > 0.0 {
+                let inv = 1.0 / rem;
+                for (_, p) in &mut probs {
+                    *p *= inv;
+                }
+                out.push(draw_from_probs(&probs, &mut rng));
+            } else {
+                out.push(d);
+            }
+            return (out, accepted);
+        }
+    }
+    let bonus_row = &host_logits[(r0 + k) * vocab..(r0 + k + 1) * vocab];
+    let bonus_probs = target_probs(bonus_row, params);
+    out.push(draw_from_probs(&bonus_probs, &mut rng));
+    (out, accepted)
 }

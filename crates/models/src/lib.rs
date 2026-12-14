@@ -11,6 +11,7 @@
 
 use std::sync::Arc;
 
+pub mod dfly2;
 pub mod hy4;
 pub mod qwen4;
 

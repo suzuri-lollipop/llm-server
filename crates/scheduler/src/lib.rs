@@ -56,6 +56,9 @@ pub struct ScheduledSequence {
     /// Whether this step produces a token for the sequence.
     pub emits: bool,
     pub is_decode: bool,
+    /// Speculative draft tokens appended after the seed token for verification
+    /// (empty for normal decode or prefill).
+    pub spec_drafts: Vec<u32>,
 }
 
 /// Everything the forward pass needs, in flattened (ragged) form.
@@ -370,6 +373,49 @@ impl Scheduler {
             batch_offset,
             emits,
             is_decode,
+            spec_drafts: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Append a speculative decode verification chunk (`[seed, drafts...]`) for
+    /// `running[idx]` starting at its computed position.
+    fn push_decode_verify(
+        &self,
+        idx: usize,
+        drafts: &[u32],
+        out: &mut SchedulerOutput,
+    ) -> Result<()> {
+        if drafts.is_empty() {
+            return self.push_chunk(idx, 1, true, out);
+        }
+        let bs = self.config.block_size;
+        let e = &self.running[idx];
+        let start = e.seq.num_computed_tokens;
+        let n = 1 + drafts.len();
+        let batch_offset = out.input_ids.len();
+        out.input_ids.reserve(n);
+        out.positions.reserve(n);
+        out.slot_mapping.reserve(n);
+        out.input_ids.push(e.seq.last_token());
+        out.positions.push(start as u32);
+        out.slot_mapping.push(e.blocks.slot_of(start, bs)?);
+        for (j, &tok) in drafts.iter().enumerate() {
+            let pos = start + 1 + j;
+            out.input_ids.push(tok);
+            out.positions.push(pos as u32);
+            out.slot_mapping.push(e.blocks.slot_of(pos, bs)?);
+        }
+        out.cu_seqlens_q.push(out.input_ids.len() as i32);
+        out.seq_lens.push((start + n) as i32);
+        out.scheduled.push(ScheduledSequence {
+            request_id: e.seq.request_id,
+            running_index: idx,
+            num_new_tokens: n,
+            batch_offset,
+            emits: true,
+            is_decode: true,
+            spec_drafts: drafts.to_vec(),
         });
         Ok(())
     }
@@ -386,9 +432,12 @@ impl Scheduler {
         let Some(mut e) = self.waiting.pop_front() else {
             return Ok(false);
         };
+        // Leave at least one prompt token uncached so the first step computes
+        // logits for that token (prevents matched == prompt_tokens.len()).
+        let match_len = e.seq.prompt_tokens.len().saturating_sub(1);
         let (matched, cached) = self
             .cache
-            .prefix_match(&e.seq.prompt_tokens, &mut self.pool);
+            .prefix_match(&e.seq.prompt_tokens[..match_len], &mut self.pool);
         e.blocks = KvBlockTable::from_blocks(cached.clone());
         e.cached_blocks = cached;
         e.num_cached_tokens = matched;
@@ -459,8 +508,18 @@ impl Scheduler {
         Ok(true)
     }
 
-    /// Plan the next step.
+    /// Plan the next step (no speculative drafts).
     pub fn schedule(&mut self) -> Result<SchedulerOutput> {
+        let empty = std::collections::HashMap::new();
+        self.schedule_with_drafts(&empty)
+    }
+
+    /// Plan the next step, optionally verifying per-request speculative draft
+    /// tokens (`drafts[request_id]`) alongside each decoding sequence's seed token.
+    pub fn schedule_with_drafts(
+        &mut self,
+        drafts: &std::collections::HashMap<u64, Vec<u32>>,
+    ) -> Result<SchedulerOutput> {
         let mut out = SchedulerOutput {
             cu_seqlens_q: vec![0],
             ..Default::default()
@@ -469,7 +528,9 @@ impl Scheduler {
         let mut prefill = self.config.max_prefill_tokens.min(total);
         self.metrics.steps += 1;
 
-        // Phase 1: decode first - every decoding sequence gets one token.
+        // Phase 1: decode first - every decoding sequence gets its seed token
+        // plus any speculative draft tokens that fit the request & pool bounds.
+        let pool_cap_tokens = self.pool.num_blocks() * self.config.block_size;
         let mut idx = 0;
         while idx < self.running.len() {
             if total == 0 {
@@ -478,14 +539,39 @@ impl Scheduler {
             let is_decoding =
                 self.running[idx].seq.is_decoding() && !self.running[idx].seq.is_finished();
             if is_decoding {
-                let need = self.running[idx].seq.num_computed_tokens + 1;
+                let req_id = self.running[idx].seq.request_id;
+                let start = self.running[idx].seq.num_computed_tokens;
+                let max_tok = self.running[idx].seq.sampling.max_tokens;
+                let gen_so_far = self.running[idx].seq.generated_tokens.len();
+                let rem_max = if max_tok > 0 {
+                    max_tok.saturating_sub(gen_so_far)
+                } else {
+                    usize::MAX
+                };
+                let rem_ctx = self.config.context_len.saturating_sub(start);
+                let draft_slice: &[u32] = drafts.get(&req_id).map(|v| v.as_slice()).unwrap_or(&[]);
+                let max_drafts = draft_slice
+                    .len()
+                    .min(rem_max.saturating_sub(1))
+                    .min(rem_ctx.saturating_sub(1))
+                    .min(pool_cap_tokens.saturating_sub(start + 1))
+                    .min(total.saturating_sub(1));
+                let n_tok = 1 + max_drafts;
+                let need = start + n_tok;
                 if self.ensure_blocks(idx, need, &mut out) {
-                    self.push_chunk(idx, 1, true, &mut out)?;
-                    total -= 1;
-                    self.metrics.decode_tokens += 1;
+                    self.push_decode_verify(idx, &draft_slice[..max_drafts], &mut out)?;
+                    total -= n_tok;
+                    self.metrics.decode_tokens += n_tok as u64;
                 }
             }
             idx += 1;
+        }
+
+        // When active decode sequences share this step, bound the piggybacked
+        // prefill chunk to keep inter-token latency (Tail ITL) responsive while
+        // still letting standalone prefill use the full 2048-token chunk cap.
+        if !out.scheduled.is_empty() {
+            prefill = prefill.min(256);
         }
 
         // Phase 2: continue prefill of running sequences with the leftover budget.
@@ -553,39 +639,67 @@ impl Scheduler {
         out: &SchedulerOutput,
         sampled: &[u32],
     ) -> Vec<StepOutput> {
+        let committed: Vec<Vec<u32>> = (0..out.scheduled.len())
+            .map(|r| vec![sampled.get(r).copied().unwrap_or(0)])
+            .collect();
+        self.update_after_verify(out, &committed)
+    }
+
+    /// Apply a speculative or standard forward result where each emitting
+    /// sequence commits `1..=num_new_tokens` verified tokens.
+    ///
+    /// For a speculative verify sequence (`!spec_drafts.is_empty()`),
+    /// `committed[row]` contains `a` accepted draft tokens followed by the 1
+    /// bonus/corrected token (`m = a + 1` tokens total). `num_computed_tokens`
+    /// advances by `m` (so rejected draft KV slots lie past `num_computed_tokens`
+    /// and are overwritten on the next step).
+    pub fn update_after_verify(
+        &mut self,
+        out: &SchedulerOutput,
+        committed: &[Vec<u32>],
+    ) -> Vec<StepOutput> {
         let mut results = Vec::with_capacity(out.scheduled.len());
         let context_len = self.config.context_len;
         for (row, s) in out.scheduled.iter().enumerate() {
             let Some(e) = self.running.get_mut(s.running_index) else {
                 continue;
             };
-            e.seq.num_computed_tokens += s.num_new_tokens;
             if !s.emits {
+                e.seq.num_computed_tokens += s.num_new_tokens;
                 continue;
             }
-            let token = sampled.get(row).copied().unwrap_or(0);
-            e.seq.generated_tokens.push(token);
-            let hit_eos = self.eos_token_id == Some(token) && !e.seq.sampling.ignore_eos;
-            let hit_max = e.seq.sampling.max_tokens > 0
-                && e.seq.generated_tokens.len() >= e.seq.sampling.max_tokens;
-            let hit_ctx = e.seq.num_tokens() >= context_len;
-            if hit_eos || hit_max || hit_ctx {
-                let reason = if hit_eos {
-                    StopReason::EosToken
-                } else {
-                    StopReason::Length
-                };
-                e.seq.finish(reason);
-                results.push(StepOutput::Finished {
-                    request_id: e.seq.request_id,
-                    reason,
-                    token: Some(token),
-                });
+            let toks: &[u32] = committed.get(row).map(|v| v.as_slice()).unwrap_or(&[]);
+            if s.is_decode && !s.spec_drafts.is_empty() {
+                let m = toks.len().clamp(1, s.num_new_tokens);
+                e.seq.num_computed_tokens += m;
             } else {
-                results.push(StepOutput::Token {
-                    request_id: e.seq.request_id,
-                    token,
-                });
+                e.seq.num_computed_tokens += s.num_new_tokens;
+            }
+            for &token in toks {
+                e.seq.generated_tokens.push(token);
+                let hit_eos = self.eos_token_id == Some(token) && !e.seq.sampling.ignore_eos;
+                let hit_max = e.seq.sampling.max_tokens > 0
+                    && e.seq.generated_tokens.len() >= e.seq.sampling.max_tokens;
+                let hit_ctx = e.seq.num_tokens() >= context_len;
+                if hit_eos || hit_max || hit_ctx {
+                    let reason = if hit_eos {
+                        StopReason::EosToken
+                    } else {
+                        StopReason::Length
+                    };
+                    e.seq.finish(reason);
+                    results.push(StepOutput::Finished {
+                        request_id: e.seq.request_id,
+                        reason,
+                        token: Some(token),
+                    });
+                    break;
+                } else {
+                    results.push(StepOutput::Token {
+                        request_id: e.seq.request_id,
+                        token,
+                    });
+                }
             }
         }
         // Publish freshly filled blocks to the prefix cache so that other

@@ -35,9 +35,54 @@ pub enum StreamEvent {
 struct Active {
     ids: Vec<u32>,
     text: String,
+    /// Rolling window cursors for O(1) incremental detokenization (avoids O(L^2)
+    /// full-sequence re-decode on every step while preserving BPE/UTF-8 context).
+    prefix_offset: usize,
+    read_offset: usize,
+    dirty: bool,
     prompt_len: usize,
     params: SamplingParams,
     reply: mpsc::Sender<StreamEvent>,
+}
+
+impl Active {
+    /// Decode only the newly appended tokens using a small rolling context window.
+    /// Returns the newly produced UTF-8 delta (empty if incomplete multi-byte char).
+    fn decode_incremental(
+        &mut self,
+        tokenizer: &llm_tokenizer::Tokenizer,
+        flush: bool,
+    ) -> Option<String> {
+        if self.read_offset >= self.ids.len() {
+            return None;
+        }
+        let prefix_text = if self.read_offset > self.prefix_offset {
+            tokenizer
+                .decode(&self.ids[self.prefix_offset..self.read_offset], true)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let new_text = tokenizer
+            .decode(&self.ids[self.prefix_offset..], true)
+            .unwrap_or_default();
+        if !flush && new_text.ends_with('\u{FFFD}') {
+            return None;
+        }
+        if new_text.len() > prefix_text.len() && new_text.is_char_boundary(prefix_text.len()) {
+            let delta = new_text[prefix_text.len()..].to_string();
+            self.text.push_str(&delta);
+            // Keep up to 6 prior tokens as prefix context for BPE spacing rules.
+            self.prefix_offset = self.read_offset.saturating_sub(5);
+            self.read_offset = self.ids.len();
+            Some(delta)
+        } else if flush {
+            self.read_offset = self.ids.len();
+            None
+        } else {
+            None
+        }
+    }
 }
 
 pub struct EngineHandle {
@@ -48,12 +93,14 @@ pub struct EngineHandle {
 }
 
 impl EngineHandle {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         config: EngineConfig,
         model: Arc<dyn engine_core::CausalLM>,
         backend: Arc<dyn engine_core::ComputeBackend>,
         eos_token_id: Option<u32>,
         use_stream: bool,
+        spec_k: usize,
         tokenizer: Arc<llm_tokenizer::Tokenizer>,
     ) -> anyhow::Result<Self> {
         let (tx, rx) = std::sync::mpsc::channel::<GenerationRequest>();
@@ -62,7 +109,7 @@ impl EngineHandle {
             .name("engine-core".into())
             .spawn(move || {
                 set_thread_tokenizer(tokenizer);
-                run(config, model, backend, eos_token_id, use_stream, rx)
+                run(config, model, backend, eos_token_id, use_stream, spec_k, rx)
             })?;
         Ok(Self {
             tx,
@@ -84,6 +131,7 @@ fn run(
     backend: Arc<dyn engine_core::ComputeBackend>,
     eos: Option<u32>,
     use_stream: bool,
+    spec_k: usize,
     rx: Receiver<GenerationRequest>,
 ) {
     let mut engine = match HighThroughputEngine::new(config.clone(), model, backend.clone()) {
@@ -96,6 +144,15 @@ fn run(
     if use_stream {
         let stream = Arc::new(ForwardStream::new(Arc::clone(&backend)));
         engine = engine.with_stream(stream);
+    }
+    if spec_k > 0 {
+        engine = engine.with_spec_k(spec_k);
+        if engine.spec_k() > 0 {
+            tracing::info!(
+                spec_k = engine.spec_k(),
+                "DFly2 speculative decoding enabled"
+            );
+        }
     }
     engine.scheduler_mut().eos_token_id = eos;
     let tokenizer = tokio_tokenizer();
@@ -121,6 +178,9 @@ fn run(
                         Active {
                             ids: Vec::new(),
                             text: String::new(),
+                            prefix_offset: 0,
+                            read_offset: 0,
+                            dirty: false,
                             prompt_len,
                             params: req.params.clone(),
                             reply: req.reply,
@@ -160,7 +220,7 @@ fn run(
                         .map(|e| e.seq.request_id)
                         .collect();
                     for id in ids {
-                        engine.scheduler_mut().abort(id);
+                        engine.abort(id);
                         if let Some(a) = active.remove(&id) {
                             let _ = a.reply.blocking_send(StreamEvent::Done {
                                 reason: StopReason::Cancelled,
@@ -196,6 +256,17 @@ fn run(
                     parts.join(" ")
                 );
             }
+            let spec = engine.spec_metrics();
+            if spec.rounds > 0 {
+                tracing::info!(
+                    rounds = spec.rounds,
+                    drafted = spec.drafted,
+                    accepted = spec.accepted,
+                    mean_committed = format_args!("{:.2}", spec.mean_committed()),
+                    accept_pct = format_args!("{:.1}%", 100.0 * spec.accept_rate()),
+                    "speculative decoding stats"
+                );
+            }
             tracing::debug!(
                 "step {}: running {} waiting {} cache hit {:.1}%",
                 sched.metrics.steps,
@@ -205,7 +276,7 @@ fn run(
                     / (sched.metrics.cache_hit_tokens + sched.metrics.prefill_tokens).max(1) as f64
             );
         }
-        // 3) process outputs: detokenize incrementally, stream, handle stops
+        // 3) process outputs: detokenize incrementally (O(1) per dirty request), stream, handle stops
         let mut finished: Vec<u64> = Vec::new();
         for o in &outputs {
             match o {
@@ -217,6 +288,7 @@ fn run(
                 } => {
                     if let Some(a) = active.get_mut(request_id) {
                         a.ids.push(*token);
+                        a.dirty = true;
                     }
                 }
                 StepOutput::Finished {
@@ -229,31 +301,38 @@ fn run(
             }
         }
         for (id, a) in active.iter_mut() {
-            if a.ids.is_empty() {
+            if !a.dirty {
                 continue;
             }
-            let full = tokenizer.decode(&a.ids, true).unwrap_or_default();
-            if full.len() > a.text.len() {
-                let delta = full[a.text.len()..].to_string();
-                a.text = full;
+            a.dirty = false;
+            if let Some(delta) = a.decode_incremental(&tokenizer, false) {
+                let delta_len = delta.len();
                 let _ = a.reply.blocking_send(StreamEvent::Delta(delta));
-            }
-            // stop strings
-            if let Some(pos) = a
-                .params
-                .stop
-                .iter()
-                .filter_map(|s| a.text.find(s.as_str()))
-                .min()
-            {
-                a.text.truncate(pos);
-                let _ = a.reply.blocking_send(StreamEvent::Done {
-                    reason: StopReason::StopString,
-                    text: a.text.clone(),
-                    prompt_tokens: a.prompt_len,
-                    completion_tokens: a.ids.len(),
-                });
-                finished.push(*id);
+                // Check stop strings only over the newly touched tail.
+                if !a.params.stop.is_empty() {
+                    let max_stop = a.params.stop.iter().map(|s| s.len()).max().unwrap_or(0);
+                    let mut scan_from = a.text.len().saturating_sub(delta_len + max_stop);
+                    while scan_from > 0 && !a.text.is_char_boundary(scan_from) {
+                        scan_from -= 1;
+                    }
+                    let tail = &a.text[scan_from..];
+                    if let Some(rel) = a
+                        .params
+                        .stop
+                        .iter()
+                        .filter_map(|s| tail.find(s.as_str()))
+                        .min()
+                    {
+                        a.text.truncate(scan_from + rel);
+                        let _ = a.reply.blocking_send(StreamEvent::Done {
+                            reason: StopReason::StopString,
+                            text: a.text.clone(),
+                            prompt_tokens: a.prompt_len,
+                            completion_tokens: a.ids.len(),
+                        });
+                        finished.push(*id);
+                    }
+                }
             }
         }
         for o in &outputs {
@@ -262,12 +341,8 @@ fn run(
             } = o
             {
                 if let Some(a) = active.get_mut(request_id) {
-                    let full = tokenizer.decode(&a.ids, true).unwrap_or_default();
-                    if full.len() > a.text.len() {
-                        let _ = a
-                            .reply
-                            .blocking_send(StreamEvent::Delta(full[a.text.len()..].to_string()));
-                        a.text = full;
+                    if let Some(delta) = a.decode_incremental(&tokenizer, true) {
+                        let _ = a.reply.blocking_send(StreamEvent::Delta(delta));
                     }
                     let _ = a.reply.blocking_send(StreamEvent::Done {
                         reason: *reason,
@@ -281,7 +356,19 @@ fn run(
         }
         for id in finished {
             if active.remove(&id).is_some() {
-                engine.scheduler_mut().abort(id);
+                engine.abort(id);
+            }
+            let spec = engine.spec_metrics();
+            if spec.rounds > 0 {
+                tracing::info!(
+                    req = id,
+                    rounds = spec.rounds,
+                    drafted = spec.drafted,
+                    accepted = spec.accepted,
+                    mean_committed = format_args!("{:.2}", spec.mean_committed()),
+                    accept_pct = format_args!("{:.1}%", 100.0 * spec.accept_rate()),
+                    "speculative decoding stats"
+                );
             }
         }
         // 4) idle handling

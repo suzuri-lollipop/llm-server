@@ -4,7 +4,7 @@
 //! most of them and is used only as a cross-check where both exist.
 
 use engine_core::{
-    EngineConfig, EngineError, EngramConfig, Hy4Config, ModelConfig, Result, RopeType,
+    Dfly2Config, EngineConfig, EngineError, EngramConfig, Hy4Config, ModelConfig, Result, RopeType,
     SchedulerConfig,
 };
 
@@ -185,6 +185,37 @@ pub fn pack_config(p: &Pack) -> Result<EngineConfig> {
         int(kv("hy_v4_flash.attention.sliding_window")),
         "sliding_window",
     )? as usize;
+    let dfly2 = if p.file.section("dfly").is_some() {
+        p.meta.get("dfly2").and_then(|d| {
+            let num_layers = int(d.get("layers"))? as usize;
+            let mask_token_id = int(d.get("mask_token_id"))? as u32;
+            let target_kv_layers: Vec<usize> = u64s(d.get("target_kv_layers"))?
+                .into_iter()
+                .map(|x| x as usize)
+                .collect();
+            let target_index_layers: Vec<usize> = u64s(d.get("target_index_layers"))?
+                .into_iter()
+                .map(|x| x as usize)
+                .collect();
+            let target_index_topk = int(d.get("target_index_topk")).unwrap_or(2048) as usize;
+            if num_layers == 0
+                || target_kv_layers.len() != num_layers
+                || target_index_layers.len() != num_layers
+            {
+                return None;
+            }
+            Some(Dfly2Config {
+                num_layers,
+                mask_token_id,
+                target_kv_layers,
+                target_index_layers,
+                target_index_topk,
+                max_draft_tokens: 5,
+            })
+        })
+    } else {
+        None
+    };
     let hy4 = Hy4Config {
         hc_count: need(
             int(kv("hy_v4_flash.hyper_connection.count")),
@@ -240,6 +271,7 @@ pub fn pack_config(p: &Pack) -> Result<EngineConfig> {
         swiglu_clamp: clamp_first as f32,
         engram,
         dense_layers: n_dense,
+        dfly2,
     };
     let max_heads = head_counts.iter().copied().max().unwrap_or(1);
     let model = ModelConfig {
@@ -275,8 +307,13 @@ pub fn pack_config(p: &Pack) -> Result<EngineConfig> {
     };
     let scheduler = SchedulerConfig {
         // the sparse layers attend every cell up to 2048 positions; the
-        // indexer selection takes over beyond that
+        // indexer selection takes over beyond that; use 2048-token prefill
+        // chunks so streamed MoE experts amortize across 2x more tokens while
+        // keeping activation scratch comfortably under 1 GiB.
         context_len: model.max_position_embeddings,
+        max_num_batched_tokens: 4096,
+        max_prefill_tokens: 2048,
+        per_request_chunk_cap: 2048,
         ..SchedulerConfig::local_default(model.max_position_embeddings)
     };
     Ok(EngineConfig {

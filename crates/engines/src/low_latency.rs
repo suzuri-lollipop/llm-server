@@ -148,7 +148,10 @@ impl LowLatencyEngine {
     ) -> Result<()> {
         let tokens = Self::full_tokens(req);
         state.reset(&mut self.pool, &mut self.cache, &tokens);
-        let (matched, cached) = self.cache.prefix_match(&req.prompt_tokens, &mut self.pool);
+        let match_len = req.prompt_tokens.len().saturating_sub(1);
+        let (matched, cached) = self
+            .cache
+            .prefix_match(&req.prompt_tokens[..match_len], &mut self.pool);
         state.blocks = KvBlockTable::from_blocks(cached.clone());
         state.cached_blocks = cached;
         state.num_cached_tokens = matched;

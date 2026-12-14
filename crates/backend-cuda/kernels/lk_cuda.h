@@ -16,6 +16,7 @@ int lk_cuda_host_register(void * p, size_t bytes);
 int lk_cuda_copy_fill(void * dst, const void * src, size_t bytes);
 int lk_cuda_copy_event_record();
 int lk_cuda_copy_event_wait();
+int lk_cuda_copy_event_sync();
 int lk_moe_nvfp4_gate_up(const float * x, const uint8_t * const * blobs, const float * scales, float * act, int n_pairs, int k, int n, float limit);
 int lk_moe_nvfp4_down(const uint8_t * const * blobs, const float * scales, const float * act, const int * tokens, const float * weights, float * out, int n_pairs, int k, int n);
 int lk_moe_nvfp4_gate_up_tiled(const float * x, const uint8_t * const * blobs, const float * scales, const int * group_tokens, const int * group_m, const int * group_pair0, float * act, int n_groups, int k, int n, float limit);
@@ -27,7 +28,53 @@ int lk_cuda_gemv_nvfp4(const float * x, const uint8_t * w, float * out, int m, i
 int lk_dequant_nvfp4(const uint8_t * src, float * out, int rows, int k);
 int lk_concat_cols(const float * a, const float * b, float * out, int rows, int ca, int cb);
 int lk_add_bias(const float * x, const float * bias, float * out, int rows, int cols);
+int lk_add_scalar(const float * x, float s, float * out, int n);
 int lk_silu_mul_clamped(const float * g, const float * u, float * out, int n, float limit);
+int lk_rope_tail(const float * x, const int * pos, float * out, int n_tokens, int n_heads, int head_dim, int rot_dim, float theta);
+int lk_hy4_hc_pre_f32(const float * x, const float * w_fn, const float * base_pre, const float * base_post,
+                      float s_pre, float s_post, float magnitude, float hc_eps, float rms_eps,
+                      int n_tokens, int hc, int n, float * scratch, float * cur, float * post);
+int lk_hy4_route_topk(const float * logits, const float * bias, int n_tokens, int n_experts, int k,
+                      int router_sigmoid, int normalize, float scale, uint32_t * out_ids, float * out_weights);
+int lk_mla_absorb_q8(const float * q, const uint8_t * wkb, float * out, int n_tokens, int n_heads, int nope, int kv_lora, int rope);
+int lk_mla_vproj_q8(const float * a, const uint8_t * wvb, float * out, int n_tokens, int n_heads, int value_mla, int kv_lora);
+int lk_kv_write_single(const float * k, float * kc, const int * slots, int n_tokens, int row_len);
+int lk_cuda_memcpy_d2h_stream(void * dst, const void * src, size_t bytes);
+/* Dual-GPU Compute Peer Engine (GPU1 executes its own resident experts at local VRAM BW) */
+int lk_peer_init(int main_dev, int peer_dev);
+int lk_peer_copy_fill(int peer_dev, void * dst, const void * src, size_t bytes);
+int lk_peer_copy_event_record(int peer_dev);
+int lk_peer_copy_event_wait(int peer_dev);
+int lk_peer_copy_event_sync(int peer_dev);
+int lk_peer_moe_launch(int main_dev, int peer_dev, const float * d0_x, int m, int hidden, int ffn, float limit,
+                       const void * const * host_blob_ptrs, const float * host_scales,
+                       const int * host_exp_first, const int * host_exp_len, int n_experts,
+                       const int * host_pair_tokens, const float * host_pair_weights, int n_pairs);
+int lk_peer_moe_join(int main_dev, int peer_dev, float * d0_out, int n_elems);
+int lk_add_inplace(float * dst, const float * src, int n);
+/* cuBLAS FP16 Tensor Core quantized GEMM (m > 4) + Prefill MoE streaming TC */
+int lk_gemm_quant_fp16_tc(int dtype, const uint8_t * w_packed, const float * x_f32, float * out_f32, int m, int k, int n);
+int lk_moe_nvfp4_tc_prefill(const float * x, const void * const * blobs, const uint8_t * is_host,
+                            const float * scales, const int * exp_first, const int * exp_len, int n_experts,
+                            const int * pair_tokens, const float * pair_weights, int n_pairs,
+                            int hidden, int ffn, float limit, float * out);
+int lk_peer_moe_tc_prefill_prep(int main_dev, int peer_dev, const float * d0_x, int m, int hidden, int zero_peer_out);
+int lk_peer_moe_tc_prefill_exec(int main_dev, int peer_dev, int m, int hidden, int ffn, float limit,
+                                const void * const * blobs, const uint8_t * is_host,
+                                const float * scales, const int * exp_first, const int * exp_len, int n_experts,
+                                const int * pair_tokens, const float * pair_weights, int n_pairs);
+/* FP16 MLA KV cache write & attention */
+int lk_kv_write_single_f16(const float * k, void * kc_f16, const int * slots, int n_tokens, int row_len);
+int lk_mla_attention_f16(const float * q, const void * kc_f16, const float * sinks, const int * cu_seqlens, const int * seq_lens,
+                         const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
+                         const int * selected, const int * n_sel, int max_sel, int n_tokens, float * out);
+/* GPU-side Hy4 sparse indexer pooling & exact top-K selection */
+int lk_hy4_indexer_pool(const float * kc, const int * pool_slots, const float * ape,
+                        int n_pool, int kpool, int idx_dim, float * pooled_out);
+int lk_hy4_indexer_topk(const float * iq, const float * w, const float * pooled,
+                        const int * tok_seq, const int * tok_visible,
+                        const int * seq_pool_off, int n_tokens, int heads, int idx_dim,
+                        int keep_pools, int max_vis, int * out_pools, int * out_counts);
 #endif
 
 int lk_cuda_init(int device, int * cc_major, int * cc_minor, char * name, int name_len);
@@ -46,6 +93,7 @@ int lk_cuda_enable_peer(int from, int to);
 int lk_cuda_peer_selftest(int peer_dev);
 int lk_cuda_peer_verify_tail(const void * peer_ptr, size_t bytes);
 int lk_cuda_pci_bus_id(int device, char * buf, int len);
+int lk_cuda_peer_bandwidth(int peer_dev, float * gbps);
 int lk_cuda_peer_free(int device, size_t * free_bytes, size_t * total_bytes);
 int lk_cuda_memcpy_to_peer(void * dst, const void * src, size_t bytes);
 const char * lk_cuda_last_error(void);
@@ -111,28 +159,6 @@ int lk_attention_hd(const float * q, const float * kc, const float * vc, const i
 
 #ifdef __cplusplus
 }
-/* Hy4-flash: absorbed MLA, NVFP4 experts, element-wise helpers */
-int lk_mla_absorb(const float * q, const float * wkb, float * out, int n_tokens, int n_heads, int nope, int kv_lora, int rope);
-int lk_mla_vproj(const float * a, const float * wvb, float * out, int n_tokens, int n_heads, int value_mla, int kv_lora);
-int lk_mla_attention(const float * q, const float * kc, const float * sinks, const int * cu_seqlens, const int * seq_lens,
-                     const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
-                     const int * selected, const int * n_sel, int max_sel, int n_tokens, float * out);
-int lk_cuda_gemv_nvfp4(const float * x, const uint8_t * w, float * out, int m, int k, int n);
-int lk_dequant_nvfp4(const uint8_t * src, float * out, int rows, int k);
-int lk_concat_cols(const float * a, const float * b, float * out, int rows, int ca, int cb);
-int lk_add_bias(const float * x, const float * bias, float * out, int rows, int cols);
-int lk_silu_mul_clamped(const float * g, const float * u, float * out, int n, float limit);
 #endif
 
-/* Hy4-flash: absorbed MLA, NVFP4 experts, element-wise helpers */
-int lk_mla_absorb(const float * q, const float * wkb, float * out, int n_tokens, int n_heads, int nope, int kv_lora, int rope);
-int lk_mla_vproj(const float * a, const float * wvb, float * out, int n_tokens, int n_heads, int value_mla, int kv_lora);
-int lk_mla_attention(const float * q, const float * kc, const float * sinks, const int * cu_seqlens, const int * seq_lens,
-                     const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
-                     const int * selected, const int * n_sel, int max_sel, int n_tokens, float * out);
-int lk_cuda_gemv_nvfp4(const float * x, const uint8_t * w, float * out, int m, int k, int n);
-int lk_dequant_nvfp4(const uint8_t * src, float * out, int rows, int k);
-int lk_concat_cols(const float * a, const float * b, float * out, int rows, int ca, int cb);
-int lk_add_bias(const float * x, const float * bias, float * out, int rows, int cols);
-int lk_silu_mul_clamped(const float * g, const float * u, float * out, int n, float limit);
 #endif

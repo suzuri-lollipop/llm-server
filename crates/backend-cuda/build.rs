@@ -77,5 +77,6 @@ fn main() {
     println!("cargo:rustc-link-lib=static=lk_cuda");
     println!("cargo:rustc-link-search=native={}/lib64", cuda.display());
     println!("cargo:rustc-link-lib=dylib=cudart");
+    println!("cargo:rustc-link-lib=dylib=cublas");
     println!("cargo:rustc-link-lib=dylib=stdc++");
 }
