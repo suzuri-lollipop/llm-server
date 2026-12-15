@@ -32,14 +32,35 @@ int lk_add_scalar(const float * x, float s, float * out, int n);
 int lk_silu_mul_clamped(const float * g, const float * u, float * out, int n, float limit);
 int lk_rope_tail(const float * x, const int * pos, float * out, int n_tokens, int n_heads, int head_dim, int rot_dim, float theta);
 int lk_hy4_hc_pre_f32(const float * x, const float * w_fn, const float * base_pre, const float * base_post,
+                      const float * norm_w,
                       float s_pre, float s_post, float magnitude, float hc_eps, float rms_eps,
                       int n_tokens, int hc, int n, float * scratch, float * cur, float * post);
+int lk_hy4_add_rmsnorm_hc_post(const float * a, const float * b, const float * norm_w,
+                               const float * x, const float * post, float * out,
+                               float eps, int n_tokens, int hc, int n);
+int lk_mul_sigmoid(const float * x, const float * gate, float * out, int n);
+int lk_l2_prefetch_begin(const void * const * ptrs, const size_t * sizes, int count);
+void lk_l2_prefetch_stop(void);
+int lk_cuda_gemv_q8_0_multi_m(const float * x, const uint8_t * w0, const uint8_t * w1, const uint8_t * w2, const uint8_t * w3,
+                              float * o0, float * o1, float * o2, float * o3,
+                              int n0, int n1, int n2, int n3, int nmat, int m, int k);
+int lk_cuda_gemv_q4_0_multi_m(const float * x, const uint8_t * w0, const uint8_t * w1, const uint8_t * w2, const uint8_t * w3,
+                              float * o0, float * o1, float * o2, float * o3,
+                              int n0, int n1, int n2, int n3, int nmat, int m, int k);
 int lk_hy4_route_topk(const float * logits, const float * bias, int n_tokens, int n_experts, int k,
                       int router_sigmoid, int normalize, float scale, uint32_t * out_ids, float * out_weights, const int * held, float prior);
 int lk_mla_absorb_q8(const float * q, const uint8_t * wkb, float * out, int n_tokens, int n_heads, int nope, int kv_lora, int rope);
 int lk_mla_vproj_q8(const float * a, const uint8_t * wvb, float * out, int n_tokens, int n_heads, int value_mla, int kv_lora);
 int lk_kv_write_single(const float * k, float * kc, const int * slots, int n_tokens, int row_len);
 int lk_cuda_memcpy_d2h_stream(void * dst, const void * src, size_t bytes);
+int lk_cuda_d2h_async(void * dst_pinned, const void * src_dev, size_t bytes);
+int lk_cuda_h2d_async(void * dst_dev, const void * src_pinned, size_t bytes);
+int lk_cuda_route_event_record(void);
+int lk_cuda_route_event_sync(void);
+int lk_local_moe_nvfp4(const float * d_x, float * d_out, int m, int hidden, int ffn, float limit,
+                       const void * const * host_blob_ptrs, const float * host_scales,
+                       const int * host_exp_first, const int * host_exp_len, int n_experts,
+                       const int * host_pair_tokens, const float * host_pair_weights, int n_pairs);
 /* Dual-GPU Compute Peer Engine (GPU1 executes its own resident experts at local VRAM BW) */
 int lk_peer_init(int main_dev, int peer_dev);
 int lk_peer_copy_fill(int peer_dev, void * dst, const void * src, size_t bytes);
@@ -50,6 +71,10 @@ int lk_peer_moe_launch(int main_dev, int peer_dev, const float * d0_x, int m, in
                        const void * const * host_blob_ptrs, const float * host_scales,
                        const int * host_exp_first, const int * host_exp_len, int n_experts,
                        const int * host_pair_tokens, const float * host_pair_weights, int n_pairs);
+int lk_peer_moe_launch_host_x(int main_dev, int peer_dev, const float * h_x_pinned, int m, int hidden, int ffn, float limit,
+                              const void * const * host_blob_ptrs, const float * host_scales,
+                              const int * host_exp_first, const int * host_exp_len, int n_experts,
+                              const int * host_pair_tokens, const float * host_pair_weights, int n_pairs);
 int lk_peer_moe_join(int main_dev, int peer_dev, float * d0_out, int n_elems);
 int lk_add_inplace(float * dst, const float * src, int n);
 /* cuBLAS FP16 Tensor Core quantized GEMM (m > 4) + Prefill MoE streaming TC */
@@ -67,7 +92,7 @@ int lk_peer_moe_tc_prefill_exec(int main_dev, int peer_dev, int m, int hidden, i
 int lk_kv_write_single_f16(const float * k, void * kc_f16, const int * slots, int n_tokens, int row_len);
 int lk_mla_attention_f16(const float * q, const void * kc_f16, const float * sinks, const int * cu_seqlens, const int * seq_lens,
                          const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
-                         const int * selected, const int * n_sel, int max_sel, int n_tokens, float * out);
+                         const int * selected, const int * n_sel, int max_sel, int max_kv, int n_tokens, float * out);
 /* GPU-side Hy4 sparse indexer pooling & exact top-K selection */
 int lk_hy4_indexer_pool(const float * kc, const int * pool_slots, const float * ape,
                         int n_pool, int kpool, int idx_dim, float * pooled_out);
@@ -75,6 +100,10 @@ int lk_hy4_indexer_topk(const float * iq, const float * w, const float * pooled,
                         const int * tok_seq, const int * tok_visible,
                         const int * seq_pool_off, int n_tokens, int heads, int idx_dim,
                         int keep_pools, int max_vis, int * out_pools, int * out_counts);
+/* 2-pass exact screened Q8_0 lm_head argmax (for DFly2 drafting) */
+int lk_build_q8_screen2(const uint8_t * w_q8, uint32_t * codes, void * scales_f16, int rows, int cols);
+int lk_q8_screen2_argmax(const float * x, const uint8_t * w_q8, const uint32_t * codes, const void * scales_f16,
+                         int m, int cols, int rows, unsigned long long * out_keys);
 #endif
 
 int lk_cuda_init(int device, int * cc_major, int * cc_minor, char * name, int name_len);
@@ -84,6 +113,7 @@ void lk_cuda_free(void * p);
 int lk_cuda_memcpy_h2d(void * dst, const void * src, size_t bytes);
 int lk_cuda_memcpy_d2h(void * dst, const void * src, size_t bytes);
 int lk_cuda_memset(void * dst, int value, size_t bytes);
+int lk_cuda_memset_async(void * dst, int value, size_t bytes);
 int lk_cuda_synchronize(void);
 int lk_cuda_stream_synchronize(void);
 int lk_cuda_copy_auto(void * dst, const void * src, size_t bytes);

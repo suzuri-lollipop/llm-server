@@ -49,7 +49,7 @@ fn main() {
     let obj = out.join("lk_cuda.o");
     let lib = out.join("liblk_cuda.a");
     let arches =
-        env::var("LK_CUDA_ARCHES").unwrap_or_else(|_| "compute_120,code=sm_120".to_string());
+        env::var("LK_CUDA_ARCHES").unwrap_or_else(|_| "compute_120a,code=sm_120a".to_string());
     let mut cmd = Command::new(&nvcc);
     cmd.arg("-O3")
         .arg("-std=c++17")

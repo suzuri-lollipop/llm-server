@@ -172,6 +172,19 @@ impl Pack {
                                 let blobs = Arc::clone(&blobs);
                                 s.spawn(move || {
                                     pin_thread_to_cpu(cpu);
+                                    // Strictly bind anonymous first-touch pages to this socket's
+                                    // NUMA node (MPOL_BIND = 2) so heavy file page cache on Node 1
+                                    // triggers local clean-cache reclaim instead of silently
+                                    // spilling 39 GiB of experts across QPI onto the remote socket.
+                                    let mask: libc::c_ulong = 1u64 << side;
+                                    unsafe {
+                                        libc::syscall(
+                                            libc::SYS_set_mempolicy,
+                                            2i32, // MPOL_BIND
+                                            &mask as *const libc::c_ulong,
+                                            64usize,
+                                        );
+                                    }
                                     let total = blobs.len();
                                     let start = wi * total / workers_per_node;
                                     let end = (wi + 1) * total / workers_per_node;
@@ -241,6 +254,21 @@ impl Pack {
                     ptr: ptr as *mut u8,
                     len,
                 }));
+                // Drop the now-duplicate 78 GiB `experts` file page cache so the
+                // 59 GiB Engram table stays hot in page cache without eviction.
+                if let Some(sec) = self.file.section("experts") {
+                    if let Ok(f) = std::fs::File::open(self.file.path()) {
+                        use std::os::unix::io::AsRawFd;
+                        unsafe {
+                            libc::posix_fadvise(
+                                f.as_raw_fd(),
+                                sec.offset as libc::off_t,
+                                sec.bytes as libc::off_t,
+                                libc::POSIX_FADV_DONTNEED,
+                            );
+                        }
+                    }
+                }
                 return Ok(len);
             }
         }
@@ -331,12 +359,26 @@ impl Pack {
             if avail_bytes < need {
                 return;
             }
+            let warm_cpu = {
+                let n1 = parse_node_cpus(1);
+                let n0 = parse_node_cpus(0);
+                // Pin onto a reserved physical core (node 1's 2nd core, e.g. CPU 23,
+                // or node 0's 2nd core, CPU 1) so the warmer NEVER preempts any of
+                // the barrier-synchronized NumaExpertPool worker cores (2..21, 24..43).
+                n1.get(1)
+                    .copied()
+                    .or_else(|| n0.get(1).copied())
+                    .or_else(|| n0.first().copied())
+            };
             let _ = std::thread::Builder::new()
                 .name("engram-warmer".into())
                 .spawn(move || {
+                    if let Some(cpu) = warm_cpu {
+                        pin_thread_to_cpu(cpu);
+                    }
                     let base = slice.as_ptr() as usize;
                     let len = slice.len();
-                    let chunk = 32usize << 20;
+                    let chunk = 64usize << 20;
                     let mut off = 0usize;
                     let mut sink = 0u8;
                     while off < len {
@@ -353,7 +395,7 @@ impl Pack {
                             i += 4096;
                         }
                         off = end;
-                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     std::hint::black_box(sink);
                 });

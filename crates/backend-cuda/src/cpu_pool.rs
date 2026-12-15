@@ -33,21 +33,44 @@ struct SharedBatch {
     all_tokens: Vec<i32>,
     all_weights: Vec<f32>,
     all_x_packed: Vec<f32>,
+    all_x_q8: Vec<u8>,
+    /// Per-pair raw pointers into `all_x_q8` (stored as `usize` for `Send`).
+    all_x_q8_ptrs: Vec<usize>,
     act_buf: Vec<f32>,
+    act_q8_buf: Vec<u8>,
     out_acc: Vec<f32>,
+    /// Per-worker Phase-2 scratch `[n_workers * total_m * max_half_hidden]`
+    /// used for dynamic work-stealing + socket-local reduction (`total_m <= 64`).
+    p2_scratch: Vec<f32>,
     total_m: usize,
     hidden: usize,
     ffn: usize,
     limit: f32,
     gu_row_bytes: usize,
     d_row_bytes: usize,
+    act_q8_row_bytes: usize,
+    use_q8: bool,
+    p1_chunks: usize,
+    p2_chunks: usize,
+    p2_dynamic: bool,
+    p2_stride: usize,
 }
 
 struct PoolInner {
     n_workers: usize,
+    side_base: [usize; 2],
+    split_mode: bool,
+    /// Reserved physical CPU for the dispatching/CUDA engine thread (e.g. CPU 0
+    /// on dual-socket) so it never migrates onto a worker core or its HT sibling.
+    host_cpu: Option<usize>,
     generation: AtomicU64,
     phase1_done: AtomicUsize,
     phase2_done: AtomicUsize,
+    /// Per-NUMA-node dynamic task counters for Phase 1 and Phase 2 work-stealing.
+    node_p1_next: [AtomicUsize; 2],
+    node_p2_next: [AtomicUsize; 2],
+    node_p2_compute_done: [AtomicUsize; 2],
+    parked_workers: AtomicUsize,
     shutdown: AtomicBool,
     // Raw pointer to current batch while a dispatch is live (valid from
     // generation increment until phase2_done == n_workers).
@@ -158,15 +181,22 @@ impl NumaExpertPool {
             .filter(|&n| n > 0);
         // Build worker assignments: (cpu_id_opt, side 0/1, side_idx, side_total, split_mode)
         let mut assignments: Vec<(Option<usize>, usize, usize, usize, bool)> = Vec::new();
+        let mut host_cpu: Option<usize> = None;
         #[cfg(target_os = "linux")]
         {
             let mut n0 = physical_cpus_for_node(0);
             let mut n1 = physical_cpus_for_node(1);
             if !n0.is_empty() && !n1.is_empty() {
-                // Reserve the first physical core of each socket (e.g. CPU 0 & CPU 22)
-                // for the main engine thread, CUDA driver, HTTP server, and OS IRQs so
-                // barrier-synchronized workers never suffer CFS preemption tail stalls!
-                if n0.len() > 2 && n1.len() > 2 {
+                // Reserve two physical cores per socket (e.g. CPUs 0,1 & 22,23)
+                // for the main engine thread, CUDA driver, HTTP server, FillWorker,
+                // engram-warmer, and OS IRQs so barrier-synchronized workers never
+                // suffer CFS preemption tail stalls.
+                if n0.len() > 4 && n1.len() > 4 {
+                    host_cpu = Some(n0[0]);
+                    n0.drain(..2);
+                    n1.drain(..2);
+                } else if n0.len() > 2 && n1.len() > 2 {
+                    host_cpu = Some(n0[0]);
                     n0.remove(0);
                     n1.remove(0);
                 }
@@ -207,11 +237,20 @@ impl NumaExpertPool {
             }
         }
         let n_workers = assignments.len();
+        let side0_count = assignments.iter().filter(|a| a.1 == 0).count();
+        let split_mode = assignments.first().is_some_and(|a| a.4);
         let inner = Arc::new(PoolInner {
             n_workers,
+            side_base: [0, side0_count],
+            split_mode,
+            host_cpu,
             generation: AtomicU64::new(0),
             phase1_done: AtomicUsize::new(0),
             phase2_done: AtomicUsize::new(0),
+            node_p1_next: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            node_p2_next: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            node_p2_compute_done: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            parked_workers: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             batch_ptr: AtomicUsize::new(0),
             wake_mu: Mutex::new(0),
@@ -230,7 +269,7 @@ impl NumaExpertPool {
                         pin_to_cpu(cpu);
                     }
                     let _ = cpu_opt;
-                    worker_loop(&inner, side, side_idx, side_total, split_mode);
+                    worker_loop(&inner, wi, side, side_idx, side_total, split_mode);
                 })
                 .expect("spawn numa worker");
             threads.push(h);
@@ -243,14 +282,24 @@ impl NumaExpertPool {
                 all_tokens: Vec::new(),
                 all_weights: Vec::new(),
                 all_x_packed: Vec::new(),
+                all_x_q8: Vec::new(),
+                all_x_q8_ptrs: Vec::new(),
                 act_buf: Vec::new(),
+                act_q8_buf: Vec::new(),
                 out_acc: Vec::new(),
+                p2_scratch: Vec::new(),
                 total_m: 0,
                 hidden: 0,
                 ffn: 0,
                 limit: 0.0,
                 gu_row_bytes: 0,
                 d_row_bytes: 0,
+                act_q8_row_bytes: 0,
+                use_q8: false,
+                p1_chunks: 1,
+                p2_chunks: 1,
+                p2_dynamic: false,
+                p2_stride: 0,
             })),
             _threads: threads,
         }
@@ -269,36 +318,114 @@ impl NumaExpertPool {
         ffn: usize,
         limit: f32,
     ) -> CpuJobHandle<'a> {
+        #[cfg(target_os = "linux")]
+        if let Some(cpu) = self.inner.host_cpu {
+            thread_local! {
+                static PINNED_HOST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+            PINNED_HOST.with(|p| {
+                if !p.get() {
+                    pin_to_cpu(cpu);
+                    p.set(true);
+                }
+            });
+        }
         let guard = self.active.lock().expect("cpu pool active");
         let total_elems = total_m * hidden;
         let mut total_pairs = 0usize;
+        static FORCE_FP32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let force_fp32 = *FORCE_FP32.get_or_init(|| std::env::var_os("LK_CPU_FP32").is_some());
+        let p1_half_ok = !self.inner.split_mode || (ffn / 2).is_multiple_of(64);
+        let use_q8 = !force_fp32
+            && kernels_c::has_kernel(engine_core::QuantType::Q8_0)
+            && hidden.is_multiple_of(64)
+            && ffn.is_multiple_of(64)
+            && p1_half_ok;
         {
             let mut batch = self.scratch.lock().expect("cpu pool scratch");
             batch.jobs.clear();
             batch.all_tokens.clear();
             batch.all_weights.clear();
-            batch.all_x_packed.clear();
-            for &(blob_ptr, scales, members) in experts {
-                if members.is_empty() {
-                    continue;
+            batch.use_q8 = use_q8;
+            if use_q8 {
+                let x_q8_stride = (hidden / 64) * kernels_c::NVFP4_Q8_BLOCK_BYTES;
+                let need_xq = total_m * x_q8_stride;
+                if batch.all_x_q8.len() < need_xq {
+                    batch.all_x_q8.resize(need_xq, 0);
                 }
-                let m = members.len();
-                let x_offset = batch.all_x_packed.len();
-                for &(t, w) in members {
-                    batch.all_tokens.push(t as i32);
-                    batch.all_weights.push(w);
-                    batch
-                        .all_x_packed
-                        .extend_from_slice(&x_host[t * hidden..(t + 1) * hidden]);
+                for t in 0..total_m {
+                    unsafe {
+                        kernels_c::nvfp4_quant_act(
+                            x_host.as_ptr().add(t * hidden),
+                            batch.all_x_q8.as_mut_ptr().add(t * x_q8_stride),
+                            hidden,
+                        );
+                    }
                 }
-                batch.jobs.push(CpuExpertJob {
-                    blob_ptr,
-                    scales,
-                    pair_offset: total_pairs,
-                    pair_len: m,
-                    x_offset,
-                });
-                total_pairs += m;
+                let xq_base = batch.all_x_q8.as_ptr() as usize;
+                batch.all_x_q8_ptrs.clear();
+                for &(blob_ptr, scales, members) in experts {
+                    if members.is_empty() {
+                        continue;
+                    }
+                    let m = members.len();
+                    for &(t, w) in members {
+                        batch.all_tokens.push(t as i32);
+                        batch.all_weights.push(w);
+                        batch.all_x_q8_ptrs.push(xq_base + t * x_q8_stride);
+                    }
+                    batch.jobs.push(CpuExpertJob {
+                        blob_ptr,
+                        scales,
+                        pair_offset: total_pairs,
+                        pair_len: m,
+                        x_offset: 0,
+                    });
+                    total_pairs += m;
+                }
+                let act_q8_row = (ffn / 64) * kernels_c::NVFP4_Q8_BLOCK_BYTES;
+                batch.act_q8_row_bytes = act_q8_row;
+                let need_aq = total_pairs * act_q8_row;
+                if batch.act_q8_buf.len() < need_aq {
+                    batch.act_q8_buf.resize(need_aq, 0);
+                }
+            } else {
+                batch.all_x_packed.clear();
+                // Copy flat `x_host` once (`total_m * hidden`) at the front of `all_x_packed`;
+                // single-token expert jobs index directly into `[0..total_m*hidden)` with zero
+                // per-job memcpy, and only multi-token jobs (`m > 1`) pack a contiguous slice.
+                batch.all_x_packed.extend_from_slice(&x_host[..total_elems]);
+                for &(blob_ptr, scales, members) in experts {
+                    if members.is_empty() {
+                        continue;
+                    }
+                    let m = members.len();
+                    let x_offset = if m == 1 {
+                        let (t, w) = members[0];
+                        batch.all_tokens.push(t as i32);
+                        batch.all_weights.push(w);
+                        t * hidden
+                    } else {
+                        let off = batch.all_x_packed.len();
+                        for &(t, w) in members {
+                            batch.all_tokens.push(t as i32);
+                            batch.all_weights.push(w);
+                            batch
+                                .all_x_packed
+                                .extend_from_slice(&x_host[t * hidden..(t + 1) * hidden]);
+                        }
+                        off
+                    };
+                    batch.jobs.push(CpuExpertJob {
+                        blob_ptr,
+                        scales,
+                        pair_offset: total_pairs,
+                        pair_len: m,
+                        x_offset,
+                    });
+                    total_pairs += m;
+                }
+                batch.act_q8_row_bytes = 0;
             }
             let need_act = total_pairs * ffn;
             if batch.act_buf.len() < need_act {
@@ -314,17 +441,77 @@ impl NumaExpertPool {
             batch.limit = limit;
             batch.gu_row_bytes = (hidden / 64) * 36;
             batch.d_row_bytes = (ffn / 64) * 36;
+            // Choose cache-line / 64-row aligned chunk count per job for dynamic
+            // work-stealing (eliminates imbalance, act_buf false sharing, and allows
+            // L1-hot Q8_0 quantization of Phase 1 outputs with zero extra pass).
+            let n_jobs = batch.jobs.len().max(1);
+            if use_q8 {
+                let p1_span = if self.inner.split_mode { ffn / 2 } else { ffn };
+                let max_p1_chunks = (p1_span / 64).max(1);
+                let want_p1 = if n_jobs <= 2 {
+                    12
+                } else if n_jobs <= 6 {
+                    6
+                } else if n_jobs <= 16 {
+                    4
+                } else {
+                    2
+                };
+                batch.p1_chunks = want_p1.min(max_p1_chunks);
+            } else {
+                batch.p1_chunks = if n_jobs <= 2 {
+                    16
+                } else if n_jobs <= 6 {
+                    8
+                } else if n_jobs <= 16 {
+                    4
+                } else {
+                    2
+                };
+            }
+            batch.p2_chunks = if n_jobs <= 2 {
+                16
+            } else if n_jobs <= 6 {
+                8
+            } else if n_jobs <= 16 {
+                4
+            } else {
+                2
+            };
+            // Dynamic Phase 2 uses per-worker scratch `[total_m, span]` and
+            // socket-local reduction; covers both decode and typical prefill chunks.
+            let p2_dynamic = total_m <= 64 && hidden.is_multiple_of(32);
+            batch.p2_dynamic = p2_dynamic;
+            if p2_dynamic {
+                // Span per worker is at most `hidden` (single-socket) or `hidden - hidden/2` (dual-socket).
+                let max_span = if self.inner.side_base[1] < self.inner.n_workers {
+                    hidden - hidden / 2
+                } else {
+                    hidden
+                };
+                let stride = total_m * max_span;
+                batch.p2_stride = stride;
+                let need_p2 = self.inner.n_workers * stride;
+                if batch.p2_scratch.len() < need_p2 {
+                    batch.p2_scratch.resize(need_p2, 0.0);
+                }
+            } else {
+                batch.p2_stride = 0;
+            }
             let raw_ptr = (&**batch as *const SharedBatch) as usize;
             self.inner.phase1_done.store(0, Ordering::Relaxed);
             self.inner.phase2_done.store(0, Ordering::Relaxed);
+            self.inner.node_p1_next[0].store(0, Ordering::Relaxed);
+            self.inner.node_p1_next[1].store(0, Ordering::Relaxed);
+            self.inner.node_p2_next[0].store(0, Ordering::Relaxed);
+            self.inner.node_p2_next[1].store(0, Ordering::Relaxed);
+            self.inner.node_p2_compute_done[0].store(0, Ordering::Relaxed);
+            self.inner.node_p2_compute_done[1].store(0, Ordering::Relaxed);
             self.inner.batch_ptr.store(raw_ptr, Ordering::Release);
         }
-        let next_gen = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        // Wake any parked workers (no-op when workers are hot-spinning between layers).
-        if let Ok(mut g) = self.inner.wake_mu.try_lock() {
-            *g = next_gen;
-            self.inner.wake_cv.notify_all();
-        } else {
+        let next_gen = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        // Skip mutex + condvar broadcast on the hot path when all workers are spinning.
+        if self.inner.parked_workers.load(Ordering::SeqCst) > 0 {
             let mut g = self.inner.wake_mu.lock().expect("wake");
             *g = next_gen;
             self.inner.wake_cv.notify_all();
@@ -367,19 +554,68 @@ fn row_slice(
     (s, e)
 }
 
+#[inline]
+fn node_span(total_rows: usize, side: usize, split_mode: bool) -> (usize, usize) {
+    if split_mode {
+        let half = total_rows / 2;
+        if side == 0 {
+            (0, half)
+        } else {
+            (half, total_rows - half)
+        }
+    } else {
+        (0, total_rows)
+    }
+}
+
+/// Partition `[base .. base + span)` into `chunks` 64-row aligned sub-ranges
+/// (for L1-hot Q8_0 quantization of Phase 1 outputs).
+#[inline]
+fn chunk_slice_64(base: usize, span: usize, chunk_idx: usize, chunks: usize) -> (usize, usize) {
+    if span.is_multiple_of(64) && span / 64 >= chunks {
+        let blks = span / 64;
+        let s = base + (chunk_idx * blks / chunks) * 64;
+        let e = base + ((chunk_idx + 1) * blks / chunks) * 64;
+        return (s, e);
+    }
+    chunk_slice(base, span, chunk_idx, chunks)
+}
+
+/// Partition `[base .. base + span)` into `chunks` 16-row (64-byte cache-line)
+/// aligned sub-ranges when possible, eliminating cross-core false sharing.
+#[inline]
+fn chunk_slice(base: usize, span: usize, chunk_idx: usize, chunks: usize) -> (usize, usize) {
+    if span.is_multiple_of(16) && span / 16 >= chunks {
+        let cl = span / 16;
+        let s = base + (chunk_idx * cl / chunks) * 16;
+        let e = base + ((chunk_idx + 1) * cl / chunks) * 16;
+        return (s, e);
+    }
+    if span.is_multiple_of(4) && span / 4 >= chunks {
+        let q = span / 4;
+        let s = base + (chunk_idx * q / chunks) * 4;
+        let e = base + ((chunk_idx + 1) * q / chunks) * 4;
+        return (s, e);
+    }
+    let s = base + chunk_idx * span / chunks;
+    let e = base + (chunk_idx + 1) * span / chunks;
+    (s, e)
+}
+
 fn worker_loop(
     inner: &PoolInner,
+    worker_id: usize,
     side: usize,
     side_idx: usize,
     side_total: usize,
     split_mode: bool,
 ) {
     let mut seen_gen = 0u64;
-    // Keep CPU cores warm at 2.2 GHz across attention/engram between MoE layers,
-    // then park cleanly when no requests are running.
-    let spin_budget_us = 15_000u128;
-    // Reusable worker-local accumulator for Phase 2 to eliminate all cross-socket
-    // QPI false sharing when accumulating multiple experts into out_acc!
+    // Keep CPU cores warm across DFly2 + attention + engram gaps (~15-30ms)
+    // so Layer 1 never suffers a 3ms Linux futex wake storm, while parking cleanly
+    // as soon as requests finish.
+    let spin_budget_us = 100_000u128;
+    // Reusable worker-local accumulator for static Phase 2 (large prefill `total_m > 32`).
     let mut local_out: Vec<f32> = Vec::new();
     loop {
         // Fast spin-wait for the next layer (sub-microsecond latency!)
@@ -391,13 +627,17 @@ fn worker_loop(
                     return;
                 }
                 if spin_start.elapsed().as_micros() >= spin_budget_us {
+                    inner.parked_workers.fetch_add(1, Ordering::SeqCst);
                     let mut g = inner.wake_mu.lock().expect("wake");
-                    while inner.generation.load(Ordering::Acquire) == seen_gen {
+                    while inner.generation.load(Ordering::SeqCst) == seen_gen {
                         if inner.shutdown.load(Ordering::Relaxed) {
+                            inner.parked_workers.fetch_sub(1, Ordering::SeqCst);
                             return;
                         }
                         g = inner.wake_cv.wait(g).expect("wake wait");
                     }
+                    drop(g);
+                    inner.parked_workers.fetch_sub(1, Ordering::SeqCst);
                     cur_gen = inner.generation.load(Ordering::Acquire);
                     break;
                 }
@@ -419,36 +659,74 @@ fn worker_loop(
         let total_m = batch.total_m;
         let limit = batch.limit;
         let gu_bytes = ffn * batch.gu_row_bytes;
-        let (j0, j1) = row_slice(ffn, side, side_idx, side_total, split_mode);
-        let (i0, i1) = row_slice(hidden, side, side_idx, side_total, split_mode);
         let act_base = batch.act_buf.as_ptr() as *mut f32;
+        let act_q8_base = batch.act_q8_buf.as_ptr() as *mut u8;
         let out_base = batch.out_acc.as_ptr() as *mut f32;
         let all_x = batch.all_x_packed.as_ptr();
+        let all_xq_ptrs = batch.all_x_q8_ptrs.as_ptr() as *const *const u8;
         let all_toks = batch.all_tokens.as_ptr();
         let all_wts = batch.all_weights.as_ptr();
+        let use_q8 = batch.use_q8;
+        let act_q8_row = batch.act_q8_row_bytes;
 
-        // Phase 1: gate + up + clamped SwiGLU on this worker's NUMA-local rows [j0..j1)
-        if j0 < j1 {
-            for job in &batch.jobs {
+        // Phase 1: dynamic per-NUMA-node work-stealing over cache-line / 64-row
+        // aligned `(job, chunk)` tasks in this socket's local half of `gate` & `up`.
+        let (p1_base, p1_span) = node_span(ffn, side, split_mode);
+        let p1_chunks = batch.p1_chunks;
+        let p1_total = batch.jobs.len() * p1_chunks;
+        loop {
+            let task = inner.node_p1_next[side].fetch_add(1, Ordering::Relaxed);
+            if task >= p1_total {
+                break;
+            }
+            let job = &batch.jobs[task / p1_chunks];
+            let (j0, j1) = if use_q8 {
+                chunk_slice_64(p1_base, p1_span, task % p1_chunks, p1_chunks)
+            } else {
+                chunk_slice(p1_base, p1_span, task % p1_chunks, p1_chunks)
+            };
+            if j0 < j1 {
                 let gate_ptr = job.blob_ptr as *const u8;
                 let up_ptr = unsafe { gate_ptr.add(gu_bytes) };
                 let act_out = unsafe { act_base.add(job.pair_offset * ffn) };
-                let x_ptr = unsafe { all_x.add(job.x_offset) };
-                unsafe {
-                    kernels_c::nvfp4_gate_up_rows(
-                        gate_ptr,
-                        up_ptr,
-                        job.scales[0],
-                        job.scales[1],
-                        limit,
-                        x_ptr,
-                        job.pair_len,
-                        hidden,
-                        ffn,
-                        j0,
-                        j1,
-                        act_out,
-                    );
+                if use_q8 {
+                    let act_q8_out = unsafe { act_q8_base.add(job.pair_offset * act_q8_row) };
+                    let xq_ptr = unsafe { all_xq_ptrs.add(job.pair_offset) };
+                    unsafe {
+                        kernels_c::nvfp4_gate_up_rows_q8(
+                            gate_ptr,
+                            up_ptr,
+                            job.scales[0],
+                            job.scales[1],
+                            limit,
+                            xq_ptr,
+                            job.pair_len,
+                            hidden,
+                            ffn,
+                            j0,
+                            j1,
+                            act_out,
+                            act_q8_out,
+                        );
+                    }
+                } else {
+                    let x_ptr = unsafe { all_x.add(job.x_offset) };
+                    unsafe {
+                        kernels_c::nvfp4_gate_up_rows(
+                            gate_ptr,
+                            up_ptr,
+                            job.scales[0],
+                            job.scales[1],
+                            limit,
+                            x_ptr,
+                            job.pair_len,
+                            hidden,
+                            ffn,
+                            j0,
+                            j1,
+                            act_out,
+                        );
+                    }
                 }
             }
         }
@@ -459,48 +737,153 @@ fn worker_loop(
             std::hint::spin_loop();
         }
 
-        // Phase 2: down projection on this worker's NUMA-local rows [i0..i1)
-        // Accumulate into a worker-local buffer [total_m, span] and flush ONCE
-        // to out_acc so there is zero QPI cache-line ping-pong across jobs!
-        if i0 < i1 {
-            let span = i1 - i0;
-            let local_elems = total_m * span;
-            if local_out.len() < local_elems {
-                local_out.resize(local_elems, 0.0);
+        // Phase 2: down projection on this socket's local half of `down`.
+        if batch.p2_dynamic {
+            let (p2_base, p2_span) = node_span(hidden, side, split_mode);
+            let stride = batch.p2_stride;
+            let my_buf = unsafe { (batch.p2_scratch.as_ptr() as *mut f32).add(worker_id * stride) };
+            let elems = total_m * p2_span;
+            unsafe {
+                std::ptr::write_bytes(my_buf, 0, elems);
             }
-            local_out[..local_elems].fill(0.0);
-            let local_ptr = local_out.as_mut_ptr();
-            for job in &batch.jobs {
-                let down_ptr = unsafe { (job.blob_ptr as *const u8).add(2 * gu_bytes) };
-                let act_mat = unsafe { act_base.add(job.pair_offset * ffn) };
-                let w_ptr = unsafe { all_wts.add(job.pair_offset) };
-                let t_ptr = unsafe { all_toks.add(job.pair_offset) };
-                // Note: pass down shifted by i0 rows, row_start=0..span, hidden=span!
-                let down_i0 = unsafe { down_ptr.add(i0 * batch.d_row_bytes) };
-                unsafe {
-                    kernels_c::nvfp4_down_rows(
-                        down_i0,
-                        job.scales[2],
-                        w_ptr,
-                        act_mat,
-                        job.pair_len,
-                        ffn,
-                        span,
-                        0,
-                        span,
-                        t_ptr,
-                        local_ptr,
-                    );
+            let p2_chunks = batch.p2_chunks;
+            let p2_total = batch.jobs.len() * p2_chunks;
+            loop {
+                let task = inner.node_p2_next[side].fetch_add(1, Ordering::Relaxed);
+                if task >= p2_total {
+                    break;
+                }
+                let job = &batch.jobs[task / p2_chunks];
+                let (i0, i1) = chunk_slice(p2_base, p2_span, task % p2_chunks, p2_chunks);
+                if i0 < i1 {
+                    let down_ptr = unsafe { (job.blob_ptr as *const u8).add(2 * gu_bytes) };
+                    let w_ptr = unsafe { all_wts.add(job.pair_offset) };
+                    let t_ptr = unsafe { all_toks.add(job.pair_offset) };
+                    // Pass `down_base` aligned to `p2_base` and write into `my_buf[t * p2_span + (i0-p2_base)..(i1-p2_base)]`.
+                    let down_side = unsafe { down_ptr.add(p2_base * batch.d_row_bytes) };
+                    if use_q8 {
+                        let act_q8_mat = unsafe { act_q8_base.add(job.pair_offset * act_q8_row) };
+                        unsafe {
+                            kernels_c::nvfp4_down_rows_q8(
+                                down_side,
+                                job.scales[2],
+                                w_ptr,
+                                act_q8_mat,
+                                job.pair_len,
+                                ffn,
+                                p2_span,
+                                i0 - p2_base,
+                                i1 - p2_base,
+                                t_ptr,
+                                my_buf,
+                            );
+                        }
+                    } else {
+                        let act_mat = unsafe { act_base.add(job.pair_offset * ffn) };
+                        unsafe {
+                            kernels_c::nvfp4_down_rows(
+                                down_side,
+                                job.scales[2],
+                                w_ptr,
+                                act_mat,
+                                job.pair_len,
+                                ffn,
+                                p2_span,
+                                i0 - p2_base,
+                                i1 - p2_base,
+                                t_ptr,
+                                my_buf,
+                            );
+                        }
+                    }
                 }
             }
-            // Flush [total_m, span] -> out_acc[t * hidden + i0 .. i1] ONCE!
-            for t in 0..total_m {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        local_ptr.add(t * span),
-                        out_base.add(t * hidden + i0),
-                        span,
-                    );
+            // Socket-local barrier + parallel reduction across this socket's workers ONLY!
+            inner.node_p2_compute_done[side].fetch_add(1, Ordering::AcqRel);
+            while inner.node_p2_compute_done[side].load(Ordering::Acquire) < side_total {
+                std::hint::spin_loop();
+            }
+            let (r0, r1) = chunk_slice(0, p2_span, side_idx, side_total);
+            if r0 < r1 {
+                let w_start = inner.side_base[side];
+                let scratch_base = batch.p2_scratch.as_ptr();
+                for t in 0..total_m {
+                    let dst = unsafe { out_base.add(t * hidden + p2_base + r0) };
+                    let row_off = t * p2_span + r0;
+                    let len = r1 - r0;
+                    let first_src = unsafe { scratch_base.add(w_start * stride + row_off) };
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(first_src, dst, len);
+                    }
+                    for w_off in 1..side_total {
+                        let src = unsafe { scratch_base.add((w_start + w_off) * stride + row_off) };
+                        for k in 0..len {
+                            unsafe {
+                                *dst.add(k) += *src.add(k);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let (i0, i1) = row_slice(hidden, side, side_idx, side_total, split_mode);
+            if i0 < i1 {
+                let span = i1 - i0;
+                let local_elems = total_m * span;
+                if local_out.len() < local_elems {
+                    local_out.resize(local_elems, 0.0);
+                }
+                local_out[..local_elems].fill(0.0);
+                let local_ptr = local_out.as_mut_ptr();
+                for job in &batch.jobs {
+                    let down_ptr = unsafe { (job.blob_ptr as *const u8).add(2 * gu_bytes) };
+                    let w_ptr = unsafe { all_wts.add(job.pair_offset) };
+                    let t_ptr = unsafe { all_toks.add(job.pair_offset) };
+                    let down_i0 = unsafe { down_ptr.add(i0 * batch.d_row_bytes) };
+                    if use_q8 {
+                        let act_q8_mat = unsafe { act_q8_base.add(job.pair_offset * act_q8_row) };
+                        unsafe {
+                            kernels_c::nvfp4_down_rows_q8(
+                                down_i0,
+                                job.scales[2],
+                                w_ptr,
+                                act_q8_mat,
+                                job.pair_len,
+                                ffn,
+                                span,
+                                0,
+                                span,
+                                t_ptr,
+                                local_ptr,
+                            );
+                        }
+                    } else {
+                        let act_mat = unsafe { act_base.add(job.pair_offset * ffn) };
+                        unsafe {
+                            kernels_c::nvfp4_down_rows(
+                                down_i0,
+                                job.scales[2],
+                                w_ptr,
+                                act_mat,
+                                job.pair_len,
+                                ffn,
+                                span,
+                                0,
+                                span,
+                                t_ptr,
+                                local_ptr,
+                            );
+                        }
+                    }
+                }
+                for t in 0..total_m {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            local_ptr.add(t * span),
+                            out_base.add(t * hidden + i0),
+                            span,
+                        );
+                    }
                 }
             }
         }

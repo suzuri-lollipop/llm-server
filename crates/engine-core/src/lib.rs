@@ -30,8 +30,8 @@ pub use config::{
 };
 pub use error::EngineError;
 pub use model::{
-    CausalLM, DraftProposal, SupportsMTP, SupportsMoE, SupportsRecurrentState, SupportsVision,
-    VerifyForwardOutput,
+    CausalLM, DraftEarlyStop, DraftProposal, SupportsMTP, SupportsMoE, SupportsRecurrentState,
+    SupportsVision, VerifyForwardOutput,
 };
 pub use registry::{ModelFactory, ModelRegistry};
 pub use sequence::{SequenceRequest, SequenceStatus, StopReason};

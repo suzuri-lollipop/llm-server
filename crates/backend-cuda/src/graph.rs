@@ -90,8 +90,9 @@ struct Site {
 /// stays valid until its copy ran. Identical bytes (the attention metadata is
 /// the same for every layer of a step) upload once and are served from a
 /// verified content cache.
-const ARENA_BYTES: usize = 8 << 20;
-const CACHE_MAX_BYTES: usize = 64 << 10;
+const ARENA_BYTES: usize = 16 << 20;
+const CACHE_ENTRY_MAX_BYTES: usize = 4 << 10;
+const CACHE_MAX_BYTES: usize = 256 << 10;
 const CACHE_MAX_ENTRIES: usize = 512;
 
 #[derive(Default)]
@@ -387,24 +388,36 @@ impl GraphState {
             return Ok(device);
         }
         let mut arena = self.arena.lock().expect("arena");
-        let h = hash_bytes(src);
-        if let Some((bytes, dev)) = arena.cache.get(&h) {
-            if bytes == src {
-                return Ok(dev.view(0, len));
+        let cacheable = src.len() <= CACHE_ENTRY_MAX_BYTES;
+        let h = if cacheable {
+            let h = hash_bytes(src);
+            if let Some((bytes, dev)) = arena.cache.get(&h) {
+                if bytes == src {
+                    return Ok(dev.view(0, len));
+                }
             }
-        }
+            h
+        } else {
+            0
+        };
         if arena.pinned.is_none() {
             arena.pinned = Some(PinnedBuffer::alloc(ARENA_BYTES)?);
         }
         let cap = arena.pinned.as_ref().unwrap().bytes;
-        if arena.used + src.len() > cap
-            || arena.cache.len() >= CACHE_MAX_ENTRIES
-            || arena.cache_bytes >= CACHE_MAX_BYTES
-        {
-            // every queued copy ran before the staging memory is recycled
+        if arena.used + src.len() > cap {
+            // Every queued copy ran before the staging memory is recycled.
             check(unsafe { ffi::lk_cuda_stream_synchronize() }, "arena sync")?;
             arena.used = 0;
             arena.live.clear();
+            arena.cache.clear();
+            arena.cache_bytes = 0;
+        } else if cacheable
+            && (arena.cache.len() >= CACHE_MAX_ENTRIES
+                || arena.cache_bytes + src.len() > CACHE_MAX_BYTES)
+        {
+            // Evict metadata cache entries without stalling the GPU stream:
+            // `arena.live` still keeps the underlying DeviceBuffers alive until
+            // the 16 MiB staging arena itself wraps.
             arena.cache.clear();
             arena.cache_bytes = 0;
         }
@@ -424,7 +437,7 @@ impl GraphState {
             "h2d async",
         )?;
         let out = device.view(0, len);
-        if src.len() <= CACHE_MAX_BYTES {
+        if cacheable {
             arena.cache_bytes += src.len();
             arena
                 .cache

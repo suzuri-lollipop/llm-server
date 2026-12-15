@@ -87,6 +87,10 @@ pub trait CausalLM: Send + Sync {
 
     /// Run one DFly2 block draft pass for a batch of `B = seeds.len()` decoding
     /// sequences, reading the target KV caches read-only.
+    ///
+    /// When `early_stop` is `Some(f)` and `seeds.len() == 1`, `f(accepted_confs, next_conf)`
+    /// is evaluated after each step's confidence head and BEFORE the expensive
+    /// `lm_head`; returning `true` terminates drafting immediately.
     #[allow(clippy::too_many_arguments)]
     fn draft_dfly2(
         &self,
@@ -101,12 +105,18 @@ pub trait CausalLM: Send + Sync {
         _target_selections: &[Vec<Vec<i32>>],
         _max_k: usize,
         _conf_threshold: f32,
+        _early_stop: Option<DraftEarlyStop<'_>>,
     ) -> Result<DraftProposal> {
         Err(crate::EngineError::UnsupportedArchitecture(
             "this model does not support DFly2 drafting".into(),
         ))
     }
 }
+
+/// Optional per-step early-stop predicate for single-stream DFly2 drafting:
+/// receives `(accepted_confs_so_far, next_token_conf)` and returns `true` to
+/// halt drafting before the `lm_head` projection.
+pub type DraftEarlyStop<'a> = &'a dyn Fn(&[f32], f32) -> bool;
 
 /// Output of [`CausalLM::forward_export`] for speculative decoding.
 #[derive(Clone)]

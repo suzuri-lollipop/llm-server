@@ -208,7 +208,45 @@ impl Hy4ForCausalLM {
         Ok((cur, post))
     }
 
+    /// Fused hyper-connection pre-mixer + trailing RMSNorm (`attn_norm` or `ffn_norm`).
+    #[allow(clippy::too_many_arguments)]
+    fn hc_pre_norm(
+        &self,
+        be: &dyn ComputeBackend,
+        x: &TensorHandle,
+        lp: &str,
+        which: &'static str,
+        norm_weight: &str,
+        scales: [f32; 2],
+        p: KernelDispatchProfile,
+    ) -> Result<(TensorHandle, TensorHandle)> {
+        let hc = self.hy4.hc_count;
+        let fn_name = format!("{lp}.hc_{which}_fn");
+        let base_pre = format!("{lp}.hc_{which}_base.pre");
+        let base_post = format!("{lp}.hc_{which}_base.post");
+        if let Some(fused) = be.hy4_hc_pre_norm(
+            x,
+            &fn_name,
+            &base_pre,
+            &base_post,
+            norm_weight,
+            scales[0],
+            scales[1],
+            hc,
+            self.hy4.hc_magnitude,
+            self.hy4.hc_eps,
+            self.eps(),
+            p,
+        )? {
+            return Ok(fused);
+        }
+        let (cur, post) = self.hc_pre(be, x, lp, which, scales, p)?;
+        let cur = be.rmsnorm(&cur, norm_weight, self.eps())?;
+        Ok((cur, post))
+    }
+
     /// `x_i += cur * post_i` for every stream.
+    #[allow(dead_code)]
     fn hc_post(
         &self,
         be: &dyn ComputeBackend,
@@ -394,10 +432,8 @@ impl Hy4ForCausalLM {
             window,
             selected.as_deref(),
         )?; // [T, H*value_mla]
-        let gate = be.sigmoid(gate_raw)?;
-        let attn = be.mul(&attn, &gate)?;
-        let out = be.linear(&attn, &self.n(layer, "attn_output"), p)?;
-        be.rmsnorm(&out, &self.n(layer, "post_attention_norm"), self.eps())
+        let attn = be.mul_sigmoid(&attn, gate_raw)?;
+        be.linear(&attn, &self.n(layer, "attn_output"), p)
     }
 
     /// The pooled indexer of a sparse layer: writes every new token's
@@ -648,19 +684,41 @@ impl Hy4ForCausalLM {
     }
 
     /// FFN of a layer: dense on layer 0, latent MoE with a shared expert.
+    /// Returns `(primary, optional_addend)` so the caller can fuse
+    /// `primary + optional_addend` directly into `hy4_add_rmsnorm_hc_post`.
     fn ffn(
         &self,
         be: &dyn ComputeBackend,
         cur: &TensorHandle,
         layer: usize,
         p: KernelDispatchProfile,
-    ) -> Result<TensorHandle> {
+    ) -> Result<(TensorHandle, Option<TensorHandle>)> {
         let h4 = &self.hy4;
         if h4.is_dense_ffn(layer) {
             let n_g = self.n(layer, "ffn_gate");
             let n_u = self.n(layer, "ffn_up");
             let gu = be.linears(cur, &[&n_g, &n_u], p)?;
-            return be.linear(&be.silu_mul(&gu[0], &gu[1])?, &self.n(layer, "ffn_down"), p);
+            let out = be.linear(&be.silu_mul(&gu[0], &gu[1])?, &self.n(layer, "ffn_down"), p)?;
+            return Ok((out, None));
+        }
+        if let Some((moe, shared)) = be.hy4_ffn_fused(
+            cur,
+            &self.n(layer, "ffn_gate_inp"),
+            &self.n(layer, "exp_probs_b"),
+            &self.n(layer, "ffn_routed_down"),
+            &self.n(layer, "ffn_routed_up"),
+            &self.n(layer, "ffn_gate_shexp"),
+            &self.n(layer, "ffn_up_shexp"),
+            &self.n(layer, "ffn_down_shexp"),
+            &format!("blk.{layer}.experts"),
+            self.cfg.num_experts_per_tok,
+            h4.router_sigmoid,
+            self.cfg.normalize_expert_weights,
+            h4.expert_weights_scale,
+            h4.swiglu_clamp,
+            p,
+        )? {
+            return Ok((moe, Some(shared)));
         }
         // router: sigmoid (or softmax) scores, biased selection, normalized
         // and scaled weights of the kept experts
@@ -671,7 +729,7 @@ impl Hy4ForCausalLM {
         let projs = be.linears(cur, &[&n_rd, &n_sg, &n_su], p)?;
         let (latent, g_sh, u_sh) = (&projs[0], &projs[1], &projs[2]);
         let (ids, weights) = self.route(be, &logits, layer)?;
-        be.hy4_moe_ffn(
+        let out = be.hy4_moe_ffn(
             latent,
             g_sh,
             u_sh,
@@ -682,7 +740,8 @@ impl Hy4ForCausalLM {
             &weights,
             h4.swiglu_clamp,
             p,
-        )
+        )?;
+        Ok((out, None))
     }
 
     /// Routing: prefers device-side top-k, falls back to cached-bias host routing.
@@ -794,8 +853,15 @@ impl Hy4ForCausalLM {
                 }
             }
             let ta = std::time::Instant::now();
-            let (cur, post) = self.hc_pre(be, &x, &lp, "attn", [scales[l][0], scales[l][1]], p)?;
-            let cur = be.rmsnorm(&cur, &self.n(l, "attn_norm"), self.eps())?;
+            let (cur, post) = self.hc_pre_norm(
+                be,
+                &x,
+                &lp,
+                "attn",
+                &self.n(l, "attn_norm"),
+                [scales[l][0], scales[l][1]],
+                p,
+            )?;
             let export_slot = match (export_rows, &self.hy4.dfly2) {
                 (Some(rows), Some(dfly)) => dfly
                     .target_index_layers
@@ -816,16 +882,38 @@ impl Hy4ForCausalLM {
                 )?,
                 None => self.attention(be, &cur, l, positions, ctx, p, None)?,
             };
-            x = self.hc_post(be, &x, &cur, &post)?;
+            x = be.hy4_add_rmsnorm_hc_post(
+                &cur,
+                None,
+                &self.n(l, "post_attention_norm"),
+                self.eps(),
+                &x,
+                &post,
+                hc,
+            )?;
             if prof {
                 attn_us += ta.elapsed().as_micros();
             }
             let tf = std::time::Instant::now();
-            let (cur, post) = self.hc_pre(be, &x, &lp, "ffn", [scales[l][2], scales[l][3]], p)?;
-            let cur = be.rmsnorm(&cur, &self.n(l, "ffn_norm"), self.eps())?;
-            let cur = self.ffn(be, &cur, l, p)?;
-            let cur = be.rmsnorm(&cur, &self.n(l, "post_ffw_norm"), self.eps())?;
-            x = self.hc_post(be, &x, &cur, &post)?;
+            let (cur, post) = self.hc_pre_norm(
+                be,
+                &x,
+                &lp,
+                "ffn",
+                &self.n(l, "ffn_norm"),
+                [scales[l][2], scales[l][3]],
+                p,
+            )?;
+            let (cur, cur_b) = self.ffn(be, &cur, l, p)?;
+            x = be.hy4_add_rmsnorm_hc_post(
+                &cur,
+                cur_b.as_ref(),
+                &self.n(l, "post_ffw_norm"),
+                self.eps(),
+                &x,
+                &post,
+                hc,
+            )?;
             if prof {
                 ffn_us += tf.elapsed().as_micros();
             }
@@ -933,6 +1021,7 @@ impl CausalLM for Hy4ForCausalLM {
         target_selections: &[Vec<Vec<i32>>],
         max_k: usize,
         conf_threshold: f32,
+        early_stop: Option<engine_core::DraftEarlyStop<'_>>,
     ) -> Result<DraftProposal> {
         let dfly = self.hy4.dfly2.as_ref().ok_or_else(|| {
             EngineError::UnsupportedArchitecture("hy4flash: no DFly2 drafter configured".into())
@@ -952,6 +1041,7 @@ impl CausalLM for Hy4ForCausalLM {
             target_selections,
             max_k,
             conf_threshold,
+            early_stop,
         )
     }
 

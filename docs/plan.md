@@ -1,8 +1,11 @@
-# 次世代LLM推論エンジン統合設計・開発計画
+# 次世代LLM推論エンジン 設計・開発計画
+
+> **このドキュメントの役割**: 設計の根拠となったバックエンド調査とフェーズ計画 (ロードマップ)。
+> 実装済みのアーキテクチャ解説は [README.md](../README.md)、変更手順・必須ゲート・はまりどころは [AGENTS.md](../AGENTS.md) に移しました (2026-12-15 に重複を解消)。コードの事実上仕様が `crates/` です。
 
 2026年12月4日の **Qwen4-35B-A3B** 公開や **DeepSeek-V4.1** 対応に呼応し、直近1週間（2026年12月6日〜12月13日）で主要な推論バックエンドが一斉に大型更新・対応を競い合っています。
 
-本ドキュメントでは、主要バックエンドの長所を整理したうえで、**「共通ベースを統一し、単体（低レイテンシ）と並列（高スループット）で実行エンジンを分離する」**基本実装方針、モデル後付け設計、およびLLMの解読・自己改善ループを活用した開発計画をまとめます。
+本ドキュメントでは、主要バックエンドの長所を整理したうえで、**「共通ベースを統一し、単体（低レイテンシ）と並列（高スループット）で実行エンジンを分離する」**基本実装方針、モデル後付け設計、およびLLMの解読・自己改善ループを活用した開発計画をまとめます。実装方針の詳細 (層構成・各原則のコード上の対応) は §2 の要約にとどめ、本体は README に移しました。
 
 ---
 
@@ -24,68 +27,22 @@
 
 ---
 
-## 2. 言語選定と3層ハイブリッド構成
+## 2. 設計方針 (決定事項の要約)
 
-Rust・C/C++・アセンブリの単一選択ではなく、**責務ごとに3層で使い分けるハイブリッド構成**を採用します。
+層構成・データフロー・各原則の実装箇所は **[README.md](../README.md) の「アーキテクチャ」** を参照。
+ここでは「なぜこの形にしたか」だけを記録します。
 
-1. **オーケストレーション・ランタイム層（Rust）**
-   * **担当:** HTTP APIサーバー（OpenAI / Anthropic両互換）、トークナイザ、RadixAttention / HiCacheスケジューラ、KVキャッシュのページ管理、GGUF/Safetensorsローダー、MoEオフロード制御。
-   * **理由:** データ競合をコンパイル時に排除しつつ高並行ストリーミングをさばけ、単一バイナリ配布が可能。GPUバックエンドを単一の `Backend` trait で抽象化することで、LLMによるバックエンド単位の自己改善が容易になる。
-2. **計算カーネル層（C / C++ ＋ シェーダー言語）**
-   * **担当:** CUDA / HIP / SYCL / Metal MSL / Vulkan SPIR-V の各種カーネル（FlashAttention、QSAスパースアテンション、量子化GEMV/GEMM、MoEルーティング、融合RMSNorm/RoPE）。
-   * **理由:** 推論速度の9割以上は行列演算とメモリアクセスのカーネル品質で決まる。最新ハードウェア機能への追従が早いC++ツールチェーンで実装し、Rustから薄いC ABI（FFI）経由で呼び出す。
-3. **ホットスポット最適化層（インラインアセンブリ / PTX / SIMD Intrinsics）**
-   * **担当:** CPU推論の量子化デコード（AVX-512 / AMX / ARM NEON・SME）、NVIDIA GPUのWGMMA / 特殊レジスタ操作（インラインPTX）。
-   * **理由:** エンジン全体をアセンブリで書くと新モデル追従で破綻するため、プロファイラでボトルネックと判明した最内ループ専用に限定する。
+* **3 層ハイブリッド構成** — オーケストレーション (Rust) / 計算カーネル (C・CUDA) / ホットスポット (AVX2 intrinsics・インライン PTX)。エンジン全体をアセンブリで書くと新モデル追従で破綻するため、下層はプロファイラで判明した最内ループに限定する。
+* **共通 Base 統一 / 実行 Engine 分離** — 単体推論 (メモリ帯域・カーネル起動律速) と並列サービング (演算器・スケジューリング律速) ではボトルネックが真逆。重み・モデル・KV・デバイス抽象は 1 系統に統合し、スケジューリング方針だけを 2 系統 (Engine A Low-Latency / Engine B High-Throughput) に分ける。
+* **重点 3 課題** — ① 推論中の新規プロンプトによる Tail ITL 悪化 → デコード優先のトークン予算 + `max_prefill_tokens` / `per_request_chunk_cap` の予算二重分離 + Overlap Scheduler + PD 分離用 `KVConnector` の拡張口。② Prefill の遅さ → トークン数で decode 用 GEMV からタイル GEMM (テンソルコア) へ自動切替、Ragged tensor でパディング FLOPs ゼロ、Radix 木で接頭辞の計算自体を捨てる (attention の Prefill 特化 FlashAttention タイルは未実装)。③ 並列スループット → プロセス分離、Paged KV + RECOMPUTE プリエンプション、CUDA Graph。
+* **モデル後付け 4 原則** — 統一コンストラクタ `(config, prefix)` / モデルは実行形態を知らない / capability トレイト分離 / プラグイン型 `ModelRegistry`。
+* **設計制約として固定した不変条件** — KV キャッシュおよびリカレント状態のデータ操作・スナップショットはすべて GPU の Forward ストリーム上に直列化する (Mamba / DeltaNet 系でのデータ競合を防ぐため、overlap してよいのは enqueue まで)。
 
 ---
 
-## 3. 基本実装方針：共通ベース＋2エンジン分離アーキテクチャ
+## 3. アーキテクチャ骨格の初期スケッチ（Rust）
 
-単体推論（メモリ帯域・カーネル起動律速）と並列サービング（演算器・スケジューリング律速）ではボトルネックが真逆であるため、**下位基盤（Base）を完全共有し、上位の実行エンジン（Engine）のみを2系統に分離**します。
-
-| 層 | 統一 / 分離 | 責務と構成要素 |
-| :--- | :--- | :--- |
-| **Core / Base層** | **完全統一** | `EngineConfig`（単一設定オブジェクト）、重みローダー（GGUF / Safetensors）、`Model` ベースインターフェース＆`ModelRegistry`、`ComputeBackend`（デバイス抽象化）、数値検証ハーネス |
-| **Kernel層** | **共通ライブラリ内でのディスパッチ分離** | **Decode向け**（GEMV・融合カーネル・固定コマンドグラフ）と **Prefill/Batch向け**（タイリングGEMM・FlashAttention Prefill・Grouped-GEMM）をトークン数 $M$ と実行プロファイルで切替 |
-| **Engine A：Low-Latency Engine** | **分離（単体・エッジ特化）** | 同期最小の軽量実行ループ、VRAM/RAM/SSDハイブリッドMoEオフロード、in-file MTP等の投機的デコード、ホットスワップ |
-| **Engine B：High-Throughput Engine** | **分離（並列サービング特化）** | マルチプロセス分離、トークン予算ベースのChunked Prefillスケジューラ、Overlap Scheduler、Paged KVキャッシュ＋Radixプレフィックスキャッシュ、将来のPD分離用 `KVConnector` |
-
-### 3.1 重点3課題に対する実装方針
-
-#### 課題①：推論中に新規プロンプトが来たときの既存処理の遅延（Tail ITL悪化）
-1. **デコード最優先のトークン予算ベース・スケジューラ（Chunked Prefill）**
-   * PrefillとDecodeを別ループにせず、1ステップあたりの総トークン予算（`max_num_batched_tokens`）で統一管理する。
-   * 毎ステップ、実行中の全Decodeリクエストを最優先でバッチへ詰め、**残った予算の範囲内でのみ**新規Prefillを自動分割（Chunk）して混在実行する。
-   * バッチサイズが1に潰れる設計上の落とし穴を防ぐため、**「バッチ全体のPrefill予算（`max_prefill_tokens`）」**と**「1リクエストあたりのチャンク上限（`per_request_chunk_cap`）」**を別パラメータとして分離する。
-2. **Overlap Scheduler（CPUスケジュールとGPU実行の並列化）**
-   * ステップ $N$ のGPU演算中にCPU側でステップ $N+1$ のバッチ編成とステップ $N-1$ のサンプリング後処理を先行実行し、GPUアイドル時間を隠蔽する。
-   * **競合防止の設計制約:** Mamba / DeltaNet 等のリカレント状態を持つハイブリッドモデルでのデータ競合を防ぐため、**「KVキャッシュおよびリカレント状態のデータ操作・スナップショットはすべてGPUのForwardストリーム上に直列化する」**ことを仕様として固定する。
-3. **PD分離（Prefill-Decode Disaggregation）への拡張口を予約**
-   * 将来的な複数GPU／ノードでの物理分離に備え、KVキャッシュの送受信を抽象化する `KVConnector` インターフェースをスケジューラ境界に用意する（単一ノード時はノーオペレーション実装）。
-
-#### 課題②：プレフィル（Prefill）自体の遅さ
-* **Prefill専用カーネルパスの分離:** トークン数 $M$ が閾値を超える場合は、Decode用GEMVとは別の **タイリング済みGEMMカーネル** および **Prefill特化FlashAttentionカーネル** へ自動切替する。
-* **入力の1次元フラット化（Ragged Tensor）:** バッチ内の全トークンを長さ `[total_tokens]` の1次元配列へ詰め直し、パディングによる無駄なFLOPsをゼロにする。
-* **Radix木によるプレフィックスKVキャッシュ再利用:** システムプロンプトやマルチターン履歴のKVページをRadix木で管理し、ヒットした接頭辞のPrefill計算自体をスキップする。
-
-#### 課題③：並列推論速度（スループット）の低下
-* **プロセス／スレッド分離:** `APIサーバー`、`EngineCore`、`GPU Worker` を明確に分離し、HTTP処理やトークナイズのCPU負荷がGPU実行を阻害しないようにする。
-* **Paged KVキャッシュとRECOMPUTE優先プリエンプション:** 固定トークン数単位のページ管理でフラグメンテーションを排除し、メモリ枯渇時はCPUスワップではなく低オーバーヘッドな **RECOMPUTE（再計算）** をデフォルトとする。
-* **バッチサイズ刻みのグラフキャプチャ:** CUDA Graph等のコマンドバッファを段階的バッチサイズ（1, 2, 4, 8, 16, 32...）でキャプチャし、launch-boundを解消する。
-
-### 3.2 後付け実装を容易にする「モデルベース設計」の4原則
-
-1. **統一コンストラクタ（単一Configオブジェクト＋`prefix`渡し）:** モデルおよび各サブモジュールの生成シグネチャを `(config: &EngineConfig, prefix: &str)` に統一する。機能追加時に既存モデルのシグネチャを壊さず、層別の非均一量子化やKVキャッシュ登録を自動解決できる。
-2. **モデルは実行形態を一切知らない設計:** モデルの `forward()` はフラット化された `input_ids`・`positions` と不透明な `ForwardContext` のみを受け取る。これにより1つのモデル実装が Low-Latency / High-Throughput の両エンジンでそのまま動作する。
-3. **Capability（機能特性）のトレイト分離:** 必須実装は最小の `CausalLM` ベースのみとし、画像入力（`SupportsVision`）、MoE（`SupportsMoE`）、リカレント状態（`SupportsRecurrentState`）、MTP（`SupportsMTP`）は独立トレイトとして後付け可能にする。
-4. **プラグイン型の `ModelRegistry`:** アーキテクチャ名からファクトリ関数を引くレジストリを用意し、エンジン本体に `match` 分岐をハードコードせずに新モデルを外部から登録可能にする。
-
----
-
-## 4. アーキテクチャ骨格のコード例（Rust）
-
-共通ベース・モデル後付け登録・2エンジン分離・Chunked Prefill予算分離を表現した最小骨格です。実際のテンソル演算は `ComputeBackend` の背後にC/C++/CUDA/Metal/アセンブリで差し込みます。
+2026-12-13 に設計を確定させるために書いた最小骨格です (共通ベース・モデル後付け登録・2エンジン分離・Chunked Prefill予算分離)。**実測の仕様は `crates/engine-core` と README が優先**で、ここでは論理だけを残します。実際のテンソル演算は `ComputeBackend` の背後に C/C++/CUDA で差し込みます。
 
 ```rust
 use std::collections::{HashMap, VecDeque};
@@ -313,7 +270,7 @@ impl HighThroughputEngine {
 
 ---
 
-## 5. LLM解読＆自己改善ループによる5フェーズ開発計画
+## 4. LLM解読＆自己改善ループによる5フェーズ開発計画
 
 全リポジトリのソースコードをそのままLLMに投入せず、**「解析仕様書（IR）化 → 最小コア実装 → 数値検証付き自己改善ループ」**の順に進めます。
 
@@ -344,16 +301,29 @@ impl HighThroughputEngine {
 3. **自動ゲート検証:** ビルド → **Logit等価性テスト（必須通過）** → インターリーブ実測ベンチマークを実行。
 4. **採択・リバート:** Logit誤差が閾値未満かつ統計的に有意な高速化が確認されたパッチのみ自動コミットする。
 
+### 進捗状況 (2026-12-15 時点)
+
+| Phase | 内容 | 状態 |
+| :-- | :-- | :-- |
+| 1 | 対象リポジトリの領域別解読と IR 抽出 | **完了** — `docs/ir/01〜04` (コードコピーなし) |
+| 2 | 共通ベース + 数値検証ハーネス (純 Rust CPU FP32 参照) | **完了** — `engine-core` / `backend-cpu` / `verify`、f64 参照 4.6e-6、llama.cpp オラクルと argmax 全一致 |
+| 3 | 計算カーネルの段階的実装 | **完了相当** — CUDA (decode GEMV・タイル GEMM・paged/MLA attention・Qwen4 & Hy4 の層・CUDA Graph)、C/AVX2 GEMV。AVX-512 / NEON・SME は未対応 |
+| 4 | 2系統エンジン + 高度機能 + サービング層 | **ほぼ完了** — Engine A/B、Chunked Prefill、Radix、RECOMPUTE、`KVConnector`、OpenAI/Anthropic 互換 API。未: FlashAttention タイル、placeholder 先読み、HiCache、MoE の SSD オフロード |
+| 5 | 自己改善ループ | **稼働** — `tools/self-improve/self_improve.py` (profile → generate → gate → commit/revert) |
+| 追加 | 実モデル対応 | Qwen4-35B-A3B (Unsloth GGUF) が CPU / CUDA で動作、Hy4-flash は Basalt `.basalt` パックで継続バッチング動作 ([docs/models.md](models.md)、[docs/hy4-flash.md](hy4-flash.md)) |
+
+残作業の優先度順は [AGENTS.md](../AGENTS.md) §11 と [docs/review/REVIEW.md](review/REVIEW.md) §5。
+
 ---
 
-## 6. 破綻を防ぐための重要な設計制約
+## 5. 破綻を防ぐための重要な設計制約
 
-* **クリーンルーム再実装によるライセンス整合:** 既存バックエンドからコードを直接コピーせず、仕様・アルゴリズムを抽出して再実装することで、MIT / Apache-2.0 などのライセンス整合性を保つ。
+* **クリーンルーム再実装によるライセンス整合:** 既存バックエンドからコードを直接コピーせず、仕様・アルゴリズムを抽出して再実装することで、参照元 (Apache-2.0 / MIT / 他) のライセンスと衝突しない状態を保つ。本リポジトリのコードは **Apache-2.0** ([LICENSE](../LICENSE)) で公開し、派生・再配布時に元のライセンスに従うもの (`models/` の重み、`refs/` のチェックアウト) は同梱しない。運用ルールは [AGENTS.md](../AGENTS.md) §1。
 * **数値検証なしの最適化を禁止:** すべてのカーネル最適化・量子化実装・スケジューラ変更は、CPU FP32参照実装に対するLogit誤差テストを通過しない限りマージ不可とする。
 
 ---
 
-## 7. 実モデル対応計画（Qwen4-35B-A3B）
+## 6. 実モデル対応計画（Qwen4-35B-A3B）
 
 実装が最終的に動かす実モデル (real checkpoints) と対応順を次のように定めます。詳細 (各チェックポイントの形式、既知のギャップ、検証基準、ダウンロード方法) は [models.md](models.md) に記載します。
 
@@ -369,4 +339,4 @@ impl HighThroughputEngine {
 | 4 | 無検閲 GGUF | [orcarouter/Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/orcarouter/Qwen4-35B-A3B-abliterated-GGUF) | GGUF | 派生。ロード・生成の互換性のみ検証 |
 | 4 | 無検閲 GGUF | [huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF) | GGUF | 同上 |
 
-現状、実 Qwen4-35B-A3B は QSA indexer・PLE 3D conv・tiled V の各ギャップによりロード拒否中です (`docs/review/REVIEW.md` §3、`models.md` §3)。第 1 関門は公式 BF16 を GGUF 化して llama.cpp オラクルと一致させることで、ここで実重みの数値参照を確定させます。
+**進捗 (2026-12-15)**: ③ Unsloth GGUF は解消済みで、QSA indexer (dense フォールバック、選択予算超は拒否)・PLE 3D conv (ローダーで正規化)・tiled V 順を実装し、実 Qwen4-35B-A3B が CPU / CUDA で動作します (`docs/models.md` §7、`docs/review/REVIEW.md` 追記)。未対応は ① 公式 Safetensors (BF16 / FP8) のローダと ② NVFP4 + DFlash2 の直接ロード — 第 1 関門は公式 BF16 を GGUF 化して llama.cpp オラクルと一致させ、実重みの数値参照を確定させることです。

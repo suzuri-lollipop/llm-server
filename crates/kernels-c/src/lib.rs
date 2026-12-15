@@ -40,6 +40,35 @@ extern "C" {
         tok_idx: *const i32,
         out_acc: *mut f32,
     );
+    fn lk_nvfp4_quant_act(src: *const f32, dst_bytes: *mut u8, len: i32);
+    fn lk_nvfp4_gate_up_rows_q8(
+        gate: *const u8,
+        up: *const u8,
+        s_gate: f32,
+        s_up: f32,
+        limit: f32,
+        x_q8_ptrs: *const *const u8,
+        m: i32,
+        k: i32,
+        n: i32,
+        row_start: i32,
+        row_end: i32,
+        act_out: *mut f32,
+        act_q8_out: *mut u8,
+    );
+    fn lk_nvfp4_down_rows_q8(
+        down: *const u8,
+        s_down: f32,
+        weights: *const f32,
+        act_q8: *const u8,
+        m: i32,
+        n: i32,
+        hidden: i32,
+        row_start: i32,
+        row_end: i32,
+        tok_idx: *const i32,
+        out_acc: *mut f32,
+    );
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -260,6 +289,90 @@ pub unsafe fn nvfp4_down_rows(
         out_acc,
     );
 }
+/// Pre-packed Q8_0 activation block size: 128 bytes per 64 floats.
+pub const NVFP4_Q8_BLOCK_BYTES: usize = 128;
+
+/// Quantize `len` floats (multiple of 64) into `(len / 64) * 128` bytes of
+/// pre-packed Q8_0 activation blocks for [`nvfp4_gate_up_rows_q8`] / [`nvfp4_down_rows_q8`].
+///
+/// # Safety
+/// `src` must hold `len` floats, `dst` `(len / 64) * 128` writable bytes, `len % 64 == 0`, AVX2+FMA.
+pub unsafe fn nvfp4_quant_act(src: *const f32, dst: *mut u8, len: usize) {
+    lk_nvfp4_quant_act(src, dst, len as i32);
+}
+
+/// Batched Q8_0-activation AVX2 NVFP4 gate+up+SwiGLU (`vpmaddubsw` + `vpmaddwd`).
+/// When `act_q8_out` is non-null and `row_start, row_end, n` are multiples of 64,
+/// also quantizes the computed `[row_start..row_end)` SwiGLU slice while L1-hot.
+///
+/// # Safety
+/// Pointers must be valid for the given shapes and AVX2+FMA must be available.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn nvfp4_gate_up_rows_q8(
+    gate: *const u8,
+    up: *const u8,
+    s_gate: f32,
+    s_up: f32,
+    limit: f32,
+    x_q8_ptrs: *const *const u8,
+    m: usize,
+    k: usize,
+    n: usize,
+    row_start: usize,
+    row_end: usize,
+    act_out: *mut f32,
+    act_q8_out: *mut u8,
+) {
+    lk_nvfp4_gate_up_rows_q8(
+        gate,
+        up,
+        s_gate,
+        s_up,
+        limit,
+        x_q8_ptrs,
+        m as i32,
+        k as i32,
+        n as i32,
+        row_start as i32,
+        row_end as i32,
+        act_out,
+        act_q8_out,
+    );
+}
+
+/// Batched Q8_0-activation AVX2 NVFP4 down projection + weighted accumulation.
+///
+/// # Safety
+/// Pointers must be valid for the given shapes and AVX2+FMA must be available.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn nvfp4_down_rows_q8(
+    down: *const u8,
+    s_down: f32,
+    weights: *const f32,
+    act_q8: *const u8,
+    m: usize,
+    n: usize,
+    hidden: usize,
+    row_start: usize,
+    row_end: usize,
+    tok_idx: *const i32,
+    out_acc: *mut f32,
+) {
+    lk_nvfp4_down_rows_q8(
+        down,
+        s_down,
+        weights,
+        act_q8,
+        m as i32,
+        n as i32,
+        hidden as i32,
+        row_start as i32,
+        row_end as i32,
+        tok_idx,
+        out_acc,
+    );
+}
+
 #[cfg(test)]
 mod nvfp4_tests {
     use super::*;
@@ -294,5 +407,144 @@ mod nvfp4_tests {
             (got - expected).abs() < 1e-4 * expected.abs().max(1.0),
             "{got} vs {expected}"
         );
+    }
+
+    #[test]
+    fn nvfp4_q8_rows_match_fp32_all_m() {
+        if !cpu_supported() {
+            return;
+        }
+        let k = 256usize;
+        let n = 128usize;
+        let row_bytes = (k / 64) * 36;
+        let d_row_bytes = (n / 64) * 36;
+        let mut rng = 0x9e3779b97f4a7c15u64;
+        let mut next_u8 = || -> u8 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as u8
+        };
+        let mut make_mat = |rows: usize, rb: usize| {
+            let mut v = vec![0u8; rows * rb];
+            for chunk in v.chunks_mut(36) {
+                for sc in &mut chunk[..4] {
+                    // moderate UE4M3 scales in [0x20..0x48]
+                    *sc = 0x20 + (next_u8() & 0x1f);
+                }
+                for b in &mut chunk[4..] {
+                    *b = next_u8();
+                }
+            }
+            v
+        };
+        let gate = make_mat(n, row_bytes);
+        let up = make_mat(n, row_bytes);
+        let down = make_mat(k, d_row_bytes);
+        let s_gate = 0.05f32;
+        let s_up = 0.04f32;
+        let s_down = 0.03f32;
+        let limit = 10.0f32;
+
+        for m in [1usize, 2, 3, 4, 5, 8, 10] {
+            let x_mat: Vec<f32> = (0..m * k)
+                .map(|i| ((i as f32) * 0.031 + 0.1).sin() * 1.2)
+                .collect();
+            let weights: Vec<f32> = (0..m).map(|t| 0.3 + 0.1 * t as f32).collect();
+            let tok_idx: Vec<i32> = (0..m as i32).collect();
+
+            // Reference FP32 activation path
+            let mut act_ref = vec![0.0f32; m * n];
+            let mut out_ref = vec![0.0f32; m * k];
+            unsafe {
+                nvfp4_gate_up_rows(
+                    gate.as_ptr(),
+                    up.as_ptr(),
+                    s_gate,
+                    s_up,
+                    limit,
+                    x_mat.as_ptr(),
+                    m,
+                    k,
+                    n,
+                    0,
+                    n,
+                    act_ref.as_mut_ptr(),
+                );
+                nvfp4_down_rows(
+                    down.as_ptr(),
+                    s_down,
+                    weights.as_ptr(),
+                    act_ref.as_ptr(),
+                    m,
+                    n,
+                    k,
+                    0,
+                    k,
+                    tok_idx.as_ptr(),
+                    out_ref.as_mut_ptr(),
+                );
+            }
+
+            // New Q8_0 activation path
+            let x_q8_stride = (k / 64) * NVFP4_Q8_BLOCK_BYTES;
+            let mut x_q8 = vec![0u8; m * x_q8_stride];
+            let mut x_ptrs = Vec::with_capacity(m);
+            for t in 0..m {
+                unsafe {
+                    nvfp4_quant_act(
+                        x_mat.as_ptr().add(t * k),
+                        x_q8.as_mut_ptr().add(t * x_q8_stride),
+                        k,
+                    );
+                }
+                x_ptrs.push(unsafe { x_q8.as_ptr().add(t * x_q8_stride) });
+            }
+            let mut act_q8_f32 = vec![0.0f32; m * n];
+            let mut act_q8 = vec![0u8; m * (n / 64) * NVFP4_Q8_BLOCK_BYTES];
+            let mut out_q8 = vec![0.0f32; m * k];
+            unsafe {
+                nvfp4_gate_up_rows_q8(
+                    gate.as_ptr(),
+                    up.as_ptr(),
+                    s_gate,
+                    s_up,
+                    limit,
+                    x_ptrs.as_ptr(),
+                    m,
+                    k,
+                    n,
+                    0,
+                    n,
+                    act_q8_f32.as_mut_ptr(),
+                    act_q8.as_mut_ptr(),
+                );
+                nvfp4_down_rows_q8(
+                    down.as_ptr(),
+                    s_down,
+                    weights.as_ptr(),
+                    act_q8.as_ptr(),
+                    m,
+                    n,
+                    k,
+                    0,
+                    k,
+                    tok_idx.as_ptr(),
+                    out_q8.as_mut_ptr(),
+                );
+            }
+
+            let mut max_diff = 0.0f32;
+            let mut max_ref = 1e-6f32;
+            for (&a, &b) in out_ref.iter().zip(&out_q8) {
+                max_diff = max_diff.max((a - b).abs());
+                max_ref = max_ref.max(a.abs());
+            }
+            let rel = max_diff / max_ref;
+            assert!(
+                rel < 0.02,
+                "m={m}: Q8_0 NVFP4 diverged from FP32: max_diff={max_diff} max_ref={max_ref} rel={rel}"
+            );
+        }
     }
 }

@@ -373,6 +373,155 @@ static inline float swiglu_clamped(float g, float u, float limit) {
     return (g / (1.0f + expf(-g))) * u;
 }
 
+// 4-row x 2-token exact FP32 NVFP4 dot product: loads x[0] and x[1] ONCE across
+// 4 weight rows (gate[j..j+1]+up[j..j+1] or down[i..i+3]), saturating both Broadwell FMA ports.
+__attribute__((target("avx2,fma")))
+static inline void nvfp4_row_dot_4r_m2(const uint8_t * __restrict__ s0,
+                                       const uint8_t * __restrict__ s1,
+                                       const uint8_t * __restrict__ s2,
+                                       const uint8_t * __restrict__ s3,
+                                       const float * __restrict__ x0_vec,
+                                       const float * __restrict__ x1_vec, int k,
+                                       float o0[2], float o1[2], float o2[2], float o3[2]) {
+    const __m128i table = _mm_loadu_si128((const __m128i *) nvfp4_codes);
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+    __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
+    __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+    const int nb = k / 64;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t * b0 = s0 + b * 36;
+        const uint8_t * b1 = s1 + b * 36;
+        const uint8_t * b2 = s2 + b * 36;
+        const uint8_t * b3 = s3 + b * 36;
+        const float * xb0 = x0_vec + b * 64;
+        const float * xb1 = x1_vec + b * 64;
+        for (int s = 0; s < 4; ++s) {
+            __m256 x0_lo = _mm256_loadu_ps(xb0 + s * 16);
+            __m256 x0_hi = _mm256_loadu_ps(xb0 + s * 16 + 8);
+            __m256 x1_lo = _mm256_loadu_ps(xb1 + s * 16);
+            __m256 x1_hi = _mm256_loadu_ps(xb1 + s * 16 + 8);
+            #define LK_DO_4R_M2(bi, ac0, ac1) do { \
+                __m128i c = _mm_loadl_epi64((const __m128i *) ((bi) + 4 + s * 8)); \
+                __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(table, _mm_and_si128(c, mask)))); \
+                __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(c, 4), mask)))); \
+                __m256 d  = _mm256_set1_ps(ue4m3_f32((bi)[s])); \
+                __m256 p0 = _mm256_fmadd_ps(w1, x0_hi, _mm256_mul_ps(w0, x0_lo)); \
+                __m256 p1 = _mm256_fmadd_ps(w1, x1_hi, _mm256_mul_ps(w0, x1_lo)); \
+                (ac0) = _mm256_fmadd_ps(p0, d, (ac0)); \
+                (ac1) = _mm256_fmadd_ps(p1, d, (ac1)); \
+            } while (0)
+            LK_DO_4R_M2(b0, a00, a01);
+            LK_DO_4R_M2(b1, a10, a11);
+            LK_DO_4R_M2(b2, a20, a21);
+            LK_DO_4R_M2(b3, a30, a31);
+            #undef LK_DO_4R_M2
+        }
+    }
+    o0[0] = hsum8(a00); o0[1] = hsum8(a01);
+    o1[0] = hsum8(a10); o1[1] = hsum8(a11);
+    o2[0] = hsum8(a20); o2[1] = hsum8(a21);
+    o3[0] = hsum8(a30); o3[1] = hsum8(a31);
+}
+
+// 2-row x 3-token exact FP32 NVFP4 dot product (6 accumulator YMMs, shared x loads).
+__attribute__((target("avx2,fma")))
+static inline void nvfp4_row_dot_2r_m3(const uint8_t * __restrict__ s0,
+                                       const uint8_t * __restrict__ s1,
+                                       const float * __restrict__ x_mat, int k,
+                                       float o0[3], float o1[3]) {
+    const __m128i table = _mm_loadu_si128((const __m128i *) nvfp4_codes);
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps();
+    const float * x0 = x_mat;
+    const float * x1 = x_mat + k;
+    const float * x2 = x_mat + 2 * k;
+    const int nb = k / 64;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t * b0 = s0 + b * 36;
+        const uint8_t * b1 = s1 + b * 36;
+        for (int s = 0; s < 4; ++s) {
+            int off = b * 64 + s * 16;
+            __m128i c0 = _mm_loadl_epi64((const __m128i *) (b0 + 4 + s * 8));
+            __m256 d0  = _mm256_set1_ps(ue4m3_f32(b0[s]));
+            __m256 w00 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(table, _mm_and_si128(c0, mask)))), d0);
+            __m256 w01 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(c0, 4), mask)))), d0);
+
+            __m128i c1 = _mm_loadl_epi64((const __m128i *) (b1 + 4 + s * 8));
+            __m256 d1  = _mm256_set1_ps(ue4m3_f32(b1[s]));
+            __m256 w10 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(table, _mm_and_si128(c1, mask)))), d1);
+            __m256 w11 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(c1, 4), mask)))), d1);
+
+            __m256 xv_lo = _mm256_loadu_ps(x0 + off), xv_hi = _mm256_loadu_ps(x0 + off + 8);
+            a00 = _mm256_fmadd_ps(w00, xv_lo, a00); a00 = _mm256_fmadd_ps(w01, xv_hi, a00);
+            a10 = _mm256_fmadd_ps(w10, xv_lo, a10); a10 = _mm256_fmadd_ps(w11, xv_hi, a10);
+
+            xv_lo = _mm256_loadu_ps(x1 + off); xv_hi = _mm256_loadu_ps(x1 + off + 8);
+            a01 = _mm256_fmadd_ps(w00, xv_lo, a01); a01 = _mm256_fmadd_ps(w01, xv_hi, a01);
+            a11 = _mm256_fmadd_ps(w10, xv_lo, a11); a11 = _mm256_fmadd_ps(w11, xv_hi, a11);
+
+            xv_lo = _mm256_loadu_ps(x2 + off); xv_hi = _mm256_loadu_ps(x2 + off + 8);
+            a02 = _mm256_fmadd_ps(w00, xv_lo, a02); a02 = _mm256_fmadd_ps(w01, xv_hi, a02);
+            a12 = _mm256_fmadd_ps(w10, xv_lo, a12); a12 = _mm256_fmadd_ps(w11, xv_hi, a12);
+        }
+    }
+    o0[0] = hsum8(a00); o0[1] = hsum8(a01); o0[2] = hsum8(a02);
+    o1[0] = hsum8(a10); o1[1] = hsum8(a11); o1[2] = hsum8(a12);
+}
+
+// 2-row x 4-token exact FP32 NVFP4 dot product (8 accumulator YMMs, shared x loads).
+__attribute__((target("avx2,fma")))
+static inline void nvfp4_row_dot_2r_m4(const uint8_t * __restrict__ s0,
+                                       const uint8_t * __restrict__ s1,
+                                       const float * __restrict__ x_mat, int k,
+                                       float o0[4], float o1[4]) {
+    const __m128i table = _mm_loadu_si128((const __m128i *) nvfp4_codes);
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+    const float * x0 = x_mat;
+    const float * x1 = x_mat + k;
+    const float * x2 = x_mat + 2 * k;
+    const float * x3 = x_mat + 3 * k;
+    const int nb = k / 64;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t * b0 = s0 + b * 36;
+        const uint8_t * b1 = s1 + b * 36;
+        for (int s = 0; s < 4; ++s) {
+            int off = b * 64 + s * 16;
+            __m128i c0 = _mm_loadl_epi64((const __m128i *) (b0 + 4 + s * 8));
+            __m256 d0  = _mm256_set1_ps(ue4m3_f32(b0[s]));
+            __m256 w00 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(table, _mm_and_si128(c0, mask)))), d0);
+            __m256 w01 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(c0, 4), mask)))), d0);
+
+            __m128i c1 = _mm_loadl_epi64((const __m128i *) (b1 + 4 + s * 8));
+            __m256 d1  = _mm256_set1_ps(ue4m3_f32(b1[s]));
+            __m256 w10 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(table, _mm_and_si128(c1, mask)))), d1);
+            __m256 w11 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(table, _mm_and_si128(_mm_srli_epi16(c1, 4), mask)))), d1);
+
+            __m256 xv_lo = _mm256_loadu_ps(x0 + off), xv_hi = _mm256_loadu_ps(x0 + off + 8);
+            a00 = _mm256_fmadd_ps(w00, xv_lo, a00); a00 = _mm256_fmadd_ps(w01, xv_hi, a00);
+            a10 = _mm256_fmadd_ps(w10, xv_lo, a10); a10 = _mm256_fmadd_ps(w11, xv_hi, a10);
+
+            xv_lo = _mm256_loadu_ps(x1 + off); xv_hi = _mm256_loadu_ps(x1 + off + 8);
+            a01 = _mm256_fmadd_ps(w00, xv_lo, a01); a01 = _mm256_fmadd_ps(w01, xv_hi, a01);
+            a11 = _mm256_fmadd_ps(w10, xv_lo, a11); a11 = _mm256_fmadd_ps(w11, xv_hi, a11);
+
+            xv_lo = _mm256_loadu_ps(x2 + off); xv_hi = _mm256_loadu_ps(x2 + off + 8);
+            a02 = _mm256_fmadd_ps(w00, xv_lo, a02); a02 = _mm256_fmadd_ps(w01, xv_hi, a02);
+            a12 = _mm256_fmadd_ps(w10, xv_lo, a12); a12 = _mm256_fmadd_ps(w11, xv_hi, a12);
+
+            xv_lo = _mm256_loadu_ps(x3 + off); xv_hi = _mm256_loadu_ps(x3 + off + 8);
+            a03 = _mm256_fmadd_ps(w00, xv_lo, a03); a03 = _mm256_fmadd_ps(w01, xv_hi, a03);
+            a13 = _mm256_fmadd_ps(w10, xv_lo, a13); a13 = _mm256_fmadd_ps(w11, xv_hi, a13);
+        }
+    }
+    o0[0] = hsum8(a00); o0[1] = hsum8(a01); o0[2] = hsum8(a02); o0[3] = hsum8(a03);
+    o1[0] = hsum8(a10); o1[1] = hsum8(a11); o1[2] = hsum8(a12); o1[3] = hsum8(a13);
+}
+
 __attribute__((target("avx2,fma")))
 void lk_nvfp4_gate_up_rows(const uint8_t * gate, const uint8_t * up,
                            float s_gate, float s_up, float limit,
@@ -384,6 +533,10 @@ void lk_nvfp4_gate_up_rows(const uint8_t * gate, const uint8_t * up,
         for (; j + 1 < row_end; j += 2) {
             const uint8_t * rg0 = gate + (size_t) j * stride;
             const uint8_t * ru0 = up + (size_t) j * stride;
+            if (j + 2 < row_end) {
+                _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
+                _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
+            }
             float g0, g1, u0, u1;
             nvfp4_row_dot_4r(rg0, rg0 + stride, ru0, ru0 + stride, x_mat, k, &g0, &g1, &u0, &u1);
             act_out[j]     = swiglu_clamped(g0 * s_gate, u0 * s_up, limit);
@@ -393,6 +546,63 @@ void lk_nvfp4_gate_up_rows(const uint8_t * gate, const uint8_t * up,
             float g0, u0;
             nvfp4_row_dot_2r(gate + (size_t) j * stride, up + (size_t) j * stride, x_mat, k, &g0, &u0);
             act_out[j] = swiglu_clamped(g0 * s_gate, u0 * s_up, limit);
+        }
+        return;
+    }
+    if (m == 2) {
+        int j = row_start;
+        for (; j + 1 < row_end; j += 2) {
+            const uint8_t * rg0 = gate + (size_t) j * stride;
+            const uint8_t * ru0 = up + (size_t) j * stride;
+            if (j + 2 < row_end) {
+                _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
+                _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
+            }
+            float g0[2], g1[2], u0[2], u1[2];
+            nvfp4_row_dot_4r_m2(rg0, rg0 + stride, ru0, ru0 + stride, x_mat, x_mat + k, k, g0, g1, u0, u1);
+            act_out[j]         = swiglu_clamped(g0[0] * s_gate, u0[0] * s_up, limit);
+            act_out[j + 1]     = swiglu_clamped(g1[0] * s_gate, u1[0] * s_up, limit);
+            act_out[n + j]     = swiglu_clamped(g0[1] * s_gate, u0[1] * s_up, limit);
+            act_out[n + j + 1] = swiglu_clamped(g1[1] * s_gate, u1[1] * s_up, limit);
+        }
+        if (j < row_end) {
+            float gv[2], uv[2];
+            nvfp4_row_dot_m(gate + (size_t) j * stride, x_mat, 2, k, gv);
+            nvfp4_row_dot_m(up + (size_t) j * stride, x_mat, 2, k, uv);
+            act_out[j]     = swiglu_clamped(gv[0] * s_gate, uv[0] * s_up, limit);
+            act_out[n + j] = swiglu_clamped(gv[1] * s_gate, uv[1] * s_up, limit);
+        }
+        return;
+    }
+    if (m == 3) {
+        for (int j = row_start; j < row_end; ++j) {
+            const uint8_t * rg = gate + (size_t) j * stride;
+            const uint8_t * ru = up + (size_t) j * stride;
+            if (j + 1 < row_end) {
+                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+            }
+            float gv[3], uv[3];
+            nvfp4_row_dot_2r_m3(rg, ru, x_mat, k, gv, uv);
+            for (int t = 0; t < 3; ++t) {
+                act_out[(size_t) t * n + j] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
+            }
+        }
+        return;
+    }
+    if (m == 4) {
+        for (int j = row_start; j < row_end; ++j) {
+            const uint8_t * rg = gate + (size_t) j * stride;
+            const uint8_t * ru = up + (size_t) j * stride;
+            if (j + 1 < row_end) {
+                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+            }
+            float gv[4], uv[4];
+            nvfp4_row_dot_2r_m4(rg, ru, x_mat, k, gv, uv);
+            for (int t = 0; t < 4; ++t) {
+                act_out[(size_t) t * n + j] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
+            }
         }
         return;
     }
@@ -429,6 +639,9 @@ void lk_nvfp4_down_rows(const uint8_t * down, float s_down,
         int i = row_start;
         for (; i + 3 < row_end; i += 4) {
             const uint8_t * r0 = down + (size_t) i * stride;
+            if (i + 4 < row_end) {
+                _mm_prefetch((const char *) (r0 + 4 * stride), _MM_HINT_T0);
+            }
             float v0, v1, v2, v3;
             nvfp4_row_dot_4r(r0, r0 + stride, r0 + 2 * stride, r0 + 3 * stride,
                              act_mat, n, &v0, &v1, &v2, &v3);
@@ -449,6 +662,73 @@ void lk_nvfp4_down_rows(const uint8_t * down, float s_down,
         }
         return;
     }
+    if (m == 2) {
+        const float sw0 = s_down * weights[0], sw1 = s_down * weights[1];
+        float * dst0 = out_acc + (size_t) tok_idx[0] * hidden;
+        float * dst1 = out_acc + (size_t) tok_idx[1] * hidden;
+        int i = row_start;
+        for (; i + 3 < row_end; i += 4) {
+            const uint8_t * r0 = down + (size_t) i * stride;
+            if (i + 4 < row_end) _mm_prefetch((const char *) (r0 + 4 * stride), _MM_HINT_T0);
+            float v0[2], v1[2], v2[2], v3[2];
+            nvfp4_row_dot_4r_m2(r0, r0 + stride, r0 + 2 * stride, r0 + 3 * stride,
+                                act_mat, act_mat + n, n, v0, v1, v2, v3);
+            dst0[i]     += v0[0] * sw0; dst1[i]     += v0[1] * sw1;
+            dst0[i + 1] += v1[0] * sw0; dst1[i + 1] += v1[1] * sw1;
+            dst0[i + 2] += v2[0] * sw0; dst1[i + 2] += v2[1] * sw1;
+            dst0[i + 3] += v3[0] * sw0; dst1[i + 3] += v3[1] * sw1;
+        }
+        for (; i < row_end; ++i) {
+            float dv[2];
+            nvfp4_row_dot_m(down + (size_t) i * stride, act_mat, 2, n, dv);
+            dst0[i] += dv[0] * sw0;
+            dst1[i] += dv[1] * sw1;
+        }
+        return;
+    }
+    if (m == 3) {
+        const float sw0 = s_down * weights[0], sw1 = s_down * weights[1], sw2 = s_down * weights[2];
+        float * d0 = out_acc + (size_t) tok_idx[0] * hidden;
+        float * d1 = out_acc + (size_t) tok_idx[1] * hidden;
+        float * d2 = out_acc + (size_t) tok_idx[2] * hidden;
+        int i = row_start;
+        for (; i + 1 < row_end; i += 2) {
+            const uint8_t * r0 = down + (size_t) i * stride;
+            if (i + 2 < row_end) _mm_prefetch((const char *) (r0 + 2 * stride), _MM_HINT_T0);
+            float v0[3], v1[3];
+            nvfp4_row_dot_2r_m3(r0, r0 + stride, act_mat, n, v0, v1);
+            d0[i]     += v0[0] * sw0; d1[i]     += v0[1] * sw1; d2[i]     += v0[2] * sw2;
+            d0[i + 1] += v1[0] * sw0; d1[i + 1] += v1[1] * sw1; d2[i + 1] += v1[2] * sw2;
+        }
+        if (i < row_end) {
+            float dv[3];
+            nvfp4_row_dot_m(down + (size_t) i * stride, act_mat, 3, n, dv);
+            d0[i] += dv[0] * sw0; d1[i] += dv[1] * sw1; d2[i] += dv[2] * sw2;
+        }
+        return;
+    }
+    if (m == 4) {
+        const float sw0 = s_down * weights[0], sw1 = s_down * weights[1], sw2 = s_down * weights[2], sw3 = s_down * weights[3];
+        float * d0 = out_acc + (size_t) tok_idx[0] * hidden;
+        float * d1 = out_acc + (size_t) tok_idx[1] * hidden;
+        float * d2 = out_acc + (size_t) tok_idx[2] * hidden;
+        float * d3 = out_acc + (size_t) tok_idx[3] * hidden;
+        int i = row_start;
+        for (; i + 1 < row_end; i += 2) {
+            const uint8_t * r0 = down + (size_t) i * stride;
+            if (i + 2 < row_end) _mm_prefetch((const char *) (r0 + 2 * stride), _MM_HINT_T0);
+            float v0[4], v1[4];
+            nvfp4_row_dot_2r_m4(r0, r0 + stride, act_mat, n, v0, v1);
+            d0[i]     += v0[0] * sw0; d1[i]     += v0[1] * sw1; d2[i]     += v0[2] * sw2; d3[i]     += v0[3] * sw3;
+            d0[i + 1] += v1[0] * sw0; d1[i + 1] += v1[1] * sw1; d2[i + 1] += v1[2] * sw2; d3[i + 1] += v1[3] * sw3;
+        }
+        if (i < row_end) {
+            float dv[4];
+            nvfp4_row_dot_m(down + (size_t) i * stride, act_mat, 4, n, dv);
+            d0[i] += dv[0] * sw0; d1[i] += dv[1] * sw1; d2[i] += dv[2] * sw2; d3[i] += dv[3] * sw3;
+        }
+        return;
+    }
     float dv[8];
     for (int c = 0; c < m; c += 8) {
         int mc = (m - c < 8) ? (m - c) : 8;
@@ -459,6 +739,453 @@ void lk_nvfp4_down_rows(const uint8_t * down, float s_down,
                 _mm_prefetch((const char *) (rd + stride), _MM_HINT_T0);
             }
             nvfp4_row_dot_m(rd, ac, mc, n, dv);
+            for (int t = 0; t < mc; ++t) {
+                out_acc[(size_t) tok_idx[c + t] * hidden + i] += dv[t] * s_down * weights[c + t];
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Clean-room AVX2 Q8_0-activation NVFP4 kernels (`vpmaddubsw` + `vpmaddwd`)
+// ============================================================================
+// Each 64-element activation block is pre-packed into 128 bytes aligned to 32B:
+//   qa[32] = int8[0..15] (sub-block 0) | int8[32..47] (sub-block 2)
+//   qb[32] = int8[16..31] (sub-block 1) | int8[48..63] (sub-block 3)
+//   da[8]  = {d0, d0, d0, d0, d2, d2, d2, d2}
+//   db[8]  = {d1, d1, d1, d1, d3, d3, d3, d3}
+// Matching NVFP4's own 16-element sub-block granularity gives higher accuracy
+// than 32-element Q8_0 while keeping each 1536-dim token in 3.0 KB (L1-resident).
+typedef struct __attribute__((aligned(32))) {
+    int8_t qa[32];
+    int8_t qb[32];
+    float da[8];
+    float db[8];
+} lk_q8_act64_t;
+
+__attribute__((target("avx2,fma")))
+static inline __m128i quant16_avx2(const float * src, float * out_d) {
+    __m256 v0 = _mm256_loadu_ps(src);
+    __m256 v1 = _mm256_loadu_ps(src + 8);
+    __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    __m256 a = _mm256_max_ps(_mm256_andnot_ps(sign_mask, v0), _mm256_andnot_ps(sign_mask, v1));
+    __m128 a128 = _mm_max_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
+    a128 = _mm_max_ps(a128, _mm_movehl_ps(a128, a128));
+    a128 = _mm_max_ss(a128, _mm_shuffle_ps(a128, a128, 1));
+    float amax = _mm_cvtss_f32(a128);
+    float d = amax * (1.0f / 127.0f);
+    *out_d = d;
+    if (amax == 0.0f) {
+        return _mm_setzero_si128();
+    }
+    __m256 inv_d = _mm256_set1_ps(127.0f / amax);
+    __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, inv_d));
+    __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, inv_d));
+    // Pack 2x8 int32 -> 16 int16 (preserving lane order) -> 16 int8
+    __m128i i0_lo = _mm256_castsi256_si128(i0);
+    __m128i i0_hi = _mm256_extracti128_si256(i0, 1);
+    __m128i i1_lo = _mm256_castsi256_si128(i1);
+    __m128i i1_hi = _mm256_extracti128_si256(i1, 1);
+    __m128i s0 = _mm_packs_epi32(i0_lo, i0_hi);
+    __m128i s1 = _mm_packs_epi32(i1_lo, i1_hi);
+    return _mm_packs_epi16(s0, s1);
+}
+
+// Quantize `len` floats (multiple of 64) into `len / 64` pre-packed `lk_q8_act64_t` blocks.
+__attribute__((target("avx2,fma")))
+void lk_nvfp4_quant_act(const float * __restrict__ src, uint8_t * __restrict__ dst_bytes, int len) {
+    lk_q8_act64_t * dst = (lk_q8_act64_t *) dst_bytes;
+    const int nb = len / 64;
+    for (int b = 0; b < nb; ++b) {
+        const float * x = src + (size_t) b * 64;
+        float d0, d1, d2, d3;
+        __m128i q0 = quant16_avx2(x,      &d0);
+        __m128i q1 = quant16_avx2(x + 16, &d1);
+        __m128i q2 = quant16_avx2(x + 32, &d2);
+        __m128i q3 = quant16_avx2(x + 48, &d3);
+        _mm_storeu_si128((__m128i *) (dst[b].qa),      q0);
+        _mm_storeu_si128((__m128i *) (dst[b].qa + 16), q2);
+        _mm_storeu_si128((__m128i *) (dst[b].qb),      q1);
+        _mm_storeu_si128((__m128i *) (dst[b].qb + 16), q3);
+        __m128 vd0 = _mm_set1_ps(d0);
+        __m128 vd1 = _mm_set1_ps(d1);
+        __m128 vd2 = _mm_set1_ps(d2);
+        __m128 vd3 = _mm_set1_ps(d3);
+        _mm_storeu_ps(dst[b].da,     vd0);
+        _mm_storeu_ps(dst[b].da + 4, vd2);
+        _mm_storeu_ps(dst[b].db,     vd1);
+        _mm_storeu_ps(dst[b].db + 4, vd3);
+    }
+}
+
+__attribute__((target("avx2,fma")))
+static inline __m256 ue4m3_pair_vec(uint8_t c_lo, uint8_t c_hi) {
+    __m128 slo = _mm_broadcast_ss(&ue4m3_table[c_lo]);
+    __m128 shi = _mm_broadcast_ss(&ue4m3_table[c_hi]);
+    return _mm256_insertf128_ps(_mm256_castps128_ps256(slo), shi, 1);
+}
+
+__attribute__((target("avx2,fma")))
+static inline __m256i nvfp4_code_table256(void) {
+    __m128i t128 = _mm_loadu_si128((const __m128i *) nvfp4_codes);
+    return _mm256_inserti128_si256(_mm256_castsi128_si256(t128), t128, 1);
+}
+
+// 4-row x 1-token Q8_0 NVFP4 dot product (shares 1 activation block across 4 weight rows).
+__attribute__((target("avx2,fma")))
+static inline void nvfp4_q8_dot_4r_m1(const uint8_t * __restrict__ s0,
+                                      const uint8_t * __restrict__ s1,
+                                      const uint8_t * __restrict__ s2,
+                                      const uint8_t * __restrict__ s3,
+                                      const lk_q8_act64_t * __restrict__ xq, int nb,
+                                      float * o0, float * o1, float * o2, float * o3) {
+    const __m256i tbl = nvfp4_code_table256();
+    const __m256i m4  = _mm256_set1_epi8(0x0f);
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const __m256i qa = _mm256_loadu_si256((const __m256i *) xq[b].qa);
+        const __m256i qb = _mm256_loadu_si256((const __m256i *) xq[b].qb);
+        const __m256  da = _mm256_loadu_ps(xq[b].da);
+        const __m256  db = _mm256_loadu_ps(xq[b].db);
+        #define LK_Q8_ROW_M1(src_ptr, acc) do { \
+            const uint8_t * blk = (src_ptr) + (size_t) b * 36; \
+            const __m256i q  = _mm256_loadu_si256((const __m256i *) (blk + 4)); \
+            const __m256i lo = _mm256_and_si256(q, m4); \
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4); \
+            const __m256i wa = _mm256_shuffle_epi8(tbl, _mm256_unpacklo_epi64(lo, hi)); \
+            const __m256i wb = _mm256_shuffle_epi8(tbl, _mm256_unpackhi_epi64(lo, hi)); \
+            const __m256i aa = _mm256_sign_epi8(wa, wa); \
+            const __m256i ab = _mm256_sign_epi8(wb, wb); \
+            const __m256i pa = _mm256_madd_epi16(_mm256_maddubs_epi16(aa, _mm256_sign_epi8(qa, wa)), ones); \
+            const __m256i pb = _mm256_madd_epi16(_mm256_maddubs_epi16(ab, _mm256_sign_epi8(qb, wb)), ones); \
+            const __m256  sa = ue4m3_pair_vec(blk[0], blk[2]); \
+            const __m256  sb = ue4m3_pair_vec(blk[1], blk[3]); \
+            (acc) = _mm256_fmadd_ps(_mm256_mul_ps(da, sa), _mm256_cvtepi32_ps(pa), (acc)); \
+            (acc) = _mm256_fmadd_ps(_mm256_mul_ps(db, sb), _mm256_cvtepi32_ps(pb), (acc)); \
+        } while (0)
+        LK_Q8_ROW_M1(s0, a0);
+        LK_Q8_ROW_M1(s1, a1);
+        LK_Q8_ROW_M1(s2, a2);
+        LK_Q8_ROW_M1(s3, a3);
+        #undef LK_Q8_ROW_M1
+    }
+    *o0 = hsum8(a0); *o1 = hsum8(a1); *o2 = hsum8(a2); *o3 = hsum8(a3);
+}
+
+// 2-row x 1-token Q8_0 NVFP4 dot product.
+__attribute__((target("avx2,fma")))
+static inline void nvfp4_q8_dot_2r_m1(const uint8_t * __restrict__ s0,
+                                      const uint8_t * __restrict__ s1,
+                                      const lk_q8_act64_t * __restrict__ xq, int nb,
+                                      float * o0, float * o1) {
+    const __m256i tbl = nvfp4_code_table256();
+    const __m256i m4  = _mm256_set1_epi8(0x0f);
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const __m256i qa = _mm256_loadu_si256((const __m256i *) xq[b].qa);
+        const __m256i qb = _mm256_loadu_si256((const __m256i *) xq[b].qb);
+        const __m256  da = _mm256_loadu_ps(xq[b].da);
+        const __m256  db = _mm256_loadu_ps(xq[b].db);
+        #define LK_Q8_2R_M1(src_ptr, acc) do { \
+            const uint8_t * blk = (src_ptr) + (size_t) b * 36; \
+            const __m256i q  = _mm256_loadu_si256((const __m256i *) (blk + 4)); \
+            const __m256i lo = _mm256_and_si256(q, m4); \
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4); \
+            const __m256i wa = _mm256_shuffle_epi8(tbl, _mm256_unpacklo_epi64(lo, hi)); \
+            const __m256i wb = _mm256_shuffle_epi8(tbl, _mm256_unpackhi_epi64(lo, hi)); \
+            const __m256i aa = _mm256_sign_epi8(wa, wa); \
+            const __m256i ab = _mm256_sign_epi8(wb, wb); \
+            const __m256i pa = _mm256_madd_epi16(_mm256_maddubs_epi16(aa, _mm256_sign_epi8(qa, wa)), ones); \
+            const __m256i pb = _mm256_madd_epi16(_mm256_maddubs_epi16(ab, _mm256_sign_epi8(qb, wb)), ones); \
+            (acc) = _mm256_fmadd_ps(_mm256_mul_ps(da, ue4m3_pair_vec(blk[0], blk[2])), _mm256_cvtepi32_ps(pa), (acc)); \
+            (acc) = _mm256_fmadd_ps(_mm256_mul_ps(db, ue4m3_pair_vec(blk[1], blk[3])), _mm256_cvtepi32_ps(pb), (acc)); \
+        } while (0)
+        LK_Q8_2R_M1(s0, a0);
+        LK_Q8_2R_M1(s1, a1);
+        #undef LK_Q8_2R_M1
+    }
+    *o0 = hsum8(a0); *o1 = hsum8(a1);
+}
+
+// 2-row x 2-token Q8_0 NVFP4 dot product (4 accumulators, zero spills).
+__attribute__((target("avx2,fma")))
+static inline void nvfp4_q8_dot_2r_m2(const uint8_t * __restrict__ s0,
+                                      const uint8_t * __restrict__ s1,
+                                      const lk_q8_act64_t * __restrict__ xq0,
+                                      const lk_q8_act64_t * __restrict__ xq1,
+                                      int nb, float o0[2], float o1[2]) {
+    const __m256i tbl = nvfp4_code_table256();
+    const __m256i m4  = _mm256_set1_epi8(0x0f);
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const __m256i qa0 = _mm256_loadu_si256((const __m256i *) xq0[b].qa);
+        const __m256i qb0 = _mm256_loadu_si256((const __m256i *) xq0[b].qb);
+        const __m256  da0 = _mm256_loadu_ps(xq0[b].da);
+        const __m256  db0 = _mm256_loadu_ps(xq0[b].db);
+        const __m256i qa1 = _mm256_loadu_si256((const __m256i *) xq1[b].qa);
+        const __m256i qb1 = _mm256_loadu_si256((const __m256i *) xq1[b].qb);
+        const __m256  da1 = _mm256_loadu_ps(xq1[b].da);
+        const __m256  db1 = _mm256_loadu_ps(xq1[b].db);
+        #define LK_Q8_2R_M2(src_ptr, ac0, ac1) do { \
+            const uint8_t * blk = (src_ptr) + (size_t) b * 36; \
+            const __m256i q  = _mm256_loadu_si256((const __m256i *) (blk + 4)); \
+            const __m256i lo = _mm256_and_si256(q, m4); \
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4); \
+            const __m256i wa = _mm256_shuffle_epi8(tbl, _mm256_unpacklo_epi64(lo, hi)); \
+            const __m256i aa = _mm256_sign_epi8(wa, wa); \
+            const __m256  sa = ue4m3_pair_vec(blk[0], blk[2]); \
+            const __m256i pa0 = _mm256_madd_epi16(_mm256_maddubs_epi16(aa, _mm256_sign_epi8(qa0, wa)), ones); \
+            const __m256i pa1 = _mm256_madd_epi16(_mm256_maddubs_epi16(aa, _mm256_sign_epi8(qa1, wa)), ones); \
+            (ac0) = _mm256_fmadd_ps(_mm256_mul_ps(da0, sa), _mm256_cvtepi32_ps(pa0), (ac0)); \
+            (ac1) = _mm256_fmadd_ps(_mm256_mul_ps(da1, sa), _mm256_cvtepi32_ps(pa1), (ac1)); \
+            const __m256i wb = _mm256_shuffle_epi8(tbl, _mm256_unpackhi_epi64(lo, hi)); \
+            const __m256i ab = _mm256_sign_epi8(wb, wb); \
+            const __m256  sb = ue4m3_pair_vec(blk[1], blk[3]); \
+            const __m256i pb0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ab, _mm256_sign_epi8(qb0, wb)), ones); \
+            const __m256i pb1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ab, _mm256_sign_epi8(qb1, wb)), ones); \
+            (ac0) = _mm256_fmadd_ps(_mm256_mul_ps(db0, sb), _mm256_cvtepi32_ps(pb0), (ac0)); \
+            (ac1) = _mm256_fmadd_ps(_mm256_mul_ps(db1, sb), _mm256_cvtepi32_ps(pb1), (ac1)); \
+        } while (0)
+        LK_Q8_2R_M2(s0, a00, a01);
+        LK_Q8_2R_M2(s1, a10, a11);
+        #undef LK_Q8_2R_M2
+    }
+    o0[0] = hsum8(a00); o0[1] = hsum8(a01);
+    o1[0] = hsum8(a10); o1[1] = hsum8(a11);
+}
+
+// 1-row x M-token (compile-time M = 1..8) Q8_0 NVFP4 dot product:
+// Keeps all M accumulators strictly in YMM registers (zero stack spills) and
+// decodes each 64-weight NVFP4 block ONCE across all M tokens.
+#define LK_DEF_NVFP4_Q8_1R(M) \
+__attribute__((target("avx2,fma"))) \
+static void nvfp4_q8_dot_1r_m##M(const uint8_t * __restrict__ src, \
+                                 const lk_q8_act64_t * const * __restrict__ xqs, \
+                                 int nb, float * __restrict__ out) { \
+    const __m256i tbl  = nvfp4_code_table256(); \
+    const __m256i m4   = _mm256_set1_epi8(0x0f); \
+    const __m256i ones = _mm256_set1_epi16(1); \
+    __m256 acc[M]; \
+    for (int t = 0; t < M; ++t) acc[t] = _mm256_setzero_ps(); \
+    for (int b = 0; b < nb; ++b) { \
+        const uint8_t * blk = src + (size_t) b * 36; \
+        const __m256i q  = _mm256_loadu_si256((const __m256i *) (blk + 4)); \
+        const __m256i lo = _mm256_and_si256(q, m4); \
+        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4); \
+        { \
+            const __m256i wa = _mm256_shuffle_epi8(tbl, _mm256_unpacklo_epi64(lo, hi)); \
+            const __m256i aa = _mm256_sign_epi8(wa, wa); \
+            const __m256  sa = ue4m3_pair_vec(blk[0], blk[2]); \
+            for (int t = 0; t < M; ++t) { \
+                const lk_q8_act64_t * xt = xqs[t] + b; \
+                const __m256i qa = _mm256_loadu_si256((const __m256i *) xt->qa); \
+                const __m256  da = _mm256_loadu_ps(xt->da); \
+                const __m256i pa = _mm256_madd_epi16(_mm256_maddubs_epi16(aa, _mm256_sign_epi8(qa, wa)), ones); \
+                acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(da, sa), _mm256_cvtepi32_ps(pa), acc[t]); \
+            } \
+        } \
+        { \
+            const __m256i wb = _mm256_shuffle_epi8(tbl, _mm256_unpackhi_epi64(lo, hi)); \
+            const __m256i ab = _mm256_sign_epi8(wb, wb); \
+            const __m256  sb = ue4m3_pair_vec(blk[1], blk[3]); \
+            for (int t = 0; t < M; ++t) { \
+                const lk_q8_act64_t * xt = xqs[t] + b; \
+                const __m256i qb = _mm256_loadu_si256((const __m256i *) xt->qb); \
+                const __m256  db = _mm256_loadu_ps(xt->db); \
+                const __m256i pb = _mm256_madd_epi16(_mm256_maddubs_epi16(ab, _mm256_sign_epi8(qb, wb)), ones); \
+                acc[t] = _mm256_fmadd_ps(_mm256_mul_ps(db, sb), _mm256_cvtepi32_ps(pb), acc[t]); \
+            } \
+        } \
+    } \
+    for (int t = 0; t < M; ++t) out[t] = hsum8(acc[t]); \
+}
+
+LK_DEF_NVFP4_Q8_1R(1)
+LK_DEF_NVFP4_Q8_1R(2)
+LK_DEF_NVFP4_Q8_1R(3)
+LK_DEF_NVFP4_Q8_1R(4)
+LK_DEF_NVFP4_Q8_1R(5)
+LK_DEF_NVFP4_Q8_1R(6)
+LK_DEF_NVFP4_Q8_1R(7)
+LK_DEF_NVFP4_Q8_1R(8)
+#undef LK_DEF_NVFP4_Q8_1R
+
+static inline void nvfp4_q8_dot_1r_m(const uint8_t * __restrict__ src,
+                                     const lk_q8_act64_t * const * __restrict__ xqs,
+                                     int m, int nb, float * __restrict__ out) {
+    switch (m) {
+        case 1: nvfp4_q8_dot_1r_m1(src, xqs, nb, out); break;
+        case 2: nvfp4_q8_dot_1r_m2(src, xqs, nb, out); break;
+        case 3: nvfp4_q8_dot_1r_m3(src, xqs, nb, out); break;
+        case 4: nvfp4_q8_dot_1r_m4(src, xqs, nb, out); break;
+        case 5: nvfp4_q8_dot_1r_m5(src, xqs, nb, out); break;
+        case 6: nvfp4_q8_dot_1r_m6(src, xqs, nb, out); break;
+        case 7: nvfp4_q8_dot_1r_m7(src, xqs, nb, out); break;
+        case 8: nvfp4_q8_dot_1r_m8(src, xqs, nb, out); break;
+    }
+}
+
+// Phase-1 Q8_0 NVFP4 gate+up+SwiGLU over rows `[row_start, row_end)`.
+// `x_q8_ptrs[t]` points to token `t`'s pre-packed `(k/64) * 128` byte activation.
+// If `act_q8_out != NULL` and `row_start, row_end` are multiples of 64, also
+// quantizes the just-computed SwiGLU activations into `act_q8_out` while L1-hot!
+__attribute__((target("avx2,fma")))
+void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
+                              float s_gate, float s_up, float limit,
+                              const uint8_t * const * x_q8_ptrs, int m, int k, int n,
+                              int row_start, int row_end,
+                              float * act_out, uint8_t * act_q8_out) {
+    const int nb = k / 64;
+    const size_t stride = (size_t) nb * 36;
+    const lk_q8_act64_t * const * xqs = (const lk_q8_act64_t * const *) x_q8_ptrs;
+    if (m == 1) {
+        const lk_q8_act64_t * x0 = xqs[0];
+        int j = row_start;
+        for (; j + 1 < row_end; j += 2) {
+            const uint8_t * rg0 = gate + (size_t) j * stride;
+            const uint8_t * ru0 = up + (size_t) j * stride;
+            if (j + 2 < row_end) {
+                _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
+                _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
+            }
+            float g0, g1, u0, u1;
+            nvfp4_q8_dot_4r_m1(rg0, rg0 + stride, ru0, ru0 + stride, x0, nb, &g0, &g1, &u0, &u1);
+            act_out[j]     = swiglu_clamped(g0 * s_gate, u0 * s_up, limit);
+            act_out[j + 1] = swiglu_clamped(g1 * s_gate, u1 * s_up, limit);
+        }
+        if (j < row_end) {
+            float g0, u0;
+            nvfp4_q8_dot_2r_m1(gate + (size_t) j * stride, up + (size_t) j * stride, x0, nb, &g0, &u0);
+            act_out[j] = swiglu_clamped(g0 * s_gate, u0 * s_up, limit);
+        }
+    } else if (m == 2) {
+        const lk_q8_act64_t * x0 = xqs[0];
+        const lk_q8_act64_t * x1 = xqs[1];
+        for (int j = row_start; j < row_end; ++j) {
+            const uint8_t * rg = gate + (size_t) j * stride;
+            const uint8_t * ru = up + (size_t) j * stride;
+            if (j + 1 < row_end) {
+                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+            }
+            float gv[2], uv[2];
+            nvfp4_q8_dot_2r_m2(rg, ru, x0, x1, nb, gv, uv);
+            act_out[j]     = swiglu_clamped(gv[0] * s_gate, uv[0] * s_up, limit);
+            act_out[n + j] = swiglu_clamped(gv[1] * s_gate, uv[1] * s_up, limit);
+        }
+    } else {
+        float gv[8], uv[8];
+        for (int c = 0; c < m; c += 8) {
+            int mc = (m - c < 8) ? (m - c) : 8;
+            const lk_q8_act64_t * const * xsub = xqs + c;
+            for (int j = row_start; j < row_end; ++j) {
+                const uint8_t * rg = gate + (size_t) j * stride;
+                const uint8_t * ru = up + (size_t) j * stride;
+                if (j + 1 < row_end) {
+                    _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+                }
+                nvfp4_q8_dot_1r_m(rg, xsub, mc, nb, gv);
+                nvfp4_q8_dot_1r_m(ru, xsub, mc, nb, uv);
+                for (int t = 0; t < mc; ++t) {
+                    act_out[(size_t) (c + t) * n + j] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
+                }
+            }
+        }
+    }
+    // Quantize the just-produced chunk `[row_start..row_end)` directly while L1-hot!
+    if (act_q8_out != NULL && (row_start & 63) == 0 && (row_end & 63) == 0 && (n & 63) == 0) {
+        const size_t q_row_bytes = (size_t) (n / 64) * 128;
+        const size_t q_off = (size_t) (row_start / 64) * 128;
+        const int span = row_end - row_start;
+        for (int t = 0; t < m; ++t) {
+            lk_nvfp4_quant_act(
+                act_out + (size_t) t * n + row_start,
+                act_q8_out + (size_t) t * q_row_bytes + q_off,
+                span
+            );
+        }
+    }
+}
+
+// Phase-2 Q8_0 NVFP4 down projection over rows `[row_start, row_end)`.
+// `act_q8` holds `m` contiguous packed rows, each `(n/64) * 128` bytes.
+__attribute__((target("avx2,fma")))
+void lk_nvfp4_down_rows_q8(const uint8_t * down, float s_down,
+                           const float * weights, const uint8_t * act_q8,
+                           int m, int n, int hidden,
+                           int row_start, int row_end,
+                           const int * tok_idx, float * out_acc) {
+    const int nb = n / 64;
+    const size_t stride = (size_t) nb * 36;
+    const lk_q8_act64_t * act_base = (const lk_q8_act64_t *) act_q8;
+    if (m == 1) {
+        const float sw = s_down * weights[0];
+        float * dst = out_acc + (size_t) tok_idx[0] * hidden;
+        int i = row_start;
+        for (; i + 3 < row_end; i += 4) {
+            const uint8_t * r0 = down + (size_t) i * stride;
+            if (i + 4 < row_end) _mm_prefetch((const char *) (r0 + 4 * stride), _MM_HINT_T0);
+            float v0, v1, v2, v3;
+            nvfp4_q8_dot_4r_m1(r0, r0 + stride, r0 + 2 * stride, r0 + 3 * stride,
+                               act_base, nb, &v0, &v1, &v2, &v3);
+            dst[i]     += v0 * sw;
+            dst[i + 1] += v1 * sw;
+            dst[i + 2] += v2 * sw;
+            dst[i + 3] += v3 * sw;
+        }
+        for (; i + 1 < row_end; i += 2) {
+            const uint8_t * r0 = down + (size_t) i * stride;
+            float v0, v1;
+            nvfp4_q8_dot_2r_m1(r0, r0 + stride, act_base, nb, &v0, &v1);
+            dst[i]     += v0 * sw;
+            dst[i + 1] += v1 * sw;
+        }
+        if (i < row_end) {
+            const lk_q8_act64_t * p0 = act_base;
+            float v0;
+            nvfp4_q8_dot_1r_m(down + (size_t) i * stride, &p0, 1, nb, &v0);
+            dst[i] += v0 * sw;
+        }
+        return;
+    }
+    if (m == 2) {
+        const float sw0 = s_down * weights[0], sw1 = s_down * weights[1];
+        float * d0 = out_acc + (size_t) tok_idx[0] * hidden;
+        float * d1 = out_acc + (size_t) tok_idx[1] * hidden;
+        const lk_q8_act64_t * a0 = act_base;
+        const lk_q8_act64_t * a1 = act_base + nb;
+        int i = row_start;
+        for (; i + 1 < row_end; i += 2) {
+            const uint8_t * r0 = down + (size_t) i * stride;
+            if (i + 2 < row_end) _mm_prefetch((const char *) (r0 + 2 * stride), _MM_HINT_T0);
+            float v0[2], v1[2];
+            nvfp4_q8_dot_2r_m2(r0, r0 + stride, a0, a1, nb, v0, v1);
+            d0[i]     += v0[0] * sw0; d1[i]     += v0[1] * sw1;
+            d0[i + 1] += v1[0] * sw0; d1[i + 1] += v1[1] * sw1;
+        }
+        if (i < row_end) {
+            const lk_q8_act64_t * ptrs[2] = {a0, a1};
+            float dv[2];
+            nvfp4_q8_dot_1r_m(down + (size_t) i * stride, ptrs, 2, nb, dv);
+            d0[i] += dv[0] * sw0; d1[i] += dv[1] * sw1;
+        }
+        return;
+    }
+    const lk_q8_act64_t * ptrs[8];
+    float dv[8];
+    for (int c = 0; c < m; c += 8) {
+        int mc = (m - c < 8) ? (m - c) : 8;
+        for (int t = 0; t < mc; ++t) ptrs[t] = act_base + (size_t) (c + t) * nb;
+        for (int i = row_start; i < row_end; ++i) {
+            const uint8_t * rd = down + (size_t) i * stride;
+            if (i + 1 < row_end) _mm_prefetch((const char *) (rd + stride), _MM_HINT_T0);
+            nvfp4_q8_dot_1r_m(rd, ptrs, mc, nb, dv);
             for (int t = 0; t < mc; ++t) {
                 out_acc[(size_t) tok_idx[c + t] * hidden + i] += dv[t] * s_down * weights[c + t];
             }

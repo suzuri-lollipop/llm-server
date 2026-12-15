@@ -1,0 +1,212 @@
+# AGENTS.md — 作業ガイド (開発者 / AI エージェント向け)
+
+このリポジトリで**変更を加える人が最初に読むファイル**。プロジェクトの概要・アーキテクチャは [README.md](README.md)、設計の由来とフェーズ計画は [docs/plan.md](docs/plan.md)。
+
+## 0. 30 秒サマリ
+
+* Rust workspace (edition 2021, 14 クレート)。CPU FP32 参照 + C/AVX2 + CUDA カーネルを薄い C ABI で接続した LLM 推論エンジン。
+* **すべての変更は `scripts/ci.sh` のゲートを緑にするのがマージ条件**。特に `verify sched` (スケジューラ不変性) と `verify cross` (CUDA vs CPU)。
+* 参照実装からコードを**コピーしない** (クリーンルーム。仕様は `docs/ir/` に抽出済み)。
+* `refs/` (クローン) と `models/` (重み) は gitignore 済み。**巨大ファイルをコミットしない**。
+
+## 1. 絶対ルール
+
+| ルール | 意味 |
+| :-- | :-- |
+| **数値検証なしの最適化を禁止** | カーネル最適化・量子化実装・スケジューラ変更は、CPU FP32 参照 (または llama.cpp オラクル) に対する Logit 等価性テストを通過しないとマージ不可。`bench` で速くても `verify` が赤なら却下。 |
+| **黙って間違ったものを出さない (fail-closed)** | 未対応の形状・設定は「動かない」のではなく**明示的にエラーで断る**。静かな数値崩壊よりロード拒否を選ぶ (例: QSA indexer、PLE 3D conv、tiled V、`head_dim` ガード)。 |
+| **クリーンルーム再実装** | `refs/` のソースを `crates/` に貼らない。他実装からはアルゴリズム仕様のみを抽出し、`docs/ir/` に落とす。 |
+| **不変条件を壊さない** | §5 の設計不変条件 (ForwardStream 直列化、予算分離、統一コンストラクタ) は CI で守られないので人間/エージェントが守る。 |
+| **ゲートを回した事実を残す** | PR/コミット説明に実行したコマンドと数値 (`max logit 差`, `tok/s`) を書く。体感報告は不可。 |
+
+## 2. セットアップ
+
+```bash
+# Rust (本環境: rustc 1.100.1)。CUDA なしでもビルドは通る (CPU 参照のみで動く)
+cargo build --release
+
+# CUDA を効かせる (nvcc が PATH に無い場合は CUDA_HOME / CUDA_PATH を張る)
+PATH=/usr/local/cuda/bin:$PATH cargo build --release -p server -p verify -p bench --features cuda
+# ビルドログで確認: 「no CUDA toolchain found」/「nvcc failed」が出ていればスタブ扱い
+cargo build -vv -p backend-cuda 2>&1 | grep -Ei "cuda toolchain|nvcc|LK_CUDA_DISABLE"
+
+# llama.cpp オラクル (数値の物差し。速度比較には使わない)
+git clone --depth 1 https://github.com/ggml-org/llama.cpp.git refs/llama.cpp
+cmake -B refs/llama.cpp/build -S refs/llama.cpp -DGGML_CUDA=OFF -DLLAMA_CURL=OFF \
+  && cmake --build refs/llama.cpp/build --target llama llama-quantize -j
+./target/release/verify build-oracle        # → refs/oracle/{llama_logits,llama_tokenize,ggml_dequant}
+
+# 検証用モデル (ci.sh が自動で落とす)
+mkdir -p models && curl -sSL -o models/stories260K-f32.gguf \
+  https://huggingface.co/ggml-org/models/resolve/main/tinyllamas/stories260K.gguf
+./target/release/verify gen --quantize      # 合成 dense / MoE / moe-shared / Qwen4 テストモデル → models/synthetic/
+```
+
+| 前提 | 値 |
+| :-- | :-- |
+| 開発マシン | Xeon E5-2699 v4 ×2 (44 物理コア, AVX2/FMA) + RTX PRO 4000 Blackwell 24 GB ×2 |
+| CUDA アーチ | 既定 `compute_120a,code=sm_120a` (`LK_CUDA_ARCHES` で `;` 区切り上書き) |
+| 実モデル | `models/qwen4-35b-a3b-gguf/{Q8_0,Q8_0-q4k-experts}/` (分割 GGUF) |
+| Hy4-flash | `models/Hy4-flash-NVFP4.basalt` (148.5 GiB, `jesdga/Hy4-flash-NVFP4`) + `refs/basalt/data/profiles/hy4flash-42x512.prof` |
+
+## 3. ゲートの回し方
+
+| 変更した場所 | 必ず回すもの |
+| :-- | :-- |
+| 何を変えても (共通) | `bash scripts/ci.sh` … fmt → clippy `-D warnings` → `cargo test --workspace --release` → `verify sched` → (オラクルがあれば) `verify check` → (GPU があれば) `verify cross --tolerance 1e-2` |
+| `gguf` / 逆量子化 | `cargo test -p gguf` (`dequant_oracle` が ggml と bit 照合) + `verify check` |
+| `scheduler` / `kv-cache` / `engines` | `verify sched` (**bit-identical が要件**、tolerance ではない) + `cargo test -p verify --test speculative` |
+| `backend-cuda` / `kernels-c` | `verify cross` + `bench run --backend cuda` + 可能なら `verify check --backend cuda` |
+| `models` (新アーキテクチャ) | `verify gen` 相当の合成モデルでオラクル一致 → 実モデルで `verify check` |
+| `server` (HTTP) | 起動して `/health`・`/v1/chat/completions` (stream true/false)・`/v1/messages` を実際に叩く |
+| 性能パッチ | `bench compare --runs 7` (Welch t 検定) + 上記の数値ゲート |
+
+```bash
+# 単体テストの場所
+crates/gguf/tests/dequant_oracle.rs
+crates/verify/tests/{reference,review_regressions,speculative,hy4_oracle,qwen4_bisect}.rs
+# オラクル実行系 (llama.cpp ビルドが必要) は ignored 付き
+cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
+```
+
+**期待される数値 (壊れたら自分の変更を疑う)**: f64 参照 vs 単一トークン 4.6e-6 / CUDA vs CPU 3e-6〜1.8e-5 / Hy4 合成 2.7e-7 / `verify sched` は差分ゼロ。許容値既定は `PACKED_TOLERANCE = 5e-3`。
+
+## 4. 変更レシピ
+
+### 4.1 新しいモデルアーキテクチャを増やす
+1. `crates/engine-core/src/config.rs` に `*Config` を足し、`ModelConfig` に `Option<T>` で生やす (既存フィールドを削除・リネームしない)。
+2. `crates/gguf/src/file.rs` (および必要なら `gguf/src/hy4.rs` のような形式別リーダ) で GGUF メタデータ → config のマッピングを追加。**未対応の値は warn ではなく Err で断る**。
+3. `crates/models/src/<name>.rs` に `CausalLM` 実装。コンストラクタは必ず `(config: &EngineConfig, prefix: &str)`、`forward()` は `input_ids` / `positions` / `ForwardContext` しか見ない。
+4. 追加機能は capability トレイト (`SupportsMoE` / `SupportsMTP` / `SupportsRecurrentState` / `SupportsVision`) で宣言し、`CausalLM` に押し込まない。
+5. `crates/models/src/lib.rs::register_all` にアーキテクチャ名を登録 (`match` をエンジン側に増やさない)。
+6. `crates/verify/src/synthetic*.rs` に合成テストモデルを追加 → `verify gen` → llama.cpp オラクルと argmax 一致 → `verify cross` (CUDA)。
+7. README の対応モデル表と `docs/models.md` を更新。
+
+### 4.2 量子化フォーマットを増やす
+`engine-core::QuantType` → `gguf/src/dequant.rs` (逆量子化は**必ず ggml と bit 照合**) → `kernels-c/kernels/quant_gemv.c` (AVX2) → `backend-cuda/kernels/lk_cuda.cu` → `crates/backend-cuda/src/lib.rs` の dispatch。CPU 参照が物差しなので、CPU 実装を先に正しく書く。
+
+### 4.3 CPU / CUDA カーネルを速くする
+1. `cargo run --release -p verify --example profile -- <model> 8 4` で演算別内訳、`bench run` で全体、`LK_CUDA_OPS=1` で op 集計。
+2. 疑いを絞る: `LK_CUDA_NO_GRAPHS=1` (グラフ)、`LK_NO_TC_GEMM=1` / `LK_NO_TC_PREFILL=1` (テンソルコア)、`LK_CUDA_NO_M1=1`、`LK_NO_Q8_HEAD=1`、`LK_RPW` / `LK_WARPS` (GEMV の当たり方)。
+3. CUDA と CPU で op 列がズレたとき: `LK_TRACE_DIR=<dir> verify cross ...` → `python3 models/inspect/cmp_trace.py`。
+4. 採る基準: `verify cross` が閾値内 **かつ** `bench compare` で統計的に有意な高速化 (Welch t 検定)。
+5. 同一入力を持つ射影は `Backend::linears` で融合、共有エキスパートは `moe_with_shared`、hc ミキサーは `hc_mix` に寄せる (既存の融合パターンを壊さない)。
+
+### 4.4 スケジューラ / KV キャッシュに触る
+* 予算は 3 値分離のまま (`max_num_batched_tokens` / `max_prefill_tokens` / `per_request_chunk_cap`)。1 値に統合しないこと — バッチが 1 に潰れる既知の落とし穴。
+* decode は常に最優先。「prefill を待つ」変更は Tail ITL の回帰テストを落とす。
+* KV / リカレント状態のデータ操作は**必ず ForwardStream 経由** (`engines/src/stream.rs`)。素のスレッドで `copy_block` しない。
+* プリエンプションは `PreemptionMode::Recompute` が既定。`Swap` は予約枠なので実装せずに挙動を変えない。
+* `block_size` は 16 前提のカーネル・テストがある (境界を跨ぐ 40 step replay)。
+
+### 4.5 HTTP API を増やす / 変える
+* `crates/server/src/http.rs` に OpenAI 系と Anthropic 系の 2 系統があるので、**両方のストリーミング経路** (SSE イベント形) を揃える。
+* エンジンは 1 スレッドで回る (`engine_thread.rs`)。HTTP 側で forward を呼ばない。
+* oversize 要求は admitted 時に断る (クライアントハング防止)。`context_len` 超過・KV 不足は 202 でも 500 でもなく意味のある 4xx を返す。
+
+### 4.6 `.basalt` / 大容量 MoE のメモリ構成
+* expert tier は VRAM 常駐が既定、`--host-experts` でホストストリーミング (検証用、1.9 tok/s まで落ちる)、`--cpu-experts` で NUMA RAM 側計算。
+* P2P が効かない環境では自動でローカルティアへフォールバックする (`docs/p2p.md`)。BAR1=256 MB / IOMMU の問題なので、**P2P を前提にした最適化をしない**。
+* Engram (59 GiB) は既定で page cache への background warm、`--stage-engram` で匿名 RAM に常駐、`--no-warm-engram` で停止。
+* `--pin-experts` は `cudaHostRegister` で ~30 s 起動を止めるので既定 off。
+
+## 5. 設計の不変条件
+
+* `EngineConfig` は単一設定オブジェクト。すべてのコンストラクタは `(config, prefix)`。
+* `CausalLM::forward()` は Low-Latency / High-Throughput の区別を知らない。エンジン固有の分岐を `models/` に持ち込まない。
+* `ComputeBackend` はデバイス抽象。`crates/models` から `cuda` / `cpu` を直接見ない (FFI は `kernels-c` / `backend-cuda` の内側)。
+* CUDA⇄CPU は**同じ重み・同じ op 列**で比較できること。op 分解を怠ると「別の計算を比較して一致した」ことになる (`LK_TRACE_DIR` で確認)。
+* 出力の正しさは greedy トークン列の argmax 一致で判定する (logit 差だけでは足りない)。
+* 新規クレート追加時は `[workspace.package]` を継承する: `version.workspace = true` / `edition.workspace = true` / `license.workspace = true`、依存は `[workspace.dependencies]` に集約。
+
+## 6. はまりどころ (実機で踏んだもの)
+
+* **`--features cuda` を忘れると CUDA がスタブになる** (ビルドは通る)。`verify cross` が意味もなく通るので必ずビルドログを見る。
+* **分割 GGUF は先頭シャードを指定する** (`...-00001-of-00002.gguf`)。
+* **Qwen4 の attention は head_dim 256**。CUDA 側は専用タイルカーネルがあるので、汎用 attention を当てると黙って壊れる — head_dim ガードを外すときは必ず `verify cross`。
+* DeltaNet の `H_k < H_v` (tiled V 順) と PLE conv1d の 3D 重みはリーダで正規化してある。合成モデル (2D / 同一ヘッド数) では**この経路を通らない**ので、実モデルで検証する。
+* `verify sched` は tolerance ではなく完全一致。float 再結合法則を変えると赤になる (decay 順序の実バグを REVIEW §1 で修正済み)。
+* 数値が怪しいとき、テストの誤分類が隠すことがある — 失敗したアサーションが本当にその対象を見ているか確認する (REVIEW §1 の教訓)。
+* 自己改善ループはゲートを通らないパッチを自動 revert するが、`models/` と `refs/` を汚すので作業ブランチで回す。
+* nsys / ncu のレポートは `models/inspect/` に置きがち (gitignore 済みだが巨大)。成果物はコミットしない。
+* `cargo test` は `--release` 必須 (debug だと実モデル系が遅すぎて落ちる)。
+
+## 7. 環境変数リファレンス (`LK_*`)
+
+| 変数 | 効果 |
+| :-- | :-- |
+| `CUDA_HOME` / `CUDA_PATH` | nvcc 探索 (無ければ `/usr/local/cuda*` を自動検出) |
+| `LK_CUDA_ARCHES` | nvcc の `-gencode arch=`。既定 `compute_120a,code=sm_120a`、`;` 区切り |
+| `LK_CUDA_DISABLE` | カーネルをビルドせずランタイムスタブに (FFI 切り分け用) |
+| `LK_CUDA_TRACE` | カーネル起動のトレース出力 |
+| `LK_CUDA_OPS` | op 単位の回数・時間の集計 |
+| `LK_CUDA_NO_GRAPHS` | CUDA Graph を使わない (launch-bound の切り分け) |
+| `LK_CUDA_NO_MULTI` / `LK_CUDA_NO_M1` | 複数行 GEMV / m=1 Q8_0 専用パスを無効化 |
+| `LK_CUDA_REPACK` | 重みの repack を有効化 |
+| `LK_NO_TC_GEMM` / `LK_NO_TC_PREFILL` | テンソルコア GEMM (Q8_0 `m ≥ 24`, Q4_0 `m ≥ 32`, Q4_K/NVFP4 `m ≥ 16`) / prefill を無効化 |
+| `LK_NO_Q8_HEAD` | int8 出力ヘッドを無効化して FP32 ヘッドに |
+| `LK_NO_SCREEN_HEAD` | DFly2 ドラフタ用 2-bit スクリーニング `argmax_linear` を無効化して厳密全行 `linear + argmax` に |
+| `LK_NO_L2_PREFETCH` | GPU0 L2 キャッシュ先読み (`cp.async.bulk.prefetch.L2.global`) を無効化 |
+| `LK_CPU_FP32` | CPU エキスパートティアの AVX2 Q8_0 活性量子化パスを無効化して厳密 FP32 AVX2 へ切替 |
+| `LK_MOE_FP32` | GPU 側 grouped NVFP4 MoE の `__half2` `F2FP` パスを無効化して厳密 FP32 へ切替 |
+| `LK_KV_F32` | KV を FP32 保持 (既定は int8 パス) |
+| `LK_RPW` / `LK_WARPS` | GEMV の rows-per-warp / warp 数の手動指定 |
+| `LK_CPU_THREADS` | CPU エキスパートティアのスレッド上限 |
+| `LK_NO_PEER` / `LK_PEER_SLOTS` / `LK_PEER_DIRECT` | 2 GPU の compute peer を無効 / スロット上限 / バルクコピーせず直接読み (docs/p2p.md) |
+| `LK_FREEZE_TIER` | エキスパートティアの非同期充填を止める (再現性) |
+| `LK_ROUTE_TAIL_SKIP` / `LK_ROUTE_PRIOR` | 損失的 decode ルーティング (`--route-tail-skip` / `--route-prior` と同じ) |
+| `LK_SPEC_MAX_BATCH` / `LK_SPEC_FIXED_K` / `LK_SPEC_CONF_THRESH` / `LK_SPEC_TIMING` | 投機的デコードのバッチ上限 / 固定 k / 信頼度閾値 (既定 0.25) / ラウンド計測 |
+| `LK_HY4_PROFILE` / `LK_DFLY_PROFILE` | Hy4 / DFly2 の演算プロファイル出力 |
+| `LK_TRACE_DIR` / `LK_TRACE_STEPS` | `verify cross` で両バックエンドの op 列をファイルに記録 (`models/inspect/cmp_trace.py` で比較) |
+| `RUST_LOG` | tracing のフィルタ (既定 `info`) |
+| `VERIFY_MODEL` | `scripts/ci.sh` が使う検証モデル (既定 `models/stories260K-f32.gguf`) |
+| `SELF_IMPROVE_API_URL` / `SELF_IMPROVE_MODEL` / `SELF_IMPROVE_API_KEY` | 自己改善ループの呼び出し先 |
+
+## 8. 主要ファイル早見表
+
+| 目的 | 場所 |
+| :-- | :-- |
+| トレイトの語彙 (すべてがこれを見る) | [crates/engine-core/src/backend.rs](crates/engine-core/src/backend.rs), [config.rs](crates/engine-core/src/config.rs), [model.rs](crates/engine-core/src/model.rs) |
+| 予算分離されたスケジューラ | [crates/scheduler/src/lib.rs](crates/scheduler/src/lib.rs) |
+| KV 操作の直列化 (不変条件) | [crates/engines/src/stream.rs](crates/engines/src/stream.rs) |
+| 継続バッチング + 投機 | [crates/engines/src/high_throughput.rs](crates/engines/src/high_throughput.rs) |
+| 単体 + n-gram 投機 + ホットスワップ | [crates/engines/src/low_latency.rs](crates/engines/src/low_latency.rs) |
+| CUDA カーネル本体 | [crates/backend-cuda/kernels/lk_cuda.cu](crates/backend-cuda/kernels/lk_cuda.cu), dispatch: `crates/backend-cuda/src/lib.rs` |
+| AVX2 GEMV | [crates/kernels-c/kernels/quant_gemv.c](crates/kernels-c/kernels/quant_gemv.c) |
+| 逆量子化 (ggml 照合対象) | [crates/gguf/src/dequant.rs](crates/gguf/src/dequant.rs) |
+| モデル登録 | [crates/models/src/lib.rs](crates/models/src/lib.rs) (`register_all`) |
+| HTTP / SSE | [crates/server/src/http.rs](crates/server/src/http.rs), [engine_thread.rs](crates/server/src/engine_thread.rs) |
+| 検証ハーネスの本体関数 | [crates/verify/src/lib.rs](crates/verify/src/lib.rs) (`compare_logits`, `low_latency_logits`, `throughput_logits`) |
+| オラクル C / Python | `tools/oracle/`、`./target/release/verify build-oracle` |
+| 自己改善ループ | `tools/self-improve/self_improve.py` |
+| P2P 再現プローブ | `tools/diag/build_p2p_probe.sh` → `tools/diag/p2p_probe.cu` |
+
+## 9. コミット / ドキュメントの更新ルール
+
+* コミットメッセージは既存に合わせる: `Hy4-flash: adopt Basalt lossy decode routing (route-tail-skip / route-prior)`、`P2P: cap peer tier to the BAR1 window (auto-detect via sysfs)`、`docs: final Hy4-flash performance ...`。**サブシステム接頭辞 + 何を変えて何が変わったか**。
+* 併せて更新する場所:
+
+| 変更 | 更新先 |
+| :-- | :-- |
+| 使い方・フラグ・API | README.md (本ファイルにも手順を書いたなら §3/§4) |
+| アーキテクチャの不変条件・ゲート手順 | 本ファイル (AGENTS.md) |
+| 実測性能 | README の表 + `docs/perf.md` または `docs/hy4-flash.md` |
+| モデル対応状況 | `docs/models.md` + README の対応表 |
+| フェーズ計画・進捗 | `docs/plan.md` (§4 進捗状況) + README「未対応 / 残作業」 |
+| 参照実装から抽出した仕様 | `docs/ir/` (コードは貼らない) |
+
+## 10. 触ってはいけない / コミットしない
+
+* `refs/` (他リポジトリのクローン)、`models/` (重み・プロファイル・プロファイリング成果物)、`target/`。
+* `Cargo.lock` はコミット対象 (実行バイナリを配布する workspace なので)。`.gitignore` の分類を緩めない。
+* 他ライセンスのソースを `crates/` に置くこと (§1 のクリーンルームルール)。
+
+## 11. 次の一手 (優先度順)
+
+1. Prefill 特化 FlashAttention タイルカーネル (課題②③の性能要件)。
+2. Overlap Scheduler の placeholder 先読み (vLLM AsyncScheduler 相当)。
+3. NVFP4 checkpoint (RadixArk) の直接ロード — Basalt と同じ帯域に届く最終形。
+4. HF Safetensors ローダ、`SupportsVision` の実モデル、HiCache 階層 KV、Qwen4 in-file MTP の実ドラフト。
+5. `bench` への 3 プロンプトセット (会話 / 文章 / 構造化) 追加 (Basalt と同じ土俵で比較するため)。
+
+詳細は [docs/review/REVIEW.md](docs/review/REVIEW.md) §3・§5、[docs/perf.md](docs/perf.md) §3、[docs/hy4-flash.md](docs/hy4-flash.md) §7。

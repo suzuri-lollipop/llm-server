@@ -375,18 +375,32 @@ impl HighThroughputEngine {
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(0.25);
+        let fixed_k = std::env::var_os("LK_SPEC_FIXED_K").is_some();
+        let policy_opt = if bsz == 1 && !fixed_k {
+            Some(self.draft_policy.clone())
+        } else {
+            None
+        };
+        let eff_max_k = match &policy_opt {
+            Some(pol) => pol.effective_max_k(max_k),
+            None => max_k,
+        };
         let model = Arc::clone(&self.model);
         let proposal = self.run_on_backend(move |be| {
             let target_hidden = if hiddens.len() == 1 {
                 hiddens[0].clone()
             } else {
-                let cols = hiddens[0].shape()[1];
-                let mut stacked = Vec::with_capacity(hiddens.len() * cols);
-                for h in &hiddens {
-                    stacked.extend_from_slice(&be.get_floats(h)?);
-                }
-                be.host_tensor(hiddens.len(), cols, stacked)?
+                let refs: Vec<&TensorHandle> = hiddens.iter().collect();
+                be.stack_rows(&refs)?
             };
+            let stop_cb = policy_opt.as_ref().map(|pol| {
+                move |prev: &[f32], next: f32| -> bool {
+                    !pol.can_beat_prefix(prev, next, eff_max_k)
+                }
+            });
+            let stop_ref: Option<engine_core::DraftEarlyStop<'_>> = stop_cb
+                .as_ref()
+                .map(|f| f as engine_core::DraftEarlyStop<'_>);
             model.draft_dfly2(
                 be,
                 &seeds,
@@ -397,12 +411,12 @@ impl HighThroughputEngine {
                 max_blocks,
                 bs,
                 &target_selections,
-                max_k,
+                eff_max_k,
                 conf_threshold,
+                stop_ref,
             )
         })?;
 
-        let fixed_k = std::env::var_os("LK_SPEC_FIXED_K").is_some();
         for b in 0..bsz {
             let id = req_ids[b];
             let mut toks = proposal.tokens[b].clone();

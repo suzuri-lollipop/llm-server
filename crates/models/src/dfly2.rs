@@ -13,8 +13,8 @@
 //!    confidence falls below threshold.
 
 use engine_core::{
-    ComputeBackend, Dfly2Config, DraftProposal, Hy4Config, KernelDispatchProfile, Result, RopeType,
-    TensorHandle,
+    ComputeBackend, Dfly2Config, DraftEarlyStop, DraftProposal, Hy4Config, KernelDispatchProfile,
+    Result, RopeType, TensorHandle,
 };
 
 /// Run one DFly2 block draft pass for a batch of `B = seeds.len()` decoding
@@ -42,6 +42,7 @@ pub fn propose_dfly2(
     target_selections: &[Vec<Vec<i32>>],
     max_k: usize,
     conf_threshold: f32,
+    early_stop: Option<DraftEarlyStop<'_>>,
 ) -> Result<DraftProposal> {
     let bsz = seeds.len();
     if bsz == 0 || max_k == 0 {
@@ -96,10 +97,14 @@ pub fn propose_dfly2(
         let target_kv = format!("blk.{target_layer}.attn");
         let h_in = be.rmsnorm(&x, &format!("{lp}.input_layernorm"), eps)?;
 
-        // Attention projections
-        let q_a = be.linear(&h_in, &format!("{lp}.q_a"), p)?;
-        let kv_a = be.linear(&h_in, &format!("{lp}.kv_a"), p)?;
-        let gate_raw = be.linear(&h_in, &format!("{lp}.attn_gate"), p)?;
+        // Attention projections (fused when backend supports multi-linear)
+        let q_a_name = format!("{lp}.q_a");
+        let kv_a_name = format!("{lp}.kv_a");
+        let gate_name = format!("{lp}.attn_gate");
+        let mut proj = be.linears(&h_in, &[&q_a_name, &kv_a_name, &gate_name], p)?;
+        let gate_raw = proj.pop().unwrap();
+        let kv_a = proj.pop().unwrap();
+        let q_a = proj.pop().unwrap();
 
         let qr = be.rmsnorm(&q_a, &format!("{lp}.q_a_norm"), eps)?;
         let q = be.linear(&qr, &format!("{lp}.q_b"), p)?;
@@ -131,15 +136,18 @@ pub fn propose_dfly2(
             val_mla,
             key_mla,
         )?;
-        let attn = be.mul(&attn, &be.sigmoid(&gate_raw)?)?;
+        let attn = be.mul_sigmoid(&attn, &gate_raw)?;
         let o = be.linear(&attn, &format!("{lp}.attn_output"), p)?;
         let o = be.rmsnorm(&o, &format!("{lp}.post_proj_norm"), eps)?;
         x = be.add(&x, &o)?;
 
         // Dense SwiGLU MLP (no post_ffw_norm in DFly2)
         let mh = be.rmsnorm(&x, &format!("{lp}.post_attention_layernorm"), eps)?;
-        let mg = be.linear(&mh, &format!("{lp}.mlp_gate"), p)?;
-        let mu = be.linear(&mh, &format!("{lp}.mlp_up"), p)?;
+        let mg_name = format!("{lp}.mlp_gate");
+        let mu_name = format!("{lp}.mlp_up");
+        let mut mlp = be.linears(&mh, &[&mg_name, &mu_name], p)?;
+        let mu = mlp.pop().unwrap();
+        let mg = mlp.pop().unwrap();
         let mo = be.linear(&be.silu_mul(&mg, &mu)?, &format!("{lp}.mlp_down"), p)?;
         x = be.add(&x, &mo)?;
     }
@@ -163,8 +171,9 @@ pub fn propose_dfly2(
             &be.rmsnorm(&slot_state, "dfly.hc.hidden_norm", eps)?,
             &be.rmsnorm(&prev_emb, "dfly.hc.embed_norm", eps)?,
         )?; // [B, 2H]
-        let hg = be.linear(&c, "dfly.hc.gate", p)?;
-        let hu = be.linear(&c, "dfly.hc.up", p)?;
+        let mut hc_gu = be.linears(&c, &["dfly.hc.gate", "dfly.hc.up"], p)?;
+        let hu = hc_gu.pop().unwrap();
+        let hg = hc_gu.pop().unwrap();
         let hd = be.linear(&be.silu_mul(&hg, &hu)?, "dfly.hc.down", p)?;
         let corrected = be.add(&slot_state, &hd)?; // [B, H]
 
@@ -196,7 +205,11 @@ pub fn propose_dfly2(
             } else {
                 conf_threshold
             };
-            if conf_threshold > 0.0 && (prob < min_p || (step > 0 && cum_prob[b] < 0.08)) {
+            let policy_stop =
+                bsz == 1 && b == 0 && early_stop.is_some_and(|f| f(&confidences[0], prob));
+            if policy_stop
+                || (conf_threshold > 0.0 && (prob < min_p || (step > 0 && cum_prob[b] < 0.08)))
+            {
                 active[b] = false;
             } else {
                 any_active = true;
@@ -206,8 +219,7 @@ pub fn propose_dfly2(
             break;
         }
 
-        let logits = be.linear(&corrected, "output", p)?; // [B, vocab]
-        let step_ids = be.argmax(&logits)?; // [B]
+        let step_ids = be.argmax_linear(&corrected, "output", p)?; // [B]
         for b in 0..bsz {
             if active[b] {
                 tokens[b].push(step_ids[b]);
@@ -243,9 +255,10 @@ pub fn propose_dfly2(
 
 /// Online expected-tokens-per-millisecond draft policy for DFly2.
 ///
-/// Tracks per-confidence-bin empirical acceptance rates and per-window-size
-/// round times so dynamic truncation adapts automatically to the hardware's
-/// GPU/CPU MoE mix.
+/// Tracks empirical acceptance rates across non-uniform confidence bins (with
+/// higher resolution near 1.0) and per-window-size round times with cold-spike
+/// protection and stale-window decay so dynamic truncation adapts cleanly to
+/// the hardware's GPU/CPU MoE mix.
 #[derive(Clone, Debug)]
 pub struct DraftPolicy {
     /// Decayed accepted counts per confidence bin (`0..9`).
@@ -255,6 +268,10 @@ pub struct DraftPolicy {
     /// EMA round time (ms) per window size `1..=8` (window = `1 + n_drafts`).
     cost_ms: [f64; 9],
     cost_seen: [u32; 9],
+    /// Round index when each window size was last observed (for stale decay).
+    last_seen_round: [u64; 9],
+    /// Total observed verification rounds.
+    rounds: u64,
 }
 
 impl Default for DraftPolicy {
@@ -264,37 +281,117 @@ impl Default for DraftPolicy {
 }
 
 impl DraftPolicy {
+    /// Non-uniform upper bin edges giving fine resolution near high confidence.
+    const BIN_EDGES: [f32; 8] = [0.30, 0.50, 0.70, 0.80, 0.88, 0.94, 0.975, 0.992];
+    /// Prior mean acceptance rate for each bin.
+    const BIN_CENTERS: [f64; 9] = [0.15, 0.40, 0.60, 0.75, 0.84, 0.91, 0.958, 0.984, 0.995];
+    /// Calibrated prior round-cost multiplier shape for dual-GPU + NUMA-CPU Hy4-flash
+    /// (includes DFly2 draft + target verify for window `w = 1..=8`).
+    const PRIOR_SHAPE: [f64; 9] = [1.0, 1.0, 1.14, 1.24, 1.36, 1.46, 1.56, 1.68, 1.80];
+
     pub fn new() -> Self {
-        // Prior: bin i centered at (i + 0.5) / 9 with weight 4.0.
         let mut bin_ok = [0.0; 9];
         let bin_n = [4.0; 9];
         for i in 0..9 {
-            let p = (i as f64 + 0.5) / 9.0;
-            bin_ok[i] = p * bin_n[i];
+            bin_ok[i] = Self::BIN_CENTERS[i] * bin_n[i];
         }
-        // Prior round cost shape for dual-GPU + NUMA-CPU Hy4-flash:
-        // verifying 1..6 tokens grows sub-linearly (~1.0 -> 1.38x).
-        let base_ms = 40.0;
-        let shape = [1.0, 1.0, 1.12, 1.20, 1.27, 1.33, 1.38, 1.44, 1.50];
+        let base_ms = 32.0;
         let mut cost_ms = [base_ms; 9];
-        for i in 1..=8 {
-            cost_ms[i] = base_ms * shape[i];
+        for (c, &s) in cost_ms.iter_mut().zip(Self::PRIOR_SHAPE.iter()).skip(1) {
+            *c = base_ms * s;
         }
         Self {
             bin_ok,
             bin_n,
             cost_ms,
             cost_seen: [0; 9],
+            last_seen_round: [0; 9],
+            rounds: 0,
         }
     }
 
     fn bin(conf: f32) -> usize {
-        ((conf.clamp(0.0, 0.9999) * 9.0) as usize).min(8)
+        for (i, &edge) in Self::BIN_EDGES.iter().enumerate() {
+            if conf < edge {
+                return i;
+            }
+        }
+        8
     }
 
     pub fn empirical_rate(&self, conf: f32) -> f64 {
         let b = Self::bin(conf);
-        (self.bin_ok[b] / self.bin_n[b].max(1e-6)).clamp(0.02, 0.995)
+        (self.bin_ok[b] / self.bin_n[b].max(1e-6)).clamp(0.02, 0.996)
+    }
+
+    /// Estimate the effective upper bound `k in 1..=hard_cap` worth drafting
+    /// BEFORE running the 5 DFly2 transformer layers, so DFly2 can shrink its
+    /// block width `W = 1 + k` whenever higher windows cannot beat shorter ones
+    /// even under optimistic (`max_rate`) confidence.
+    pub fn effective_max_k(&self, hard_cap: usize) -> usize {
+        let cap = hard_cap.clamp(1, 7);
+        // Keep full width early on and periodically every 16 rounds to probe.
+        if self.rounds < 16 || self.rounds.is_multiple_of(16) {
+            return cap;
+        }
+        let max_rate = self.empirical_rate(0.999);
+        let mut best_tps = 1.0 / self.cost_ms[1].max(1.0);
+        let mut exp_tok = 1.0;
+        let mut prod = 1.0;
+        let mut max_useful = 1usize;
+        for k in 1..=cap {
+            prod *= max_rate;
+            exp_tok += prod;
+            let tps = exp_tok / self.cost_ms[k + 1].max(1.0);
+            if tps >= best_tps * 0.95 {
+                max_useful = k;
+                if tps > best_tps {
+                    best_tps = tps;
+                }
+            }
+        }
+        max_useful.max(1)
+    }
+
+    /// Returns `true` if extending `prev_confs` with `next_conf` (and up to
+    /// `max_k` total drafts assuming optimistic future acceptance) can still
+    /// beat the best expected tok/ms already achieved by a prefix of `prev_confs`.
+    ///
+    /// When this returns `false`, `choose_k` is mathematically guaranteed never
+    /// to select length `> prev_confs.len()`, so DFly2 can stop immediately
+    /// before paying for `output` lm_head and remaining correction steps.
+    pub fn can_beat_prefix(&self, prev_confs: &[f32], next_conf: f32, max_k: usize) -> bool {
+        let cap = max_k.min(7);
+        let cur_k = prev_confs.len();
+        if cur_k >= cap {
+            return false;
+        }
+        let mut best_tps = 1.0 / self.cost_ms[1].max(1.0);
+        let mut exp_tok = 1.0;
+        let mut prod = 1.0;
+        for (i, &c) in prev_confs.iter().enumerate() {
+            prod *= self.empirical_rate(c);
+            exp_tok += prod;
+            let tps = exp_tok / self.cost_ms[i + 2].max(1.0);
+            if tps > best_tps {
+                best_tps = tps;
+            }
+        }
+        // Evaluate adding `next_conf` plus optimistic future tokens (max bin rate).
+        let max_rate = self.empirical_rate(0.999);
+        let mut opt_prod = prod * self.empirical_rate(next_conf);
+        let mut opt_exp = exp_tok + opt_prod;
+        if opt_exp / self.cost_ms[cur_k + 2].max(1.0) > best_tps {
+            return true;
+        }
+        for j in (cur_k + 1)..cap {
+            opt_prod *= max_rate;
+            opt_exp += opt_prod;
+            if opt_exp / self.cost_ms[j + 2].max(1.0) > best_tps {
+                return true;
+            }
+        }
+        false
     }
 
     /// Choose the prefix length `k in 0..=confs.len()` maximizing
@@ -318,8 +415,27 @@ impl DraftPolicy {
         best_k
     }
 
+    /// Estimate the baseline `T=1` cost anchored to our best observed windows.
+    fn anchor_base_ms(&self) -> f64 {
+        let mut sum = 0.0;
+        let mut wt = 0.0;
+        for w in 1..=8 {
+            if self.cost_seen[w] > 0 {
+                let weight = (self.cost_seen[w].min(8)) as f64;
+                sum += (self.cost_ms[w] / Self::PRIOR_SHAPE[w]) * weight;
+                wt += weight;
+            }
+        }
+        if wt > 0.0 {
+            sum / wt
+        } else {
+            self.cost_ms[1]
+        }
+    }
+
     /// Update empirical acceptance rates and round cost EMA after verification.
     pub fn observe(&mut self, confs: &[f32], accepted: usize, round_ms: f64) {
+        self.rounds = self.rounds.saturating_add(1);
         let tested = (accepted + 1).min(confs.len());
         for (i, &c) in confs.iter().enumerate().take(tested) {
             let b = Self::bin(c);
@@ -329,12 +445,78 @@ impl DraftPolicy {
         let w = (1 + confs.len()).min(8);
         if round_ms > 0.5 && round_ms < 5000.0 {
             if self.cost_seen[w] == 0 {
-                self.cost_ms[w] = round_ms;
+                // Cold-spike protection: if the very first sample for window `w`
+                // is an extreme cold-cache outlier (> 1.8x anchor prior), blend
+                // gently instead of poisoning `cost_ms[w]` permanently.
+                let prior_w = self.anchor_base_ms() * Self::PRIOR_SHAPE[w];
+                if round_ms > prior_w * 1.8 {
+                    self.cost_ms[w] = prior_w * 0.75 + (prior_w * 1.8) * 0.25;
+                } else {
+                    self.cost_ms[w] = round_ms;
+                }
             } else {
-                let alpha = if self.cost_seen[w] < 8 { 0.25 } else { 0.08 };
-                self.cost_ms[w] = self.cost_ms[w] * (1.0 - alpha) + round_ms * alpha;
+                let clamped = round_ms.clamp(self.cost_ms[w] * 0.55, self.cost_ms[w] * 1.65);
+                let alpha = if self.cost_seen[w] < 8 { 0.25 } else { 0.10 };
+                self.cost_ms[w] = self.cost_ms[w] * (1.0 - alpha) + clamped * alpha;
             }
             self.cost_seen[w] = self.cost_seen[w].saturating_add(1);
+            self.last_seen_round[w] = self.rounds;
+
+            // Keep unobserved windows aligned with the live hardware scale and
+            // gently decay stale windows (> 24 rounds unused) back toward the
+            // anchor curve so a transient spike can never permanently lock out a window.
+            let base = self.anchor_base_ms();
+            for j in 1..=8 {
+                let target = base * Self::PRIOR_SHAPE[j];
+                if self.cost_seen[j] == 0 {
+                    self.cost_ms[j] = target;
+                } else if j != w && self.rounds.saturating_sub(self.last_seen_round[j]) > 24 {
+                    self.cost_ms[j] = self.cost_ms[j] * 0.95 + target * 0.05;
+                }
+            }
+            // Enforce non-decreasing cost curve across window sizes.
+            for j in 2..=8 {
+                if self.cost_ms[j] < self.cost_ms[j - 1] {
+                    self.cost_ms[j] = self.cost_ms[j - 1];
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_policy_resists_cold_spike_and_recovers() {
+        let mut p = DraftPolicy::new();
+        for _ in 0..5 {
+            p.observe(&[0.9, 0.9], 2, 40.0);
+        }
+        // Simulate a 110 ms cold-engram outlier on the very first T=5 observation
+        p.observe(&[0.95, 0.95, 0.95, 0.95], 4, 110.0);
+        assert!(
+            p.cost_ms[5] < 75.0,
+            "cold spike poisoned cost_ms[5]={:.2}",
+            p.cost_ms[5]
+        );
+        // With high confidence, T=5 must still be selectable
+        let pick = p.choose_k(&[0.99, 0.99, 0.99, 0.99]);
+        assert!(pick >= 3, "expected pick >= 3 after cold spike, got {pick}");
+    }
+
+    #[test]
+    fn draft_policy_effective_max_k_adapts() {
+        let mut p = DraftPolicy::new();
+        for _ in 0..12 {
+            p.observe(&[0.85, 0.85], 1, 38.0);
+        }
+        // Make w=5,6 artificially very expensive -> effective_max_k should shrink
+        p.cost_ms[5] = 200.0;
+        p.cost_ms[6] = 250.0;
+        p.rounds = 17; // non-probe round
+        let eff = p.effective_max_k(5);
+        assert!(eff <= 3, "expected effective_max_k <= 3, got {eff}");
     }
 }

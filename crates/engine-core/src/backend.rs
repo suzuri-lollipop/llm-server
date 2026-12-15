@@ -335,6 +335,12 @@ pub trait ComputeBackend: Send + Sync {
     /// `silu(gate) * up`, element-wise.
     fn silu_mul(&self, gate: &TensorHandle, up: &TensorHandle) -> Result<TensorHandle>;
 
+    /// `x * sigmoid(gate)`, element-wise.
+    fn mul_sigmoid(&self, x: &TensorHandle, gate: &TensorHandle) -> Result<TensorHandle> {
+        let g = self.sigmoid(gate)?;
+        self.mul(x, &g)
+    }
+
     /// Paged causal attention of one layer.
     ///
     /// `q` is `[num_tokens, num_heads * head_dim]`, `k`/`v` are
@@ -575,6 +581,55 @@ pub trait ComputeBackend: Send + Sync {
         Ok(None)
     }
 
+    /// Fused Hy4-flash identity hyper-connection pre-mixer + trailing RMSNorm.
+    /// Default falls back to `hy4_hc_pre` followed by `rmsnorm`.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_hc_pre_norm(
+        &self,
+        x: &TensorHandle,
+        fn_prefix: &str,
+        base_pre: &str,
+        base_post: &str,
+        norm_weight: &str,
+        s_pre: f32,
+        s_post: f32,
+        hc: usize,
+        magnitude: f32,
+        hc_eps: f32,
+        rms_eps: f32,
+        profile: KernelDispatchProfile,
+    ) -> Result<Option<(TensorHandle, TensorHandle)>> {
+        if let Some((cur, post)) = self.hy4_hc_pre(
+            x, fn_prefix, base_pre, base_post, s_pre, s_post, hc, magnitude, hc_eps, rms_eps,
+            profile,
+        )? {
+            let cur = self.rmsnorm(&cur, norm_weight, rms_eps)?;
+            return Ok(Some((cur, post)));
+        }
+        Ok(None)
+    }
+
+    /// Fused Hy4-flash post-block op:
+    /// `out[t, g, :] = x[t, g, :] + rmsnorm(a + b_opt, norm_weight, eps) * post[t, g]`.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_add_rmsnorm_hc_post(
+        &self,
+        a: &TensorHandle,
+        b: Option<&TensorHandle>,
+        norm_weight: &str,
+        eps: f32,
+        x: &TensorHandle,
+        post: &TensorHandle,
+        hc: usize,
+    ) -> Result<TensorHandle> {
+        let sum = match b {
+            Some(b) => self.add(a, b)?,
+            None => a.clone(),
+        };
+        let normed = self.rmsnorm(&sum, norm_weight, eps)?;
+        self.add_grouped_scale(x, &normed, post, hc)
+    }
+
     /// Hy4-flash router top-k on the device: sigmoid/softmax probabilities,
     /// additive selection bias (from `bias_prefix`), top-k selection, optional
     /// normalization and scaling. Returns `(ids, weights)` of length `T * k`.
@@ -622,6 +677,54 @@ pub trait ComputeBackend: Send + Sync {
         let moe = self.linear(&moe, routed_up_prefix, profile)?;
         let shared = self.linear(&self.silu_mul(g_sh, u_sh)?, shared_down_prefix, profile)?;
         self.add(&moe, &shared)
+    }
+
+    /// Fully fused Hy4-flash MoE + shared-expert FFN layer.
+    ///
+    /// Computes router logits + latent projection, queues async D2H of both
+    /// routing indices and latent activations behind a single event, overlaps
+    /// the entire shared expert on GPU0 while awaiting that single event, and
+    /// immediately dispatches GPU0/GPU1/CPU experts concurrently with zero
+    /// second host-GPU sync. Returns `Ok(Some((routed_out, shared_out)))` so
+    /// the caller can fuse `routed_out + shared_out` directly into the
+    /// trailing `hy4_add_rmsnorm_hc_post`, or `Ok(None)` to fall back.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_ffn_fused(
+        &self,
+        cur: &TensorHandle,
+        gate_inp_prefix: &str,
+        bias_prefix: &str,
+        routed_down_prefix: &str,
+        routed_up_prefix: &str,
+        shared_gate_prefix: &str,
+        shared_up_prefix: &str,
+        shared_down_prefix: &str,
+        experts_prefix: &str,
+        k: usize,
+        router_sigmoid: bool,
+        normalize: bool,
+        scale: f32,
+        limit: f32,
+        profile: KernelDispatchProfile,
+    ) -> Result<Option<(TensorHandle, TensorHandle)>> {
+        let _ = (
+            cur,
+            gate_inp_prefix,
+            bias_prefix,
+            routed_down_prefix,
+            routed_up_prefix,
+            shared_gate_prefix,
+            shared_up_prefix,
+            shared_down_prefix,
+            experts_prefix,
+            k,
+            router_sigmoid,
+            normalize,
+            scale,
+            limit,
+            profile,
+        );
+        Ok(None)
     }
 
     /// Routed MoE plus the layer's shared expert: `routed + sigmoid(g) *
@@ -789,6 +892,47 @@ pub trait ComputeBackend: Send + Sync {
         _keep_pools: usize,
     ) -> Result<Option<Vec<Vec<usize>>>> {
         Ok(None)
+    }
+
+    /// Stack multiple 2D tensors `[r_i, cols]` vertically along row dimension
+    /// into `[sum(r_i), cols]`. Backends override this with a device-to-device
+    /// copy so multi-stream DFly2 avoids `B` host syncs per round.
+    fn stack_rows(&self, tensors: &[&TensorHandle]) -> Result<TensorHandle> {
+        if tensors.is_empty() {
+            return Err(crate::EngineError::InvalidArgument(
+                "stack_rows: empty".into(),
+            ));
+        }
+        if tensors.len() == 1 {
+            return Ok(tensors[0].clone());
+        }
+        let (_, cols) = tensors[0].try_dims2("stack_rows")?;
+        let total_rows: usize = tensors.iter().map(|t| t.shape()[0]).sum();
+        let mut out = Vec::with_capacity(total_rows * cols);
+        for t in tensors {
+            let (_, c) = t.try_dims2("stack_rows")?;
+            if c != cols {
+                return Err(crate::EngineError::InvalidArgument(format!(
+                    "stack_rows: col mismatch {c} vs {cols}"
+                )));
+            }
+            out.extend_from_slice(&self.get_floats(t)?);
+        }
+        self.host_tensor(total_rows, cols, out)
+    }
+
+    /// Compute `argmax_j (input @ W^T)[i, j]` for each row `i` without
+    /// necessarily materializing the full `[M, V]` logit matrix. Used by
+    /// DFly2 speculative drafting where only the greedy draft token ID is
+    /// needed (verification always uses exact `linear("output")`).
+    fn argmax_linear(
+        &self,
+        input: &TensorHandle,
+        prefix: &str,
+        profile: KernelDispatchProfile,
+    ) -> Result<Vec<u32>> {
+        let logits = self.linear(input, prefix, profile)?;
+        self.argmax(&logits)
     }
 
     /// Assemble a DFly2 input block `[bsz * width, hidden]` where row `b * width`
