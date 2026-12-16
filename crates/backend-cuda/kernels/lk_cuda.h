@@ -11,7 +11,7 @@ int lk_mla_absorb(const float * q, const float * wkb, float * out, int n_tokens,
 int lk_mla_vproj(const float * a, const float * wvb, float * out, int n_tokens, int n_heads, int value_mla, int kv_lora);
 int lk_mla_attention(const float * q, const float * kc, const float * sinks, const int * cu_seqlens, const int * seq_lens,
                      const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
-                     const int * selected, const int * n_sel, int max_sel, int n_tokens, float * out);
+                     const int * selected, const int * n_sel, int max_sel, const int * ring_bases, int ring_cap, int n_tokens, float * out);
 int lk_cuda_host_register(void * p, size_t bytes);
 int lk_cuda_copy_fill(void * dst, const void * src, size_t bytes);
 int lk_cuda_copy_event_record();
@@ -70,6 +70,10 @@ int lk_cuda_d2h_async(void * dst_pinned, const void * src_dev, size_t bytes);
 int lk_cuda_h2d_async(void * dst_dev, const void * src_pinned, size_t bytes);
 int lk_cuda_route_event_record(void);
 int lk_cuda_route_event_sync(void);
+int lk_cuda_route_doorbell_record(uint32_t * out_seq);
+int lk_cuda_route_doorbell_wait(uint32_t target_seq);
+int lk_cuda_cpu_async_begin(size_t n_elems, float ** out_h_buf, uint32_t ** out_h_flag, uint32_t * out_seq, int * out_slot);
+int lk_cuda_cpu_async_join(float * d_out, int slot, uint32_t target_seq, int n_elems);
 int lk_local_moe_nvfp4(const float * d_x, float * d_out, int m, int hidden, int ffn, float limit,
                        const void * const * host_blob_ptrs, const float * host_scales,
                        const int * host_exp_first, const int * host_exp_len, int n_experts,
@@ -101,11 +105,32 @@ int lk_peer_moe_tc_prefill_exec(int main_dev, int peer_dev, int m, int hidden, i
                                 const void * const * blobs, const uint8_t * is_host,
                                 const float * scales, const int * exp_first, const int * exp_len, int n_experts,
                                 const int * pair_tokens, const float * pair_weights, int n_pairs);
-/* FP16 MLA KV cache write & attention */
+/* Decode-time PCIe hybrid NVFP4 MoE streaming (GPU0 + GPU1 concurrent with NUMA CPU pool) */
+int lk_local_moe_nvfp4_stream(const float * d_x, float * d_out, int m, int hidden, int ffn, float limit, int host_pinned,
+                              const void * const * host_blob_ptrs, const float * host_scales,
+                              const int * host_exp_first, const int * host_exp_len, int n_experts,
+                              const int * host_pair_tokens, const float * host_pair_weights, int n_pairs);
+int lk_peer_moe_decode_prep(int main_dev, int peer_dev, const float * d0_x, const float * h_x_pinned,
+                            int m, int hidden, int zero_peer_out);
+int lk_peer_moe_nvfp4_stream(int main_dev, int peer_dev, int m, int hidden, int ffn, float limit, int host_pinned,
+                             const void * const * host_blob_ptrs, const float * host_scales,
+                             const int * host_exp_first, const int * host_exp_len, int n_experts,
+                             const int * host_pair_tokens, const float * host_pair_weights, int n_pairs);
+/* FP16 & FP8 (E4M3) MLA KV cache write & attention + SWA ring support */
 int lk_kv_write_single_f16(const float * k, void * kc_f16, const int * slots, int n_tokens, int row_len);
 int lk_mla_attention_f16(const float * q, const void * kc_f16, const float * sinks, const int * cu_seqlens, const int * seq_lens,
                          const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
-                         const int * selected, const int * n_sel, int max_sel, int max_kv, int n_tokens, float * out);
+                         const int * selected, const int * n_sel, int max_sel, const int * ring_bases, int ring_cap, int max_kv, int n_tokens, float * out);
+int lk_kv_write_single_fp8(const float * k, void * kc_fp8, const int * slots, int n_tokens, int kv_lora, int rope);
+int lk_mla_attention_fp8(const float * q, const void * kc_fp8, const float * sinks, const int * cu_seqlens, const int * seq_lens,
+                         const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
+                         const int * selected, const int * n_sel, int max_sel, const int * ring_bases, int ring_cap, int max_kv, int n_tokens, float * out);
+int lk_gather_rows_f16(const void * src_f16, const int * rows, float * out, int n_rows, int cols);
+int lk_gather_rows_fp8(const void * src_fp8, const int * rows, float * out, int n_rows, int kv_lora, int rope);
+int lk_hy4_indexer_pool_f16(const void * kc_f16, const int * pool_slots, const float * ape,
+                            int n_pool, int kpool, int idx_dim, float * pooled_out);
+int lk_cuda_linear_bf16(const float * x, const uint16_t * w_bf16, float * out, int m, int k, int n);
+int lk_cuda_memcpy_d2d_stream(void * dst, const void * src, size_t bytes);
 /* GPU-side Hy4 sparse indexer pooling & exact top-K selection */
 int lk_hy4_indexer_pool(const float * kc, const int * pool_slots, const float * ape,
                         int n_pool, int kpool, int idx_dim, float * pooled_out);
@@ -192,6 +217,9 @@ int lk_scale(const float * x, float * out, float s, int n);
 int lk_split_cols(const float * x, float * l, float * r, int rows, int cols, int a);
 int lk_repeat_groups(const float * x, float * out, int rows, int groups, int n);
 int lk_cuda_sample(const float * logits, int rows, int cols, int mode, float temperature, unsigned long long seed, unsigned long long * keys);
+int lk_cuda_verify_rows(const float * logits, int rows, int vocab, const int * draft_ids, const float * temps,
+                        const int * top_ks, const float * top_ps, const unsigned long long * seeds,
+                        float * out_p_draft, int * out_full_tok, int * out_res_tok);
 int lk_hc_down(const float * res, const float * gamma, const uint8_t * w, float * xn, float * lo, float * inject, int n, int groups, int n_lo, int n_inject, float eps, float inv_hc);
 int lk_sigmoid_mul_mean(const float * xn, const float * gate, float * out, int groups, int n);
 int lk_cuda_timer_start();

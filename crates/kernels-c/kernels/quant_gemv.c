@@ -50,7 +50,9 @@ int lk_cpu_has_avx2(void) {
 static inline float f16_to_f32_fast(uint16_t h) {
     uint32_t exp = (h >> 10) & 0x1f;
     if (exp == 0 || exp == 0x1f) return f16_to_f32(h);
-    uint32_t bits = ((uint32_t)h << 13) + 0x38000000u;
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t body = ((uint32_t)(h & 0x7fffu) << 13) + 0x38000000u;
+    uint32_t bits = sign | body;
     float out;
     __builtin_memcpy(&out, &bits, 4);
     return out;
@@ -82,26 +84,27 @@ float lk_gemv_q8_0(const uint8_t * src, const float * x, int k) {
 // Q4_0 block: f16 d, uint8 qs[16] (low nibbles -> first 16, high -> next 16)
 __attribute__((target("avx2,fma")))
 float lk_gemv_q4_0(const uint8_t * src, const float * x, int k) {
-    __m256 acc = _mm256_setzero_ps();
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
     const __m128i lut = _mm_setr_epi8(-8, -7, -6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6, 7);
     const __m128i mask = _mm_set1_epi8(0x0f);
     const int nb = k / 32;
     for (int b = 0; b < nb; ++b) {
         const uint8_t * blk = src + b * 18;
-        const float d = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
+        const float d = f16_to_f32_fast((uint16_t)(blk[0] | (blk[1] << 8)));
         const __m128i qs = _mm_loadu_si128((const __m128i *)(blk + 2));
         const __m128i lo_n = _mm_and_si128(qs, mask);
         const __m128i hi_n = _mm_and_si128(_mm_srli_epi16(qs, 4), mask);
         const __m128i lo = _mm_shuffle_epi8(lut, lo_n);
         const __m128i hi = _mm_shuffle_epi8(lut, hi_n);
         const __m256 dv = _mm256_set1_ps(d);
-        const __m128i halves[4] = {lo, _mm_bsrli_si128(lo, 8), hi, _mm_bsrli_si128(hi, 8)};
-        for (int p = 0; p < 4; ++p) {
-            __m256 w = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(halves[p])), dv);
-            acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(x + b * 32 + p * 8), acc);
-        }
+        const float * xb = x + b * 32;
+        acc0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), dv), _mm256_loadu_ps(xb), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(lo, 8))), dv), _mm256_loadu_ps(xb + 8), acc1);
+        acc0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), dv), _mm256_loadu_ps(xb + 16), acc0);
+        acc1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(hi, 8))), dv), _mm256_loadu_ps(xb + 24), acc1);
     }
-    return hsum8(acc);
+    return hsum8(_mm256_add_ps(acc0, acc1));
 }
 
 // Q4_K: 6-bit scale/min pairs packed into 12 bytes
@@ -118,13 +121,14 @@ static inline void get_scale_min_k4(int j, const uint8_t * q, uint8_t * d, uint8
 // 8 sub-blocks of 32: y = d*sc*(nibble) - dmin*m
 __attribute__((target("avx2,fma")))
 float lk_gemv_q4_k(const uint8_t * src, const float * x, int k) {
-    __m256 acc = _mm256_setzero_ps();
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
     const __m128i mask = _mm_set1_epi8(0x0f);
     const int nb = k / 256;
     for (int b = 0; b < nb; ++b) {
         const uint8_t * blk = src + b * 144;
-        const float d = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
-        const float dmin = f16_to_f32((uint16_t)(blk[2] | (blk[3] << 8)));
+        const float d = f16_to_f32_fast((uint16_t)(blk[0] | (blk[1] << 8)));
+        const float dmin = f16_to_f32_fast((uint16_t)(blk[2] | (blk[3] << 8)));
         const uint8_t * scales = blk + 4;
         for (int j = 0; j < 4; ++j) {
             uint8_t sc0, m0, sc1, m1;
@@ -145,23 +149,28 @@ float lk_gemv_q4_k(const uint8_t * src, const float * x, int k) {
                 lo0, _mm_bsrli_si128(lo0, 8), lo1, _mm_bsrli_si128(lo1, 8),
                 hi0, _mm_bsrli_si128(hi0, 8), hi1, _mm_bsrli_si128(hi1, 8),
             };
-            const int xoff[8] = {0, 8, 16, 24, 32, 40, 48, 56};
-            for (int p = 0; p < 8; ++p) {
-                __m256 w = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(parts[p]));
-                w = _mm256_fmadd_ps(w, p < 4 ? d1 : d2, p < 4 ? mm1 : mm2);
-                acc = _mm256_fmadd_ps(w, _mm256_loadu_ps(x + b * 256 + j * 64 + xoff[p]), acc);
+            const float * xb = x + b * 256 + j * 64;
+            for (int p = 0; p < 8; p += 2) {
+                __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(parts[p]));
+                __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(parts[p + 1]));
+                const __m256 dv = (p < 4) ? d1 : d2;
+                const __m256 mv = (p < 4) ? mm1 : mm2;
+                w0 = _mm256_fmadd_ps(w0, dv, mv);
+                w1 = _mm256_fmadd_ps(w1, dv, mv);
+                acc0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(xb + p * 8), acc0);
+                acc1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xb + (p + 1) * 8), acc1);
             }
         }
     }
-    return hsum8(acc);
+    return hsum8(_mm256_add_ps(acc0, acc1));
 }
 
 // E2M1 codebook (low nibble: indices 0..7, high nibble: 8..15)
 static const int8_t nvfp4_codes[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
 
-// UE4M3 block scale as ggml reads it (0 and the NaN code give 0; halved),
-// tabulated: a lookup per sub-block instead of an ldexpf
+// UE4M3 block scale (NVFP4) and OCP E4M3 table (Engram), precomputed once.
 static float ue4m3_table[256];
+static float e4m3_table[256];
 __attribute__((constructor)) static void ue4m3_init(void) {
     for (int v = 0; v < 256; ++v) {
         float r = 0.0f;
@@ -172,6 +181,163 @@ __attribute__((constructor)) static void ue4m3_init(void) {
             r *= 0.5f;
         }
         ue4m3_table[v] = r;
+
+        uint32_t ax = (uint32_t)v & 0x7fu;
+        uint32_t bits;
+        if (ax == 0x7fu) {
+            bits = 0x7fc00000u; /* quiet NaN, matches gguf::dequant::e4m3_to_f32 */
+        } else {
+            uint32_t exp = (ax >> 3) & 0xfu;
+            uint32_t man = ax & 7u;
+            if (exp == 0) {
+                float sub = (float)man * (1.0f / 512.0f);
+                __builtin_memcpy(&bits, &sub, 4);
+            } else {
+                bits = ((exp + 120u) << 23) | (man << 20);
+            }
+            bits |= ((uint32_t)v & 0x80u) << 24;
+        }
+        __builtin_memcpy(&e4m3_table[v], &bits, 4);
+    }
+}
+
+// FP32 dot product using a 4-accumulator x86_64 AVX2+FMA inline assembly main
+// loop (32 floats / iter, 4 independent YMM accumulators saturate both FMA ports,
+// horizontal reduction directly in xmm0 with zero stack traffic).
+__attribute__((target("avx2,fma")))
+float lk_dot_f32_avx2(const float * a, const float * b, int n) {
+    if (n <= 0) return 0.0f;
+    float sum = 0.0f;
+    int i = 0;
+#if defined(__x86_64__)
+    const size_t chunks = (size_t)n / 32;
+    if (chunks > 0) {
+        const float * pa = a;
+        const float * pb = b;
+        size_t cnt = chunks;
+        float asm_sum;
+        __asm__ __volatile__ (
+            "vxorps %%ymm0, %%ymm0, %%ymm0\n\t"
+            "vxorps %%ymm1, %%ymm1, %%ymm1\n\t"
+            "vxorps %%ymm2, %%ymm2, %%ymm2\n\t"
+            "vxorps %%ymm3, %%ymm3, %%ymm3\n\t"
+            ".p2align 4\n\t"
+            "1:\n\t"
+            "prefetcht0 512(%[pa])\n\t"
+            "prefetcht0 512(%[pb])\n\t"
+            "vmovups   0(%[pa]), %%ymm4\n\t"
+            "vmovups  32(%[pa]), %%ymm5\n\t"
+            "vmovups  64(%[pa]), %%ymm6\n\t"
+            "vmovups  96(%[pa]), %%ymm7\n\t"
+            "vfmadd231ps   0(%[pb]), %%ymm4, %%ymm0\n\t"
+            "vfmadd231ps  32(%[pb]), %%ymm5, %%ymm1\n\t"
+            "vfmadd231ps  64(%[pb]), %%ymm6, %%ymm2\n\t"
+            "vfmadd231ps  96(%[pb]), %%ymm7, %%ymm3\n\t"
+            "addq $128, %[pa]\n\t"
+            "addq $128, %[pb]\n\t"
+            "decq %[cnt]\n\t"
+            "jnz 1b\n\t"
+            "vaddps %%ymm2, %%ymm0, %%ymm0\n\t"
+            "vaddps %%ymm3, %%ymm1, %%ymm1\n\t"
+            "vaddps %%ymm1, %%ymm0, %%ymm0\n\t"
+            "vextractf128 $1, %%ymm0, %%xmm1\n\t"
+            "vaddps %%xmm1, %%xmm0, %%xmm0\n\t"
+            "vhaddps %%xmm0, %%xmm0, %%xmm0\n\t"
+            "vhaddps %%xmm0, %%xmm0, %%xmm0\n\t"
+            "vmovss %%xmm0, %%xmm0, %[res]\n\t"
+            : [pa] "+r" (pa), [pb] "+r" (pb), [cnt] "+r" (cnt), [res] "=x" (asm_sum)
+            :
+            : "memory", "cc",
+              "ymm0", "ymm1", "ymm2", "ymm3", "ymm4", "ymm5", "ymm6", "ymm7"
+        );
+        sum = asm_sum;
+        i = (int)(chunks * 32);
+    }
+#endif
+    if (i + 7 < n) {
+        __m256 acc = _mm256_setzero_ps();
+        for (; i + 7 < n; i += 8) {
+            acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+        }
+        sum += hsum8(acc);
+    }
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
+}
+
+// Single-threaded OCP E4M3 -> FP32 row gather with 4-row lookahead software
+// prefetching. Keeps large Engram gathers off Rayon so NumaExpertPool spin
+// cores are never preempted during mixed decode+prefill steps.
+__attribute__((target("avx2,fma")))
+void lk_gather_e4m3_rows(const uint8_t * __restrict__ src,
+                         const uint32_t * __restrict__ ids,
+                         int n_rows, int cols, float * __restrict__ dst) {
+    const size_t stride = (size_t)cols;
+    for (int r = 0; r < n_rows; ++r) {
+        if (r + 4 < n_rows) {
+            const uint8_t * pf = src + (size_t)ids[r + 4] * stride;
+            _mm_prefetch((const char *)pf, _MM_HINT_T0);
+            if (cols > 64) {
+                _mm_prefetch((const char *)(pf + 64), _MM_HINT_T0);
+            }
+        }
+        const uint8_t * s = src + (size_t)ids[r] * stride;
+        float * d = dst + (size_t)r * stride;
+        int c = 0;
+        for (; c + 7 < cols; c += 8) {
+            d[c + 0] = e4m3_table[s[c + 0]];
+            d[c + 1] = e4m3_table[s[c + 1]];
+            d[c + 2] = e4m3_table[s[c + 2]];
+            d[c + 3] = e4m3_table[s[c + 3]];
+            d[c + 4] = e4m3_table[s[c + 4]];
+            d[c + 5] = e4m3_table[s[c + 5]];
+            d[c + 6] = e4m3_table[s[c + 6]];
+            d[c + 7] = e4m3_table[s[c + 7]];
+        }
+        for (; c < cols; ++c) {
+            d[c] = e4m3_table[s[c]];
+        }
+    }
+}
+
+// AVX2 4-way unrolled strided float reduction across `n_workers` buffers into
+// `dst[0..len)` with a single store pass per output vector.
+__attribute__((target("avx2,fma")))
+void lk_f32_reduce_add_strided(float * __restrict__ dst,
+                               const float * __restrict__ base,
+                               size_t worker_stride, int n_workers, int len) {
+    if (n_workers <= 0 || len <= 0) return;
+    int c = 0;
+    for (; c + 7 < len; c += 8) {
+        const float * p = base + c;
+        __m256 acc0 = _mm256_loadu_ps(p);
+        int w = 1;
+        if (n_workers >= 5) {
+            __m256 acc1 = _mm256_setzero_ps();
+            __m256 acc2 = _mm256_setzero_ps();
+            __m256 acc3 = _mm256_setzero_ps();
+            for (; w + 3 < n_workers; w += 4) {
+                acc0 = _mm256_add_ps(acc0, _mm256_loadu_ps(p + (size_t)(w + 0) * worker_stride));
+                acc1 = _mm256_add_ps(acc1, _mm256_loadu_ps(p + (size_t)(w + 1) * worker_stride));
+                acc2 = _mm256_add_ps(acc2, _mm256_loadu_ps(p + (size_t)(w + 2) * worker_stride));
+                acc3 = _mm256_add_ps(acc3, _mm256_loadu_ps(p + (size_t)(w + 3) * worker_stride));
+            }
+            acc0 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
+        }
+        for (; w < n_workers; ++w) {
+            acc0 = _mm256_add_ps(acc0, _mm256_loadu_ps(p + (size_t)w * worker_stride));
+        }
+        _mm256_storeu_ps(dst + c, acc0);
+    }
+    for (; c < len; ++c) {
+        const float * p = base + c;
+        float sum = p[0];
+        for (int w = 1; w < n_workers; ++w) {
+            sum += p[(size_t)w * worker_stride];
+        }
+        dst[c] = sum;
     }
 }
 static inline float ue4m3_f32(uint8_t v) {
@@ -961,6 +1127,71 @@ static inline void nvfp4_q8_dot_2r_m2(const uint8_t * __restrict__ s0,
     o1[0] = hsum8(a10); o1[1] = hsum8(a11);
 }
 
+// 2-row x M-token (M = 3, 4) Q8_0 NVFP4 dot product: shares activation loads
+// across 2 weight rows (gate[j]+up[j] or down[i..i+1]) for 4-stream decode and
+// small piggybacked prefill chunks without YMM spills.
+#define LK_DEF_NVFP4_Q8_2R(M) \
+__attribute__((target("avx2,fma"))) \
+static void nvfp4_q8_dot_2r_m##M(const uint8_t * __restrict__ s0, \
+                                 const uint8_t * __restrict__ s1, \
+                                 const lk_q8_act64_t * const * __restrict__ xqs, \
+                                 int nb, float o0[M], float o1[M]) { \
+    const __m256i tbl  = nvfp4_code_table256(); \
+    const __m256i m4   = _mm256_set1_epi8(0x0f); \
+    const __m256i ones = _mm256_set1_epi16(1); \
+    __m256 a0[M], a1[M]; \
+    for (int t = 0; t < M; ++t) { a0[t] = _mm256_setzero_ps(); a1[t] = _mm256_setzero_ps(); } \
+    for (int b = 0; b < nb; ++b) { \
+        const uint8_t * b0 = s0 + (size_t) b * 36; \
+        const uint8_t * b1 = s1 + (size_t) b * 36; \
+        const __m256i q0  = _mm256_loadu_si256((const __m256i *) (b0 + 4)); \
+        const __m256i lo0 = _mm256_and_si256(q0, m4); \
+        const __m256i hi0 = _mm256_and_si256(_mm256_srli_epi16(q0, 4), m4); \
+        const __m256i q1  = _mm256_loadu_si256((const __m256i *) (b1 + 4)); \
+        const __m256i lo1 = _mm256_and_si256(q1, m4); \
+        const __m256i hi1 = _mm256_and_si256(_mm256_srli_epi16(q1, 4), m4); \
+        { \
+            const __m256i wa0 = _mm256_shuffle_epi8(tbl, _mm256_unpacklo_epi64(lo0, hi0)); \
+            const __m256i aa0 = _mm256_sign_epi8(wa0, wa0); \
+            const __m256  sa0 = ue4m3_pair_vec(b0[0], b0[2]); \
+            const __m256i wa1 = _mm256_shuffle_epi8(tbl, _mm256_unpacklo_epi64(lo1, hi1)); \
+            const __m256i aa1 = _mm256_sign_epi8(wa1, wa1); \
+            const __m256  sa1 = ue4m3_pair_vec(b1[0], b1[2]); \
+            for (int t = 0; t < M; ++t) { \
+                const lk_q8_act64_t * xt = xqs[t] + b; \
+                const __m256i qa = _mm256_loadu_si256((const __m256i *) xt->qa); \
+                const __m256  da = _mm256_loadu_ps(xt->da); \
+                const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(aa0, _mm256_sign_epi8(qa, wa0)), ones); \
+                const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(aa1, _mm256_sign_epi8(qa, wa1)), ones); \
+                a0[t] = _mm256_fmadd_ps(_mm256_mul_ps(da, sa0), _mm256_cvtepi32_ps(p0), a0[t]); \
+                a1[t] = _mm256_fmadd_ps(_mm256_mul_ps(da, sa1), _mm256_cvtepi32_ps(p1), a1[t]); \
+            } \
+        } \
+        { \
+            const __m256i wb0 = _mm256_shuffle_epi8(tbl, _mm256_unpackhi_epi64(lo0, hi0)); \
+            const __m256i ab0 = _mm256_sign_epi8(wb0, wb0); \
+            const __m256  sb0 = ue4m3_pair_vec(b0[1], b0[3]); \
+            const __m256i wb1 = _mm256_shuffle_epi8(tbl, _mm256_unpackhi_epi64(lo1, hi1)); \
+            const __m256i ab1 = _mm256_sign_epi8(wb1, wb1); \
+            const __m256  sb1 = ue4m3_pair_vec(b1[1], b1[3]); \
+            for (int t = 0; t < M; ++t) { \
+                const lk_q8_act64_t * xt = xqs[t] + b; \
+                const __m256i qb = _mm256_loadu_si256((const __m256i *) xt->qb); \
+                const __m256  db = _mm256_loadu_ps(xt->db); \
+                const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ab0, _mm256_sign_epi8(qb, wb0)), ones); \
+                const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ab1, _mm256_sign_epi8(qb, wb1)), ones); \
+                a0[t] = _mm256_fmadd_ps(_mm256_mul_ps(db, sb0), _mm256_cvtepi32_ps(p0), a0[t]); \
+                a1[t] = _mm256_fmadd_ps(_mm256_mul_ps(db, sb1), _mm256_cvtepi32_ps(p1), a1[t]); \
+            } \
+        } \
+    } \
+    for (int t = 0; t < M; ++t) { o0[t] = hsum8(a0[t]); o1[t] = hsum8(a1[t]); } \
+}
+
+LK_DEF_NVFP4_Q8_2R(3)
+LK_DEF_NVFP4_Q8_2R(4)
+#undef LK_DEF_NVFP4_Q8_2R
+
 // 1-row x M-token (compile-time M = 1..8) Q8_0 NVFP4 dot product:
 // Keeps all M accumulators strictly in YMM registers (zero stack spills) and
 // decodes each 64-weight NVFP4 block ONCE across all M tokens.
@@ -1080,6 +1311,34 @@ void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
             act_out[j]     = swiglu_clamped(gv[0] * s_gate, uv[0] * s_up, limit);
             act_out[n + j] = swiglu_clamped(gv[1] * s_gate, uv[1] * s_up, limit);
         }
+    } else if (m == 3) {
+        for (int j = row_start; j < row_end; ++j) {
+            const uint8_t * rg = gate + (size_t) j * stride;
+            const uint8_t * ru = up + (size_t) j * stride;
+            if (j + 1 < row_end) {
+                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+            }
+            float gv[3], uv[3];
+            nvfp4_q8_dot_2r_m3(rg, ru, xqs, nb, gv, uv);
+            act_out[(size_t) 0 * n + j] = swiglu_clamped(gv[0] * s_gate, uv[0] * s_up, limit);
+            act_out[(size_t) 1 * n + j] = swiglu_clamped(gv[1] * s_gate, uv[1] * s_up, limit);
+            act_out[(size_t) 2 * n + j] = swiglu_clamped(gv[2] * s_gate, uv[2] * s_up, limit);
+        }
+    } else if (m == 4) {
+        for (int j = row_start; j < row_end; ++j) {
+            const uint8_t * rg = gate + (size_t) j * stride;
+            const uint8_t * ru = up + (size_t) j * stride;
+            if (j + 1 < row_end) {
+                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+            }
+            float gv[4], uv[4];
+            nvfp4_q8_dot_2r_m4(rg, ru, xqs, nb, gv, uv);
+            for (int t = 0; t < 4; ++t) {
+                act_out[(size_t) t * n + j] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
+            }
+        }
     } else {
         float gv[8], uv[8];
         for (int c = 0; c < m; c += 8) {
@@ -1176,6 +1435,39 @@ void lk_nvfp4_down_rows_q8(const uint8_t * down, float s_down,
             float dv[2];
             nvfp4_q8_dot_1r_m(down + (size_t) i * stride, ptrs, 2, nb, dv);
             d0[i] += dv[0] * sw0; d1[i] += dv[1] * sw1;
+        }
+        return;
+    }
+    if (m == 3 || m == 4) {
+        const lk_q8_act64_t * ptrs[4];
+        float sw[4];
+        float * dsts[4];
+        for (int t = 0; t < m; ++t) {
+            ptrs[t] = act_base + (size_t) t * nb;
+            sw[t] = s_down * weights[t];
+            dsts[t] = out_acc + (size_t) tok_idx[t] * hidden;
+        }
+        int i = row_start;
+        for (; i + 1 < row_end; i += 2) {
+            const uint8_t * r0 = down + (size_t) i * stride;
+            if (i + 2 < row_end) _mm_prefetch((const char *) (r0 + 2 * stride), _MM_HINT_T0);
+            float v0[4], v1[4];
+            if (m == 3) {
+                nvfp4_q8_dot_2r_m3(r0, r0 + stride, ptrs, nb, v0, v1);
+            } else {
+                nvfp4_q8_dot_2r_m4(r0, r0 + stride, ptrs, nb, v0, v1);
+            }
+            for (int t = 0; t < m; ++t) {
+                dsts[t][i]     += v0[t] * sw[t];
+                dsts[t][i + 1] += v1[t] * sw[t];
+            }
+        }
+        if (i < row_end) {
+            float dv[4];
+            nvfp4_q8_dot_1r_m(down + (size_t) i * stride, ptrs, m, nb, dv);
+            for (int t = 0; t < m; ++t) {
+                dsts[t][i] += dv[t] * sw[t];
+            }
         }
         return;
     }

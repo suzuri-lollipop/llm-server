@@ -79,7 +79,7 @@ Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NV
 | TTFT (プロンプト 39–40 tok) | ~800 ms | **358–393 ms** | **364–438 ms** |
 | DFly2 ドラフト時間 (B=1 / B=4) | ~9.4 ms / — | **3.5–4.1 ms** (B=1) / **8.3 ms** (B=4) | 同左 |
 | サーバ起動時間 (profile warm 込) | ~30 s | **16–25 s** | **16–25 s** |
-| プロンプト到着時の既存ストリーム | decode 優先 + chunked prefill で停止しない。decode 同居時の piggyback prefill は 256 トークンに制限 (tail ITL 維持)、単独 prefill は full chunk | 同左 | 同左 |
+| プロンプト到着時の既存ストリーム | decode 優先 + chunked prefill で停止しない。decode 同居時の piggyback prefill は `--decode-prefill-tokens` (`--host-experts` 既定 16、通常 256) と `--decode-prefill-interval` (既定 1、2 以上で decode 専用ステップに DFly2 維持) で分離制御、単独 prefill は full chunk | 同左 | 同左 |
 
 **主な最適化 (2026-12-15、クリーンルーム再実装・全数値ゲート通過)**:
 1. **同期・キャッシュ・NUMA・スレッド競合の根絶**: `g_stream`/`g_copy_stream` の `cudaStreamNonBlocking` 化 + cuBLAS ストリーム明示紐付け、`graph.rs` アリーナキャッシュ拡張、単スレッド `E4M3_LUT` gather、`ExpertTier` の O(1) ロックフリー常駐グリッドと 64-sample clock-hand 置換 + ランク減衰初期ヒート + 短縮ヒート半減周期。さらに `NumaExpertPool` の起動元スレッドを予約コア CPU 0、`engram-warmer` を予約コア CPU 23 へ固定し、`stage_experts_in_ram` に `MPOL_BIND` と `POSIX_FADV_DONTNEED` を入れて QPI 越境と Engram 追い出しを根絶。VRAM 予備枠調整で常駐スロットを 9,141 → **9,511** (+370) へ拡大。
@@ -111,25 +111,39 @@ decode 窓限定で「わずかな精度と引き換えに miss エキスパー�
 実測（`--route-tail-skip 8`）: 単体 **45.7〜50.3 tok/s** (平均 **48.0 tok/s**)、4 ストリーム集計 **77.7 tok/s** (要求ごと **22.2 tok/s**)、8 ストリーム集計 **123.6 tok/s** (要求ごと **17.3 tok/s**)。
 品質は維持（フランスの首都 greedy 完全一致）。
 
-**さらなる高速化の余地**: lossless 単体最大 42.9 tok/s (8 列 93.7 tok/s) / `--route-tail-skip 8` 単体最大 **50.3 tok/s** (4 列 77.7 / 8 列 **123.6 tok/s**) に到達。残りの主律速は DDR4 側の非駐留エキスパート帯域および大バッチ時の NVFP4 `OMMA.SF.16864` テンソルコア MMA 化。
+**さらなる高速化の余地**: lossless 単体最大 42.9 tok/s (8 列 93.7 tok/s) / `--route-tail-skip 8` 単体最大 **50.3 tok/s** (4 列 77.7 / 8 列 **123.6 tok/s**) に到達（8K コンテキスト）。
+
+### 131K コンテキスト最適化 (2026-12-16 実測)
+
+長コンテキスト (`--context-len 131072 --kv-blocks 8192`) で GPU0 エキスパート枠を圧迫していた KV・重み消費および非 greedy 同期・層間バブルを解消する以下 5 項目を実装（全 CI ゲート・39/39 CUDA 単体テスト・`verify sched` `0.000e0`・`verify cross` `7.629e-6` PASS）:
+
+1. **SWA 30 層リング KV バッファ + 128-bit Prefix Hash テールスナップショット** (`LK_NO_SWA_RING=1` で無効化可)
+2. **FP8 E4M3 MLA KV (`656 B/行`, `--kv-cache-dtype fp8`) + FP16 Indexer KV + ホスト `token_embd` (`LK_GPU_EMBD=1`) + BF16 ルーター + 層別初期ヒート** → 131K 時 GPU0 空き VRAM `6.88 → 12.54 GiB` (+5.66 GiB)、常駐スロット `7,514 → 9,129` (local 2,977 + peer 6,152)、ヒット率 **89.4%**。
+3. **GPU 側厳密確率的検証カーネル (`k_verify_sample_rows`) + 増分 3-gram `SuffixDrafter`** (`--no-suffix-draft` / `LK_HOST_SAMPLE=1` で比較可): 非 greedy 時の全語彙 D2H・ホストソートを排除し、コード/反復では最大 7 ドラフト（窓幅 8）へ拡張。
+4. **Mapped Pinned Route Doorbell + ゼロバブル非同期 CPU→GPU MoE Join** (`LK_HY4_NO_DOORBELL=1` / `LK_HY4_NO_ASYNC_JOIN=1` で比較可): 毎層 `cpu_join` ホスト停止を `234 → 14 µs` へ削減（単独 A/B **+3.81 tok/s / +8.1%**）。
+5. **デュアル GPU decode PCIe ハイブリッド miss 分散** (`--no-decode-pcie-split` / `LK_DECODE_PCIE_SHARE`): `--pin-experts` によるゼロコピー DMA 有効時に自動発動。
+
+実測（131K / `--kv-blocks 8192 --kv-cache-dtype fp8`, 起動 18.6〜20.1 s, スワップ 0）:
+* `--route-tail-skip 8`: 単体 `T=0.7` **50.2〜54.0 tok/s**（SWA スナップショット再ヒット TTFT **43〜47 ms**）、コード/サフィックス `T=0.0` **56.8〜57.9 tok/s**、マルチターン **48.9〜54.0 tok/s**、4 並列集計 **71.6〜73.6 tok/s** (20〜25/req)。
+* `--route-tail-skip 0` (完全ロスレス): 単体 `T=0.7` **46.8 tok/s**、コード `T=0.0` **45.7 tok/s**、4 並列集計 **58.7 tok/s**。
 
 ## 6. 使い方
 
 ```sh
 cargo build --release -p server --features cuda
 ./target/release/llm-server --model models/Hy4-flash-NVFP4.basalt --backend cuda --host-experts \
-    --expert-profile refs/basalt/data/profiles/hy4flash-42x512.prof --context-len 8192 --kv-blocks 512 --max-seqs 8
+    --expert-profile refs/basalt/data/profiles/hy4flash-42x512.prof \
+    --context-len 131072 --kv-blocks 8192 --kv-cache-dtype fp8 --max-seqs 4 --route-tail-skip 8
 ```
 
-`--spec N` (投機ドラフト数、既定 5、0 で無効)、`--route-tail-skip R` / `--route-prior L` (lossy decode routing、既定 off)、
+`--kv-cache-dtype auto|fp8|fp16|f32` (Hy4 CUDA 既定 `fp8`)、`--spec N` (投機ドラフト数、既定 5、0 で無効)、`--no-suffix-draft` (履歴 n-gram 投機無効)、`--no-decode-pcie-split` (decode PCIe 分散無効)、`--decode-prefill-tokens N` (decode 共存時の prefill チャンク上限、`--host-experts` 既定 16、0 で無制限)、`--decode-prefill-interval N` (decode 共存時の prefill 挿入間隔、既定 1、2 以上で間引きステップに DFly2 投機を維持)、`--route-tail-skip R` / `--route-prior L` (lossy decode routing、既定 off)、
 `--expert-slots N`、`--vram-reserve-mib`、`--no-stage-experts`、`--cpu-experts` / `--no-cpu-experts`、`--pin-experts`、
 `LK_NO_PEER=1` (compute peer 無効)。CPU 参照は `--backend cpu`。
-速度優先の推奨: `--host-experts --route-tail-skip 8`（品質わずかにトレード）。
+速度優先の推奨: `--host-experts --kv-cache-dtype fp8 --route-tail-skip 8`（品質わずかにトレード）。
 
 ## 7. 未対応 / 既知の制限
 
 * vision (`vision/mmproj`) は読み込まない (DFly2 ドラフターは対応済み)。
-* KV は FP32 のみ (Basalt の `--kv fp8` 相当は未実装)。
 * `--max-context` 1M は KV プール次第。indexer の選択はホスト側 (Rust、並列) で、prefill が長いとボトルネックになる。
 * ルーティングの softmax モード (`expert_gating_func = 1`) は実装済みだが実パックでは未検証。
 * compute peer は P2P が有効な 2 GPU 構成で動作。単一 GPU / P2P 不可の場合は自動的にローカルティアへフォールバック。

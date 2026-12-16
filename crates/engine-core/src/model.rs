@@ -47,6 +47,23 @@ pub trait CausalLM: Send + Sync {
         true
     }
 
+    /// Sliding-window size for layer `layer` when that layer attends only the
+    /// most recent `W` positions (allowing compact ring-buffer KV storage).
+    fn layer_sliding_window(&self, _layer: usize) -> Option<usize> {
+        None
+    }
+
+    /// Allocate any auxiliary paged KV caches required by the model (such as
+    /// sparse-attention indexer caches) alongside the main attention KV cache.
+    fn allocate_aux_kv_caches(
+        &self,
+        _backend: &dyn ComputeBackend,
+        _num_blocks: usize,
+        _block_size: usize,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn num_layers(&self) -> usize {
         self.config().num_layers
     }

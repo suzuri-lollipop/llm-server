@@ -22,6 +22,7 @@ use models::dfly2::DraftPolicy;
 use scheduler::{Scheduler, SchedulerOutput, StepOutput};
 
 use crate::stream::{ForwardStream, OwnedAttentionMetadata, StreamTicket};
+use crate::suffix_drafter::SuffixDrafter;
 
 /// Aggregate speculative decoding metrics.
 #[derive(Clone, Debug, Default)]
@@ -30,6 +31,9 @@ pub struct SpecMetrics {
     pub drafted: u64,
     pub accepted: u64,
     pub committed: u64,
+    pub suffix_rounds: u64,
+    pub suffix_drafted: u64,
+    pub suffix_accepted: u64,
 }
 
 impl SpecMetrics {
@@ -80,6 +84,78 @@ pub struct HighThroughputEngine {
     spec_metrics: SpecMetrics,
     /// PRNG state for lossless stochastic rejection sampling.
     rng_state: u64,
+    /// True when at least one SWA layer uses compact per-sequence ring KV storage.
+    has_swa_ring: bool,
+    /// Enable n-gram SuffixDrafter lookup bypass + hybrid DFly2 continuation.
+    suffix_draft_enabled: bool,
+    /// Per-sequence incremental n-gram suffix drafters (cleaned up on finish/abort).
+    suffix_drafters: HashMap<u64, SuffixDrafter>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct DraftPlanMeta {
+    dfly_confs: Vec<f32>,
+    lookup_match_len: usize,
+    lookup_count: usize,
+}
+
+/// Collision-resistant 128-bit key over an exact token prefix for SWA tail snapshots.
+fn prefix_hash_128(tokens: &[u32]) -> u128 {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+    for &tok in tokens {
+        let v = tok as u64;
+        h1 ^= v;
+        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+        h2 = (h2 ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        h2 ^= h2 >> 30;
+    }
+    h1 ^= tokens.len() as u64;
+    h1 = h1.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h1 ^= h1 >> 31;
+    h2 ^= tokens.len() as u64;
+    h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h2 ^= h2 >> 31;
+    ((h1 as u128) << 64) | (h2 as u128)
+}
+
+fn allocate_model_kv_caches(
+    config: &EngineConfig,
+    model: &dyn CausalLM,
+    backend: &dyn ComputeBackend,
+) -> Result<bool> {
+    let (blocks, bs) = (config.scheduler.num_kv_blocks, config.scheduler.block_size);
+    let max_seqs = config.scheduler.max_num_seqs.max(1);
+    let max_step_per_seq = config
+        .scheduler
+        .per_request_chunk_cap
+        .min(config.scheduler.max_num_batched_tokens)
+        .max(32);
+    let mut has_swa_ring = false;
+    for l in (0..model.num_layers()).filter(|&l| model.layer_needs_kv_cache(l)) {
+        let prefix = model.kv_cache_layer_prefix(l);
+        if let Some(window) = model.layer_sliding_window(l) {
+            let ring_cap = window + max_step_per_seq + 64;
+            if max_seqs * ring_cap < blocks * bs
+                && backend.allocate_swa_kv_cache(
+                    &prefix,
+                    blocks,
+                    bs,
+                    max_seqs,
+                    ring_cap,
+                    window,
+                    model.num_kv_heads(),
+                    model.head_dim(),
+                )?
+            {
+                has_swa_ring = true;
+                continue;
+            }
+        }
+        backend.allocate_kv_cache(&prefix, blocks, bs, model.num_kv_heads(), model.head_dim())?;
+    }
+    model.allocate_aux_kv_caches(backend, blocks, bs)?;
+    Ok(has_swa_ring)
 }
 
 enum ForwardResult {
@@ -88,8 +164,8 @@ enum ForwardResult {
         ticket: StreamTicket<VerifyForwardOutput>,
         /// For each scheduled sequence: `(start_row_in_logits, num_rows_in_logits)`.
         row_ranges: Vec<(usize, usize)>,
-        /// Stated confidence scores of drafted tokens per request_id.
-        draft_confs: HashMap<u64, Vec<f32>>,
+        /// Draft plan metadata (DFly2 confidences + suffix lookup info) per request_id.
+        draft_meta: HashMap<u64, DraftPlanMeta>,
         /// Wall-clock start of the round (includes draft + verify) for DraftPolicy.
         round_start: Instant,
         /// Number of drafting sequences in this step (1 => update single-stream policy).
@@ -111,16 +187,8 @@ impl HighThroughputEngine {
         model: Arc<dyn CausalLM>,
         backend: Arc<dyn ComputeBackend>,
     ) -> Result<Self> {
-        let (blocks, bs) = (config.scheduler.num_kv_blocks, config.scheduler.block_size);
-        for l in (0..model.num_layers()).filter(|&l| model.layer_needs_kv_cache(l)) {
-            backend.allocate_kv_cache(
-                &model.kv_cache_layer_prefix(l),
-                blocks,
-                bs,
-                model.num_kv_heads(),
-                model.head_dim(),
-            )?;
-        }
+        let blocks = config.scheduler.num_kv_blocks;
+        let has_swa_ring = allocate_model_kv_caches(&config, model.as_ref(), backend.as_ref())?;
         let mut scheduler = Scheduler::new(config.scheduler.clone());
         scheduler.recurrent = models::model_is_recurrent(model.as_ref());
         scheduler.set_num_blocks(blocks);
@@ -148,6 +216,9 @@ impl HighThroughputEngine {
             draft_policy: DraftPolicy::new(),
             spec_metrics: SpecMetrics::default(),
             rng_state: seed,
+            has_swa_ring,
+            suffix_draft_enabled: std::env::var_os("LK_NO_SUFFIX_DRAFT").is_none(),
+            suffix_drafters: HashMap::new(),
         })
     }
 
@@ -175,6 +246,15 @@ impl HighThroughputEngine {
 
     pub fn spec_metrics(&self) -> &SpecMetrics {
         &self.spec_metrics
+    }
+
+    pub fn has_swa_ring(&self) -> bool {
+        self.has_swa_ring
+    }
+
+    pub fn with_suffix_draft(mut self, enabled: bool) -> Self {
+        self.suffix_draft_enabled = enabled;
+        self
     }
 
     fn dfly_active(&self) -> bool {
@@ -212,6 +292,7 @@ impl HighThroughputEngine {
     /// Abort a request and release its KV, recurrent, and speculative state.
     pub fn abort(&mut self, request_id: u64) -> bool {
         self.dfly_states.remove(&request_id);
+        self.suffix_drafters.remove(&request_id);
         self.backend.reset_recurrent_state(request_id);
         self.scheduler.abort(request_id)
     }
@@ -222,18 +303,18 @@ impl HighThroughputEngine {
             || model.head_dim() != self.model.head_dim()
             || model.num_kv_heads() != self.model.num_kv_heads()
         {
-            for l in (0..model.num_layers()).filter(|&l| model.layer_needs_kv_cache(l)) {
-                self.backend.allocate_kv_cache(
-                    &model.kv_cache_layer_prefix(l),
-                    self.config.scheduler.num_kv_blocks,
-                    self.config.scheduler.block_size,
-                    model.num_kv_heads(),
-                    model.head_dim(),
-                )?;
-            }
+            self.has_swa_ring =
+                allocate_model_kv_caches(&self.config, model.as_ref(), self.backend.as_ref())?;
+        } else {
+            model.allocate_aux_kv_caches(
+                self.backend.as_ref(),
+                self.config.scheduler.num_kv_blocks,
+                self.config.scheduler.block_size,
+            )?;
         }
         self.scheduler.clear_prefix_cache();
         self.dfly_states.clear();
+        self.suffix_drafters.clear();
         self.model = model;
         if !self.model.supports_dfly2(self.backend.as_ref()) {
             self.spec_k = 0;
@@ -253,26 +334,29 @@ impl HighThroughputEngine {
         }
     }
 
-    /// Run DFly2 drafting for eligible decoding sequences before scheduling.
+    /// Run SuffixDrafter + DFly2 drafting for eligible decoding sequences before scheduling.
     #[allow(clippy::type_complexity)]
     #[allow(clippy::needless_range_loop)]
     fn draft_for_decode_step(
         &mut self,
-    ) -> Result<(HashMap<u64, Vec<u32>>, HashMap<u64, Vec<f32>>)> {
+    ) -> Result<(HashMap<u64, Vec<u32>>, HashMap<u64, DraftPlanMeta>)> {
         let mut draft_map = HashMap::new();
-        let mut conf_map = HashMap::new();
+        let mut meta_map: HashMap<u64, DraftPlanMeta> = HashMap::new();
         if !self.dfly_active() {
-            return Ok((draft_map, conf_map));
+            return Ok((draft_map, meta_map));
         }
-        // Skip drafting when prefill work is pending in this step so prefill chunks stay full-speed.
-        let any_prefill = !self.scheduler.waiting.is_empty()
+        // Skip drafting only when prefill work will actually piggyback onto THIS
+        // step: during decode-only steps reserved by `decode_prefill_interval > 1`,
+        // keep speculative drafting active at full decode speed.
+        let any_prefill = (!self.scheduler.waiting.is_empty()
             || self
                 .scheduler
                 .running
                 .iter()
-                .any(|e| !e.seq.is_finished() && e.seq.remaining_prefill_tokens() > 0);
+                .any(|e| !e.seq.is_finished() && e.seq.remaining_prefill_tokens() > 0))
+            && self.scheduler.next_step_allows_piggyback_prefill();
         if any_prefill {
-            return Ok((draft_map, conf_map));
+            return Ok((draft_map, meta_map));
         }
         // Collect eligible decoding sequences that have carried DFly2 hidden state.
         let ctx_len = self.scheduler.config.context_len;
@@ -300,20 +384,85 @@ impl HighThroughputEngine {
                 eligible.push(idx);
             }
         }
-        let bsz = eligible.len();
-        if bsz == 0 || bsz > self.spec_max_batch {
-            return Ok((draft_map, conf_map));
+        let total_bsz = eligible.len();
+        if total_bsz == 0 || total_bsz > self.spec_max_batch {
+            return Ok((draft_map, meta_map));
         }
         // Scale draft window with concurrent decode batch size so total verify
         // tokens stay in the sweet spot of GPU/CPU MoE amortization.
-        let k_cap = match bsz {
+        let k_cap = match total_bsz {
             1 => self.spec_k,
             2 => self.spec_k.min(4),
             3 | 4 => self.spec_k.min(3),
             _ => self.spec_k.min(2),
         };
         if k_cap == 0 {
-            return Ok((draft_map, conf_map));
+            return Ok((draft_map, meta_map));
+        }
+        // Suffix lookup / hybrid extension can stretch single-stream verify up to 7 drafts (W=8).
+        let suffix_max_cap = match total_bsz {
+            1 => 7usize,
+            2 => 5usize,
+            _ => k_cap,
+        };
+        let fixed_k = std::env::var_os("LK_SPEC_FIXED_K").is_some();
+
+        // Phase A: Sync per-sequence SuffixDrafter and check pure-lookup bypass
+        // (0.01 ms CPU lookup -> skips ~10 ms DFly2 forward on strong suffix hits!).
+        let mut dfly_eligible: Vec<usize> = Vec::with_capacity(total_bsz);
+        for &idx in &eligible {
+            let e = &self.scheduler.running[idx];
+            let req_id = e.seq.request_id;
+            let start = e.seq.num_computed_tokens;
+            let rem_ctx = ctx_len.saturating_sub(start + 1);
+            let rem_pool = pool_cap.saturating_sub(start + 1);
+            let rem_max = if e.seq.sampling.max_tokens > 0 {
+                e.seq
+                    .sampling
+                    .max_tokens
+                    .saturating_sub(e.seq.generated_tokens.len() + 1)
+            } else {
+                usize::MAX
+            };
+            let seq_suffix_cap = suffix_max_cap.min(rem_ctx).min(rem_pool).min(rem_max);
+            if self.suffix_draft_enabled {
+                let drafter = self
+                    .suffix_drafters
+                    .entry(req_id)
+                    .or_insert_with(|| SuffixDrafter::new(&e.seq.prompt_tokens));
+                drafter.sync_tokens(&e.seq.prompt_tokens, &e.seq.generated_tokens);
+                if seq_suffix_cap >= 4 {
+                    if let Some((mut l_toks, mlen)) = drafter.draft(&[], 5, seq_suffix_cap) {
+                        if l_toks.len() >= 4 {
+                            if total_bsz == 1 && !fixed_k {
+                                let pick =
+                                    self.draft_policy
+                                        .choose_k_with_lookup(&[], mlen, l_toks.len());
+                                l_toks.truncate(pick);
+                            }
+                            if !l_toks.is_empty() {
+                                let lcnt = l_toks.len();
+                                draft_map.insert(req_id, l_toks);
+                                meta_map.insert(
+                                    req_id,
+                                    DraftPlanMeta {
+                                        dfly_confs: Vec::new(),
+                                        lookup_match_len: mlen,
+                                        lookup_count: lcnt,
+                                    },
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            dfly_eligible.push(idx);
+        }
+
+        let bsz = dfly_eligible.len();
+        if bsz == 0 {
+            return Ok((draft_map, meta_map));
         }
 
         let bs = self.scheduler.config.block_size;
@@ -323,7 +472,8 @@ impl HighThroughputEngine {
         let mut prefix_lens = Vec::with_capacity(bsz);
         let mut max_blocks = 0usize;
         let mut per_seq_k = Vec::with_capacity(bsz);
-        for &idx in &eligible {
+        let mut per_seq_suffix_cap = Vec::with_capacity(bsz);
+        for &idx in &dfly_eligible {
             let e = &self.scheduler.running[idx];
             let start = e.seq.num_computed_tokens;
             req_ids.push(e.seq.request_id);
@@ -341,15 +491,17 @@ impl HighThroughputEngine {
             } else {
                 usize::MAX
             };
-            per_seq_k.push(k_cap.min(rem_ctx).min(rem_pool).min(rem_max));
+            let rem = rem_ctx.min(rem_pool).min(rem_max);
+            per_seq_k.push(k_cap.min(rem));
+            per_seq_suffix_cap.push(suffix_max_cap.min(rem));
         }
         let max_k = per_seq_k.iter().copied().max().unwrap_or(0);
         if max_k == 0 {
-            return Ok((draft_map, conf_map));
+            return Ok((draft_map, meta_map));
         }
 
         let mut block_tables = vec![0i32; bsz * max_blocks];
-        for (row, &idx) in eligible.iter().enumerate() {
+        for (row, &idx) in dfly_eligible.iter().enumerate() {
             if max_blocks > 0 {
                 self.scheduler.running[idx]
                     .blocks
@@ -375,8 +527,7 @@ impl HighThroughputEngine {
             .ok()
             .and_then(|s| s.parse::<f32>().ok())
             .unwrap_or(0.25);
-        let fixed_k = std::env::var_os("LK_SPEC_FIXED_K").is_some();
-        let policy_opt = if bsz == 1 && !fixed_k {
+        let policy_opt = if bsz == 1 && total_bsz == 1 && !fixed_k {
             Some(self.draft_policy.clone())
         } else {
             None
@@ -417,6 +568,8 @@ impl HighThroughputEngine {
             )
         })?;
 
+        // Phase B: Optionally extend DFly2 drafts with SuffixDrafter hybrid continuation
+        // (stretches DFly2's 5-token cap up to 7 drafts when the draft tail hits a known suffix).
         for b in 0..bsz {
             let id = req_ids[b];
             let mut toks = proposal.tokens[b].clone();
@@ -426,17 +579,50 @@ impl HighThroughputEngine {
                 toks.truncate(cap_b);
                 confs.truncate(cap_b);
             }
-            if bsz == 1 && !fixed_k && !confs.is_empty() {
-                let pick = self.draft_policy.choose_k(&confs);
+            let mut lookup_match_len = 0usize;
+            let mut lookup_count = 0usize;
+            if self.suffix_draft_enabled
+                && !toks.is_empty()
+                && toks.len() < per_seq_suffix_cap[b]
+                && confs.last().copied().unwrap_or(0.0) >= 0.45
+            {
+                let ext_budget = per_seq_suffix_cap[b] - toks.len();
+                if let Some(drafter) = self.suffix_drafters.get(&id) {
+                    if let Some((ext, mlen)) = drafter.draft(&toks, 4, ext_budget) {
+                        lookup_match_len = mlen;
+                        lookup_count = ext.len();
+                        toks.extend_from_slice(&ext);
+                    }
+                }
+            }
+            if bsz == 1 && total_bsz == 1 && !fixed_k && !toks.is_empty() {
+                let pick = if lookup_count > 0 {
+                    self.draft_policy
+                        .choose_k_with_lookup(&confs, lookup_match_len, lookup_count)
+                } else {
+                    self.draft_policy.choose_k(&confs)
+                };
                 toks.truncate(pick);
-                confs.truncate(pick);
+                let kept_dfly = confs.len().min(pick);
+                confs.truncate(kept_dfly);
+                lookup_count = pick.saturating_sub(kept_dfly);
+                if lookup_count == 0 {
+                    lookup_match_len = 0;
+                }
             }
             if !toks.is_empty() {
                 draft_map.insert(id, toks);
-                conf_map.insert(id, confs);
+                meta_map.insert(
+                    id,
+                    DraftPlanMeta {
+                        dfly_confs: confs,
+                        lookup_match_len,
+                        lookup_count,
+                    },
+                );
             }
         }
-        Ok((draft_map, conf_map))
+        Ok((draft_map, meta_map))
     }
 
     /// Plan the step and hand the forward to the stream. Returns `None` when
@@ -457,7 +643,7 @@ impl HighThroughputEngine {
                 );
             }
         }
-        let (draft_map, draft_confs) = self.draft_for_decode_step()?;
+        let (draft_map, draft_meta) = self.draft_for_decode_step()?;
         let draft_batch_size = draft_map.len();
         if std::env::var_os("LK_SPEC_TIMING").is_some() {
             eprintln!(
@@ -465,9 +651,27 @@ impl HighThroughputEngine {
                 round_start.elapsed().as_secs_f64() * 1000.0
             );
         }
-        let out = self.scheduler.schedule_with_drafts(&draft_map)?;
+        let out = if self.has_swa_ring {
+            let backend = Arc::clone(&self.backend);
+            let stream = self.stream.clone();
+            let mut validate = |req_id: u64, prefix_toks: &[u32]| -> Result<bool> {
+                let key = prefix_hash_128(prefix_toks);
+                let len = prefix_toks.len();
+                match &stream {
+                    Some(st) => st
+                        .run(move |be| be.restore_swa_snapshot(req_id, key, len))
+                        .wait(),
+                    None => backend.restore_swa_snapshot(req_id, key, len),
+                }
+            };
+            self.scheduler
+                .schedule_with_drafts_and_prefix_validator(&draft_map, Some(&mut validate))?
+        } else {
+            self.scheduler.schedule_with_drafts(&draft_map)?
+        };
         for id in &out.preempted {
             self.dfly_states.remove(id);
+            self.suffix_drafters.remove(id);
         }
         if out.input_ids.is_empty() && out.failed.is_empty() {
             return Ok(None);
@@ -587,7 +791,7 @@ impl HighThroughputEngine {
             ForwardResult::Export {
                 ticket,
                 row_ranges,
-                draft_confs,
+                draft_meta,
                 round_start,
                 draft_batch_size,
             }
@@ -628,6 +832,73 @@ impl HighThroughputEngine {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
+    /// Save SWA tail-window snapshots for sequences completing prefill or finishing
+    /// generation while their ring slots are still live (before `update_after_verify`
+    /// retires them and before `reset_recurrent_state` frees their slots).
+    fn save_swa_snapshots_before_update(
+        &self,
+        out: &SchedulerOutput,
+        committed: &[Vec<u32>],
+    ) -> Result<()> {
+        let bs = self.config.scheduler.block_size.max(1);
+        let context_len = self.config.scheduler.context_len;
+        let eos_id = self.scheduler.eos_token_id;
+        for (row, s) in out.scheduled.iter().enumerate() {
+            if !s.emits {
+                continue;
+            }
+            let Some(e) = self.scheduler.running_entry(s.running_index) else {
+                continue;
+            };
+            // 1. Prompt-prefix snapshot right after prefill completes (for identical prompt reuse).
+            if !s.is_decode {
+                let snap_len = (e.seq.prompt_tokens.len().saturating_sub(1) / bs) * bs;
+                if snap_len > 0 {
+                    let key = prefix_hash_128(&e.seq.prompt_tokens[..snap_len]);
+                    let req_id = s.request_id;
+                    self.run_on_backend(move |be| be.save_swa_snapshot(req_id, key, snap_len))?;
+                }
+            }
+            // 2. Full-conversation snapshot when this step finishes the sequence (multi-turn reuse).
+            let toks = committed.get(row).map(|v| v.as_slice()).unwrap_or(&[]);
+            let step_advance = if s.is_decode && !s.spec_drafts.is_empty() {
+                toks.len().clamp(1, s.num_new_tokens)
+            } else {
+                s.num_new_tokens
+            };
+            let mut gen_len = e.seq.generated_tokens.len();
+            let mut will_finish = false;
+            for &token in toks {
+                gen_len += 1;
+                let hit_eos = eos_id == Some(token) && !e.seq.sampling.ignore_eos;
+                let hit_max = e.seq.sampling.max_tokens > 0 && gen_len >= e.seq.sampling.max_tokens;
+                let hit_ctx = e.seq.prompt_tokens.len() + gen_len >= context_len;
+                if hit_eos || hit_max || hit_ctx {
+                    will_finish = true;
+                    break;
+                }
+            }
+            if will_finish {
+                let new_computed = e.seq.num_computed_tokens + step_advance;
+                let snap_len = (new_computed / bs) * bs;
+                if snap_len > 0 {
+                    let mut full = Vec::with_capacity(
+                        e.seq.prompt_tokens.len() + e.seq.generated_tokens.len() + toks.len(),
+                    );
+                    full.extend_from_slice(&e.seq.prompt_tokens);
+                    full.extend_from_slice(&e.seq.generated_tokens);
+                    full.extend_from_slice(toks);
+                    if full.len() >= snap_len {
+                        let key = prefix_hash_128(&full[..snap_len]);
+                        let req_id = s.request_id;
+                        self.run_on_backend(move |be| be.save_swa_snapshot(req_id, key, snap_len))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Wait for the forward, verify/sample and advance the scheduler.
     pub fn collect_step(&mut self, ticket: StepTicket) -> Result<Vec<StepOutput>> {
         let StepTicket {
@@ -643,12 +914,18 @@ impl HighThroughputEngine {
                 let sampled =
                     self.backend
                         .sample_next_tokens(&logits, out.scheduled.len(), &params)?;
+                if self.has_swa_ring {
+                    let committed_std: Vec<Vec<u32>> = (0..out.scheduled.len())
+                        .map(|r| vec![sampled.get(r).copied().unwrap_or(0)])
+                        .collect();
+                    self.save_swa_snapshots_before_update(&out, &committed_std)?;
+                }
                 self.scheduler.update_after_forward(&out, &sampled)
             }
             Some(ForwardResult::Export {
                 ticket,
                 row_ranges,
-                draft_confs,
+                draft_meta,
                 round_start,
                 draft_batch_size,
             }) => {
@@ -673,15 +950,47 @@ impl HighThroughputEngine {
                     .filter(|(_, s)| s.emits)
                     .all(|(i, _)| params[i].is_greedy());
 
-                // Fast path: GPU argmax over all exported rows (only 4*rows bytes D2H!)
+                // Fast path 1: GPU argmax when all emitting sequences are greedy (4 B/row D2H!)
                 let argmax_ids: Option<Vec<u32>> = if all_greedy {
                     let logits_t = export.logits.clone();
                     Some(self.run_on_backend(move |be| be.argmax(&logits_t))?)
                 } else {
                     None
                 };
-                // Host floats only needed when at least one emitting sequence is stochastic.
-                let host_logits: Option<Vec<f32>> = if !all_greedy {
+                // Fast path 2: GPU exact stochastic verification when any emitting sequence has
+                // temperature > 0 (12 B/row D2H, zero full-vocab transfer or host sort!).
+                let gpu_verified: Option<Vec<(f32, u32, u32)>> = if !all_greedy {
+                    let mut row_drafts = vec![-1i32; total_rows];
+                    let mut row_params = vec![SamplingParams::default(); total_rows];
+                    let mut row_seeds = vec![1u64; total_rows];
+                    for (seq_i, s) in out.scheduled.iter().enumerate() {
+                        if !s.emits {
+                            continue;
+                        }
+                        let (r0, rcnt) = row_ranges[seq_i];
+                        let base_seed = params[seq_i].seed.unwrap_or_else(|| self.next_u64());
+                        for j in 0..rcnt {
+                            let r = r0 + j;
+                            if r < total_rows {
+                                row_params[r] = params[seq_i].clone();
+                                row_seeds[r] = base_seed
+                                    .wrapping_add((j as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                                    .max(1);
+                                if j < s.spec_drafts.len() {
+                                    row_drafts[r] = s.spec_drafts[j] as i32;
+                                }
+                            }
+                        }
+                    }
+                    let logits_t = export.logits.clone();
+                    self.run_on_backend(move |be| {
+                        be.verify_stochastic_rows(&logits_t, &row_drafts, &row_params, &row_seeds)
+                    })?
+                } else {
+                    None
+                };
+                // Fallback: host logits only when backend does not implement GPU stochastic verify.
+                let host_logits: Option<Vec<f32>> = if !all_greedy && gpu_verified.is_none() {
                     let logits_t = export.logits.clone();
                     Some(self.run_on_backend(move |be| be.get_floats(&logits_t))?)
                 } else {
@@ -699,6 +1008,8 @@ impl HighThroughputEngine {
                     if s.spec_drafts.is_empty() {
                         let tok = if let Some(ref am) = argmax_ids {
                             am[r0]
+                        } else if let Some(ref gv) = gpu_verified {
+                            gv[r0].1
                         } else {
                             let row = &host_logits.as_ref().unwrap()[r0 * vocab..(r0 + 1) * vocab];
                             let seed = params[seq_i].seed.unwrap_or_else(|| self.next_u64());
@@ -722,6 +1033,36 @@ impl HighThroughputEngine {
                             }
                             out_toks.push(am[r0 + a]);
                             (out_toks, a)
+                        } else if let Some(ref gv) = gpu_verified {
+                            if params[seq_i].is_greedy() {
+                                let mut a = 0usize;
+                                let mut out_toks = Vec::with_capacity(1 + k);
+                                while a < k && gv[r0 + a].1 == s.spec_drafts[a] {
+                                    out_toks.push(s.spec_drafts[a]);
+                                    a += 1;
+                                }
+                                out_toks.push(gv[r0 + a].1);
+                                (out_toks, a)
+                            } else {
+                                let seed = params[seq_i].seed.unwrap_or_else(|| self.next_u64());
+                                let mut rng = XorShift64::new(seed ^ 0x5a5a_a5a5_f0f0_0f0f);
+                                let mut a = 0usize;
+                                let mut out_toks = Vec::with_capacity(1 + k);
+                                while a < k {
+                                    let (p_d, _full, res_tok) = gv[r0 + a];
+                                    if rng.next_f32() < p_d {
+                                        out_toks.push(s.spec_drafts[a]);
+                                        a += 1;
+                                    } else {
+                                        out_toks.push(res_tok);
+                                        break;
+                                    }
+                                }
+                                if out_toks.len() == k {
+                                    out_toks.push(gv[r0 + k].1);
+                                }
+                                (out_toks, a)
+                            }
                         } else if params[seq_i].is_greedy() {
                             let hl = host_logits.as_ref().unwrap();
                             let mut a = 0usize;
@@ -751,9 +1092,27 @@ impl HighThroughputEngine {
                         self.spec_metrics.drafted += k as u64;
                         self.spec_metrics.accepted += accepted as u64;
                         self.spec_metrics.committed += toks.len() as u64;
-                        if draft_batch_size == 1 {
-                            if let Some(confs) = draft_confs.get(&s.request_id) {
-                                self.draft_policy.observe(confs, accepted, round_ms);
+                        if let Some(meta) = draft_meta.get(&s.request_id) {
+                            let n_dfly = meta.dfly_confs.len();
+                            if meta.lookup_count > 0 {
+                                self.spec_metrics.suffix_rounds += 1;
+                                self.spec_metrics.suffix_drafted += meta.lookup_count as u64;
+                                let suffix_acc = accepted.saturating_sub(n_dfly);
+                                self.spec_metrics.suffix_accepted += suffix_acc as u64;
+                                if draft_batch_size == 1 && accepted >= n_dfly {
+                                    self.draft_policy.observe_lookup(
+                                        meta.lookup_match_len,
+                                        meta.lookup_count,
+                                        suffix_acc,
+                                    );
+                                }
+                            }
+                            if draft_batch_size == 1 && !meta.dfly_confs.is_empty() {
+                                self.draft_policy.observe(
+                                    &meta.dfly_confs,
+                                    accepted.min(n_dfly),
+                                    round_ms,
+                                );
                             }
                         }
                         committed.push(toks);
@@ -761,6 +1120,9 @@ impl HighThroughputEngine {
                     }
                 }
 
+                if self.has_swa_ring {
+                    self.save_swa_snapshots_before_update(&out, &committed)?;
+                }
                 let results = self.scheduler.update_after_verify(&out, &committed);
                 if std::env::var_os("LK_SPEC_TIMING").is_some() {
                     eprintln!(
@@ -815,6 +1177,7 @@ impl HighThroughputEngine {
         for (id, _why) in &out.failed {
             self.backend.reset_recurrent_state(*id);
             self.dfly_states.remove(id);
+            self.suffix_drafters.remove(id);
             results.push(StepOutput::Finished {
                 request_id: *id,
                 reason: engine_core::StopReason::Cancelled,
@@ -827,6 +1190,7 @@ impl HighThroughputEngine {
             if let StepOutput::Finished { request_id, .. } = r {
                 self.backend.reset_recurrent_state(*request_id);
                 self.dfly_states.remove(request_id);
+                self.suffix_drafters.remove(request_id);
             }
         }
         Ok(results)

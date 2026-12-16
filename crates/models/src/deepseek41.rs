@@ -855,6 +855,37 @@ impl CausalLM for DeepSeek41ForCausalLM {
         format!("blk.{layer}.attn")
     }
 
+    fn allocate_aux_kv_caches(
+        &self,
+        backend: &dyn ComputeBackend,
+        num_blocks: usize,
+        block_size: usize,
+    ) -> Result<()> {
+        let comp_width = self.d41.head_dim + self.d41.indexer_key_length;
+        for layer in 0..self.cfg.num_layers {
+            let ratio = self.d41.compress_ratio(layer);
+            if ratio > 0 {
+                backend.allocate_kv_cache(
+                    &format!("blk.{layer}.comp"),
+                    num_blocks,
+                    block_size,
+                    1,
+                    comp_width,
+                )?;
+                if ratio == 2 {
+                    backend.allocate_kv_cache(
+                        &format!("blk.{layer}.comp_pending"),
+                        num_blocks,
+                        block_size,
+                        1,
+                        2 * self.d41.head_dim,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn as_moe(&self) -> Option<&dyn SupportsMoE> {
         Some(self)
     }

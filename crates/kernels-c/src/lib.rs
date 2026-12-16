@@ -5,10 +5,40 @@
 //! callers dispatch on [`has_kernel`] (runtime CPUID + type support) with the
 //! pure Rust path as the fallback.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use engine_core::QuantType;
+
+static FORCE_DISABLE: AtomicBool = AtomicBool::new(false);
+
+/// Globally disable all C/AVX2/ASM kernels (used by `--no-c-kernels`).
+pub fn set_c_kernels_disabled(disabled: bool) {
+    FORCE_DISABLE.store(disabled, Ordering::Release);
+}
+
+/// True when C/AVX2/ASM kernels are both supported on this CPU and enabled
+/// (not disabled via [`set_c_kernels_disabled`] or `LK_NO_C_KERNELS=1`).
+pub fn c_kernels_enabled() -> bool {
+    if FORCE_DISABLE.load(Ordering::Acquire) {
+        return false;
+    }
+    if std::env::var_os("LK_NO_C_KERNELS").is_some() {
+        return false;
+    }
+    cpu_supported()
+}
 
 extern "C" {
     fn lk_cpu_has_avx2() -> i32;
+    fn lk_dot_f32_avx2(a: *const f32, b: *const f32, n: i32) -> f32;
+    fn lk_gather_e4m3_rows(src: *const u8, ids: *const u32, n_rows: i32, cols: i32, dst: *mut f32);
+    fn lk_f32_reduce_add_strided(
+        dst: *mut f32,
+        base: *const f32,
+        worker_stride: usize,
+        n_workers: i32,
+        len: i32,
+    );
     fn lk_gemv_q8_0(src: *const u8, x: *const f32, k: i32) -> f32;
     fn lk_gemv_q4_0(src: *const u8, x: *const f32, k: i32) -> f32;
     fn lk_gemv_q4_k(src: *const u8, x: *const f32, k: i32) -> f32;
@@ -131,9 +161,9 @@ pub fn cpu_supported() -> bool {
     false
 }
 
-/// True when a C/AVX2 kernel exists for `dtype` on this CPU.
+/// True when a C/AVX2/ASM kernel exists for `dtype` on this CPU and is enabled.
 pub fn has_kernel(dtype: QuantType) -> bool {
-    cpu_supported()
+    c_kernels_enabled()
         && matches!(
             dtype,
             QuantType::Q8_0
@@ -142,6 +172,49 @@ pub fn has_kernel(dtype: QuantType) -> bool {
                 | QuantType::Mxfp4
                 | QuantType::Iq4Nl
         )
+}
+
+/// FP32 dot product via x86_64 AVX2+FMA 4-accumulator inline assembly.
+///
+/// # Safety
+/// Caller must ensure `c_kernels_enabled()` (AVX2+FMA available).
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    lk_dot_f32_avx2(a.as_ptr(), b.as_ptr(), n as i32)
+}
+
+/// Single-threaded OCP E4M3 -> FP32 table row gather with software prefetching.
+///
+/// # Safety
+/// Every `id` in `ids` must satisfy `(id as usize + 1) * cols <= src.len()`,
+/// `dst.len() >= ids.len() * cols`, and `c_kernels_enabled()` must hold.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn gather_e4m3_rows(src: &[u8], ids: &[u32], cols: usize, dst: &mut [f32]) {
+    debug_assert!(dst.len() >= ids.len() * cols);
+    lk_gather_e4m3_rows(
+        src.as_ptr(),
+        ids.as_ptr(),
+        ids.len() as i32,
+        cols as i32,
+        dst.as_mut_ptr(),
+    );
+}
+
+/// AVX2 4-way unrolled strided reduction across `n_workers` buffers into `dst`.
+///
+/// # Safety
+/// `dst` must hold `len` floats, `base` must hold
+/// `(n_workers - 1) * worker_stride + len` floats, and `c_kernels_enabled()` must hold.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn f32_reduce_add_strided(
+    dst: *mut f32,
+    base: *const f32,
+    worker_stride: usize,
+    n_workers: usize,
+    len: usize,
+) {
+    lk_f32_reduce_add_strided(dst, base, worker_stride, n_workers as i32, len as i32);
 }
 
 /// Dispatch table exposed for the benchmark tool.
@@ -967,6 +1040,116 @@ mod nvfp4_tests {
                 max_diff / max_ref < 5e-3,
                 "PAIR1 ({gu_r},{up_r},{d_r}): max_diff={max_diff:.3e} max_ref={max_ref:.3e}"
             );
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn dot_f32_asm_matches_scalar() {
+        if !cpu_supported() {
+            return;
+        }
+        for n in [0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 100, 1536, 4096] {
+            let a: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.013 - 0.5).sin()).collect();
+            let b: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.029 + 0.2).cos()).collect();
+            let expected: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            let got = unsafe { dot_f32_avx2(&a, &b) };
+            let tol = 1e-4 * expected.abs().max(1.0);
+            assert!(
+                (got - expected).abs() < tol,
+                "n={n}: got={got} expected={expected}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gather_e4m3_matches_dequant_bit_exact() {
+        if !cpu_supported() {
+            return;
+        }
+        // Exhaustively verify all 256 byte codes plus multi-row Engram-shaped (96-col) gathers.
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let mut ref_all = vec![0.0f32; 256];
+        gguf::dequant::dequantize_into(QuantType::E4M3, &all_bytes, &mut ref_all).unwrap();
+        let mut got_all = vec![0.0f32; 256];
+        unsafe { gather_e4m3_rows(&all_bytes, &[0], 256, &mut got_all) };
+        for i in 0..256 {
+            if ref_all[i].is_nan() {
+                assert!(got_all[i].is_nan(), "code {i:#x} expected NaN");
+            } else {
+                assert_eq!(
+                    got_all[i].to_bits(),
+                    ref_all[i].to_bits(),
+                    "code {i:#x}: got {} vs ref {}",
+                    got_all[i],
+                    ref_all[i]
+                );
+            }
+        }
+        // Multi-row gather (64 rows of 96 cols = Hy4 Engram shape)
+        let cols = 96usize;
+        let table_rows = 128usize;
+        let mut table = vec![0u8; table_rows * cols];
+        let mut rng = 0x517cc1b727220a95u64;
+        for b in &mut table {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut v = (rng >> 33) as u8;
+            if (v & 0x7f) == 0x7f {
+                v = 0x38;
+            }
+            *b = v;
+        }
+        let ids: Vec<u32> = (0..64)
+            .map(|i| ((i * 37 + 11) % table_rows) as u32)
+            .collect();
+        let mut got = vec![0.0f32; ids.len() * cols];
+        unsafe { gather_e4m3_rows(&table, &ids, cols, &mut got) };
+        let mut expected = vec![0.0f32; cols];
+        for (r, &id) in ids.iter().enumerate() {
+            let off = id as usize * cols;
+            gguf::dequant::dequantize_into(QuantType::E4M3, &table[off..off + cols], &mut expected)
+                .unwrap();
+            for c in 0..cols {
+                assert_eq!(
+                    got[r * cols + c].to_bits(),
+                    expected[c].to_bits(),
+                    "row {r} col {c}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn f32_reduce_add_strided_matches_scalar() {
+        if !cpu_supported() {
+            return;
+        }
+        for n_workers in [1usize, 2, 4, 5, 7, 20] {
+            for len in [1usize, 7, 8, 15, 32, 768] {
+                let stride = len + 13;
+                let base: Vec<f32> = (0..n_workers * stride)
+                    .map(|i| ((i as f32) * 0.019 - 0.3).sin())
+                    .collect();
+                let mut got = vec![0.0f32; len];
+                unsafe {
+                    f32_reduce_add_strided(got.as_mut_ptr(), base.as_ptr(), stride, n_workers, len);
+                }
+                for c in 0..len {
+                    let mut exp = 0.0f32;
+                    for w in 0..n_workers {
+                        exp += base[w * stride + c];
+                    }
+                    assert!(
+                        (got[c] - exp).abs() < 1e-5 * exp.abs().max(1.0),
+                        "w={n_workers} len={len} c={c}: got={} exp={exp}",
+                        got[c]
+                    );
+                }
+            }
         }
     }
 }

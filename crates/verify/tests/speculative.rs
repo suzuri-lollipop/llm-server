@@ -121,3 +121,39 @@ fn hot_swap_keeps_engine_usable() {
     let _ = Arc::clone(&backend);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn suffix_drafter_hybrid_and_policy_regression() {
+    use engines::SuffixDrafter;
+    use models::dfly2::DraftPolicy;
+
+    let hist: Vec<u32> = vec![
+        10, 20, 30, 99, 98, 97, // earlier 3-gram match
+        5, 10, 20, 30, 40, 41, 42, 43, 44, 45, 46, // later 4-gram match + 7 continuations
+        88, 5, 10, 20, 30,
+    ];
+    let mut d = SuffixDrafter::new(&hist);
+    let (drafts, mlen) = d.draft(&[], 4, 7).expect("suffix hit");
+    assert_eq!(mlen, 4);
+    assert_eq!(drafts, vec![40, 41, 42, 43, 44, 45, 46]);
+
+    // Hybrid DFly2 tail [40, 41] extends into [42, 43, 44, 45, 46]
+    let (ext, mlen_h) = d.draft(&[40, 41], 4, 5).expect("hybrid hit");
+    assert_eq!(mlen_h, 6);
+    assert_eq!(ext, vec![42, 43, 44, 45, 46]);
+
+    // EOS boundary: sync_tokens preserves index across incremental appends
+    d.sync_tokens(&hist, &[40, 41, 2]);
+    assert_eq!(d.len(), hist.len() + 3);
+
+    // DraftPolicy lookup buckets adapt up/down and choose_k_with_lookup scales up to 7
+    let mut pol = DraftPolicy::new();
+    let r_init = pol.lookup_rate(8);
+    assert!(r_init > 0.85);
+    let k_hybrid = pol.choose_k_with_lookup(&[0.95, 0.95, 0.95], 8, 4);
+    assert!(k_hybrid > 3 && k_hybrid <= 7, "k_hybrid={k_hybrid}");
+    for _ in 0..20 {
+        pol.observe_lookup(4, 4, 0);
+    }
+    assert!(pol.lookup_rate(4) < 0.35);
+}

@@ -1,6 +1,7 @@
 #ifndef LK_KERNELS_H
 #define LK_KERNELS_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -9,6 +10,20 @@ extern "C" {
 
 /* 1 if this CPU supports AVX2 + FMA (cached CPUID check). */
 int lk_cpu_has_avx2(void);
+
+/* FP32 dot product using an x86_64 AVX2+FMA 4-accumulator inline assembly loop. */
+float lk_dot_f32_avx2(const float * a, const float * b, int n);
+
+/* Single-threaded OCP E4M3 -> FP32 table row gather with software prefetching
+ * (used for the 59 GiB Engram table so large chunks never wake Rayon onto
+ * NumaExpertPool spin cores). */
+void lk_gather_e4m3_rows(const uint8_t * src, const uint32_t * ids,
+                         int n_rows, int cols, float * dst);
+
+/* Reduce `n_workers` strided float slices `[base + w * worker_stride .. +len)`
+ * into `dst[0..len)` with a single store pass using AVX2 4-way unrolling. */
+void lk_f32_reduce_add_strided(float * dst, const float * base,
+                               size_t worker_stride, int n_workers, int len);
 
 /* Dot product of one packed weight row (k weights) with x (k floats).
  * k must be a multiple of the block size. Require AVX2+FMA. */
@@ -49,6 +64,20 @@ void lk_nvfp4_down_rows(const uint8_t * down, float s_down,
                         int m, int n, int hidden,
                         int row_start, int row_end,
                         const int * tok_idx, float * out_acc);
+
+void lk_nvfp4_quant_act(const float * src, uint8_t * dst_bytes, int len);
+
+void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
+                              float s_gate, float s_up, float limit,
+                              const uint8_t * const * x_q8_ptrs, int m, int k, int n,
+                              int row_start, int row_end,
+                              float * act_out, uint8_t * act_q8_out);
+
+void lk_nvfp4_down_rows_q8(const uint8_t * down, float s_down,
+                           const float * weights, const uint8_t * act_q8,
+                           int m, int n, int hidden,
+                           int row_start, int row_end,
+                           const int * tok_idx, float * out_acc);
 
 /* STQ-Trellis PAIR1 (pair1-w16-v1, type_id = 192 + rate_idx, rate_idx in 0..=20).
  *   out[t, :] = svh_f16 * H_128(W_inner @ H_128(suh_f16 * x[t, :]))

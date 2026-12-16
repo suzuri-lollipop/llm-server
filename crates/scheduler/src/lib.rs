@@ -130,6 +130,9 @@ pub struct Scheduler {
     pub recurrent: bool,
     /// Reserved PD-disaggregation hook (plan 3.1-3); no-op on a single node.
     pub kv_connector: std::sync::Arc<dyn KVConnector>,
+    /// Remaining decode-only steps before the next piggybacked prefill chunk
+    /// when `config.decode_prefill_interval > 1`.
+    decode_prefill_countdown: usize,
 }
 
 impl Scheduler {
@@ -145,7 +148,23 @@ impl Scheduler {
             watermark_blocks: 1,
             recurrent: false,
             kv_connector: std::sync::Arc::new(NoopKVConnector),
+            decode_prefill_countdown: 0,
         }
+    }
+
+    /// True when pending prefill work is allowed to piggyback onto the next step.
+    /// Returns false only when active decode sequences are running and
+    /// `decode_prefill_interval > 1` reserves the upcoming step for decode-only.
+    pub fn next_step_allows_piggyback_prefill(&self) -> bool {
+        let interval = self.config.decode_prefill_interval.max(1);
+        if interval <= 1 {
+            return true;
+        }
+        let any_decoding = self
+            .running
+            .iter()
+            .any(|e| e.seq.is_decoding() && !e.seq.is_finished());
+        !any_decoding || self.decode_prefill_countdown == 0
     }
 
     /// Sequence entry of a running request (for per-sequence batch context).
@@ -170,6 +189,7 @@ impl Scheduler {
                 e.seq.reset_for_recompute();
                 self.waiting.push_back(e);
             }
+            self.decode_prefill_countdown = 0;
         }
     }
 
@@ -258,11 +278,13 @@ impl Scheduler {
             self.release_entry(e);
         }
         self.cache.reset(&mut self.pool);
+        self.decode_prefill_countdown = 0;
     }
 
     /// Drop the cached prefixes but keep the requests.
     pub fn clear_prefix_cache(&mut self) {
         self.cache.reset(&mut self.pool);
+        self.decode_prefill_countdown = 0;
     }
 
     fn release_entry(&mut self, mut e: SequenceEntry) {
@@ -422,11 +444,13 @@ impl Scheduler {
 
     /// Admit `waiting` front into `running` (with prefix caching) and schedule
     /// its first chunk. Returns false when it could not be admitted.
+    #[allow(clippy::type_complexity)]
     fn admit_front(
         &mut self,
         total: &mut usize,
         prefill: &mut usize,
         out: &mut SchedulerOutput,
+        prefix_validator: &mut Option<&mut dyn FnMut(u64, &[u32]) -> Result<bool>>,
     ) -> Result<bool> {
         let bs = self.config.block_size;
         let Some(mut e) = self.waiting.pop_front() else {
@@ -435,7 +459,7 @@ impl Scheduler {
         // Leave at least one prompt token uncached so the first step computes
         // logits for that token (prevents matched == prompt_tokens.len()).
         let match_len = e.seq.prompt_tokens.len().saturating_sub(1);
-        let (matched, cached) = self
+        let (mut matched, cached) = self
             .cache
             .prefix_match(&e.seq.prompt_tokens[..match_len], &mut self.pool);
         e.blocks = KvBlockTable::from_blocks(cached.clone());
@@ -464,13 +488,13 @@ impl Scheduler {
             ));
             return Ok(false);
         }
-        let remaining = e.seq.remaining_prefill_tokens().max(1);
-        let n = remaining
+        let mut remaining = e.seq.remaining_prefill_tokens().max(1);
+        let mut n = remaining
             .min(self.config.per_request_chunk_cap)
             .min(*prefill)
             .min(*total)
             .max(1);
-        let needed = (matched + n).div_ceil(bs).saturating_sub(e.blocks.len());
+        let mut needed = (matched + n).div_ceil(bs).saturating_sub(e.blocks.len());
         if self.pool.num_free_blocks() < needed + self.watermark_blocks {
             // cold cached prefixes give way before the request waits: nothing
             // else may run to evict them
@@ -492,6 +516,42 @@ impl Scheduler {
             e.seq.num_cached_tokens = 0;
             self.waiting.push_front(e);
             return Ok(false);
+        }
+        // When SWA ring KV caches are active, verify/restore the tail-window
+        // snapshot for the matched prefix. Fail-closed to matched = 0 when no
+        // matching snapshot is available so SWA layers stay exact.
+        if matched > 0 {
+            if let Some(validate) = prefix_validator.as_deref_mut() {
+                if !validate(e.seq.request_id, &e.seq.prompt_tokens[..matched])? {
+                    self.cache.release_match(
+                        &e.seq.prompt_tokens[..matched],
+                        matched,
+                        &e.cached_blocks,
+                        &mut self.pool,
+                    );
+                    e.blocks.free(&mut self.pool);
+                    e.cached_blocks.clear();
+                    e.num_cached_tokens = 0;
+                    e.seq.num_computed_tokens = 0;
+                    e.seq.num_cached_tokens = 0;
+                    matched = 0;
+                    remaining = e.seq.remaining_prefill_tokens().max(1);
+                    n = remaining
+                        .min(self.config.per_request_chunk_cap)
+                        .min(*prefill)
+                        .min(*total)
+                        .max(1);
+                    needed = n.div_ceil(bs);
+                    if self.pool.num_free_blocks() < needed + self.watermark_blocks {
+                        let short = needed + self.watermark_blocks - self.pool.num_free_blocks();
+                        self.cache.evict(short, &mut self.pool);
+                    }
+                    if self.pool.num_free_blocks() < needed + self.watermark_blocks {
+                        self.waiting.push_front(e);
+                        return Ok(false);
+                    }
+                }
+            }
         }
         self.running.push(e);
         let idx = self.running.len() - 1;
@@ -519,6 +579,18 @@ impl Scheduler {
     pub fn schedule_with_drafts(
         &mut self,
         drafts: &std::collections::HashMap<u64, Vec<u32>>,
+    ) -> Result<SchedulerOutput> {
+        self.schedule_with_drafts_and_prefix_validator(drafts, None)
+    }
+
+    /// Plan the next step with speculative drafts and an optional prefix-match
+    /// validator/restorer (used by SWA ring KV caches to fail closed when no
+    /// tail snapshot exists for a prefix-cache hit).
+    #[allow(clippy::type_complexity)]
+    pub fn schedule_with_drafts_and_prefix_validator(
+        &mut self,
+        drafts: &std::collections::HashMap<u64, Vec<u32>>,
+        mut prefix_validator: Option<&mut dyn FnMut(u64, &[u32]) -> Result<bool>>,
     ) -> Result<SchedulerOutput> {
         let mut out = SchedulerOutput {
             cu_seqlens_q: vec![0],
@@ -568,10 +640,31 @@ impl Scheduler {
         }
 
         // When active decode sequences share this step, bound the piggybacked
-        // prefill chunk to keep inter-token latency (Tail ITL) responsive while
-        // still letting standalone prefill use the full 2048-token chunk cap.
+        // prefill chunk (and optionally pace it with `decode_prefill_interval`)
+        // to keep inter-token latency (Tail ITL) responsive while standalone
+        // prefill still uses the full `max_prefill_tokens` / `per_request_chunk_cap`.
         if !out.scheduled.is_empty() {
-            prefill = prefill.min(256);
+            let interval = self.config.decode_prefill_interval.max(1);
+            let pending_prefill = !self.waiting.is_empty()
+                || self
+                    .running
+                    .iter()
+                    .any(|e| !e.seq.is_finished() && e.seq.remaining_prefill_tokens() > 0);
+            if interval > 1 && pending_prefill {
+                if self.decode_prefill_countdown == 0 {
+                    self.decode_prefill_countdown = interval - 1;
+                } else {
+                    self.decode_prefill_countdown -= 1;
+                    prefill = 0;
+                }
+            } else {
+                self.decode_prefill_countdown = 0;
+            }
+            if prefill > 0 && self.config.decode_prefill_tokens > 0 {
+                prefill = prefill.min(self.config.decode_prefill_tokens);
+            }
+        } else {
+            self.decode_prefill_countdown = 0;
         }
 
         // Phase 2: continue prefill of running sequences with the leftover budget.
@@ -599,7 +692,7 @@ impl Scheduler {
 
         // Phase 3: admit waiting requests while there is budget and room.
         while total > 0 && prefill > 0 && self.running.len() < self.config.max_num_seqs {
-            if !self.admit_front(&mut total, &mut prefill, &mut out)? {
+            if !self.admit_front(&mut total, &mut prefill, &mut out, &mut prefix_validator)? {
                 break;
             }
         }
@@ -793,6 +886,8 @@ mod tests {
             max_num_batched_tokens: total,
             max_prefill_tokens: prefill,
             per_request_chunk_cap: cap,
+            decode_prefill_tokens: 256,
+            decode_prefill_interval: 1,
             max_num_seqs: 32,
             block_size: bs,
             num_kv_blocks: blocks,
@@ -909,6 +1004,8 @@ mod tests {
             max_num_batched_tokens: 9,
             max_prefill_tokens: 7,
             per_request_chunk_cap: 5,
+            decode_prefill_tokens: 256,
+            decode_prefill_interval: 1,
             max_num_seqs: 32,
             block_size: 8,
             num_kv_blocks: 6,
@@ -996,5 +1093,73 @@ mod tests {
         assert_eq!(s.num_running(), 0);
         // the 3 prompt tokens + 1 generated (4) = one full block is now cached
         assert_eq!(s.cache.stats().cached_blocks, 1);
+    }
+
+    #[test]
+    fn decode_prefill_tokens_bounds_piggyback_only() {
+        let mut c = cfg(128, 16, 4096, 2048, 2048);
+        c.decode_prefill_tokens = 16;
+        c.context_len = 512;
+        let mut s = Scheduler::new(c);
+        s.set_num_blocks(128);
+        // Standalone prefill uses the full prompt (64 tokens > decode_prefill_tokens=16).
+        s.add_request(SequenceRequest::new(1, vec![1; 64])).unwrap();
+        let out = s.schedule().unwrap();
+        assert_eq!(out.num_tokens(), 64);
+        assert!(out.scheduled[0].emits);
+        s.update_after_forward(&out, &[7]);
+
+        // Now req 1 is decoding: a newly submitted 50-token prompt must be capped at 16 tokens.
+        s.add_request(SequenceRequest::new(2, vec![2; 50])).unwrap();
+        let out = s.schedule().unwrap();
+        assert_eq!(out.scheduled.len(), 2);
+        assert!(out.scheduled[0].is_decode);
+        assert_eq!(out.scheduled[0].num_new_tokens, 1);
+        assert!(!out.scheduled[1].is_decode);
+        assert_eq!(out.scheduled[1].num_new_tokens, 16);
+        assert!(!out.scheduled[1].emits);
+    }
+
+    #[test]
+    fn decode_prefill_interval_reserves_decode_only_steps() {
+        let mut c = cfg(128, 16, 4096, 2048, 2048);
+        c.decode_prefill_tokens = 10;
+        c.decode_prefill_interval = 3;
+        c.context_len = 512;
+        let mut s = Scheduler::new(c);
+        s.set_num_blocks(128);
+        s.add_request(SequenceRequest::new(1, vec![1; 8])).unwrap();
+        let out = s.schedule().unwrap();
+        s.update_after_forward(&out, &[7]);
+
+        // Req 2 arrives with 25 prompt tokens -> needs 3 prefill chunks (10, 10, 5).
+        s.add_request(SequenceRequest::new(2, vec![2; 25])).unwrap();
+        // Step A: piggyback allowed -> decode (1) + prefill (10)
+        assert!(s.next_step_allows_piggyback_prefill());
+        let out = s.schedule().unwrap();
+        assert_eq!(out.scheduled.len(), 2);
+        assert_eq!(out.scheduled[1].num_new_tokens, 10);
+        s.update_after_forward(&out, &[8, 0]);
+
+        // Step B: reserved for decode-only (countdown 2 -> 1)
+        assert!(!s.next_step_allows_piggyback_prefill());
+        let out = s.schedule().unwrap();
+        assert_eq!(out.scheduled.len(), 1);
+        assert!(out.scheduled[0].is_decode);
+        s.update_after_forward(&out, &[9]);
+
+        // Step C: reserved for decode-only (countdown 1 -> 0)
+        assert!(!s.next_step_allows_piggyback_prefill());
+        let out = s.schedule().unwrap();
+        assert_eq!(out.scheduled.len(), 1);
+        assert!(out.scheduled[0].is_decode);
+        s.update_after_forward(&out, &[10]);
+
+        // Step D: piggyback allowed again -> decode (1) + prefill (10)
+        assert!(s.next_step_allows_piggyback_prefill());
+        let out = s.schedule().unwrap();
+        assert_eq!(out.scheduled.len(), 2);
+        assert_eq!(out.scheduled[1].num_new_tokens, 10);
+        s.update_after_forward(&out, &[11, 0]);
     }
 }

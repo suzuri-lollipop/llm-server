@@ -1245,6 +1245,7 @@ dependencies = [
  "engines",
  "futures",
  "gguf",
+ "kernels-c",
  "llm-tokenizer",
  "models",
  "scheduler",

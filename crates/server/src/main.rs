@@ -5,6 +5,7 @@ mod http;
 
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use clap::Parser;
 
 #[derive(Parser, Debug)]
@@ -34,6 +35,11 @@ struct Args {
     /// Tokens per KV block.
     #[arg(long)]
     block_size: Option<usize>,
+    /// CUDA: KV cache storage precision (`auto`, `fp8`, `fp16`, `f32`).
+    /// `auto` uses FP8 (E4M3 c_kv + FP16 k_pe) for 576-wide MLA layers and FP16
+    /// for sparse indexer caches.
+    #[arg(long, default_value = "auto")]
+    kv_cache_dtype: String,
     /// Maximum context length.
     #[arg(long)]
     context_len: Option<usize>,
@@ -60,7 +66,7 @@ struct Args {
     /// Rayon threads for the CPU backend.
     #[arg(long, default_value_t = 0)]
     threads: usize,
-    /// Disable the C/AVX2 kernels (CPU).
+    /// Disable the C/AVX2/ASM host kernels (CPU GEMV, FP32 dot, Engram E4M3, CPU MoE reduction).
     #[arg(long)]
     no_c_kernels: bool,
     /// Dequantize all weights to FP32 at load.
@@ -107,6 +113,10 @@ struct Args {
     /// CUDA: disable the NUMA CPU expert tier (stream misses over PCIe instead).
     #[arg(long)]
     no_cpu_experts: bool,
+    /// CUDA: disable decode-time CPU + dual-GPU PCIe hybrid miss splitting (run
+    /// all decode/verify misses on CPU only).
+    #[arg(long)]
+    no_decode_pcie_split: bool,
     /// CUDA: lossy decode routing (Basalt --route-tail-skip R). Skip a non-resident
     /// expert when every window entry naming it ranks R or lower by router weight
     /// (0-based of top-k). Fewer missed experts -> faster decode, small accuracy
@@ -132,6 +142,48 @@ struct Args {
     /// `.basalt` pack includes a DFly2 drafter; pass `--spec 0` to disable).
     #[arg(long)]
     spec: Option<usize>,
+    /// Disable n-gram SuffixDrafter lookup/hybrid speculative extension.
+    #[arg(long)]
+    no_suffix_draft: bool,
+}
+
+fn apply_scheduler_overrides(config: &mut engine_core::EngineConfig, args: &Args) {
+    if let Some(b) = args.kv_blocks {
+        config.scheduler.num_kv_blocks = b;
+    }
+    if let Some(b) = args.block_size {
+        config.scheduler.block_size = b;
+    }
+    if let Some(c) = args.context_len {
+        config.scheduler.context_len = c;
+    } else if let Some(top_k) = config.model.qwen4.as_ref().and_then(|q| q.qsa_top_k) {
+        // the QSA layers attend densely only within the selection budget;
+        // cap the default context so longer prompts are refused at admission
+        config.scheduler.context_len = config.scheduler.context_len.min(top_k);
+    }
+    if let Some(m) = args.max_seqs {
+        config.scheduler.max_num_seqs = m;
+    }
+    if let Some(t) = args.max_batched_tokens {
+        config.scheduler.max_num_batched_tokens = t;
+    }
+    if let Some(t) = args.max_prefill_tokens {
+        config.scheduler.max_prefill_tokens = t;
+    }
+    if let Some(t) = args.chunk_cap {
+        config.scheduler.per_request_chunk_cap = t;
+    }
+    if let Some(t) = args.decode_prefill_tokens {
+        config.scheduler.decode_prefill_tokens = t;
+    } else if args.host_experts {
+        // Host-offloaded MoE (e.g. Hy4-flash) stalls active decode for 1-2 s
+        // under a 256-token piggyback chunk; default to 16 tokens so mixed
+        // steps stay responsive while standalone prefill keeps full chunks.
+        config.scheduler.decode_prefill_tokens = config.scheduler.decode_prefill_tokens.min(16);
+    }
+    if let Some(iv) = args.decode_prefill_interval {
+        config.scheduler.decode_prefill_interval = iv.max(1);
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -142,12 +194,21 @@ fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
     let args = Args::parse();
+    if args.no_c_kernels {
+        kernels_c::set_c_kernels_disabled(true);
+    }
     // Lossy decode routing knobs read by the CUDA backend per step.
     if args.route_tail_skip > 0 {
         std::env::set_var("LK_ROUTE_TAIL_SKIP", args.route_tail_skip.to_string());
     }
     if args.route_prior > 0.0 {
         std::env::set_var("LK_ROUTE_PRIOR", args.route_prior.to_string());
+    }
+    if args.no_decode_pcie_split {
+        std::env::set_var("LK_NO_DECODE_PCIE_SPLIT", "1");
+    }
+    if args.no_suffix_draft {
+        std::env::set_var("LK_NO_SUFFIX_DRAFT", "1");
     }
 
     models::install_global();
@@ -164,11 +225,13 @@ fn main() -> anyhow::Result<()> {
                     device: args.device,
                     host_experts: args.host_experts,
                     cpu_experts: use_cpu_experts,
+                    kv_cache_dtype: args.kv_cache_dtype.clone(),
                     ..Default::default()
                 })?);
                 use engine_core::ComputeBackend as _;
                 tracing::info!(
                     cpu_experts = use_cpu_experts,
+                    kv_cache_dtype = %args.kv_cache_dtype,
                     "backend: {}",
                     b.device_description()
                 );
@@ -198,9 +261,10 @@ fn main() -> anyhow::Result<()> {
     // a .basalt pack (Hy4-flash) carries its own metadata; GGUF files go
     // through the GGUF loader
     let is_basalt = args.model.ends_with(".basalt");
-    let (mut config, model, mut tokenizer) = if is_basalt {
+    let (config, model, mut tokenizer, basalt_pack, stage_full_experts) = if is_basalt {
         let mut pack = basalt::Pack::open(&args.model)?;
-        let config = pack.config()?;
+        let mut config = pack.config()?;
+        apply_scheduler_overrides(&mut config, &args);
         let experts_bytes = pack.experts_section_bytes();
         // Decide between full NUMA-striped RAM staging (when host RAM comfortably
         // holds the entire experts section above --ram-reserve-mib) vs exclusive
@@ -269,11 +333,107 @@ fn main() -> anyhow::Result<()> {
                 "embedded dspark/gguf drafter section detected in .basalt pack"
             );
         }
-        // Initialize Tier-1 GPU expert tier + (when full RAM staging did not fit)
-        // exclusive Tier-2 RAM cache with Tier-3 SSD fallback.
-        #[cfg(feature = "cuda")]
-        if let Some(cuda) = cuda_backend.clone() {
-            let first_moe = model.as_moe().map(|m| m.first_moe_layer()).unwrap_or(0);
+        tracing::info!(
+            arch = %config.model.architecture,
+            tensors = report.tensors,
+            expert_matrices = report.expert_matrices,
+            "pack opened: {} sections, {} tensors, {} expert layers",
+            pack.file.sections().len(),
+            pack.tensors.len(),
+            pack.experts_layout.len()
+        );
+        let meta = pack.tokenizer_meta()?;
+        let tokenizer = llm_tokenizer::Tokenizer::from_gguf(&meta, &args.model)?;
+        (config, model, tokenizer, Some(pack), stage_full_experts)
+    } else {
+        let loader = gguf::GgufLoader::new(&args.model);
+        let info = loader.inspect()?;
+        let mut config = info.config.clone();
+        apply_scheduler_overrides(&mut config, &args);
+        let model = engine_core::registry::build_global(&config, "")?;
+        let n = loader.load(&info, backend.as_ref())?;
+        tracing::info!(arch = %info.config.model.architecture, weights = n, "model loaded from {}", args.model);
+        let tokenizer = match &args.tokenizer {
+            Some(dir) => llm_tokenizer::Tokenizer::from_hf_dir(dir)?,
+            None => llm_tokenizer::Tokenizer::from_gguf(&info.tokenizer, &args.model)?,
+        };
+        (config, model, tokenizer, None, false)
+    };
+    let secs = t0.elapsed().as_secs_f64();
+    tracing::info!(secs, "model loaded from {}", args.model);
+    if !is_basalt {
+        if let Some(dir) = &args.tokenizer {
+            tokenizer = llm_tokenizer::Tokenizer::from_hf_dir(dir)?;
+        }
+    }
+    if let Some(t) = &args.chat_template {
+        tokenizer.chat_template = Some(t.clone());
+    }
+    let tokenizer = Arc::new(tokenizer);
+    tracing::info!(
+        "tokenizer: {} tokens, model {:?}, bos {:?} eos {:?} think {:?}",
+        tokenizer.inner.get_vocab_size(false),
+        tokenizer.model_name,
+        tokenizer.bos_token_id,
+        tokenizer.eos_token_id,
+        tokenizer.think_token_ids()
+    );
+    let eos = tokenizer.eos_token_id;
+    let spec_k = args.spec.unwrap_or_else(|| {
+        if is_basalt && model.supports_dfly2(backend.as_ref()) {
+            5
+        } else {
+            0
+        }
+    });
+    if let Some(dspark_path) = &args.dspark {
+        if !std::path::Path::new(dspark_path).exists() {
+            anyhow::bail!("--dspark file not found: {dspark_path}");
+        }
+        tracing::info!(path = %dspark_path, "external DSpark drafter configured");
+    }
+    // Allocate all KV caches (including auxiliary indexer caches) synchronously
+    // before sizing the GPU expert tier or binding HTTP: this ensures the tier
+    // never starves KV allocation and any OOM fails closed at startup.
+    let sched_kv_blocks = config.scheduler.num_kv_blocks;
+    let sched_block_size = config.scheduler.block_size;
+    let sched_context_len = config.scheduler.context_len;
+    let sched_max_seqs = config.scheduler.max_num_seqs;
+    let sched_decode_prefill_tokens = config.scheduler.decode_prefill_tokens;
+    let sched_decode_prefill_interval = config.scheduler.decode_prefill_interval;
+    let engine = engines::HighThroughputEngine::new(config, model, Arc::clone(&backend))
+        .with_context(|| {
+            format!(
+                "engine init failed while allocating KV cache (kv_blocks={sched_kv_blocks}, block_size={sched_block_size}, context_len={sched_context_len})"
+            )
+        })?;
+    tracing::info!(
+        kv_blocks = sched_kv_blocks,
+        block_size = sched_block_size,
+        context_len = sched_context_len,
+        max_seqs = sched_max_seqs,
+        decode_prefill_tokens = sched_decode_prefill_tokens,
+        decode_prefill_interval = sched_decode_prefill_interval,
+        swa_ring = engine.has_swa_ring(),
+        kv_cache_dtype = %args.kv_cache_dtype,
+        "engine initialized (KV caches allocated)"
+    );
+    // Size the GPU expert tier from the remaining VRAM after dense weights and
+    // KV caches are resident, leaving `vram_reserve_mib` for runtime activations.
+    // When full RAM staging did not fit (or for GGUF MoE with --host-experts),
+    // also populate the exclusive Tier-2 RAM cache with Tier-3 SSD fallback.
+    #[cfg(feature = "cuda")]
+    if let Some(cuda) = cuda_backend.clone() {
+        let model_cfg = &engine.config().model;
+        let num_layers = model_cfg.num_layers;
+        let num_experts = model_cfg.num_experts;
+        let reserve_bytes = args.vram_reserve_mib * 1048576;
+        if let Some(pack) = basalt_pack.as_ref() {
+            let first_moe = engine
+                .model()
+                .as_moe()
+                .map(|m| m.first_moe_layer())
+                .unwrap_or(0);
             let slot_bytes = pack
                 .max_expert_blob_bytes()
                 .max(cuda.expert_slot_bytes(first_moe));
@@ -286,56 +446,66 @@ fn main() -> anyhow::Result<()> {
                     first_moe_layer = first_moe,
                     "gpu memory before the expert tier"
                 );
-                let slots = cuda.init_expert_tier(
-                    slot_bytes,
-                    args.expert_slots,
-                    args.vram_reserve_mib * 1048576,
-                )?;
+                if free < reserve_bytes {
+                    tracing::warn!(
+                        free_mib = free / 1048576,
+                        vram_reserve_mib = args.vram_reserve_mib,
+                        "free GPU memory after KV cache is below --vram-reserve-mib; local expert tier will use 0 slots and runtime activations may OOM"
+                    );
+                }
+                let slots = cuda.init_expert_tier(slot_bytes, args.expert_slots, reserve_bytes)?;
                 tracing::info!(
                     slots,
                     gib = (slots * slot_bytes) as f64 / 1073741824.0,
                     "expert tier on the GPU"
                 );
-                let num_layers = config.model.num_layers;
-                let num_experts = config.model.num_experts;
                 let mut ordered_candidates: Vec<(usize, usize)> = Vec::new();
-                if let Some(prof) = &args.expert_profile {
-                    let parsed = engine_core::profile::parse_expert_profile(
-                        std::path::Path::new(prof),
-                        first_moe,
-                    )?;
-                    ordered_candidates = parsed.ranked;
-                    let w = cuda.warm_expert_tier_pairs(&ordered_candidates, &|l, e| {
-                        let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
-                        Ok((b.as_ptr(), b.len()))
-                    })?;
-                    tracing::info!(warmed = w, "expert tier warmed from the routing profile");
-                } else if !stage_full_experts && slots > 0 {
-                    // Tight RAM without a .prof: claim VRAM homes first (interleaved across layers)
-                    // so exclusive RAM staging never duplicates VRAM-resident experts.
-                    ordered_candidates =
-                        interleaved_expert_order(first_moe, num_layers, num_experts);
-                    let w = cuda.warm_expert_tier_pairs(&ordered_candidates, &|l, e| {
-                        let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
-                        Ok((b.as_ptr(), b.len()))
-                    })?;
-                    tracing::info!(
-                        warmed = w,
-                        "expert tier pre-warmed for exclusive RAM placement"
-                    );
+                if slots > 0 {
+                    if let Some(prof) = &args.expert_profile {
+                        let parsed = engine_core::profile::parse_expert_profile(
+                            std::path::Path::new(prof),
+                            first_moe,
+                        )?;
+                        ordered_candidates = parsed.ranked;
+                        let w = cuda.warm_expert_tier_pairs(&ordered_candidates, &|l, e| {
+                            let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
+                            Ok((b.as_ptr(), b.len()))
+                        })?;
+                        tracing::info!(warmed = w, "expert tier warmed from the routing profile");
+                    } else if !stage_full_experts {
+                        // Tight RAM without a .prof: claim VRAM homes first (interleaved across layers)
+                        // so exclusive RAM staging never duplicates VRAM-resident experts.
+                        ordered_candidates =
+                            interleaved_expert_order(first_moe, num_layers, num_experts);
+                        let w = cuda.warm_expert_tier_pairs(&ordered_candidates, &|l, e| {
+                            let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
+                            Ok((b.as_ptr(), b.len()))
+                        })?;
+                        tracing::info!(
+                            warmed = w,
+                            "expert tier pre-warmed for exclusive RAM placement"
+                        );
+                    }
                 }
                 if !stage_full_experts && !args.no_stage_experts && num_experts > 0 {
                     if ordered_candidates.is_empty() {
-                        ordered_candidates =
-                            interleaved_expert_order(first_moe, num_layers, num_experts);
-                    } else {
-                        append_missing_experts(
-                            &mut ordered_candidates,
-                            first_moe,
-                            num_layers,
-                            num_experts,
-                        );
+                        if let Some(prof) = &args.expert_profile {
+                            ordered_candidates = engine_core::profile::parse_expert_profile(
+                                std::path::Path::new(prof),
+                                first_moe,
+                            )?
+                            .ranked;
+                        } else {
+                            ordered_candidates =
+                                interleaved_expert_order(first_moe, num_layers, num_experts);
+                        }
                     }
+                    append_missing_experts(
+                        &mut ordered_candidates,
+                        first_moe,
+                        num_layers,
+                        num_experts,
+                    );
                     let vram_homes = cuda.resident_experts();
                     let total_experts = num_layers.saturating_sub(first_moe) * num_experts;
                     let non_vram = total_experts.saturating_sub(vram_homes.len());
@@ -387,40 +557,29 @@ fn main() -> anyhow::Result<()> {
                     );
                 }
             }
-        }
-        tracing::info!(
-            arch = %config.model.architecture,
-            tensors = report.tensors,
-            expert_matrices = report.expert_matrices,
-            "pack opened: {} sections, {} tensors, {} expert layers",
-            pack.file.sections().len(),
-            pack.tensors.len(),
-            pack.experts_layout.len()
-        );
-        let meta = pack.tokenizer_meta()?;
-        let tokenizer = llm_tokenizer::Tokenizer::from_gguf(&meta, &args.model)?;
-        (config, model, tokenizer)
-    } else {
-        let loader = gguf::GgufLoader::new(&args.model);
-        let info = loader.inspect()?;
-        let model = engine_core::registry::build_global(&info.config, "")?;
-        let n = loader.load(&info, backend.as_ref())?;
-        tracing::info!(arch = %info.config.model.architecture, weights = n, "model loaded from {}", args.model);
-        // For GGUF MoE models with --backend cuda --host-experts (e.g. DeepSeek-V4.1-Flash GGUF),
-        // initialize the multi-quant 3-tier expert hierarchy (VRAM Tier 1 -> RAM Tier 2 -> SSD Tier 3).
-        #[cfg(feature = "cuda")]
-        if args.host_experts {
-            if let (Some(cuda), Some(moe)) = (cuda_backend.clone(), model.as_moe()) {
+        } else if args.host_experts {
+            if let Some(moe) = engine.model().as_moe() {
                 let first_moe = moe.first_moe_layer();
-                let num_layers = info.config.model.num_layers;
                 let num_experts = moe.num_experts();
                 let slot_bytes = cuda.expert_slot_bytes(first_moe);
                 if slot_bytes > 0 && num_experts > 0 {
-                    let slots = cuda.init_expert_tier(
+                    let (free, total) = cuda.memory_info()?;
+                    tracing::info!(
+                        free_gib = free as f64 / 1073741824.0,
+                        total_gib = total as f64 / 1073741824.0,
                         slot_bytes,
-                        args.expert_slots,
-                        args.vram_reserve_mib * 1048576,
-                    )?;
+                        first_moe_layer = first_moe,
+                        "gpu memory before GGUF MoE expert tier"
+                    );
+                    if free < reserve_bytes {
+                        tracing::warn!(
+                            free_mib = free / 1048576,
+                            vram_reserve_mib = args.vram_reserve_mib,
+                            "free GPU memory after KV cache is below --vram-reserve-mib; local expert tier will use 0 slots and runtime activations may OOM"
+                        );
+                    }
+                    let slots =
+                        cuda.init_expert_tier(slot_bytes, args.expert_slots, reserve_bytes)?;
                     tracing::info!(
                         slots,
                         slot_bytes,
@@ -442,8 +601,8 @@ fn main() -> anyhow::Result<()> {
                         num_layers,
                         num_experts,
                     );
-                    let scratch = std::cell::RefCell::new(Vec::<u8>::with_capacity(slot_bytes));
-                    let warmed_vram =
+                    let warmed_vram = if slots > 0 {
+                        let scratch = std::cell::RefCell::new(Vec::<u8>::with_capacity(slot_bytes));
                         cuda.warm_expert_tier_pairs(&ordered_candidates, &|l, e| {
                             let (g, u, d) =
                                 cuda.host_expert_tri_bytes(&format!("blk.{l}.experts.{e}"))?;
@@ -453,7 +612,10 @@ fn main() -> anyhow::Result<()> {
                             buf.extend_from_slice(&u);
                             buf.extend_from_slice(&d);
                             Ok((buf.as_ptr(), buf.len()))
-                        })?;
+                        })?
+                    } else {
+                        0
+                    };
                     let vram_homes = cuda.resident_experts();
                     let total_experts = num_layers.saturating_sub(first_moe) * num_experts;
                     let non_vram = total_experts.saturating_sub(vram_homes.len());
@@ -499,85 +661,10 @@ fn main() -> anyhow::Result<()> {
                 }
             }
         }
-        let tokenizer = match &args.tokenizer {
-            Some(dir) => llm_tokenizer::Tokenizer::from_hf_dir(dir)?,
-            None => llm_tokenizer::Tokenizer::from_gguf(&info.tokenizer, &args.model)?,
-        };
-        (info.config.clone(), model, tokenizer)
-    };
-    let secs = t0.elapsed().as_secs_f64();
-    tracing::info!(secs, "model loaded from {}", args.model);
-    if let Some(b) = args.kv_blocks {
-        config.scheduler.num_kv_blocks = b;
     }
-    if let Some(b) = args.block_size {
-        config.scheduler.block_size = b;
-    }
-    if let Some(c) = args.context_len {
-        config.scheduler.context_len = c;
-    } else if let Some(top_k) = config.model.qwen4.as_ref().and_then(|q| q.qsa_top_k) {
-        // the QSA layers attend densely only within the selection budget;
-        // cap the default context so longer prompts are refused at admission
-        config.scheduler.context_len = config.scheduler.context_len.min(top_k);
-    }
-    if let Some(m) = args.max_seqs {
-        config.scheduler.max_num_seqs = m;
-    }
-    if let Some(t) = args.max_batched_tokens {
-        config.scheduler.max_num_batched_tokens = t;
-    }
-    if let Some(t) = args.max_prefill_tokens {
-        config.scheduler.max_prefill_tokens = t;
-    }
-    if let Some(t) = args.chunk_cap {
-        config.scheduler.per_request_chunk_cap = t;
-    }
-    if let Some(t) = args.decode_prefill_tokens {
-        tracing::debug!(
-            decode_prefill_tokens = t,
-            "decode prefill token cap configured"
-        );
-    }
-    if let Some(interval) = args.decode_prefill_interval {
-        tracing::debug!(
-            decode_prefill_interval = interval,
-            "decode prefill interval configured"
-        );
-    }
-    if !is_basalt {
-        if let Some(dir) = &args.tokenizer {
-            tokenizer = llm_tokenizer::Tokenizer::from_hf_dir(dir)?;
-        }
-    }
-    if let Some(t) = &args.chat_template {
-        tokenizer.chat_template = Some(t.clone());
-    }
-    let tokenizer = Arc::new(tokenizer);
-    tracing::info!(
-        "tokenizer: {} tokens, model {:?}, bos {:?} eos {:?}",
-        tokenizer.inner.get_vocab_size(false),
-        tokenizer.model_name,
-        tokenizer.bos_token_id,
-        tokenizer.eos_token_id
-    );
-    let eos = tokenizer.eos_token_id;
-    let spec_k = args.spec.unwrap_or_else(|| {
-        if is_basalt && model.supports_dfly2(backend.as_ref()) {
-            5
-        } else {
-            0
-        }
-    });
-    if let Some(dspark_path) = &args.dspark {
-        if !std::path::Path::new(dspark_path).exists() {
-            anyhow::bail!("--dspark file not found: {dspark_path}");
-        }
-        tracing::info!(path = %dspark_path, "external DSpark drafter configured");
-    }
+    let _ = (basalt_pack, stage_full_experts);
     let handle = engine_thread::EngineHandle::spawn(
-        config,
-        model,
-        backend,
+        engine,
         eos,
         args.overlap,
         spec_k,
