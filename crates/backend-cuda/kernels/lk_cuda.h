@@ -31,6 +31,19 @@ int lk_add_bias(const float * x, const float * bias, float * out, int rows, int 
 int lk_add_scalar(const float * x, float s, float * out, int n);
 int lk_silu_mul_clamped(const float * g, const float * u, float * out, int n, float limit);
 int lk_rope_tail(const float * x, const int * pos, float * out, int n_tokens, int n_heads, int head_dim, int rot_dim, float theta);
+int lk_rope_tail_yarn(const float * x, const int * pos, float * out, int n_tokens, int n_heads, int head_dim, int rot_dim,
+                      float freq_base, float freq_scale, float ext_factor, float beta_fast, float beta_slow, int n_ctx_orig, int inverse);
+int lk_dsv41_hc_mixes(const float * mixes, const float * scale, const float * base,
+                      float * pre, float * post, float * comb, int n_tokens, int hc, float eps, int sinkhorn_iters);
+int lk_dsv41_hc_post(const float * x, const float * residual, const float * post, const float * comb,
+                     float * out, int n_tokens, int hc, int d);
+int lk_dsv41_attention(const float * q, const void * raw_kc, int raw_fp16,
+                       const void * comp_kc, int comp_fp16, int comp_stride,
+                       const float * sinks, const int * cu_seqlens, const int * seq_lens, int n_seqs,
+                       const int * tables, int max_blocks, int block_size,
+                       int n_heads, int head_dim, float scale, int window,
+                       const int * comp_sel, const int * comp_nsel, int max_comp_sel,
+                       int n_tokens, float * out);
 int lk_hy4_hc_pre_f32(const float * x, const float * w_fn, const float * base_pre, const float * base_post,
                       const float * norm_w,
                       float s_pre, float s_post, float magnitude, float hc_eps, float rms_eps,
@@ -149,6 +162,14 @@ int lk_cuda_gemv_q8_0_m1(const float * x, const uint8_t * w, float * out, int k,
 int lk_cuda_gemv_q8_0(const float * x, const uint8_t * w, float * out, int m, int k, int n);
 int lk_cuda_gemv_q4_0(const float * x, const uint8_t * w, float * out, int m, int k, int n);
 int lk_cuda_gemv_q4_k(const float * x, const uint8_t * w, float * out, int m, int k, int n);
+int lk_cuda_gemv_q5_k(const float * x, const uint8_t * w, float * out, int m, int k, int n);
+int lk_cuda_gemv_q6_k(const float * x, const uint8_t * w, float * out, int m, int k, int n);
+int lk_cuda_gemv_mxfp4(const float * x, const uint8_t * w, float * out, int m, int k, int n);
+int lk_cuda_gemv_iq4_nl(const float * x, const uint8_t * w, float * out, int m, int k, int n);
+int lk_cuda_gemv_iq(int dtype, const float * x, const uint8_t * w, float * out, int m, int k, int n);
+int lk_cuda_stq_pair1_matvec(const uint8_t * trellis, int rate_idx,
+                             const uint8_t * suh_f16, const uint8_t * svh_f16,
+                             const float * x, float * out, int m, int k, int n);
 int lk_cuda_dequant_rows(int dtype, const uint8_t * src, float * out, int rows, int cols);
 int lk_argmax(const float * logits, int rows, int cols, int * out);
 int lk_kv_write(const float * k, const float * v, float * kc, float * vc, const int * slots, int n_tokens, int row_len);

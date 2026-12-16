@@ -298,6 +298,44 @@ pub(crate) fn moe_blob(
                 xe[i * hidden..(i + 1) * hidden].copy_from_slice(&x[t * hidden..(t + 1) * hidden]);
             }
             let ff = gate.rows();
+            if let (
+                engine_core::QuantType::StqPair1(gu_n),
+                engine_core::QuantType::StqPair1(up_n),
+                engine_core::QuantType::StqPair1(d_n),
+            ) = (gate.dtype(), up.dtype(), down.dtype())
+            {
+                let (Some(gu_r), Some(up_r), Some(d_r)) = (
+                    gguf::stq::stq_pair1_rate_idx(gu_n),
+                    gguf::stq::stq_pair1_rate_idx(up_n),
+                    gguf::stq::stq_pair1_rate_idx(d_n),
+                ) else {
+                    return Err(EngineError::Backend(format!(
+                        "{prefix}.{e}: invalid STQ PAIR1 rates ({gu_n}, {up_n}, {d_n})"
+                    )));
+                };
+                let blob_w = be.weight(&format!("{prefix}.{e}.blob"))?;
+                let blob_bytes = match &*blob_w {
+                    crate::Weight::Packed { data, .. } => data.as_ref(),
+                    _ => {
+                        return Err(EngineError::Backend(format!(
+                            "{prefix}.{e}.blob: expected packed STQ blob"
+                        )));
+                    }
+                };
+                let mut d = vec![0f32; n * hidden];
+                if be.options.use_c_kernels && kernels_c::cpu_supported() {
+                    unsafe {
+                        kernels_c::stq_pair1_expert_avx2(
+                            blob_bytes, gu_r, up_r, d_r, &xe, n, hidden, ff, limit, &mut d,
+                        );
+                    }
+                } else {
+                    gguf::stq::stq_pair1_expert_ref(
+                        blob_bytes, gu_r, up_r, d_r, &xe, n, hidden, ff, limit, &mut d,
+                    );
+                }
+                return Ok(Some((members, d)));
+            }
             let mut g = vec![0f32; n * ff];
             let mut u = vec![0f32; n * ff];
             be.matmul(&xe, n, hidden, &gate, ff, &mut g);
@@ -359,4 +397,132 @@ pub(crate) fn concat(a: &[f32], b: &[f32], ca: usize, cb: usize) -> CpuTensor {
         out.extend_from_slice(&b[r * cb..(r + 1) * cb]);
     }
     out
+}
+
+/// DeepSeek-V4.1 single-KV MQA (`K = V`, `N_kv = 1`, `scale = 1/sqrt(head_dim)`)
+/// with per-head sinks over `[raw sliding window | selected compressed rows]`.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::needless_range_loop)]
+pub(crate) fn dsv41_single_kv_attention(
+    be: &CpuBackend,
+    q: &TensorHandle,
+    k_raw: &TensorHandle,
+    raw_layer_prefix: &str,
+    sinks: &[f32],
+    window: usize,
+    comp_prefix: Option<&str>,
+    comp_selected: Option<&[Vec<i32>]>,
+    ctx: &ForwardContext,
+) -> Result<TensorHandle> {
+    let raw_arc = kv_layer(be, raw_layer_prefix)?;
+    let (n_tokens, q_cols) = q.try_dims2("dsv41_attn q")?;
+    let (_, head_dim) = k_raw.try_dims2("dsv41_attn k_raw")?;
+    let n_heads = q_cols / head_dim;
+    let q_f = be.tensor(q)?;
+    let k_f = be.tensor(k_raw)?;
+    {
+        let mut raw_w = raw_arc.write().expect("layer poisoned");
+        write_rows(&mut raw_w, k_f, ctx.slot_mapping)?;
+    }
+    let raw_layer = raw_arc.read().expect("layer poisoned");
+    let comp_arc = match comp_prefix {
+        Some(p) => Some(kv_layer(be, p)?),
+        None => None,
+    };
+    let comp_layer = comp_arc.as_ref().map(|a| a.read().expect("layer poisoned"));
+    let comp_stride = comp_layer
+        .as_ref()
+        .map(|l| l.num_kv_heads * l.head_dim)
+        .unwrap_or(0);
+    let bs = raw_layer.block_size;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let n_seqs = ctx.seq_lens.len();
+
+    // Map each flat token to (seq, pos)
+    let mut tok_seq_pos = Vec::with_capacity(n_tokens);
+    for seq in 0..n_seqs {
+        let qs = ctx.cu_seqlens_q[seq] as usize;
+        let qe = ctx.cu_seqlens_q[seq + 1] as usize;
+        let kv_len = ctx.seq_lens[seq] as usize;
+        let n_new = qe - qs;
+        for j in 0..n_new {
+            tok_seq_pos.push((seq, kv_len - n_new + j));
+        }
+    }
+
+    let mut out = vec![0f32; n_tokens * q_cols];
+    out.par_chunks_mut(q_cols)
+        .enumerate()
+        .for_each(|(ti, out_tok)| {
+            let (seq, pos) = tok_seq_pos[ti];
+            let table = &ctx.block_tables[seq * ctx.max_blocks_per_seq..];
+            let slot_of = |p: usize| -> usize { (table[p / bs] as usize) * bs + (p % bs) };
+            let lo = if window > 0 {
+                pos.saturating_sub(window - 1)
+            } else {
+                0
+            };
+            let n_raw = pos - lo + 1;
+            let comp_slots: &[i32] = comp_selected
+                .and_then(|s| s.get(ti))
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let n_comp = if comp_layer.is_some() {
+                comp_slots.len()
+            } else {
+                0
+            };
+            let mut scores = vec![0f32; n_raw + n_comp];
+            for h in 0..n_heads {
+                let qr = &q_f[(ti * n_heads + h) * head_dim..(ti * n_heads + h + 1) * head_dim];
+                for i in 0..n_raw {
+                    let s = slot_of(lo + i);
+                    let kr = &raw_layer.k[s * head_dim..(s + 1) * head_dim];
+                    let mut dot = 0f32;
+                    for d in 0..head_dim {
+                        dot += qr[d] * kr[d];
+                    }
+                    scores[i] = dot * scale;
+                }
+                if let Some(ref cl) = comp_layer {
+                    for i in 0..n_comp {
+                        let s = comp_slots[i] as usize;
+                        let kr = &cl.k[s * comp_stride..s * comp_stride + head_dim];
+                        let mut dot = 0f32;
+                        for d in 0..head_dim {
+                            dot += qr[d] * kr[d];
+                        }
+                        scores[n_raw + i] = dot * scale;
+                    }
+                }
+                softmax_with_sink(&mut scores, sinks[h]);
+                let o = &mut out_tok[h * head_dim..(h + 1) * head_dim];
+                o.fill(0.0);
+                for i in 0..n_raw {
+                    let p = scores[i];
+                    if p == 0.0 {
+                        continue;
+                    }
+                    let s = slot_of(lo + i);
+                    let vr = &raw_layer.k[s * head_dim..(s + 1) * head_dim];
+                    for d in 0..head_dim {
+                        o[d] += p * vr[d];
+                    }
+                }
+                if let Some(ref cl) = comp_layer {
+                    for i in 0..n_comp {
+                        let p = scores[n_raw + i];
+                        if p == 0.0 {
+                            continue;
+                        }
+                        let s = comp_slots[i] as usize;
+                        let vr = &cl.k[s * comp_stride..s * comp_stride + head_dim];
+                        for d in 0..head_dim {
+                            o[d] += p * vr[d];
+                        }
+                    }
+                }
+            }
+        });
+    Ok(TensorHandle::matrix(n_tokens, q_cols, Arc::new(out)))
 }

@@ -3,10 +3,13 @@
 //! This is a clean-room implementation of the public GGUF/ggml-quant
 //! *specification* (see `docs/ir/01-gguf-and-quantization.md`).
 
+pub mod deepseek41;
 pub mod dequant;
 pub mod file;
 pub mod hy4;
+pub mod iq_grids;
 pub mod loader;
+pub mod stq;
 pub mod writer;
 
 pub use file::{

@@ -231,6 +231,12 @@ impl CpuBackend {
                             engine_core::QuantType::Q4K => unsafe {
                                 kernels_c::gemv_q4_k_avx2(src, xi)
                             },
+                            engine_core::QuantType::Mxfp4 => unsafe {
+                                kernels_c::gemv_mxfp4_avx2(src, xi)
+                            },
+                            engine_core::QuantType::Iq4Nl => unsafe {
+                                kernels_c::gemv_iq4_nl_avx2(src, xi)
+                            },
                             _ => unreachable!("kernel listed as available"),
                         }
                     });
@@ -815,6 +821,33 @@ impl ComputeBackend for CpuBackend {
 
     fn kv_read_rows(&self, layer_prefix: &str, slots: &[i32]) -> Result<TensorHandle> {
         hy4::kv_read_rows(self, layer_prefix, slots)
+    }
+
+    fn dsv41_single_kv_attention(
+        &self,
+        q: &TensorHandle,
+        k_raw: &TensorHandle,
+        raw_layer_prefix: &str,
+        sinks_prefix: &str,
+        window: usize,
+        comp_prefix: Option<&str>,
+        comp_selected: Option<&[Vec<i32>]>,
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        let sinks = self
+            .weight_f32(sinks_prefix)
+            .ok_or_else(|| EngineError::MissingWeight(sinks_prefix.to_string()))?;
+        hy4::dsv41_single_kv_attention(
+            self,
+            q,
+            k_raw,
+            raw_layer_prefix,
+            &sinks,
+            window,
+            comp_prefix,
+            comp_selected,
+            ctx,
+        )
     }
 
     fn topk_softmax(

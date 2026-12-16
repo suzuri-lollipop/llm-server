@@ -4,8 +4,8 @@
 //! most of them and is used only as a cross-check where both exist.
 
 use engine_core::{
-    Dfly2Config, EngineConfig, EngineError, EngramConfig, Hy4Config, ModelConfig, Result, RopeType,
-    SchedulerConfig,
+    DeepSeek41Config, Dfly2Config, DsparkConfig, EngineConfig, EngineError, EngramConfig,
+    Hy4Config, ModelConfig, Result, RopeType, SchedulerConfig,
 };
 
 use crate::Pack;
@@ -40,8 +40,341 @@ fn need<T>(v: Option<T>, key: &str) -> Result<T> {
     v.ok_or_else(|| EngineError::Format(format!("gguf_kv: missing {key}")))
 }
 
-/// Build the configuration from a pack.
+/// Build the configuration from a pack (`hy4flash` or `deepseek41`).
 pub fn pack_config(p: &Pack) -> Result<EngineConfig> {
+    match p.arch.as_str() {
+        "hy4flash" => pack_config_hy4(p),
+        "deepseek41" => pack_config_deepseek41(p),
+        other => Err(EngineError::UnsupportedArchitecture(format!(
+            "basalt pack_config: unsupported arch {other:?}"
+        ))),
+    }
+}
+
+fn f32_scalar_or_arr(v: Option<&serde_json::Value>, n: usize, default: f32) -> Vec<f32> {
+    match v {
+        Some(val) => {
+            if let Some(x) = val.as_f64() {
+                vec![x as f32; n]
+            } else if let Some(arr) = val.as_array() {
+                let mut out: Vec<f32> = arr
+                    .iter()
+                    .map(|e| e.as_f64().unwrap_or(default as f64) as f32)
+                    .collect();
+                if out.len() < n {
+                    let fill = out.last().copied().unwrap_or(default);
+                    out.resize(n, fill);
+                }
+                out
+            } else {
+                vec![default; n]
+            }
+        }
+        None => vec![default; n],
+    }
+}
+
+fn pack_config_deepseek41(p: &Pack) -> Result<EngineConfig> {
+    let kv = |k: &str| p.kv(&format!("deepseek41.{k}"));
+    let u = |k: &str| -> Result<usize> { need(int(kv(k)), k).map(|v| v as usize) };
+    let f = |k: &str| -> Result<f32> { need(num(kv(k)), k).map(|v| v as f32) };
+
+    let layers = u("block_count")?;
+    let hidden = u("embedding_length")?;
+    let n_head = u("attention.head_count")?;
+    let n_kv = int(kv("attention.head_count_kv")).unwrap_or(1) as usize;
+    if n_kv != 1 {
+        return Err(EngineError::UnsupportedArchitecture(format!(
+            "deepseek41: expected head_count_kv=1, got {n_kv}"
+        )));
+    }
+    let head_dim = u("attention.key_length")?;
+    let val_dim = int(kv("attention.value_length"))
+        .map(|v| v as usize)
+        .unwrap_or(head_dim);
+    if val_dim != head_dim {
+        return Err(EngineError::UnsupportedArchitecture(format!(
+            "deepseek41: key_length ({head_dim}) != value_length ({val_dim})"
+        )));
+    }
+    let rope_dim = u("rope.dimension_count")?;
+    let q_lora_rank = u("attention.q_lora_rank")?;
+    let sliding_window = u("attention.sliding_window")?;
+    let output_group_count = u("attention.output_group_count")?;
+    let output_lora_rank = u("attention.output_lora_rank")?;
+    if output_group_count == 0 || !n_head.is_multiple_of(output_group_count) {
+        return Err(EngineError::Format(format!(
+            "deepseek41: head_count ({n_head}) must be divisible by output_group_count ({output_group_count})"
+        )));
+    }
+
+    let compress_ratios: Vec<usize> = need(
+        u64s(kv("attention.compress_ratios")),
+        "attention.compress_ratios",
+    )?
+    .into_iter()
+    .take(layers)
+    .map(|v| v as usize)
+    .collect();
+    if compress_ratios.len() != layers {
+        return Err(EngineError::Format(format!(
+            "deepseek41: attention.compress_ratios has {} entries for {layers} layers",
+            compress_ratios.len()
+        )));
+    }
+    let kv_src_list: Vec<usize> = need(
+        u64s(kv("attention.kv_source_layers")),
+        "attention.kv_source_layers",
+    )?
+    .into_iter()
+    .map(|v| v as usize)
+    .collect();
+    let idx_src_list: Vec<usize> = need(
+        u64s(kv("attention.indexer.source_layers")),
+        "attention.indexer.source_layers",
+    )?
+    .into_iter()
+    .map(|v| v as usize)
+    .collect();
+    let mut kv_source_layers = vec![None; layers];
+    let mut topk_source_layers = vec![None; layers];
+    let mut last_kv: Option<usize> = None;
+    let mut last_idx: Option<usize> = None;
+    for l in 0..layers {
+        let ratio = compress_ratios[l];
+        if kv_src_list.contains(&l) {
+            last_kv = Some(l);
+        }
+        if idx_src_list.contains(&l) {
+            last_idx = Some(l);
+        }
+        if ratio == 0 {
+            continue;
+        }
+        let (Some(lk), Some(li)) = (last_kv, last_idx) else {
+            return Err(EngineError::Format(format!(
+                "deepseek41: layer {l} has ratio {ratio} without prior kv/indexer source"
+            )));
+        };
+        kv_source_layers[l] = Some(lk);
+        topk_source_layers[l] = Some(li);
+    }
+
+    let candidate_source_layer = kv("attention.indexer.candidate_source_layer")
+        .and_then(serde_json::Value::as_i64)
+        .filter(|&v| v >= 0)
+        .map(|v| v as usize);
+    let (candidate_block_size, candidate_top_k_blocks) = if candidate_source_layer.is_some() {
+        (
+            u("attention.indexer.candidate_block_size")?,
+            u("attention.indexer.candidate_top_k_blocks")?,
+        )
+    } else {
+        (0, 0)
+    };
+    let indexer_heads = u("attention.indexer.head_count")?;
+    let indexer_key_length = u("attention.indexer.key_length")?;
+    let indexer_top_k = u("attention.indexer.top_k")?;
+
+    let hc_count = u("hyper_connection.count")?;
+    let hc_sinkhorn_iters = u("hyper_connection.sinkhorn_iterations")?;
+    let hc_eps = f("hyper_connection.epsilon")?;
+
+    let ctx_len = int(kv("context_length")).unwrap_or(4096) as usize;
+    let rope_theta = f("rope.freq_base")?;
+    let compress_rope_theta = num(kv("attention.compress_rope_freq_base"))
+        .map(|v| v as f32)
+        .unwrap_or(rope_theta);
+    let scaling_type = kv("rope.scaling.type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("none");
+    let (rope_freq_scale, rope_ext_factor, rope_beta_fast, rope_beta_slow, rope_orig_ctx) =
+        if scaling_type.eq_ignore_ascii_case("yarn") {
+            let factor = num(kv("rope.scaling.factor")).unwrap_or(1.0) as f32;
+            let ext_raw = num(kv("rope.scaling.yarn_ext_factor")).unwrap_or(-1.0) as f32;
+            let ext = if ext_raw < 0.0 { 1.0 } else { ext_raw };
+            let beta_fast = num(kv("rope.scaling.yarn_beta_fast")).unwrap_or(32.0) as f32;
+            let beta_slow = num(kv("rope.scaling.yarn_beta_slow")).unwrap_or(1.0) as f32;
+            let orig_ctx = int(kv("rope.scaling.original_context_length"))
+                .map(|v| v as usize)
+                .unwrap_or(ctx_len);
+            (1.0 / factor.max(1e-6), ext, beta_fast, beta_slow, orig_ctx)
+        } else {
+            let factor = num(kv("rope.scaling.factor")).unwrap_or(1.0) as f32;
+            (1.0 / factor.max(1e-6), 0.0, 32.0, 1.0, ctx_len)
+        };
+
+    let gating = int(kv("expert_gating_func")).unwrap_or(4);
+    if gating != 4 {
+        return Err(EngineError::UnsupportedArchitecture(format!(
+            "deepseek41: expected expert_gating_func=4 (sqrt_softplus), got {gating}"
+        )));
+    }
+    let num_experts = p
+        .n_expert_hint
+        .or_else(|| int(kv("expert_count")).map(|v| v as usize))
+        .ok_or_else(|| EngineError::Format("deepseek41: missing expert_count".into()))?;
+    let num_experts_per_tok = u("expert_used_count")?;
+    let expert_shared_count = int(kv("expert_shared_count")).unwrap_or(1) as usize;
+    let expert_ffn = kv("expert_feed_forward_length")
+        .and_then(|v| v.as_u64().or_else(|| v.as_array()?.first()?.as_u64()))
+        .map(|v| v as usize)
+        .ok_or_else(|| {
+            EngineError::Format("deepseek41: missing expert_feed_forward_length".into())
+        })?;
+    let expert_weights_scale = num(kv("expert_weights_scale")).unwrap_or(1.0) as f32;
+    let normalize_expert_weights = bool(kv("expert_weights_norm")).unwrap_or(true);
+    let swiglu_clamp_exp = f32_scalar_or_arr(kv("swiglu_clamp_exp"), layers, 0.0);
+    let swiglu_clamp_shexp = match kv("swiglu_clamp_shexp") {
+        Some(v) => f32_scalar_or_arr(Some(v), layers, 0.0),
+        None => swiglu_clamp_exp.clone(),
+    };
+
+    let engram = if p.engram.is_some() || kv("ple.layers").is_some() {
+        let em = p.meta.get("engram");
+        let get_e = |k: &str| em.and_then(|m| m.get(k)).or_else(|| kv(k));
+        let e_layers: Vec<usize> = need(u64s(get_e("ple.layers")), "ple.layers")?
+            .into_iter()
+            .map(|v| v as usize)
+            .collect();
+        let ngram = need(int(get_e("ple.ngram_size")), "ple.ngram_size")? as usize;
+        let heads = need(int(get_e("ple.heads_per_ngram")), "ple.heads_per_ngram")? as usize;
+        let head_dim_e = need(
+            int(get_e("embedding_length_per_layer_input")),
+            "embedding_length_per_layer_input",
+        )? as usize;
+        let mult = need(
+            u64s(get_e("ple.layer_multipliers")),
+            "ple.layer_multipliers",
+        )?;
+        let offs = need(u64s(get_e("ple.head_offsets")), "ple.head_offsets")?;
+        let sizes = need(u64s(get_e("ple.head_vocab_sizes")), "ple.head_vocab_sizes")?;
+        let pad_id = need(int(get_e("engram.pad_token_id")), "engram.pad_token_id")? as u32;
+        let token_map: Vec<i32> = need(i64s(kv("engram.token_map")), "engram.token_map")?
+            .into_iter()
+            .map(|v| v as i32)
+            .collect();
+        Some(EngramConfig {
+            layers: e_layers,
+            ngram_size: ngram,
+            heads_per_ngram: heads,
+            head_dim: head_dim_e,
+            layer_multipliers: mult,
+            head_offsets: offs,
+            head_vocab_sizes: sizes,
+            pad_token_id: pad_id,
+            token_map,
+        })
+    } else {
+        None
+    };
+
+    let dspark = if p.file.section("dspark/gguf").is_some() {
+        let dm = p.meta.get("dspark");
+        Some(DsparkConfig {
+            num_stages: dm.and_then(|d| int(d.get("stages"))).unwrap_or(3) as usize,
+            mask_token_id: dm.and_then(|d| int(d.get("mask_token_id"))).unwrap_or(0) as u32,
+            block_size: dm.and_then(|d| int(d.get("block_size"))).unwrap_or(6) as usize,
+            target_layers: dm
+                .and_then(|d| u64s(d.get("target_layers")))
+                .map(|v| v.into_iter().map(|x| x as usize).collect())
+                .unwrap_or_default(),
+            sliding_window: dm
+                .and_then(|d| int(d.get("sliding_window")))
+                .unwrap_or(sliding_window as u64) as usize,
+            markov_rank: dm.and_then(|d| int(d.get("markov_rank"))).unwrap_or(64) as usize,
+            num_experts: dm.and_then(|d| int(d.get("expert_count"))).unwrap_or(128) as usize,
+            experts_per_tok: dm
+                .and_then(|d| int(d.get("expert_used_count")))
+                .unwrap_or(32) as usize,
+        })
+    } else {
+        None
+    };
+
+    let vocab = int(kv("vocab_size"))
+        .or_else(|| {
+            p.tensors
+                .get("token_embd.weight")
+                .and_then(|t| t.shape.get(1).copied())
+        })
+        .unwrap_or(0) as usize;
+
+    let dsv41 = DeepSeek41Config {
+        hc_count,
+        hc_sinkhorn_iters,
+        hc_eps,
+        q_lora_rank,
+        head_dim,
+        rope_dim,
+        sliding_window,
+        output_group_count,
+        output_lora_rank,
+        compress_ratios,
+        kv_source_layers,
+        topk_source_layers,
+        candidate_source_layer,
+        candidate_block_size,
+        candidate_top_k_blocks,
+        rope_theta,
+        compress_rope_theta,
+        rope_freq_scale,
+        rope_ext_factor,
+        rope_beta_fast,
+        rope_beta_slow,
+        rope_orig_ctx,
+        indexer_heads,
+        indexer_key_length,
+        indexer_top_k,
+        expert_ffn,
+        expert_shared_count,
+        expert_weights_scale,
+        swiglu_clamp_exp,
+        swiglu_clamp_shexp,
+        engram,
+        dspark,
+    };
+
+    let model = ModelConfig {
+        architecture: "deepseek41".into(),
+        num_layers: layers,
+        hidden_size: hidden,
+        num_attention_heads: n_head,
+        num_key_value_heads: 1,
+        intermediate_size: expert_ffn,
+        vocab_size: vocab,
+        rms_norm_eps: f("attention.layer_norm_rms_epsilon")?,
+        rope_theta,
+        rope_type: RopeType::Norm,
+        rope_dimension_count: Some(rope_dim),
+        max_position_embeddings: ctx_len,
+        head_dim,
+        num_experts,
+        num_experts_per_tok,
+        shared_expert_intermediate_size: expert_ffn * expert_shared_count,
+        normalize_expert_weights,
+        tie_word_embeddings: false,
+        qwen4: None,
+        hy4: None,
+        deepseek41: Some(dsv41),
+    };
+    let scheduler = SchedulerConfig {
+        context_len: model.max_position_embeddings,
+        max_num_batched_tokens: 4096,
+        max_prefill_tokens: 2048,
+        per_request_chunk_cap: 2048,
+        ..SchedulerConfig::local_default(model.max_position_embeddings)
+    };
+    Ok(EngineConfig {
+        model,
+        scheduler,
+        layer_quant_policy: Default::default(),
+        kv_cache_dtype: "f32".to_string(),
+    })
+}
+
+/// Build the configuration from a Hy4-flash pack.
+fn pack_config_hy4(p: &Pack) -> Result<EngineConfig> {
     let kv = |k: &str| p.kv(k);
     let layers = need(int(kv("hy_v4_flash.block_count")), "block_count")? as usize;
     let n_embd = need(int(kv("hy_v4_flash.embedding_length")), "embedding_length")? as usize;
@@ -304,6 +637,7 @@ pub fn pack_config(p: &Pack) -> Result<EngineConfig> {
         tie_word_embeddings: false,
         qwen4: None,
         hy4: Some(hy4),
+        deepseek41: None,
     };
     let scheduler = SchedulerConfig {
         // the sparse layers attend every cell up to 2048 positions; the

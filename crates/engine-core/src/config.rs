@@ -29,9 +29,27 @@ pub enum QuantType {
     /// A matrix-level FP32 scale (the "tensor scale") is applied by the
     /// loader on top of the block scales.
     Nvfp4,
+    /// MXFP4 (ggml type 39): blocks of 32 values = 1-byte E8M0 shared exponent
+    /// plus 16 bytes of packed E2M1 nibbles (split-half order); 17 bytes per block.
+    Mxfp4,
     /// E4M3 (ggml type 43, `F8_E4M3`): one 8-bit floating value per byte, no
     /// scale. Used by the Hy4-flash Engram table.
     E4M3,
+    /// MXFP8 (Basalt DeepSeek-V4.1 Engram table): blocks of 32 values = 1-byte
+    /// UE8M0 scale plus 32 E4M3 bytes; 33 bytes per block.
+    Mxfp8,
+    /// GGML IQ1–IQ4 importance-quantized formats.
+    Iq4Nl,
+    Iq3S,
+    Iq3Xxs,
+    Iq2S,
+    Iq2Xs,
+    Iq2Xxs,
+    Iq1M,
+    Iq1S,
+    /// Basalt v8 STQ-Trellis `PAIR1` (16x16 Hadamard-128 rotated tiles,
+    /// type_id `192..=212`, `n = 24..=64` even halfwords/tile = 1.50..4.00 bpw).
+    StqPair1(u8),
 }
 
 impl QuantType {
@@ -43,12 +61,25 @@ impl QuantType {
             | QuantType::Q4_1
             | QuantType::Q5_0
             | QuantType::Q5_1
-            | QuantType::Q8_0 => 32,
-            QuantType::Q2K | QuantType::Q3K | QuantType::Q4K | QuantType::Q5K | QuantType::Q6K => {
-                256
-            }
-            // Trellis quantization works on groups of 16 weights.
+            | QuantType::Q8_0
+            | QuantType::Mxfp4
+            | QuantType::Mxfp8
+            | QuantType::Iq4Nl => 32,
+            QuantType::Q2K
+            | QuantType::Q3K
+            | QuantType::Q4K
+            | QuantType::Q5K
+            | QuantType::Q6K
+            | QuantType::Iq3S
+            | QuantType::Iq3Xxs
+            | QuantType::Iq2S
+            | QuantType::Iq2Xs
+            | QuantType::Iq2Xxs
+            | QuantType::Iq1M
+            | QuantType::Iq1S => 256,
+            // Trellis quantization works on groups of 16 weights (STQ PAIR1 uses 16x16 = 256 tiles).
             QuantType::Exl3 => 16,
+            QuantType::StqPair1(_) => 256,
             QuantType::Nvfp4 => 64,
             QuantType::E4M3 => 1,
         }
@@ -73,7 +104,18 @@ impl QuantType {
             QuantType::Exl3 => return None,
             // four UE4M3 scales + 32 bytes of packed E2M1 nibbles
             QuantType::Nvfp4 => 36,
+            QuantType::Mxfp4 => 17,
             QuantType::E4M3 => 1,
+            QuantType::Mxfp8 => 33,
+            QuantType::Iq4Nl => 18,
+            QuantType::Iq3S => 110,
+            QuantType::Iq3Xxs => 98,
+            QuantType::Iq2S => 82,
+            QuantType::Iq2Xs => 74,
+            QuantType::Iq2Xxs => 66,
+            QuantType::Iq1M => 56,
+            QuantType::Iq1S => 50,
+            QuantType::StqPair1(n) => 2 * (n as usize),
         })
     }
 
@@ -116,7 +158,17 @@ impl QuantType {
             "q6k" => QuantType::Q6K,
             "exl3" => QuantType::Exl3,
             "nvfp4" => QuantType::Nvfp4,
+            "mxfp4" => QuantType::Mxfp4,
             "e4m3" | "f8e4m3" => QuantType::E4M3,
+            "mxfp8" => QuantType::Mxfp8,
+            "iq4nl" => QuantType::Iq4Nl,
+            "iq3s" => QuantType::Iq3S,
+            "iq3xxs" => QuantType::Iq3Xxs,
+            "iq2s" => QuantType::Iq2S,
+            "iq2xs" => QuantType::Iq2Xs,
+            "iq2xxs" => QuantType::Iq2Xxs,
+            "iq1m" => QuantType::Iq1M,
+            "iq1s" => QuantType::Iq1S,
             _ => return None,
         })
     }
@@ -141,7 +193,18 @@ impl std::fmt::Display for QuantType {
             QuantType::Q6K => "Q6_K",
             QuantType::Exl3 => "EXL3",
             QuantType::Nvfp4 => "NVFP4",
+            QuantType::Mxfp4 => "MXFP4",
             QuantType::E4M3 => "E4M3",
+            QuantType::Mxfp8 => "MXFP8",
+            QuantType::Iq4Nl => "IQ4_NL",
+            QuantType::Iq3S => "IQ3_S",
+            QuantType::Iq3Xxs => "IQ3_XXS",
+            QuantType::Iq2S => "IQ2_S",
+            QuantType::Iq2Xs => "IQ2_XS",
+            QuantType::Iq2Xxs => "IQ2_XXS",
+            QuantType::Iq1M => "IQ1_M",
+            QuantType::Iq1S => "IQ1_S",
+            QuantType::StqPair1(n) => return write!(f, "STQ_PAIR1_N{n}"),
         };
         f.write_str(s)
     }
@@ -336,6 +399,103 @@ impl Hy4Config {
     }
 }
 
+/// Configuration of a DeepSeek-V4.1-Flash (`deepseek41`) model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeepSeek41Config {
+    /// Parallel residual streams (`hyper_connection.count`, 4 in 1214).
+    pub hc_count: usize,
+    pub hc_sinkhorn_iters: usize,
+    pub hc_eps: f32,
+    pub q_lora_rank: usize,
+    /// Single-KV head width (`attention.key_length` == `attention.value_length`, 512).
+    pub head_dim: usize,
+    pub rope_dim: usize,
+    pub sliding_window: usize,
+    pub output_group_count: usize,
+    pub output_lora_rank: usize,
+    /// Per-layer KV compression ratio (`0`, `1`, or `2`).
+    pub compress_ratios: Vec<usize>,
+    /// Per-layer KV-compressor source layer (`None` when ratio == 0).
+    pub kv_source_layers: Vec<Option<usize>>,
+    /// Per-layer indexer top-k source layer (`None` when ratio == 0).
+    pub topk_source_layers: Vec<Option<usize>>,
+    /// Layer that selects 2nd-level candidate blocks (`None` if disabled).
+    pub candidate_source_layer: Option<usize>,
+    pub candidate_block_size: usize,
+    pub candidate_top_k_blocks: usize,
+    /// Plain RoPE base (`rope.freq_base`, 10000) and compressed YaRN base (`160000`).
+    pub rope_theta: f32,
+    pub compress_rope_theta: f32,
+    pub rope_freq_scale: f32,
+    pub rope_ext_factor: f32,
+    pub rope_beta_fast: f32,
+    pub rope_beta_slow: f32,
+    pub rope_orig_ctx: usize,
+    /// Sparse indexer parameters.
+    pub indexer_heads: usize,
+    pub indexer_key_length: usize,
+    pub indexer_top_k: usize,
+    /// MoE parameters.
+    pub expert_ffn: usize,
+    pub expert_shared_count: usize,
+    pub expert_weights_scale: f32,
+    pub swiglu_clamp_exp: Vec<f32>,
+    pub swiglu_clamp_shexp: Vec<f32>,
+    /// Optional Engram n-gram hash table (uses blocked-latch hash in V4.1).
+    pub engram: Option<EngramConfig>,
+    /// Optional DSpark 3-stage speculative drafter.
+    pub dspark: Option<DsparkConfig>,
+}
+
+/// DSpark 3-stage speculative drafter (`dflash`) attached to DeepSeek-V4.1-Flash.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DsparkConfig {
+    pub num_stages: usize,
+    pub mask_token_id: u32,
+    pub block_size: usize,
+    pub target_layers: Vec<usize>,
+    pub sliding_window: usize,
+    pub markov_rank: usize,
+    pub num_experts: usize,
+    pub experts_per_tok: usize,
+}
+
+impl DeepSeek41Config {
+    pub fn compress_ratio(&self, layer: usize) -> usize {
+        self.compress_ratios.get(layer).copied().unwrap_or(0)
+    }
+
+    pub fn kv_source(&self, layer: usize) -> Option<usize> {
+        self.kv_source_layers.get(layer).copied().flatten()
+    }
+
+    pub fn topk_source(&self, layer: usize) -> Option<usize> {
+        self.topk_source_layers.get(layer).copied().flatten()
+    }
+
+    pub fn engram_module(&self, layer: usize) -> Option<usize> {
+        self.engram
+            .as_ref()
+            .and_then(|e| e.layers.iter().position(|&l| l == layer))
+    }
+
+    pub fn swiglu_clamp_exp_at(&self, layer: usize) -> f32 {
+        self.swiglu_clamp_exp
+            .get(layer)
+            .copied()
+            .or_else(|| self.swiglu_clamp_exp.first().copied())
+            .unwrap_or(0.0)
+    }
+
+    pub fn swiglu_clamp_shexp_at(&self, layer: usize) -> f32 {
+        self.swiglu_clamp_shexp
+            .get(layer)
+            .copied()
+            .or_else(|| self.swiglu_clamp_shexp.first().copied())
+            .unwrap_or_else(|| self.swiglu_clamp_exp_at(layer))
+    }
+}
+
 /// Engram: hashed n-gram rows of one shared E4M3 table, added to the
 /// residual streams of the layers that carry the module.
 #[derive(Clone, Debug, PartialEq)]
@@ -413,6 +573,63 @@ impl EngramConfig {
         }
         (rows, valid)
     }
+
+    /// DeepSeek-V4.1 Engram hash with blocked-latch semantics:
+    /// shift 0 is `token`, shift `s >= 1` is the `s`-th predecessor in `prev`
+    /// (oldest first). Once any shift is out of sequence bounds or maps to a
+    /// negative id (`DEAD`), `blocked` latches and every longer shift uses
+    /// `token_map[pad_token_id]`.
+    pub fn hash_v41(&self, module: usize, token: u32, prev: &[u32]) -> Vec<u32> {
+        let n_gram = self.ngram_size;
+        let n_head = self.heads_per_ngram;
+        let cols = self.num_heads();
+        let mult = &self.layer_multipliers[module * n_gram..(module + 1) * n_gram];
+        let offs = &self.head_offsets[module * cols..(module + 1) * cols];
+        let sizes = &self.head_vocab_sizes[module * cols..(module + 1) * cols];
+        let cid = |t: u32| -> Option<i64> {
+            self.token_map
+                .get(t as usize)
+                .copied()
+                .map(|c| c as i64)
+                .filter(|&c| c >= 0)
+        };
+        let pad = cid(self.pad_token_id).unwrap_or(0) as u64;
+        let mut toks = vec![0u64; n_gram];
+        let mut blocked = false;
+        match cid(token) {
+            Some(c) => toks[0] = c as u64,
+            None => {
+                blocked = true;
+                toks[0] = pad;
+            }
+        }
+        for (s, t) in toks.iter_mut().enumerate().skip(1) {
+            if blocked {
+                *t = pad;
+                continue;
+            }
+            let idx = prev.len() as isize - s as isize;
+            if idx < 0 {
+                blocked = true;
+                *t = pad;
+            } else if let Some(c) = cid(prev[idx as usize]) {
+                *t = c as u64;
+            } else {
+                blocked = true;
+                *t = pad;
+            }
+        }
+        let mut rows = Vec::with_capacity(cols);
+        let mut rolling = toks[0].wrapping_mul(mult[0]);
+        for o in 1..n_gram {
+            rolling ^= toks[o].wrapping_mul(mult[o]);
+            for h in 0..n_head {
+                let col = (o - 1) * n_head + h;
+                rows.push((rolling % sizes[col] + offs[col]) as u32);
+            }
+        }
+        rows
+    }
 }
 
 /// Transformer hyper-parameters (what a GGUF/Safetensors header describes).
@@ -450,6 +667,8 @@ pub struct ModelConfig {
     pub qwen4: Option<Qwen4Config>,
     /// Present for the Hy4-flash `hy4flash` architecture.
     pub hy4: Option<Hy4Config>,
+    /// Present for the DeepSeek-V4.1-Flash `deepseek41` architecture.
+    pub deepseek41: Option<DeepSeek41Config>,
 }
 
 impl ModelConfig {
@@ -643,6 +862,7 @@ mod tests {
                 tie_word_embeddings: false,
                 qwen4: None,
                 hy4: None,
+                deepseek41: None,
             }
         }
     }

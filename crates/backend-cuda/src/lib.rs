@@ -9,10 +9,11 @@
 //! Paged KV storage follows the CPU backend's layout exactly, so the same
 //! scheduler drives both and the logit-equivalence test compares them.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 pub mod cpu_pool;
 pub mod graph;
+pub mod host_cache;
 
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -140,6 +141,58 @@ mod ffi {
         pub fn lk_cuda_gemv_q4_k(
             x: *const f32,
             w: *const u8,
+            out: *mut f32,
+            m: i32,
+            k: i32,
+            n: i32,
+        ) -> i32;
+        pub fn lk_cuda_gemv_q5_k(
+            x: *const f32,
+            w: *const u8,
+            out: *mut f32,
+            m: i32,
+            k: i32,
+            n: i32,
+        ) -> i32;
+        pub fn lk_cuda_gemv_q6_k(
+            x: *const f32,
+            w: *const u8,
+            out: *mut f32,
+            m: i32,
+            k: i32,
+            n: i32,
+        ) -> i32;
+        pub fn lk_cuda_gemv_mxfp4(
+            x: *const f32,
+            w: *const u8,
+            out: *mut f32,
+            m: i32,
+            k: i32,
+            n: i32,
+        ) -> i32;
+        pub fn lk_cuda_gemv_iq4_nl(
+            x: *const f32,
+            w: *const u8,
+            out: *mut f32,
+            m: i32,
+            k: i32,
+            n: i32,
+        ) -> i32;
+        pub fn lk_cuda_gemv_iq(
+            dtype: i32,
+            x: *const f32,
+            w: *const u8,
+            out: *mut f32,
+            m: i32,
+            k: i32,
+            n: i32,
+        ) -> i32;
+        pub fn lk_cuda_stq_pair1_matvec(
+            trellis: *const u8,
+            rate_idx: i32,
+            suh_f16: *const u8,
+            svh_f16: *const u8,
+            x: *const f32,
             out: *mut f32,
             m: i32,
             k: i32,
@@ -680,6 +733,68 @@ mod ffi {
             rot_dim: i32,
             theta: f32,
         ) -> i32;
+        pub fn lk_rope_tail_yarn(
+            x: *const f32,
+            pos: *const i32,
+            out: *mut f32,
+            n_tokens: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rot_dim: i32,
+            freq_base: f32,
+            freq_scale: f32,
+            ext_factor: f32,
+            beta_fast: f32,
+            beta_slow: f32,
+            n_ctx_orig: i32,
+            inverse: i32,
+        ) -> i32;
+        pub fn lk_dsv41_hc_mixes(
+            mixes: *const f32,
+            scale: *const f32,
+            base: *const f32,
+            pre: *mut f32,
+            post: *mut f32,
+            comb: *mut f32,
+            n_tokens: i32,
+            hc: i32,
+            eps: f32,
+            sinkhorn_iters: i32,
+        ) -> i32;
+        pub fn lk_dsv41_hc_post(
+            x: *const f32,
+            residual: *const f32,
+            post: *const f32,
+            comb: *const f32,
+            out: *mut f32,
+            n_tokens: i32,
+            hc: i32,
+            d: i32,
+        ) -> i32;
+        pub fn lk_dsv41_attention(
+            q: *const f32,
+            raw_kc: *const c_void,
+            raw_fp16: i32,
+            comp_kc: *const c_void,
+            comp_fp16: i32,
+            comp_stride: i32,
+            sinks: *const f32,
+            cu_seqlens: *const i32,
+            seq_lens: *const i32,
+            n_seqs: i32,
+            tables: *const i32,
+            max_blocks: i32,
+            block_size: i32,
+            n_heads: i32,
+            head_dim: i32,
+            scale: f32,
+            window: i32,
+            comp_sel: *const i32,
+            comp_nsel: *const i32,
+            max_comp_sel: i32,
+            n_tokens: i32,
+            out: *mut f32,
+        ) -> i32;
         pub fn lk_hy4_hc_pre_f32(
             x: *const f32,
             w_fn: *const f32,
@@ -1133,6 +1248,70 @@ mod ffi {
     pub fn lk_cuda_gemv_q4_k(
         _: *const f32,
         _: *const u8,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_gemv_q5_k(
+        _: *const f32,
+        _: *const u8,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_gemv_q6_k(
+        _: *const f32,
+        _: *const u8,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_gemv_mxfp4(
+        _: *const f32,
+        _: *const u8,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_gemv_iq4_nl(
+        _: *const f32,
+        _: *const u8,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_gemv_iq(
+        _: i32,
+        _: *const f32,
+        _: *const u8,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_stq_pair1_matvec(
+        _: *const u8,
+        _: i32,
+        _: *const u8,
+        _: *const u8,
+        _: *const f32,
         _: *mut f32,
         _: i32,
         _: i32,
@@ -1727,6 +1906,80 @@ mod ffi {
         _: i32,
         _: i32,
         _: f32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn lk_rope_tail_yarn(
+        _: *const f32,
+        _: *const i32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: f32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn lk_dsv41_hc_mixes(
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+        _: *mut f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn lk_dsv41_hc_post(
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn lk_dsv41_attention(
+        _: *const f32,
+        _: *const c_void,
+        _: i32,
+        _: *const c_void,
+        _: i32,
+        _: i32,
+        _: *const f32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: *const i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: i32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: i32,
+        _: *mut f32,
     ) -> i32 {
         -1
     }
@@ -2609,8 +2862,12 @@ fn e4m3_lut() -> &'static [f32; 256] {
 }
 
 /// Dequantize table rows on the host (small gathers from packed or
-/// host-resident tables). Runs single-threaded up to 512 rows so decode-time
-/// Engram/PLE gathers never wake Rayon onto cores pinned by `NumaExpertPool`.
+/// host-resident tables). Deduplicates and sorts unique row indices in
+/// ascending offset order before paging/dequantizing so large SSD-backed
+/// Engram tables (e.g. DeepSeek-V4.1 196.6B) fault sequentially rather than
+/// randomly and never dequantize the same row twice. Runs single-threaded up
+/// to 512 unique rows so decode-time Engram/PLE gathers never wake Rayon onto
+/// cores pinned by `NumaExpertPool`.
 fn gather_rows_host(
     src: &[u8],
     dtype: QuantType,
@@ -2620,35 +2877,92 @@ fn gather_rows_host(
 ) -> Result<Vec<f32>> {
     use rayon::prelude::*;
     let mut rows = vec![0f32; ids.len() * hidden];
+    if ids.is_empty() {
+        return Ok(rows);
+    }
     let (bs, bpb) = (dtype.block_size(), dtype.bytes_per_block().unwrap());
     let row_bytes = (hidden / bs) * bpb;
-    if dtype == QuantType::E4M3 && ids.len() <= 512 {
+
+    // Sort (row_id, original_position) ascending by row_id to coalesce duplicates
+    // and access mmap pages in monotonically increasing file-offset order.
+    let mut order: Vec<(u32, usize)> = ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    order.sort_unstable_by_key(|&(id, _)| id);
+
+    // Collect unique sorted row IDs + their span in `order`.
+    let mut unique: Vec<(u32, usize, usize)> = Vec::with_capacity(order.len());
+    let mut idx = 0usize;
+    while idx < order.len() {
+        let id = order[idx].0;
+        let start = idx;
+        while idx < order.len() && order[idx].0 == id {
+            idx += 1;
+        }
+        unique.push((id, start, idx));
+    }
+
+    // Advise sequential/async read-ahead in ascending offset order for larger batches.
+    #[cfg(target_os = "linux")]
+    if unique.len() >= 16 && row_bytes > 0 {
+        let base = src.as_ptr() as usize;
+        for &(id, _, _) in &unique {
+            let off = id as usize * row_bytes;
+            if off + row_bytes <= src.len() {
+                let page_start = (base + off) & !4095usize;
+                let page_end = (base + off + row_bytes + 4095usize) & !4095usize;
+                unsafe {
+                    libc::madvise(
+                        page_start as *mut libc::c_void,
+                        page_end - page_start,
+                        libc::MADV_WILLNEED,
+                    );
+                }
+            }
+        }
+    }
+
+    if dtype == QuantType::E4M3 && unique.len() <= 512 {
         let lut = e4m3_lut();
-        for (i, &id) in ids.iter().enumerate() {
+        let mut tmp = vec![0f32; hidden];
+        for &(id, s, e) in &unique {
             let start = id as usize * row_bytes;
             let slice = &src[start..start + row_bytes];
-            let dst = &mut rows[i * hidden..(i + 1) * hidden];
-            for (d, &b) in dst.iter_mut().zip(slice.iter()) {
+            for (d, &b) in tmp.iter_mut().zip(slice.iter()) {
                 *d = lut[b as usize];
+            }
+            for &(_, orig) in &order[s..e] {
+                rows[orig * hidden..(orig + 1) * hidden].copy_from_slice(&tmp);
             }
         }
         return Ok(rows);
     }
-    if ids.len() > 512 {
-        rows.par_chunks_mut(hidden)
-            .zip(ids.par_iter())
-            .try_for_each(|(dst, &id)| {
+
+    if unique.len() > 512 {
+        let mut uniq_buf = vec![0f32; unique.len() * hidden];
+        uniq_buf
+            .par_chunks_mut(hidden)
+            .zip(unique.par_iter())
+            .try_for_each(|(dst, &(id, _, _))| {
                 let start = id as usize * row_bytes;
                 let slice = &src[start..start + row_bytes];
                 gguf::dequant::dequantize_into(dtype, slice, dst)
                     .map_err(|e| EngineError::Backend(format!("{prefix} row {id}: {e}")))
             })?;
+        for (ui, &(_, s, e)) in unique.iter().enumerate() {
+            let decoded = &uniq_buf[ui * hidden..(ui + 1) * hidden];
+            for &(_, orig) in &order[s..e] {
+                rows[orig * hidden..(orig + 1) * hidden].copy_from_slice(decoded);
+            }
+        }
     } else {
-        for (i, id) in ids.iter().enumerate() {
-            let start = *id as usize * row_bytes;
+        let mut tmp = vec![0f32; hidden];
+        for &(id, s, e) in &unique {
+            let start = id as usize * row_bytes;
             let slice = &src[start..start + row_bytes];
-            gguf::dequant::dequantize_into(dtype, slice, &mut rows[i * hidden..(i + 1) * hidden])
+            gguf::dequant::dequantize_into(dtype, slice, &mut tmp)
                 .map_err(|e| EngineError::Backend(format!("{prefix} row {id}: {e}")))?;
+            for &(_, orig) in &order[s..e] {
+                rows[orig * hidden..(orig + 1) * hidden].copy_from_slice(&tmp);
+            }
         }
     }
     Ok(rows)
@@ -3145,6 +3459,15 @@ impl ExpertTier {
         self.resident.lock().map(|m| m.len()).unwrap_or(0)
     }
 
+    /// Snapshot of every `(blk_layer, expert)` currently resident in VRAM
+    /// (local GPU 0 + peer GPU 1) for exclusive host RAM placement.
+    pub fn resident_experts(&self) -> HashSet<(usize, usize)> {
+        self.resident
+            .lock()
+            .map(|m| m.keys().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// The resident slot of `(layer, expert)`, bumping its heat.
     fn lookup(&self, layer: usize, expert: usize) -> Option<usize> {
         let slot = match self.grid_lookup(layer, expert) {
@@ -3568,6 +3891,7 @@ impl ExpertTier {
 pub struct CudaBackend {
     options: CudaOptions,
     expert_tier: Mutex<Option<Arc<ExpertTier>>>,
+    host_expert_cache: Mutex<Option<Arc<host_cache::HostExpertCache>>>,
     weights: RwLock<HashMap<String, Arc<CudaWeight>>>,
     kv: RwLock<HashMap<String, Arc<CudaKvLayer>>>,
     /// Per (layer, request) recurrent state of the linear-attention layers.
@@ -3654,6 +3978,7 @@ impl CudaBackend {
             rng: Mutex::new(backend_cpu::SmallRng::new(0x5EED_CAFE)),
             ones: Mutex::new(None),
             expert_tier: Mutex::new(None),
+            host_expert_cache: Mutex::new(None),
             host_locked: std::sync::atomic::AtomicBool::new(false),
             peer_scratch: Mutex::new(None),
             cpu_expert_pairs: std::sync::atomic::AtomicU64::new(0),
@@ -3834,6 +4159,7 @@ impl CudaBackend {
         // step's async fills and reset the step fill budget.
         let can_step_fill = tier.begin_layer(layer)?;
         let meta_table = self.get_expert_meta(prefix, by_expert.len())?;
+        let host_cache = self.host_expert_cache();
 
         let mut gpu = GpuPairs::default();
         // Peer GPU compute batch: GPU1 executes its own experts in local GDDR7!
@@ -3884,9 +4210,18 @@ impl CudaBackend {
             })?;
             let sc = meta.scales;
             let mut resident = tier.lookup(layer, e);
+            let mut resolved_ptr = meta.blob_ptr;
+            let mut resolved_len = meta.blob_len;
+            if resident.is_none() {
+                if let Some(hc) = &host_cache {
+                    let (hp, hl) = hc.get_or_load_pinned(layer, e)?;
+                    resolved_ptr = hp;
+                    resolved_len = hl;
+                }
+            }
             if resident.is_none() && !self.options.cpu_experts {
                 // no CPU tier: the expert is filled now and runs on the GPU
-                resident = tier.miss(layer, e, meta.blob_ptr, meta.blob_len, true, false)?;
+                resident = tier.miss(layer, e, resolved_ptr, resolved_len, true, false)?;
             }
             match resident {
                 Some(slot) if tier.is_peer(slot) => {
@@ -3937,7 +4272,7 @@ impl CudaBackend {
                         let to_peer = peer_dev_opt.is_some() && (stream_rr & 1) == 1;
                         stream_rr += 1;
                         if to_peer {
-                            ptc_blobs.push(meta.blob_ptr as usize);
+                            ptc_blobs.push(resolved_ptr as usize);
                             ptc_is_host.push(1);
                             ptc_scales.extend_from_slice(&sc);
                             ptc_first.push(ptc_tokens.len() as i32);
@@ -3947,7 +4282,7 @@ impl CudaBackend {
                                 ptc_weights.push(w);
                             }
                         } else {
-                            tc_blobs.push(meta.blob_ptr as usize);
+                            tc_blobs.push(resolved_ptr as usize);
                             tc_is_host.push(1);
                             tc_scales.extend_from_slice(&sc);
                             tc_first.push(tc_tokens.len() as i32);
@@ -3959,9 +4294,11 @@ impl CudaBackend {
                         }
                         let _ = tier.miss(layer, e, meta.blob_ptr, meta.blob_len, false, false)?;
                     } else {
-                        cpu_jobs.push((meta.blob_ptr as usize, sc, members.as_slice()));
+                        cpu_jobs.push((resolved_ptr as usize, sc, members.as_slice()));
                         cpu_pairs += members.len();
                         if deferred_fills.len() < max_fills_this_layer {
+                            // Always pass permanent backing `meta.blob_ptr` to async fill worker
+                            // so it remains valid after `host_cache.unpin_all()`.
                             deferred_fills.push((e, meta.blob_ptr, meta.blob_len));
                         } else {
                             // Still count the miss for stats/recent tracking without filling
@@ -4275,6 +4612,13 @@ impl CudaBackend {
             }
         }
         tier.unpin_all();
+        if let Some(hc) = &host_cache {
+            // If large-M TC prefill streamed directly from pinned host slots, wait for stream before unpinning.
+            if !tc_blobs.is_empty() || !ptc_blobs.is_empty() {
+                unsafe { ffi::lk_cuda_stream_synchronize() };
+            }
+            hc.unpin_all();
+        }
         drop(meta_table);
         if self.hy4_profile && layer == 1 {
             eprintln!(
@@ -4591,6 +4935,98 @@ impl CudaBackend {
         }
     }
 
+    /// Return `(gate, up, down)` host-packed raw byte slices for an expert
+    /// loaded from GGUF or `.basalt` under `prefix` (e.g. `blk.0.experts.3`).
+    pub fn host_expert_tri_bytes(
+        &self,
+        prefix: &str,
+    ) -> Result<(bytes::Bytes, bytes::Bytes, bytes::Bytes)> {
+        let get = |s: &str| -> Result<bytes::Bytes> {
+            match &*self.weight(s)? {
+                CudaWeight::HostPacked { data, .. } => Ok(data.clone()),
+                CudaWeight::HostF32 { data, .. } => {
+                    let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    Ok(bytes::Bytes::from(bytes))
+                }
+                _ => Err(EngineError::Backend(format!(
+                    "{s} is not a host expert weight"
+                ))),
+            }
+        };
+        Ok((
+            get(&format!("{prefix}.gate"))?,
+            get(&format!("{prefix}.up"))?,
+            get(&format!("{prefix}.down"))?,
+        ))
+    }
+
+    /// Byte size of one expert tier slot probed from `blk.{first_moe_layer}.experts.0`:
+    /// uses `.blob` if present (`.basalt`), else `gate + up + down` byte length (GGUF).
+    pub fn expert_slot_bytes(&self, first_moe_layer: usize) -> usize {
+        let base = format!("blk.{first_moe_layer}.experts.0");
+        if let Ok(b) = self.weight_blob(&format!("{base}.blob")) {
+            return b.len();
+        }
+        if let Ok((g, u, d)) = self.host_expert_tri_bytes(&base) {
+            return g.len() + u.len() + d.len();
+        }
+        0
+    }
+
+    /// Replace the backing host `Bytes` of a `HostPacked` weight (used after
+    /// exclusive RAM staging) and invalidate cached expert pointer tables.
+    pub fn rebind_host_weight(&self, prefix: &str, new_data: bytes::Bytes) -> Result<()> {
+        let mut weights = self.weights.write().expect("weights");
+        let Some(existing) = weights.get(prefix).cloned() else {
+            return Err(EngineError::MissingWeight(prefix.to_string()));
+        };
+        let updated = match &*existing {
+            CudaWeight::HostPacked {
+                dtype, rows, cols, ..
+            } => Arc::new(CudaWeight::HostPacked {
+                dtype: *dtype,
+                rows: *rows,
+                cols: *cols,
+                data: new_data,
+            }),
+            _ => {
+                return Err(EngineError::Backend(format!(
+                    "{prefix}: rebind_host_weight requires HostPacked"
+                )));
+            }
+        };
+        weights.insert(prefix.to_string(), updated);
+        drop(weights);
+        self.invalidate_expert_meta();
+        Ok(())
+    }
+
+    /// Clear cached per-layer host expert pointer tables after rebinding host buffers.
+    pub fn invalidate_expert_meta(&self) {
+        self.expert_meta.lock().expect("expert_meta").clear();
+    }
+
+    /// Install a bounded Tier-2 RAM LRU/heat cache for non-VRAM experts.
+    pub fn init_host_expert_cache(&self, cache: Arc<host_cache::HostExpertCache>) {
+        *self.host_expert_cache.lock().expect("host_cache") = Some(cache);
+    }
+
+    /// Return the installed Tier-2 host expert cache, if any.
+    pub fn host_expert_cache(&self) -> Option<Arc<host_cache::HostExpertCache>> {
+        self.host_expert_cache.lock().expect("host_cache").clone()
+    }
+
+    /// Snapshot of `(blk_layer, expert)` pairs currently resident in Tier-1 VRAM
+    /// (local GPU 0 + peer GPU 1), for exclusive host RAM placement.
+    pub fn resident_experts(&self) -> HashSet<(usize, usize)> {
+        self.expert_tier
+            .lock()
+            .expect("tier")
+            .as_ref()
+            .map(|t| t.resident_experts())
+            .unwrap_or_default()
+    }
+
     /// (capacity, resident, hits, misses) of the expert tier.
     pub fn expert_tier_stats(&self) -> Option<(usize, usize, usize, usize)> {
         let guard = self.expert_tier.lock().expect("tier");
@@ -4604,11 +5040,10 @@ impl CudaBackend {
         })
     }
 
-    /// Warm the tier from a Basalt routing profile (`<version, layers,
-    /// experts, slots, ranked>` then `ranked` x (`layer`, `expert`) u16).
-    pub fn warm_expert_tier_from_profile(
+    /// Warm the tier with an explicit list of `(blk_layer, expert)` pairs.
+    pub fn warm_expert_tier_pairs(
         &self,
-        path: &std::path::Path,
+        pairs: &[(usize, usize)],
         blob: &dyn Fn(usize, usize) -> Result<(*const u8, usize)>,
     ) -> Result<usize> {
         let tier = self
@@ -4617,38 +5052,23 @@ impl CudaBackend {
             .expect("tier")
             .clone()
             .ok_or_else(|| EngineError::Backend("expert tier not initialized".into()))?;
-        let raw = std::fs::read(path).map_err(EngineError::Io)?;
-        if raw.len() < 20 {
-            return Err(EngineError::Format(format!(
-                "{}: too short for a profile",
-                path.display()
-            )));
-        }
-        let h: Vec<u32> = (0..5)
-            .map(|i| u32::from_le_bytes(raw[4 * i..4 * i + 4].try_into().unwrap()))
-            .collect();
-        let n_ranked = h[4] as usize;
-        if raw.len() < 20 + 4 * n_ranked {
-            return Err(EngineError::Format(format!(
-                "{}: ranked list truncated",
-                path.display()
-            )));
-        }
-        // The profile ranks the 41 MoE layers 0-based (l = 0..40), which are
-        // blk.1..blk.41. The tier is keyed by the blk index that moe_blob_tier
-        // parses from the weight prefix, so store l+1 (and load blk.{l+1}).
-        let pairs: Vec<(usize, usize)> = (0..n_ranked)
-            .map(|i| {
-                let l =
-                    u16::from_le_bytes(raw[20 + 4 * i..22 + 4 * i].try_into().unwrap()) as usize;
-                let e =
-                    u16::from_le_bytes(raw[22 + 4 * i..24 + 4 * i].try_into().unwrap()) as usize;
-                (l + 1, e)
-            })
-            .collect();
-        let n = tier.warm(&pairs, blob)?;
+        let n = tier.warm(pairs, blob)?;
         unsafe { ffi::lk_cuda_synchronize() };
         Ok(n)
+    }
+
+    /// Warm the tier from a Basalt routing profile (`<version, layers,
+    /// experts, slots, ranked>` then `ranked` x (`layer`, `expert`) u16),
+    /// shifting 0-based profile layers by `first_moe_layer` (`1` for Hy4-flash,
+    /// `0` for DeepSeek-V4.1).
+    pub fn warm_expert_tier_from_profile(
+        &self,
+        path: &std::path::Path,
+        first_moe_layer: usize,
+        blob: &dyn Fn(usize, usize) -> Result<(*const u8, usize)>,
+    ) -> Result<usize> {
+        let prof = engine_core::profile::parse_expert_profile(path, first_moe_layer)?;
+        self.warm_expert_tier_pairs(&prof.ranked, blob)
     }
 
     /// A device vector of `n` ones (grown on demand).
@@ -4732,11 +5152,15 @@ impl CudaBackend {
         match w {
             CudaWeight::Packed { dtype, data, .. } if allow_tc => {
                 let dt = match dtype {
-                    QuantType::Q8_0 => Some(8),
-                    QuantType::Q4_0 => Some(2),
-                    QuantType::Q4K => Some(12),
                     QuantType::Nvfp4 => Some(40),
-                    _ => None,
+                    other => {
+                        let id = gguf_dtype_id(*other);
+                        if id >= 0 {
+                            Some(id)
+                        } else {
+                            None
+                        }
+                    }
                 };
                 if let Some(dt) = dt {
                     check(
@@ -4782,10 +5206,10 @@ impl CudaBackend {
                 self.matmul_launch(x_ptr, m, k, w, n, out_ptr)?;
             }
             CudaWeight::Packed {
-                dtype: QuantType::Q8_0 | QuantType::Q4_0,
+                dtype: QuantType::Q8_0 | QuantType::Q4_0 | QuantType::Mxfp4 | QuantType::Iq4Nl,
                 ..
             } => {
-                // Q8_0 and Q4_0 GEMV kernels handle up to 8 rows in a single
+                // Q8_0, Q4_0, MXFP4, and IQ4_NL GEMV kernels handle up to 8 rows in a single
                 // pass, halving weight bandwidth for 5..8-token decode/verify.
                 for c in (0..m).step_by(8) {
                     let mc = (m - c).min(8);
@@ -4889,7 +5313,8 @@ impl CudaBackend {
                 ffi::lk_gemm_f32(x, data.as_ptr(), out, m as i32, k as i32, n as i32)
             },
             CudaWeight::Packed {
-                dtype: dtype @ (QuantType::Q8_0 | QuantType::Q4_0),
+                dtype:
+                    dtype @ (QuantType::Q8_0 | QuantType::Q4_0 | QuantType::Mxfp4 | QuantType::Iq4Nl),
                 data,
                 ..
             } if m <= 8 => match dtype {
@@ -4931,11 +5356,68 @@ impl CudaBackend {
                         n as i32,
                     )
                 },
+                QuantType::Mxfp4 => unsafe {
+                    ffi::lk_cuda_gemv_mxfp4(
+                        x,
+                        data.as_ptr() as *const u8,
+                        out,
+                        m as i32,
+                        k as i32,
+                        n as i32,
+                    )
+                },
+                QuantType::Iq4Nl => unsafe {
+                    ffi::lk_cuda_gemv_iq4_nl(
+                        x,
+                        data.as_ptr() as *const u8,
+                        out,
+                        m as i32,
+                        k as i32,
+                        n as i32,
+                    )
+                },
                 _ => unreachable!(),
             },
             CudaWeight::Packed { dtype, data, .. } if m <= 4 => match dtype {
                 QuantType::Q4K => unsafe {
                     ffi::lk_cuda_gemv_q4_k(
+                        x,
+                        data.as_ptr() as *const u8,
+                        out,
+                        m as i32,
+                        k as i32,
+                        n as i32,
+                    )
+                },
+                QuantType::Q5K => unsafe {
+                    ffi::lk_cuda_gemv_q5_k(
+                        x,
+                        data.as_ptr() as *const u8,
+                        out,
+                        m as i32,
+                        k as i32,
+                        n as i32,
+                    )
+                },
+                QuantType::Q6K => unsafe {
+                    ffi::lk_cuda_gemv_q6_k(
+                        x,
+                        data.as_ptr() as *const u8,
+                        out,
+                        m as i32,
+                        k as i32,
+                        n as i32,
+                    )
+                },
+                QuantType::Iq1S
+                | QuantType::Iq1M
+                | QuantType::Iq2Xxs
+                | QuantType::Iq2Xs
+                | QuantType::Iq2S
+                | QuantType::Iq3Xxs
+                | QuantType::Iq3S => unsafe {
+                    ffi::lk_cuda_gemv_iq(
+                        gguf_dtype_id(*dtype),
                         x,
                         data.as_ptr() as *const u8,
                         out,
@@ -4953,16 +5435,12 @@ impl CudaBackend {
             CudaWeight::Packed { dtype, data, .. } => {
                 // packed weights with more than 4 rows: dequantize the whole
                 // matrix to a scratch and run the F32 GEMM
-                let dt = match dtype {
-                    QuantType::Q8_0 => 8,
-                    QuantType::Q4_0 => 2,
-                    QuantType::Q4K => 12,
-                    other => {
-                        return Err(EngineError::Backend(format!(
-                            "no dequant kernel for {other}"
-                        )))
-                    }
-                };
+                let dt = gguf_dtype_id(*dtype);
+                if dt < 0 {
+                    return Err(EngineError::Backend(format!(
+                        "no dequant kernel for {dtype}"
+                    )));
+                }
                 let scratch = DeviceBuffer::alloc(w.rows() * k)?;
                 check(
                     unsafe {
@@ -4981,7 +5459,462 @@ impl CudaBackend {
         };
         check(r, "matmul")
     }
+    /// Run `x[m, k] @ W[n, k]^T` where `w_ptr` points directly into a pinned
+    /// device buffer (e.g. a Tier-1 `ExpertTier` slot) of packed quant `dtype`.
+    #[allow(clippy::too_many_arguments)]
+    fn matmul_device_ptr(
+        &self,
+        x: &DeviceBuffer,
+        m: usize,
+        k: usize,
+        dtype: QuantType,
+        w_ptr: *const u8,
+        n: usize,
+        profile: engine_core::KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        let out = DeviceBuffer::alloc(m * n)?;
+        let x_ptr = x.as_ptr();
+        let out_ptr = out.as_mut_ptr();
+        let gemv = profile.matmul_kernel(m) == engine_core::MatmulKernel::Gemv;
+        if dtype == QuantType::F32 {
+            let r = if !gemv || m > 4 {
+                unsafe {
+                    ffi::lk_gemm_f32(
+                        x_ptr,
+                        w_ptr as *const f32,
+                        out_ptr,
+                        m as i32,
+                        k as i32,
+                        n as i32,
+                    )
+                }
+            } else if m == 1 && k.is_multiple_of(4) {
+                unsafe {
+                    ffi::lk_cuda_gemv_f32_m1(
+                        x_ptr,
+                        w_ptr as *const f32,
+                        out_ptr,
+                        k as i32,
+                        n as i32,
+                    )
+                }
+            } else {
+                unsafe {
+                    ffi::lk_cuda_gemv_f32(
+                        x_ptr,
+                        w_ptr as *const f32,
+                        out_ptr,
+                        m as i32,
+                        k as i32,
+                        n as i32,
+                    )
+                }
+            };
+            check(r, "matmul_device_ptr f32")?;
+            return Ok(self.tensor(vec![m, n], out));
+        }
+        let allow_tc = !self.no_tc_gemm
+            && match dtype {
+                QuantType::Q8_0 => m >= 24,
+                QuantType::Q4_0 => m >= 32,
+                _ => m >= 16,
+            };
+        if allow_tc {
+            let dt = match dtype {
+                QuantType::Nvfp4 => 40,
+                other => gguf_dtype_id(other),
+            };
+            if dt >= 0 {
+                check(
+                    unsafe {
+                        ffi::lk_gemm_quant_fp16_tc(
+                            dt, w_ptr, x_ptr, out_ptr, m as i32, k as i32, n as i32,
+                        )
+                    },
+                    "matmul_device_ptr tc",
+                )?;
+                return Ok(self.tensor(vec![m, n], out));
+            }
+        }
+        let step = match dtype {
+            QuantType::Q8_0 | QuantType::Q4_0 | QuantType::Mxfp4 | QuantType::Iq4Nl => 8,
+            _ => 4,
+        };
+        for c in (0..m).step_by(step) {
+            let mc = (m - c).min(step);
+            let xp = unsafe { x_ptr.add(c * k) };
+            let op = unsafe { out_ptr.add(c * n) };
+            let r = match dtype {
+                QuantType::Nvfp4 => unsafe {
+                    ffi::lk_cuda_gemv_nvfp4(xp, w_ptr, op, mc as i32, k as i32, n as i32)
+                },
+                QuantType::Q8_0 if mc == 1 && !self.no_m1 => unsafe {
+                    ffi::lk_cuda_gemv_q8_0_m1(xp, w_ptr, op, k as i32, n as i32)
+                },
+                QuantType::Q8_0 => unsafe {
+                    ffi::lk_cuda_gemv_q8_0(xp, w_ptr, op, mc as i32, k as i32, n as i32)
+                },
+                QuantType::Q4_0 => unsafe {
+                    ffi::lk_cuda_gemv_q4_0(xp, w_ptr, op, mc as i32, k as i32, n as i32)
+                },
+                QuantType::Mxfp4 => unsafe {
+                    ffi::lk_cuda_gemv_mxfp4(xp, w_ptr, op, mc as i32, k as i32, n as i32)
+                },
+                QuantType::Iq4Nl => unsafe {
+                    ffi::lk_cuda_gemv_iq4_nl(xp, w_ptr, op, mc as i32, k as i32, n as i32)
+                },
+                QuantType::Q4K => unsafe {
+                    ffi::lk_cuda_gemv_q4_k(xp, w_ptr, op, mc as i32, k as i32, n as i32)
+                },
+                QuantType::Q5K => unsafe {
+                    ffi::lk_cuda_gemv_q5_k(xp, w_ptr, op, mc as i32, k as i32, n as i32)
+                },
+                QuantType::Q6K => unsafe {
+                    ffi::lk_cuda_gemv_q6_k(xp, w_ptr, op, mc as i32, k as i32, n as i32)
+                },
+                QuantType::Iq1S
+                | QuantType::Iq1M
+                | QuantType::Iq2Xxs
+                | QuantType::Iq2Xs
+                | QuantType::Iq2S
+                | QuantType::Iq3Xxs
+                | QuantType::Iq3S => unsafe {
+                    ffi::lk_cuda_gemv_iq(
+                        gguf_dtype_id(dtype),
+                        xp,
+                        w_ptr,
+                        op,
+                        mc as i32,
+                        k as i32,
+                        n as i32,
+                    )
+                },
+                other => {
+                    let dt = gguf_dtype_id(other);
+                    if dt < 0 {
+                        return Err(EngineError::Backend(format!(
+                            "matmul_device_ptr: unsupported dtype {other}"
+                        )));
+                    }
+                    let scratch = DeviceBuffer::alloc(n * k)?;
+                    check(
+                        unsafe {
+                            ffi::lk_cuda_dequant_rows(
+                                dt,
+                                w_ptr,
+                                scratch.as_mut_ptr(),
+                                n as i32,
+                                k as i32,
+                            )
+                        },
+                        "matmul_device_ptr dequant",
+                    )?;
+                    unsafe {
+                        ffi::lk_gemm_f32(xp, scratch.as_ptr(), op, mc as i32, k as i32, n as i32)
+                    }
+                }
+            };
+            check(r, "matmul_device_ptr")?;
+        }
+        Ok(self.tensor(vec![m, n], out))
+    }
+
+    /// Evaluate one STQ-Trellis `PAIR1` v8 expert whose full blob
+    /// `[gate | up | down | suh_g svh_g suh_u svh_u suh_d svh_d]` lives at `base_dev`.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_stq_pair1_expert_device(
+        &self,
+        xe: &DeviceBuffer,
+        n: usize,
+        hidden: usize,
+        ff: usize,
+        limit: f32,
+        base_dev: *const u8,
+        gu_n: u8,
+        up_n: u8,
+        d_n: u8,
+    ) -> Result<DeviceBuffer> {
+        let (Some(gu_r), Some(up_r), Some(d_r)) = (
+            gguf::stq::stq_pair1_rate_idx(gu_n),
+            gguf::stq::stq_pair1_rate_idx(up_n),
+            gguf::stq::stq_pair1_rate_idx(d_n),
+        ) else {
+            return Err(EngineError::Backend(format!(
+                "invalid STQ PAIR1 rates ({gu_n}, {up_n}, {d_n})"
+            )));
+        };
+        let g_bytes = gguf::stq::stq_pair1_trellis_bytes(ff, hidden, gu_r);
+        let u_bytes = gguf::stq::stq_pair1_trellis_bytes(ff, hidden, up_r);
+        let d_bytes = gguf::stq::stq_pair1_trellis_bytes(hidden, ff, d_r);
+        let tail = unsafe { base_dev.add(g_bytes + u_bytes + d_bytes) };
+        let suh_g = tail;
+        let svh_g = unsafe { tail.add(2 * hidden) };
+        let suh_u = unsafe { tail.add(2 * (hidden + ff)) };
+        let svh_u = unsafe { tail.add(2 * (2 * hidden + ff)) };
+        let suh_d = unsafe { tail.add(2 * (2 * hidden + 2 * ff)) };
+        let svh_d = unsafe { tail.add(2 * (2 * hidden + 3 * ff)) };
+
+        let g_buf = DeviceBuffer::alloc(n * ff)?;
+        let u_buf = DeviceBuffer::alloc(n * ff)?;
+        check(
+            unsafe {
+                ffi::lk_cuda_stq_pair1_matvec(
+                    base_dev,
+                    gu_r as i32,
+                    suh_g,
+                    svh_g,
+                    xe.as_ptr(),
+                    g_buf.as_mut_ptr(),
+                    n as i32,
+                    hidden as i32,
+                    ff as i32,
+                )
+            },
+            "stq pair1 gate",
+        )?;
+        check(
+            unsafe {
+                ffi::lk_cuda_stq_pair1_matvec(
+                    base_dev.add(g_bytes),
+                    up_r as i32,
+                    suh_u,
+                    svh_u,
+                    xe.as_ptr(),
+                    u_buf.as_mut_ptr(),
+                    n as i32,
+                    hidden as i32,
+                    ff as i32,
+                )
+            },
+            "stq pair1 up",
+        )?;
+        let g_t = self.tensor(vec![n, ff], g_buf);
+        let u_t = self.tensor(vec![n, ff], u_buf);
+        let act = self.silu_mul_clamped(&g_t, &u_t, limit)?;
+        let act_buf = self.buf(&act)?;
+        let out_buf = DeviceBuffer::alloc(n * hidden)?;
+        check(
+            unsafe {
+                ffi::lk_cuda_stq_pair1_matvec(
+                    base_dev.add(g_bytes + u_bytes),
+                    d_r as i32,
+                    suh_d,
+                    svh_d,
+                    act_buf.as_ptr(),
+                    out_buf.as_mut_ptr(),
+                    n as i32,
+                    ff as i32,
+                    hidden as i32,
+                )
+            },
+            "stq pair1 down",
+        )?;
+        Ok(out_buf)
+    }
+
+    /// Multi-quant 3-tier MoE execution (`VRAM Tier 1 -> RAM Tier 2 -> SSD Tier 3`)
+    /// for GGUF and `.basalt` v5 experts (`MXFP4`, `IQ1`–`IQ4`, `Q4_K`–`Q8_0`, `F32`, ...).
+    /// Each Tier-1 VRAM slot holds contiguous `[gate | up | down]` bytes.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_blob_tier_generic(
+        &self,
+        x: &Arc<DeviceBuffer>,
+        by_expert: &[Vec<(usize, f32)>],
+        prefix: &str,
+        m: usize,
+        hidden: usize,
+        limit: f32,
+        tier: &Arc<ExpertTier>,
+        profile: engine_core::KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        let layer: usize = prefix
+            .trim_start_matches("blk.")
+            .split('.')
+            .next()
+            .unwrap_or("0")
+            .parse()
+            .unwrap_or(0);
+        let _ = tier.begin_layer(layer)?;
+        let host_cache = self.host_expert_cache();
+        let out = DeviceBuffer::zeroed(m * hidden)?;
+        let mut assemble_buf: Vec<u8> = Vec::new();
+
+        for (e, members) in by_expert.iter().enumerate() {
+            if members.is_empty() {
+                continue;
+            }
+            let ep = format!("{prefix}.{e}");
+            let wg_meta = self.weight(&format!("{ep}.gate"))?;
+            let wu_meta = self.weight(&format!("{ep}.up"))?;
+            let wd_meta = self.weight(&format!("{ep}.down"))?;
+            let ff = wg_meta.rows();
+            let (g_dtype, g_bytes) = weight_dtype_and_bytes(&wg_meta);
+            let (u_dtype, u_bytes) = weight_dtype_and_bytes(&wu_meta);
+            let (d_dtype, d_bytes) = weight_dtype_and_bytes(&wd_meta);
+            let is_stq = matches!(g_dtype, QuantType::StqPair1(_));
+            let total_bytes = if is_stq {
+                g_bytes + u_bytes + d_bytes + gguf::stq::stq_pair1_tail_bytes(hidden, ff)
+            } else {
+                g_bytes + u_bytes + d_bytes
+            };
+            let scales = self.weight(&format!("{ep}.scales"))?;
+            let sc = read_expert_scales(&scales)?;
+
+            // Tier-1 VRAM lookup -> on miss, resolve from Tier-2 RAM cache (or Tier-3 SSD) and fill Tier-1.
+            let slot = match tier.lookup(layer, e) {
+                Some(s) => s,
+                None => {
+                    let (src_ptr, src_len) = if let Some(hc) = &host_cache {
+                        hc.get_or_load_pinned(layer, e)?
+                    } else if let Ok(blob) = self.weight_blob(&format!("{ep}.blob")) {
+                        (blob.as_ptr(), blob.len().min(total_bytes))
+                    } else {
+                        let (gb, ub, db) = self.host_expert_tri_bytes(&ep)?;
+                        assemble_buf.clear();
+                        assemble_buf.reserve(total_bytes);
+                        assemble_buf.extend_from_slice(&gb);
+                        assemble_buf.extend_from_slice(&ub);
+                        assemble_buf.extend_from_slice(&db);
+                        (assemble_buf.as_ptr(), assemble_buf.len())
+                    };
+                    tier.miss(layer, e, src_ptr, src_len, true, false)?
+                        .ok_or_else(|| {
+                            EngineError::Backend(format!(
+                                "moe_blob_tier_generic: failed to fill slot for {ep}"
+                            ))
+                        })?
+                }
+            };
+            tier.pin(slot);
+            let base_dev = self.stage_slot(tier, slot)?;
+
+            let n = members.len();
+            let tidx: Vec<i32> = members.iter().map(|&(t, _)| t as i32).collect();
+            let wts: Vec<f32> = members.iter().map(|&(_, w)| w).collect();
+            let d_w = DeviceBuffer::from_slice(&wts)?;
+            let d_t = DeviceBuffer::from_slice_bytemuck(&tidx)?;
+            let rows: Vec<u32> = members.iter().map(|&(t, _)| t as u32).collect();
+            let d_rows = self.host_input_u32(&rows)?;
+            let xe = DeviceBuffer::alloc(n * hidden)?;
+            check(
+                unsafe {
+                    ffi::lk_gather_rows(
+                        x.as_ptr(),
+                        d_rows.as_ptr() as *const i32,
+                        xe.as_mut_ptr(),
+                        n as i32,
+                        hidden as i32,
+                    )
+                },
+                "moe_blob_tier_generic gather",
+            )?;
+
+            let db: Arc<DeviceBuffer> = if let (
+                QuantType::StqPair1(gu_n),
+                QuantType::StqPair1(up_n),
+                QuantType::StqPair1(d_n),
+            ) = (g_dtype, u_dtype, d_dtype)
+            {
+                Arc::new(self.eval_stq_pair1_expert_device(
+                    &xe, n, hidden, ff, limit, base_dev, gu_n, up_n, d_n,
+                )?)
+            } else {
+                let gate_ptr = base_dev;
+                let up_ptr = unsafe { base_dev.add(g_bytes) };
+                let down_ptr = unsafe { base_dev.add(g_bytes + u_bytes) };
+                let g = self.matmul_device_ptr(&xe, n, hidden, g_dtype, gate_ptr, ff, profile)?;
+                let u = self.matmul_device_ptr(&xe, n, hidden, u_dtype, up_ptr, ff, profile)?;
+                let g = if sc[0] != 1.0 {
+                    self.scale(&g, sc[0])?
+                } else {
+                    g
+                };
+                let u = if sc[1] != 1.0 {
+                    self.scale(&u, sc[1])?
+                } else {
+                    u
+                };
+                let act = self.silu_mul_clamped(&g, &u, limit)?;
+                let act_buf = self.buf(&act)?;
+                let d =
+                    self.matmul_device_ptr(act_buf, n, ff, d_dtype, down_ptr, hidden, profile)?;
+                let d = if sc[2] != 1.0 {
+                    self.scale(&d, sc[2])?
+                } else {
+                    d
+                };
+                Arc::clone(self.buf(&d)?)
+            };
+            let weighted = DeviceBuffer::alloc(n * hidden)?;
+            check(
+                unsafe {
+                    ffi::lk_mul_rows(
+                        db.as_ptr(),
+                        d_w.as_ptr(),
+                        weighted.as_mut_ptr(),
+                        n as i32,
+                        hidden as i32,
+                    )
+                },
+                "moe_blob_tier_generic weights",
+            )?;
+            check(
+                unsafe {
+                    ffi::lk_scatter_add(
+                        weighted.as_ptr(),
+                        out.as_mut_ptr(),
+                        d_t.as_ptr() as *const i32,
+                        n as i32,
+                        hidden as i32,
+                    )
+                },
+                "moe_blob_tier_generic scatter",
+            )?;
+            // All kernels reading this slot are enqueued in FIFO order on g_stream;
+            // unpin now so wide prefills work even when active experts > tier slots.
+            tier.unpin_all();
+        }
+        tier.unpin_all();
+        if let Some(hc) = &host_cache {
+            hc.unpin_all();
+        }
+        Ok(self.tensor(vec![m, hidden], out))
+    }
+
+    /// Whether the expert layer under `prefix` uses NVFP4 blobs (Hy4-flash fast path).
+    fn is_nvfp4_blob_layer(&self, prefix: &str) -> bool {
+        if !self.has_weight(&format!("{prefix}.0.blob")) {
+            return false;
+        }
+        matches!(
+            self.weight(&format!("{prefix}.0.gate")),
+            Ok(w) if matches!(
+                &*w,
+                CudaWeight::HostPacked { dtype: QuantType::Nvfp4, .. }
+                    | CudaWeight::Packed { dtype: QuantType::Nvfp4, .. }
+            )
+        )
+    }
 }
+
+fn weight_dtype_and_bytes(w: &CudaWeight) -> (QuantType, usize) {
+    match w {
+        CudaWeight::F32 { rows, cols, .. } | CudaWeight::HostF32 { rows, cols, .. } => {
+            (QuantType::F32, rows * cols * 4)
+        }
+        CudaWeight::Packed {
+            dtype, rows, cols, ..
+        } => {
+            let bs = dtype.block_size();
+            let bpb = dtype.bytes_per_block().unwrap_or(0);
+            (*dtype, rows * (cols / bs) * bpb)
+        }
+        CudaWeight::HostPacked { dtype, data, .. } => (*dtype, data.len()),
+        CudaWeight::PackedQ8R { rows, cols, .. } => (QuantType::Q8_0, rows * (cols / 32) * 34),
+    }
+}
+
+impl CudaBackend {}
 
 /// Whether the expert weight under `prefix` is a packed device tensor.
 fn experts_packed(be: &CudaBackend, prefix: &str) -> bool {
@@ -5075,7 +6008,7 @@ fn expert_tables(be: &CudaBackend, prefix: &str) -> Result<Arc<ExpertTables>> {
                     ..
                 } => {
                     match dtype {
-                        QuantType::Q8_0 | QuantType::Q4K => {}
+                        QuantType::Q8_0 | QuantType::Q4K | QuantType::Mxfp4 | QuantType::Iq4Nl => {}
                         other => {
                             return Err(EngineError::Backend(format!(
                                 "moe: no fused kernel for {other}"
@@ -5096,10 +6029,7 @@ fn expert_tables(be: &CudaBackend, prefix: &str) -> Result<Arc<ExpertTables>> {
         up[e] = up_;
         down[e] = dp;
         dtype = match &**g {
-            CudaWeight::Packed { dtype, .. } => match dtype {
-                QuantType::Q8_0 => 8,
-                _ => 12,
-            },
+            CudaWeight::Packed { dtype, .. } => gguf_dtype_id(*dtype),
             _ => 0,
         };
         ffn = rows;
@@ -5257,7 +6187,7 @@ impl CudaBackend {
                     let ptr = |w: &Arc<CudaWeight>| -> Result<(*const u8, i32)> {
                         match &**w {
                             CudaWeight::Packed { dtype, data, .. } => {
-                                Ok((data.as_ptr() as *const u8, *dtype as i32))
+                                Ok((data.as_ptr() as *const u8, gguf_dtype_id(*dtype)))
                             }
                             _ => Err(EngineError::Backend(
                                 "cuda: shared expert must be packed".into(),
@@ -5451,15 +6381,13 @@ impl ComputeBackend for CudaBackend {
         let packed_ok = self.options.packed
             // the depthwise conv reads f32 taps
             && !prefix.ends_with("conv1d")
-            && matches!(
-                weight.dtype,
-                QuantType::Q8_0 | QuantType::Q4_0 | QuantType::Q4K
-            );
+            && gguf_dtype_id(weight.dtype) >= 0;
         let host_ok = is_host_weight(prefix, self.options.host_experts)
-            && matches!(
-                weight.dtype,
-                QuantType::Q8_0 | QuantType::Nvfp4 | QuantType::E4M3
-            )
+            && (gguf_dtype_id(weight.dtype) >= 0
+                || matches!(
+                    weight.dtype,
+                    QuantType::Nvfp4 | QuantType::E4M3 | QuantType::Mxfp8 | QuantType::StqPair1(_)
+                ))
             && weight.shape.len() == 2;
         let w = if host_ok {
             CudaWeight::HostPacked {
@@ -5483,7 +6411,10 @@ impl ComputeBackend for CudaBackend {
                 cols,
                 data: Arc::new(DeviceBuffer::from_bytes(&q8)?),
             }
-        } else if weight.dtype == QuantType::Nvfp4 && self.options.packed {
+        } else if matches!(weight.dtype, QuantType::Nvfp4 | QuantType::StqPair1(_))
+            && (self.options.packed || matches!(weight.dtype, QuantType::StqPair1(_)))
+            || (weight.dtype == QuantType::E4M3 && prefix.ends_with(".blob"))
+        {
             CudaWeight::Packed {
                 dtype: weight.dtype,
                 rows,
@@ -5572,13 +6503,7 @@ impl ComputeBackend for CudaBackend {
         proj: &'static str,
         weight: &WeightData,
     ) -> Result<bool> {
-        if self.options.host_experts
-            || weight.shape.len() != 3
-            || !matches!(
-                weight.dtype,
-                QuantType::Q8_0 | QuantType::Q4_0 | QuantType::Q4K
-            )
-        {
+        if self.options.host_experts || weight.shape.len() != 3 || gguf_dtype_id(weight.dtype) < 0 {
             return Ok(false);
         }
         let (n_e, ffn, hidden) = (weight.shape[0], weight.shape[1], weight.shape[2]);
@@ -7759,6 +8684,279 @@ impl ComputeBackend for CudaBackend {
         Ok(self.tensor(vec![n_tokens, n_heads * kv_lora], out))
     }
 
+    fn rope_tail_yarn(
+        &self,
+        x: &TensorHandle,
+        positions: &[u32],
+        heads: usize,
+        head_dim: usize,
+        rot_dim: usize,
+        freq_base: f32,
+        freq_scale: f32,
+        ext_factor: f32,
+        beta_fast: f32,
+        beta_slow: f32,
+        n_ctx_orig: usize,
+        inverse: bool,
+    ) -> Result<TensorHandle> {
+        let (t, cols) = x.try_dims2("rope_tail_yarn")?;
+        if cols != heads * head_dim || positions.len() != t {
+            return Err(EngineError::TensorShape(format!(
+                "rope_tail_yarn: shape [{t}, {cols}] vs {heads}x{head_dim} / {} pos",
+                positions.len()
+            )));
+        }
+        let xb = self.buf(x)?;
+        let d_pos = self.host_input_u32(positions)?;
+        let out = DeviceBuffer::alloc(t * cols)?;
+        check(
+            unsafe {
+                ffi::lk_rope_tail_yarn(
+                    xb.as_ptr(),
+                    d_pos.as_ptr() as *const i32,
+                    out.as_mut_ptr(),
+                    t as i32,
+                    heads as i32,
+                    head_dim as i32,
+                    rot_dim as i32,
+                    freq_base,
+                    freq_scale,
+                    ext_factor,
+                    beta_fast,
+                    beta_slow,
+                    n_ctx_orig as i32,
+                    i32::from(inverse),
+                )
+            },
+            "rope_tail_yarn",
+        )?;
+        Ok(self.tensor(vec![t, cols], out))
+    }
+
+    fn dsv41_hc_mixes(
+        &self,
+        mixes: &TensorHandle,
+        scale_prefix: &str,
+        base_prefix: &str,
+        hc: usize,
+        eps: f32,
+        sinkhorn_iters: usize,
+    ) -> Result<(TensorHandle, TensorHandle, TensorHandle)> {
+        let (t, mdim) = mixes.try_dims2("dsv41_hc_mixes")?;
+        let expect = (2 + hc) * hc;
+        if mdim != expect {
+            return Err(EngineError::TensorShape(format!(
+                "dsv41_hc_mixes: expected {expect}, got {mdim}"
+            )));
+        }
+        let mb = self.buf(mixes)?;
+        let sc_w = self.weight(scale_prefix)?;
+        let CudaWeight::F32 { data: sc, .. } = &*sc_w else {
+            return Err(EngineError::MissingWeight(format!("{scale_prefix} (f32)")));
+        };
+        let bs_w = self.weight(base_prefix)?;
+        let CudaWeight::F32 { data: bs, .. } = &*bs_w else {
+            return Err(EngineError::MissingWeight(format!("{base_prefix} (f32)")));
+        };
+        let pre = DeviceBuffer::alloc(t * hc)?;
+        let post = DeviceBuffer::alloc(t * hc)?;
+        let comb = DeviceBuffer::alloc(t * hc * hc)?;
+        check(
+            unsafe {
+                ffi::lk_dsv41_hc_mixes(
+                    mb.as_ptr(),
+                    sc.as_ptr(),
+                    bs.as_ptr(),
+                    pre.as_mut_ptr(),
+                    post.as_mut_ptr(),
+                    comb.as_mut_ptr(),
+                    t as i32,
+                    hc as i32,
+                    eps,
+                    sinkhorn_iters as i32,
+                )
+            },
+            "dsv41_hc_mixes",
+        )?;
+        Ok((
+            self.tensor(vec![t, hc], pre),
+            self.tensor(vec![t, hc], post),
+            self.tensor(vec![t, hc * hc], comb),
+        ))
+    }
+
+    fn dsv41_hc_post(
+        &self,
+        x: &TensorHandle,
+        residual: &TensorHandle,
+        post: &TensorHandle,
+        comb: &TensorHandle,
+        hc: usize,
+    ) -> Result<TensorHandle> {
+        let (t, d) = x.try_dims2("dsv41_hc_post x")?;
+        let xb = self.buf(x)?;
+        let rb = self.buf(residual)?;
+        let pb = self.buf(post)?;
+        let cb = self.buf(comb)?;
+        let out = DeviceBuffer::alloc(t * hc * d)?;
+        check(
+            unsafe {
+                ffi::lk_dsv41_hc_post(
+                    xb.as_ptr(),
+                    rb.as_ptr(),
+                    pb.as_ptr(),
+                    cb.as_ptr(),
+                    out.as_mut_ptr(),
+                    t as i32,
+                    hc as i32,
+                    d as i32,
+                )
+            },
+            "dsv41_hc_post",
+        )?;
+        Ok(self.tensor(vec![t, hc * d], out))
+    }
+
+    fn dsv41_single_kv_attention(
+        &self,
+        q: &TensorHandle,
+        k_raw: &TensorHandle,
+        raw_layer_prefix: &str,
+        sinks_prefix: &str,
+        window: usize,
+        comp_prefix: Option<&str>,
+        comp_selected: Option<&[Vec<i32>]>,
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        let raw_layer = self
+            .kv
+            .read()
+            .expect("kv")
+            .get(raw_layer_prefix)
+            .cloned()
+            .ok_or_else(|| {
+                EngineError::Backend(format!(
+                    "dsv41_single_kv_attention: no KV cache for {raw_layer_prefix}"
+                ))
+            })?;
+        let comp_layer = match comp_prefix {
+            Some(p) => Some(self.kv.read().expect("kv").get(p).cloned().ok_or_else(|| {
+                EngineError::Backend(format!(
+                    "dsv41_single_kv_attention: no compressed KV cache for {p}"
+                ))
+            })?),
+            None => None,
+        };
+        let (n_tokens, q_cols) = q.try_dims2("dsv41_attn q")?;
+        let (_, head_dim) = k_raw.try_dims2("dsv41_attn k_raw")?;
+        let n_heads = q_cols / head_dim;
+        let qb = self.buf(q)?;
+        let kb = self.buf(k_raw)?;
+        let sinks_w = self.weight(sinks_prefix)?;
+        let CudaWeight::F32 { data: sinks, .. } = &*sinks_w else {
+            return Err(EngineError::MissingWeight(format!("{sinks_prefix} (f32)")));
+        };
+        let d_slots = self.host_input_i32(ctx.slot_mapping)?;
+        let d_cu = self.host_input_i32(ctx.cu_seqlens_q)?;
+        let d_lens = self.host_input_i32(ctx.seq_lens)?;
+        let d_tables = self.host_input_i32(ctx.block_tables)?;
+
+        if raw_layer.fp16 {
+            check(
+                unsafe {
+                    ffi::lk_kv_write_single_f16(
+                        kb.as_ptr(),
+                        raw_layer.k.as_mut_ptr() as *mut c_void,
+                        d_slots.as_ptr() as *const i32,
+                        n_tokens as i32,
+                        head_dim as i32,
+                    )
+                },
+                "dsv41 kv_write f16",
+            )?;
+        } else {
+            check(
+                unsafe {
+                    ffi::lk_kv_write_single(
+                        kb.as_ptr(),
+                        raw_layer.k.as_mut_ptr(),
+                        d_slots.as_ptr() as *const i32,
+                        n_tokens as i32,
+                        head_dim as i32,
+                    )
+                },
+                "dsv41 kv_write",
+            )?;
+        }
+
+        let (d_sel, d_nsel, max_sel) = match (comp_layer.as_ref(), comp_selected) {
+            (Some(_), Some(lists)) if !lists.is_empty() => {
+                let max_sel = lists.iter().map(Vec::len).max().unwrap_or(0);
+                if max_sel > 0 {
+                    let mut flat = vec![0i32; lists.len() * max_sel];
+                    let mut counts = vec![0i32; lists.len()];
+                    for (i, l) in lists.iter().enumerate() {
+                        counts[i] = l.len() as i32;
+                        flat[i * max_sel..i * max_sel + l.len()].copy_from_slice(l);
+                    }
+                    (
+                        Some(self.host_input_i32(&flat)?),
+                        Some(self.host_input_i32(&counts)?),
+                        max_sel as i32,
+                    )
+                } else {
+                    (None, None, 0)
+                }
+            }
+            _ => (None, None, 0),
+        };
+        let (comp_ptr, comp_fp16, comp_stride) = match comp_layer.as_ref() {
+            Some(cl) => (
+                cl.k.as_ptr() as *const c_void,
+                i32::from(cl.fp16),
+                (cl.num_kv_heads * cl.head_dim) as i32,
+            ),
+            None => (std::ptr::null(), 0, 0),
+        };
+        let sel_ptr = d_sel
+            .as_ref()
+            .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32);
+        let nsel_ptr = d_nsel
+            .as_ref()
+            .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32);
+        let out = DeviceBuffer::alloc(n_tokens * q_cols)?;
+        check(
+            unsafe {
+                ffi::lk_dsv41_attention(
+                    qb.as_ptr(),
+                    raw_layer.k.as_ptr() as *const c_void,
+                    i32::from(raw_layer.fp16),
+                    comp_ptr,
+                    comp_fp16,
+                    comp_stride,
+                    sinks.as_ptr(),
+                    d_cu.as_ptr() as *const i32,
+                    d_lens.as_ptr() as *const i32,
+                    ctx.seq_lens.len() as i32,
+                    d_tables.as_ptr() as *const i32,
+                    ctx.max_blocks_per_seq as i32,
+                    raw_layer.block_size as i32,
+                    n_heads as i32,
+                    head_dim as i32,
+                    1.0 / (head_dim as f32).sqrt(),
+                    window as i32,
+                    sel_ptr,
+                    nsel_ptr,
+                    max_sel,
+                    n_tokens as i32,
+                    out.as_mut_ptr(),
+                )
+            },
+            "dsv41_attention",
+        )?;
+        Ok(self.tensor(vec![n_tokens, q_cols], out))
+    }
+
     fn kv_write_rows(&self, layer_prefix: &str, rows: &TensorHandle, slots: &[i32]) -> Result<()> {
         let layer = self
             .kv
@@ -7955,7 +9153,7 @@ impl ComputeBackend for CudaBackend {
                                 *cols as i32,
                             )
                         },
-                        QuantType::Q8_0 | QuantType::Q4_0 | QuantType::Q4K => unsafe {
+                        other if crate::gguf_dtype_id(*other) >= 0 => unsafe {
                             ffi::lk_cuda_dequant_rows(
                                 crate::gguf_dtype_id(*dtype),
                                 data.as_ptr() as *const u8,
@@ -8088,7 +9286,11 @@ impl ComputeBackend for CudaBackend {
         let x = Arc::new(self.buf(input)?);
         let tier = self.expert_tier.lock().expect("tier").clone();
         if let Some(tier) = tier {
-            return self.moe_blob_tier(&x, &by_expert, prefix, m, hidden, limit, &tier);
+            if self.is_nvfp4_blob_layer(prefix) {
+                return self.moe_blob_tier(&x, &by_expert, prefix, m, hidden, limit, &tier);
+            }
+            return self
+                .moe_blob_tier_generic(&x, &by_expert, prefix, m, hidden, limit, &tier, profile);
         }
         if self.host_locked.load(std::sync::atomic::Ordering::Relaxed)
             && self.has_weight(&format!("{prefix}.0.blob"))
@@ -8125,7 +9327,55 @@ impl ComputeBackend for CudaBackend {
                 },
                 "moe_blob gather",
             )?;
-            if self.has_weight(&format!("{ep}.blob")) && n <= 16 {
+            let wg_meta = self.weight(&format!("{ep}.gate"))?;
+            let wu_meta = self.weight(&format!("{ep}.up"))?;
+            let wd_meta = self.weight(&format!("{ep}.down"))?;
+            let (g_dt, _) = weight_dtype_and_bytes(&wg_meta);
+            let (u_dt, _) = weight_dtype_and_bytes(&wu_meta);
+            let (d_dt, _) = weight_dtype_and_bytes(&wd_meta);
+            if let (
+                QuantType::StqPair1(gu_n),
+                QuantType::StqPair1(up_n),
+                QuantType::StqPair1(d_n),
+            ) = (g_dt, u_dt, d_dt)
+            {
+                let blob = self.upload(&self.weight(&format!("{ep}.blob"))?)?;
+                let bptr = match &*blob {
+                    CudaWeight::Packed { data, .. } => data.as_ptr() as *const u8,
+                    _ => unreachable!(),
+                };
+                let ff = wg_meta.rows();
+                let db = self.eval_stq_pair1_expert_device(
+                    &xe, n, hidden, ff, limit, bptr, gu_n, up_n, d_n,
+                )?;
+                let weighted = DeviceBuffer::alloc(n * hidden)?;
+                check(
+                    unsafe {
+                        ffi::lk_mul_rows(
+                            db.as_ptr(),
+                            d_w.as_ptr(),
+                            weighted.as_mut_ptr(),
+                            n as i32,
+                            hidden as i32,
+                        )
+                    },
+                    "moe_blob stq weights",
+                )?;
+                check(
+                    unsafe {
+                        ffi::lk_scatter_add(
+                            weighted.as_ptr(),
+                            out.as_mut_ptr(),
+                            d_t.as_ptr() as *const i32,
+                            n as i32,
+                            hidden as i32,
+                        )
+                    },
+                    "moe_blob stq scatter",
+                )?;
+                continue;
+            }
+            if self.has_weight(&format!("{ep}.blob")) && g_dt == QuantType::Nvfp4 && n <= 16 {
                 // one upload of [gate | up | down], one kernel per 4 rows
                 let blob = self.upload(&self.weight(&format!("{ep}.blob"))?)?;
                 let bptr = match &*blob {
@@ -8976,7 +10226,8 @@ impl ComputeBackend for CudaBackend {
         unsafe { ffi::lk_cuda_synchronize() };
     }
     fn stats(&self) -> Vec<(String, u64)> {
-        self.expert_tier_stats()
+        let mut out = self
+            .expert_tier_stats()
             .map(|(cap, res, hits, misses)| {
                 vec![
                     ("tier_slots".into(), cap as u64),
@@ -9010,7 +10261,18 @@ impl ComputeBackend for CudaBackend {
                     }),
                 ]
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(hc) = self.host_expert_cache() {
+            let st = hc.stats();
+            out.push(("ram_tier_slots".into(), st.capacity as u64));
+            out.push(("ram_tier_resident".into(), st.resident as u64));
+            out.push(("ram_tier_hits".into(), st.hits));
+            out.push(("ram_tier_misses".into(), st.misses));
+            out.push(("ssd_reads".into(), st.ssd_reads));
+            out.push(("ssd_bytes".into(), st.ssd_bytes));
+            out.push(("ram_tier_evictions".into(), st.evictions));
+        }
+        out
     }
     fn register_host_memory(&self, ptr: *const u8, len: usize) -> Result<()> {
         check(
@@ -11953,14 +13215,283 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn cuda_mxfp4_and_iq_quant_match_cpu() {
+        let Ok(b) = CudaBackend::new(CudaOptions {
+            packed: true,
+            ..Default::default()
+        }) else {
+            return;
+        };
+        let rows = 32usize;
+        let cols = 512usize;
+        let types = [
+            QuantType::Mxfp4,
+            QuantType::Iq4Nl,
+            QuantType::Q5K,
+            QuantType::Q6K,
+            QuantType::Iq2Xxs,
+            QuantType::Iq2Xs,
+            QuantType::Iq2S,
+            QuantType::Iq3Xxs,
+            QuantType::Iq3S,
+            QuantType::Iq1S,
+            QuantType::Iq1M,
+        ];
+        for (idx, qt) in types.into_iter().enumerate() {
+            let bs = qt.block_size();
+            let bpb = qt.bytes_per_block().unwrap();
+            let nblocks = rows * (cols / bs);
+            let mut raw = vec![0u8; nblocks * bpb];
+            let mut s = 0x517cc1b727220a95u64 ^ ((idx as u64 + 1) * 0x9e3779b97f4a7c15);
+            for byte in raw.iter_mut() {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *byte = (s >> 33) as u8;
+            }
+            // Keep scales finite and well-conditioned for FP16 TC GEMM testing
+            match qt {
+                QuantType::Mxfp4 => {
+                    for blk in raw.chunks_mut(bpb) {
+                        blk[0] = 120 + (blk[0] & 0x0f);
+                    }
+                }
+                QuantType::Q6K => {
+                    for blk in raw.chunks_mut(bpb) {
+                        blk[208] = 0x00;
+                        blk[209] = 0x34; // d = 0.25
+                    }
+                }
+                QuantType::Iq1M => {
+                    for blk in raw.chunks_mut(bpb) {
+                        // Put moderate f16 d (~0.25 -> 0x3400) in high nibbles of sc[0..4]
+                        blk[49] &= 0x0f;
+                        blk[51] &= 0x0f;
+                        blk[53] = (blk[53] & 0x0f) | 0x40;
+                        blk[55] = (blk[55] & 0x0f) | 0x30;
+                    }
+                }
+                QuantType::Q5K => {
+                    for blk in raw.chunks_mut(bpb) {
+                        blk[0] = 0x00;
+                        blk[1] = 0x34;
+                        blk[2] = 0x00;
+                        blk[3] = 0x30;
+                    }
+                }
+                _ => {
+                    for blk in raw.chunks_mut(bpb) {
+                        blk[0] = 0x00;
+                        blk[1] = 0x34; // d = 0.25
+                    }
+                }
+            }
+            let mut ref_w = vec![0f32; rows * cols];
+            gguf::dequant::dequantize_into(qt, &raw, &mut ref_w).unwrap();
+
+            // 1. Direct GPU dequant matches gguf::dequant bit-closely
+            let d_raw = DeviceBuffer::from_bytes(&raw).unwrap();
+            let d_out = DeviceBuffer::alloc(rows * cols).unwrap();
+            check(
+                unsafe {
+                    ffi::lk_cuda_dequant_rows(
+                        gguf_dtype_id(qt),
+                        d_raw.as_ptr() as *const u8,
+                        d_out.as_mut_ptr(),
+                        rows as i32,
+                        cols as i32,
+                    )
+                },
+                "test dequant",
+            )
+            .unwrap();
+            let gpu_w = d_out.to_vec(rows * cols).unwrap();
+            let dq_err = maxdiff(&gpu_w, &ref_w);
+            assert!(dq_err < 1e-5, "{qt}: dequant maxdiff={dq_err}");
+
+            // 2. Linear matmul across m=1 (decode GEMV), m=3 (multi-row GEMV), and m=20 (FP16 TC GEMM)
+            let name = format!("test_quant_{idx}");
+            b.load_weight(
+                &name,
+                WeightData::new(vec![rows, cols], qt, bytes::Bytes::from(raw)).unwrap(),
+            )
+            .unwrap();
+            for m in [1usize, 3, 20] {
+                let x: Vec<f32> = (0..m * cols)
+                    .map(|i| ((i as f32) * 0.019 + 0.1).sin() * 0.25)
+                    .collect();
+                let mut ref_y = vec![0f32; m * rows];
+                for t in 0..m {
+                    for r in 0..rows {
+                        let mut acc = 0f32;
+                        for c in 0..cols {
+                            acc += x[t * cols + c] * ref_w[r * cols + c];
+                        }
+                        ref_y[t * rows + r] = acc;
+                    }
+                }
+                let gx = b.host_tensor(m, cols, x).unwrap();
+                let gy = b
+                    .linear(&gx, &name, KernelDispatchProfile::HighThroughputBatched)
+                    .unwrap();
+                let got_y = b.get_floats(&gy).unwrap();
+                let max_ref = ref_y.iter().fold(1.0f32, |a, v| a.max(v.abs()));
+                let err = maxdiff(&got_y, &ref_y) / max_ref;
+                let tol = if m >= 16 { 5e-3 } else { 1e-4 };
+                assert!(err < tol, "{qt} m={m}: rel err {err} >= {tol}");
+            }
+        }
+    }
+
+    #[test]
+    fn cuda_stq_pair1_matches_cpu() {
+        let Ok(b) = CudaBackend::new(CudaOptions {
+            packed: true,
+            ..Default::default()
+        }) else {
+            return;
+        };
+        let (n_embd, n_ff) = (256usize, 128usize);
+        let mut s = 0x5A5A_1234_9999_0001u64;
+        let mut next_u8 = || -> u8 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as u8
+        };
+        for (eid, (gu_r, up_r, d_r)) in [(0u8, 4u8, 12u8), (5u8, 12u8, 20u8)]
+            .into_iter()
+            .enumerate()
+        {
+            let gu_n = gguf::stq::stq_pair1_n(gu_r) as u8;
+            let up_n = gguf::stq::stq_pair1_n(up_r) as u8;
+            let d_n = gguf::stq::stq_pair1_n(d_r) as u8;
+            let g_b = gguf::stq::stq_pair1_trellis_bytes(n_ff, n_embd, gu_r);
+            let u_b = gguf::stq::stq_pair1_trellis_bytes(n_ff, n_embd, up_r);
+            let d_b = gguf::stq::stq_pair1_trellis_bytes(n_embd, n_ff, d_r);
+            let total = gguf::stq::stq_pair1_expert_blob_bytes(n_embd, n_ff, gu_r, up_r, d_r);
+            let mut blob = vec![0u8; total];
+            for byte in &mut blob[..g_b + u_b + d_b] {
+                *byte = next_u8();
+            }
+            for (i, ch) in blob[g_b + u_b + d_b..]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let sign = if i % 3 == 0 { -1.0f32 } else { 1.0f32 };
+                let v = sign * (0.04 + 0.01 * ((i % 7) as f32));
+                ch.copy_from_slice(&gguf::dequant::f32_to_f16(v).to_le_bytes());
+            }
+            let blob_bytes = bytes::Bytes::from(blob.clone());
+            let prefix = format!("blk.{eid}.experts");
+            let ep = format!("{prefix}.0");
+            b.load_weight(
+                &format!("{ep}.gate"),
+                WeightData::new(
+                    vec![n_ff, n_embd],
+                    QuantType::StqPair1(gu_n),
+                    blob_bytes.slice(0..g_b),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            b.load_weight(
+                &format!("{ep}.up"),
+                WeightData::new(
+                    vec![n_ff, n_embd],
+                    QuantType::StqPair1(up_n),
+                    blob_bytes.slice(g_b..g_b + u_b),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            b.load_weight(
+                &format!("{ep}.down"),
+                WeightData::new(
+                    vec![n_embd, n_ff],
+                    QuantType::StqPair1(d_n),
+                    blob_bytes.slice(g_b + u_b..g_b + u_b + d_b),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            b.load_weight(
+                &format!("{ep}.blob"),
+                WeightData::new(vec![1, total], QuantType::E4M3, blob_bytes).unwrap(),
+            )
+            .unwrap();
+            let ones: Vec<u8> = [1.0f32; 4].iter().flat_map(|v| v.to_le_bytes()).collect();
+            b.load_weight(
+                &format!("{ep}.scales"),
+                WeightData::new(vec![4], QuantType::F32, bytes::Bytes::from(ones)).unwrap(),
+            )
+            .unwrap();
+
+            for m in [1usize, 4, 20] {
+                let x: Vec<f32> = (0..m * n_embd)
+                    .map(|i| ((i as f32) * 0.053 + 0.1).sin() * 0.35)
+                    .collect();
+                let mut ref_out = vec![0f32; m * n_embd];
+                gguf::stq::stq_pair1_expert_ref(
+                    &blob,
+                    gu_r,
+                    up_r,
+                    d_r,
+                    &x,
+                    m,
+                    n_embd,
+                    n_ff,
+                    10.0,
+                    &mut ref_out,
+                );
+                let gx = b.host_tensor(m, n_embd, x).unwrap();
+                let ids = vec![0u32; m];
+                let wts = vec![1.0f32; m];
+                let gy = b
+                    .moe_blob(
+                        &gx,
+                        &prefix,
+                        &ids,
+                        &wts,
+                        10.0,
+                        KernelDispatchProfile::HighThroughputBatched,
+                    )
+                    .unwrap();
+                let got = b.get_floats(&gy).unwrap();
+                let max_ref = ref_out.iter().fold(1e-6f32, |a, v| a.max(v.abs()));
+                let rel = maxdiff(&got, &ref_out) / max_ref;
+                let tol = if m >= 16 { 5e-3 } else { 5e-4 };
+                eprintln!("cuda stq pair1 ({gu_r},{up_r},{d_r}) m={m:2}: rel={rel:.3e}");
+                assert!(
+                    rel < tol,
+                    "cuda stq pair1 ({gu_r},{up_r},{d_r}) m={m}: rel={rel:.3e} >= {tol}"
+                );
+            }
+        }
+    }
 }
 
-/// ggml type ids of the packed types `lk_dequant_rows` reads.
+/// ggml type ids of the packed types `lk_dequant_rows` / `lk_gemm_quant_fp16_tc` read.
 pub(crate) fn gguf_dtype_id(t: QuantType) -> i32 {
     match t {
         QuantType::Q4_0 => 2,
         QuantType::Q8_0 => 8,
         QuantType::Q4K => 12,
+        QuantType::Q5K => 13,
+        QuantType::Q6K => 14,
+        QuantType::Iq2Xxs => 16,
+        QuantType::Iq2Xs => 17,
+        QuantType::Iq3Xxs => 18,
+        QuantType::Iq1S => 19,
+        QuantType::Iq4Nl => 20,
+        QuantType::Iq3S => 21,
+        QuantType::Iq2S => 22,
+        QuantType::Iq1M => 29,
+        QuantType::Mxfp4 => 39,
         _ => -1,
     }
 }

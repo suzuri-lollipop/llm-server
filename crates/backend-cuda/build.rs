@@ -29,12 +29,57 @@ fn find_cuda() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.join("bin/nvcc").exists())
 }
 
+/// Auto-detect local GPU compute capability via `nvidia-smi`, falling back to
+/// a fat binary covering both Ampere (`sm_86`, e.g. RTX 3090) and Blackwell
+/// (`sm_120a`, e.g. RTX PRO 4000/6000 Blackwell).
+fn detect_cuda_arches() -> String {
+    let default_multi = "compute_86,code=sm_86;compute_120a,code=sm_120a".to_string();
+    let Ok(out) = Command::new("nvidia-smi")
+        .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+        .output()
+    else {
+        return default_multi;
+    };
+    if !out.status.success() {
+        return default_multi;
+    }
+    let mut specs: Vec<String> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let s = line.trim();
+        let Some((maj_s, min_s)) = s.split_once('.') else {
+            continue;
+        };
+        let (Ok(maj), Ok(min)) = (maj_s.parse::<u32>(), min_s.parse::<u32>()) else {
+            continue;
+        };
+        let code = maj * 10 + min;
+        // Hopper (90) and Blackwell (100/120) need the `a` suffix for
+        // architecture-accelerated PTX instructions (e.g. `cvt.rn.f16x2.e2m1x2`).
+        let suffix = if matches!(code, 90 | 100 | 120 | 121) {
+            "a"
+        } else {
+            ""
+        };
+        let spec = format!("compute_{code}{suffix},code=sm_{code}{suffix}");
+        if !specs.contains(&spec) {
+            specs.push(spec);
+        }
+    }
+    if specs.is_empty() {
+        default_multi
+    } else {
+        specs.join(";")
+    }
+}
+
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(cuda_kernels)");
     println!("cargo:rerun-if-changed=kernels/lk_cuda.cu");
     println!("cargo:rerun-if-changed=kernels/lk_cuda.h");
+    println!("cargo:rerun-if-changed=kernels/lk_iq_grids.cuh");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=LK_CUDA_ARCHES");
     println!("cargo:rerun-if-env-changed=LK_CUDA_DISABLE");
     if env::var("LK_CUDA_DISABLE").is_ok() {
         eprintln!("backend-cuda: kernels disabled by LK_CUDA_DISABLE");
@@ -48,8 +93,7 @@ fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
     let obj = out.join("lk_cuda.o");
     let lib = out.join("liblk_cuda.a");
-    let arches =
-        env::var("LK_CUDA_ARCHES").unwrap_or_else(|_| "compute_120a,code=sm_120a".to_string());
+    let arches = env::var("LK_CUDA_ARCHES").unwrap_or_else(|_| detect_cuda_arches());
     let mut cmd = Command::new(&nvcc);
     cmd.arg("-O3")
         .arg("-std=c++17")

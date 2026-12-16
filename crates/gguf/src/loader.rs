@@ -277,6 +277,8 @@ const NORM_ROPE_ARCHS: &[&str] = &[
     "arctic",
     "deepseek",
     "deepseek2",
+    "deepseek4",
+    "deepseek41",
     "granite",
     "granite_moe",
     "chameleon",
@@ -338,6 +340,9 @@ pub fn read_model_config(file: &GgufFile) -> Result<ModelConfig> {
         .to_string();
     if arch == crate::hy4::ARCH {
         return Ok(crate::hy4::read_config(file)?.model);
+    }
+    if arch == crate::deepseek41::ARCH {
+        return Ok(crate::deepseek41::read_config(file)?.model);
     }
     let ak = |name: &str| file.arch_key(name);
     let u = |name: &str, default: usize| -> Result<usize> {
@@ -436,6 +441,7 @@ pub fn read_model_config(file: &GgufFile) -> Result<ModelConfig> {
         tie_word_embeddings: !has_output,
         qwen4,
         hy4: None,
+        deepseek41: None,
     })
 }
 
@@ -644,6 +650,9 @@ impl GgufLoader {
         if arch == crate::hy4::ARCH {
             return inspect_hy4(file);
         }
+        if arch == crate::deepseek41::ARCH {
+            return inspect_deepseek41(&shards);
+        }
         let scheduler = default_scheduler_config(&model);
         let mut config = EngineConfig::new(model, scheduler);
         config.kv_cache_dtype = "f32".into();
@@ -718,6 +727,12 @@ impl GgufLoader {
             if _info.arch == crate::hy4::ARCH {
                 for t in &file.tensors {
                     n += crate::hy4::load_tensor(file, t, &_info.config.model, backend)?;
+                }
+                continue;
+            }
+            if _info.arch == crate::deepseek41::ARCH {
+                for t in &file.tensors {
+                    n += crate::deepseek41::load_tensor(file, t, &_info.config.model, backend)?;
                 }
                 continue;
             }
@@ -819,6 +834,41 @@ fn inspect_hy4(file: &GgufFile) -> Result<GgufModelInfo> {
         path: file.path.clone(),
         shard_paths: vec![file.path.clone()],
         arch: crate::hy4::ARCH.to_string(),
+        config,
+        tokenizer,
+        weights,
+        num_expert_tensors_split: split,
+    })
+}
+
+/// `inspect` for a (possibly multi-shard) `deepseek41` GGUF model.
+fn inspect_deepseek41(shards: &[GgufFile]) -> Result<GgufModelInfo> {
+    let file0 = &shards[0];
+    let config = crate::deepseek41::read_config(file0)?;
+    let tokenizer = read_tokenizer_meta(file0);
+    let mut weights = HashMap::new();
+    let mut split = 0usize;
+    for shard in shards {
+        for t in &shard.tensors {
+            let qt = t.quant_type().ok_or_else(|| {
+                EngineError::Format(format!(
+                    "{}: unsupported tensor type {}",
+                    t.name,
+                    t.ggml_type.name()
+                ))
+            })?;
+            for (name, _) in crate::deepseek41::weight_names(t, &config.model)? {
+                weights.insert(name, (t.name.clone(), qt));
+            }
+            if t.name.ends_with("_exps.weight") {
+                split += 1;
+            }
+        }
+    }
+    Ok(GgufModelInfo {
+        path: file0.path.clone(),
+        shard_paths: shards.iter().map(|s| s.path.clone()).collect(),
+        arch: crate::deepseek41::ARCH.to_string(),
         config,
         tokenizer,
         weights,

@@ -167,3 +167,25 @@ python3 refs/llama.cpp/convert_hf_to_gguf.py models/Qwen4-35B-A3B --outfile mode
 * **リカレント状態の残留**: 終了した要求の DeltaNet 状態・conv 履歴を破棄していなかった (メモリリーク)。`verify sched` は要求 ID を再利用するため、残留状態が偽の不一致 (|Δ| ≈ 1〜6) を出していた。両エンジンで終了時に `reset_recurrent_state` を呼ぶように修正。
 
 開発用ツール: `cargo run -p gguf --example dump -- <file.gguf> [--tensors|--shards]` (メタデータ・テンソル一覧)、`cargo run -p llm-tokenizer --example tokenize -- <file.gguf>` (トークン ID、`--template` でチャットテンプレートを書き出し)、`refs/oracle/llama_tokenize` (llama.cpp 側のトークナイザ、`LLAMA_ORACLE_SPECIAL=1` で特殊トークンを解析)。
+
+---
+
+## 8. DeepSeek-V4.1-Flash-1214 (`deepseek41`, 2026-12-16)
+
+763B 総パラメータ（MoE 552B + Engram 196.6B、全 48 層 MoE / 512 エキスパート / top-8）の `deepseek41` アーキテクチャをクリーンルーム仕様書（`docs/ir/05-deepseek41.md`・`docs/ir/06-quant-and-stq.md`）に基づき実装済み。
+
+### 対応配布マトリクス（4 作者）
+
+| 軸 | `.basalt` | `.gguf` | 対応状況 |
+| :-- | :-- | :-- | :-- |
+| 公式・定番・安定 | `jesdga/DeepSeek-V4.1-Flash-1214-Basalt` (v5 / MXFP4・IQ・MXFP8 Engram) | `unsloth/DeepSeek-V4.1-Flash-1214-GGUF` (UD-Q2_K_XL / IQ3 / IQ2 / IQ1) | **実装・合成検証済み** |
+| 速度・精度 | `Xylolabs/DeepSeek-V4.1-Flash-1214-Basalt` (v8 `STQ-Trellis PAIR1`, 1.5〜4.0 bpw) | `AtomicChat/DeepSeek-V4.1-Flash-1214-GGUF` & `GSQ-RCO-GGUF` | **実装・合成検証済み** |
+
+### 検証ゲート結果（合成 6 層 `deepseek41` + 合成 `.basalt` v8 STQ + `dequant_oracle`）
+
+- `dequant_oracle`: `MXFP4`, `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `IQ1_M`, `Q5_K`, `Q6_K` を含む全 23 型が `refs/oracle/ggml_dequant` と **`max rel 0e0`** 一致。
+- `deepseek41_matches_llama_cpp`: `2tok-f32` **2.623e-6** / `24tok-f32` **1.907e-6** / `Q8_0`・`MXFP4` 全ステップ `argmax_mm=0`。
+- `deepseek41_scheduler_and_cuda_parity`: chunked prefill (`cap=5`) + 2 系列バッチ **`0.000e0`** (bit-identical)、CUDA ⇄ CPU F32 **1.187e-3** / MXFP4 **4.335e-3** (`argmax_mm=0`)。
+- `deepseek41_three_tier_offload_and_prof_parity`: 排他的 VRAM/RAM 配置 + 3 階層 SSD オフロード + `.prof` 採取/ウォームアップ、3-tier vs full GPU **`0.000e0`** (bit-identical) / vs CPU **4.335e-3** (`argmax_mm=0`)。
+- `deepseek41_basalt_v8_stq_pair1_and_mxfp8_engram_end_to_end`: `.basalt` v2 コンテナ + `experts.layout` v8 可変ビット幅 `STQ-Trellis PAIR1` + `MXFP8` (type 43) Engram + 3 階層 CUDA ⇄ AVX2 `q15` CPU **1.331e-4** (`argmax_mm=0`)。
+- マルチアーキ CUDA ビルド: `LK_CUDA_ARCHES="compute_86,code=sm_86;compute_120a,code=sm_120a"` により Ampere (`sm_86`, RTX 3090) と Blackwell (`sm_120a`, RTX PRO 4000 / 6000) の両方でビルド・検証済み。

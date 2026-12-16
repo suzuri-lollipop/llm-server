@@ -297,6 +297,78 @@ impl ComputeBackend for Traced {
     ) -> Result<TensorHandle> {
         tr!(self, "gated_delta_net", q, k, v, lp => self.inner.gated_delta_net(lp, q, k, v, g, b, ctx))
     }
+    fn rope_tail(
+        &self,
+        x: &TensorHandle,
+        positions: &[u32],
+        heads: usize,
+        head_dim: usize,
+        rot_dim: usize,
+        theta: f32,
+    ) -> Result<TensorHandle> {
+        tr!(self, "rope_tail", x, heads, head_dim, rot_dim =>
+            self.inner.rope_tail(x, positions, heads, head_dim, rot_dim, theta))
+    }
+    fn rope_tail_yarn(
+        &self,
+        x: &TensorHandle,
+        positions: &[u32],
+        heads: usize,
+        head_dim: usize,
+        rot_dim: usize,
+        freq_base: f32,
+        freq_scale: f32,
+        ext_factor: f32,
+        beta_fast: f32,
+        beta_slow: f32,
+        n_ctx_orig: usize,
+        inverse: bool,
+    ) -> Result<TensorHandle> {
+        tr!(self, "rope_tail_yarn", x, heads, head_dim, rot_dim, inverse =>
+        self.inner.rope_tail_yarn(
+            x, positions, heads, head_dim, rot_dim,
+            freq_base, freq_scale, ext_factor, beta_fast, beta_slow, n_ctx_orig, inverse,
+        ))
+    }
+    fn dsv41_hc_mixes(
+        &self,
+        mixes: &TensorHandle,
+        scale_prefix: &str,
+        base_prefix: &str,
+        hc: usize,
+        eps: f32,
+        sinkhorn_iters: usize,
+    ) -> Result<(TensorHandle, TensorHandle, TensorHandle)> {
+        self.inner
+            .dsv41_hc_mixes(mixes, scale_prefix, base_prefix, hc, eps, sinkhorn_iters)
+    }
+    fn dsv41_hc_post(
+        &self,
+        x: &TensorHandle,
+        residual: &TensorHandle,
+        post: &TensorHandle,
+        comb: &TensorHandle,
+        hc: usize,
+    ) -> Result<TensorHandle> {
+        tr!(self, "dsv41_hc_post", x, residual, post, comb, hc =>
+            self.inner.dsv41_hc_post(x, residual, post, comb, hc))
+    }
+    fn dsv41_single_kv_attention(
+        &self,
+        q: &TensorHandle,
+        k_raw: &TensorHandle,
+        raw_layer_prefix: &str,
+        sinks_prefix: &str,
+        window: usize,
+        comp_prefix: Option<&str>,
+        comp_selected: Option<&[Vec<i32>]>,
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        tr!(self, "dsv41_single_kv_attention", q, k_raw, raw_layer_prefix =>
+        self.inner.dsv41_single_kv_attention(
+            q, k_raw, raw_layer_prefix, sinks_prefix, window, comp_prefix, comp_selected, ctx,
+        ))
+    }
     fn allocate_kv_cache(
         &self,
         p: &str,

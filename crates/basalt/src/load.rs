@@ -91,6 +91,42 @@ fn pin_thread_to_cpu(cpu: usize) {
 }
 
 impl Pack {
+    /// Total byte size of the pack's `"experts"` section (`0` if absent).
+    pub fn experts_section_bytes(&self) -> usize {
+        self.file
+            .section("experts")
+            .map(|s| s.bytes as usize)
+            .unwrap_or(0)
+    }
+
+    /// File byte `(offset, length)` of one expert inside the `.basalt` file,
+    /// used by Tier-3 SSD offload to advise `POSIX_FADV_DONTNEED` after cold reads.
+    pub fn expert_file_range(&self, blk_layer: usize, expert: usize) -> Option<(u64, u64)> {
+        let sec = self.file.section("experts")?;
+        let layer = self.experts_layout.iter().find(|l| l.layer == blk_layer)?;
+        let (rel, bytes, _, _, _) = layer.expert_spec(expert);
+        Some((sec.offset + layer.offset + rel, bytes))
+    }
+
+    /// Advise the OS to release clean file page cache for the `"experts"` section
+    /// after experts have been copied into VRAM / exclusive anonymous RAM slots.
+    pub fn advise_experts_dontneed(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(sec) = self.file.section("experts") {
+            if let Ok(f) = std::fs::File::open(self.file.path()) {
+                use std::os::unix::io::AsRawFd;
+                unsafe {
+                    libc::posix_fadvise(
+                        f.as_raw_fd(),
+                        sec.offset as libc::off_t,
+                        sec.bytes as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
+            }
+        }
+    }
+
     /// Copy the routed experts (78 GiB) from the file mapping into anonymous
     /// memory in parallel across NUMA nodes.
     ///
@@ -125,20 +161,44 @@ impl Pack {
                 let node0 = parse_node_cpus(0);
                 let node1 = parse_node_cpus(1);
                 let n_expert = self
-                    .kv("hy_v4_flash.expert_count")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(512) as usize;
+                    .n_expert_hint
+                    .or_else(|| {
+                        let key = if self.arch == "deepseek41" {
+                            "deepseek41.expert_count"
+                        } else {
+                            "hy_v4_flash.expert_count"
+                        };
+                        self.kv(key)
+                            .and_then(serde_json::Value::as_u64)
+                            .map(|v| v as usize)
+                    })
+                    .unwrap_or(512);
+                let is_uniform_non_stq = self.experts_layout.iter().all(|l| {
+                    l.per_expert.is_empty()
+                        && l.gu_type < 192
+                        && l.gu_type == l.up_type
+                        && l.gu_type == l.d_type
+                });
                 let gu_type = self.experts_layout.first().map(|l| l.gu_type).unwrap_or(40);
                 let n_ff = self
-                    .kv("hy_v4_flash.expert_feed_forward_length")
-                    .and_then(serde_json::Value::as_u64)
+                    .kv(if self.arch == "deepseek41" {
+                        "deepseek41.expert_feed_forward_length"
+                    } else {
+                        "hy_v4_flash.expert_feed_forward_length"
+                    })
+                    .and_then(|v| v.as_u64().or_else(|| v.as_array()?.first()?.as_u64()))
                     .unwrap_or(1536) as usize;
                 let n_in = self
-                    .kv("hy_v4_flash.expert_latent_length")
+                    .kv(if self.arch == "deepseek41" {
+                        "deepseek41.embedding_length"
+                    } else {
+                        "hy_v4_flash.expert_latent_length"
+                    })
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(1536) as usize;
                 let dtype = crate::ggml_type_to_quant(gu_type);
-                let split_ok = !node0.is_empty()
+                let split_ok = is_uniform_non_stq
+                    && !node0.is_empty()
                     && !node1.is_empty()
                     && !self.experts_layout.is_empty()
                     && dtype.is_some();
@@ -420,46 +480,80 @@ impl Pack {
             let t = &self.tensors[name];
             let (stem, kind) = split_suffix(name);
             if name == "per_layer_token_embd.weight" {
-                // the Engram table: [rows, row_values] of E4M3, mapped not copied
+                // Engram table (hy4flash: E4M3; deepseek41: IQ4_NL/Q5_K/Q6_K/MXFP4/MXFP8), mapped zero-copy
                 let w = self.tensor(name)?;
                 backend.load_weight("per_layer_token_embd", w)?;
                 report.tensors += 1;
                 continue;
             }
             if t.shape.len() == 3 {
-                // [innermost, middle, heads]: one contiguous [middle, innermost] block per head
-                let (d0, d1, n_head) = (
+                // [innermost, middle, groups/heads]: one contiguous [middle, innermost] block per slice
+                let (d0, d1, n_grp) = (
                     t.shape[0] as usize,
                     t.shape[1] as usize,
                     t.shape[2] as usize,
                 );
                 let base = self.tensor_bytes(name)?;
-                let dtype = t.quant_type().ok_or_else(|| {
-                    engine_core::EngineError::UnsupportedArchitecture(format!(
-                        "{name}: type {}",
-                        t.type_id
-                    ))
-                })?;
+                let dtype = crate::ggml_type_to_quant_for_tensor(t.type_id, &self.arch, name)
+                    .ok_or_else(|| {
+                        engine_core::EngineError::UnsupportedArchitecture(format!(
+                            "{name}: type {}",
+                            t.type_id
+                        ))
+                    })?;
                 let bpb = dtype.bytes_per_block().unwrap() * (d0 / dtype.block_size());
                 let block = d1 * bpb;
-                // the whole tensor as [heads * middle, innermost] rows (fused kernels)
-                backend.load_weight(
-                    &stem,
-                    WeightData::new(vec![n_head * d1, d0], dtype, base.clone())?,
-                )?;
-                for h in 0..n_head {
-                    let data = base.slice(h * block..(h + 1) * block);
-                    let w = WeightData::new(vec![d1, d0], dtype, data)?;
-                    backend.load_weight(&format!("{stem}.h{h}"), w)?;
-                    report.tensors += 1;
+                if self.arch == "deepseek41" && kind == "attn_output_a" {
+                    for g in 0..n_grp {
+                        let data = base.slice(g * block..(g + 1) * block);
+                        let w = WeightData::new(vec![d1, d0], dtype, data)?;
+                        backend.load_weight(&format!("{stem}.g{g}"), w)?;
+                        report.tensors += 1;
+                    }
+                } else {
+                    // the whole tensor as [heads * middle, innermost] rows (fused kernels)
+                    backend.load_weight(
+                        &stem,
+                        WeightData::new(vec![n_grp * d1, d0], dtype, base.clone())?,
+                    )?;
+                    for h in 0..n_grp {
+                        let data = base.slice(h * block..(h + 1) * block);
+                        let w = WeightData::new(vec![d1, d0], dtype, data)?;
+                        backend.load_weight(&format!("{stem}.h{h}"), w)?;
+                        report.tensors += 1;
+                    }
                 }
                 continue;
             }
             let w = self.tensor(name)?;
             report.bytes_mapped += w.data.len() as u64;
+            if self.arch == "deepseek41" {
+                let force_f32 = kind == "engram_gate"
+                    || kind == "hc_attn_base"
+                    || kind == "hc_attn_scale"
+                    || kind == "hc_ffn_base"
+                    || kind == "hc_ffn_scale"
+                    || kind == "attn_sinks"
+                    || kind == "exp_probs_b"
+                    || kind == "exp_probs_b_vl"
+                    || kind.ends_with("_norm")
+                    || kind == "k_norm";
+                if force_f32 && w.dtype != QuantType::F32 {
+                    let f = gguf::dequant::dequantize_weight(&w)?;
+                    let bytes: Vec<u8> = f.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    backend.load_weight(
+                        &stem,
+                        WeightData::new(w.shape, QuantType::F32, Bytes::from(bytes))?,
+                    )?;
+                } else {
+                    backend.load_weight(&stem, w)?;
+                }
+                report.tensors += 1;
+                continue;
+            }
             backend.load_weight(&stem, w.clone())?;
             report.tensors += 1;
-            // the hyper-connection mixer bases are one vector for both gates
+            // hy4flash hyper-connection mixer bases are one vector for both gates
             // ([pre | post]); hand each gate its half
             if kind == "hc_attn_base" || kind == "hc_ffn_base" {
                 let hc = w.shape[0] / 2;
@@ -471,75 +565,138 @@ impl Pack {
                 report.tensors += 2;
             }
         }
-        // experts
+        // experts (v5 / v6 / v7 uniform AND v8 per-expert variable-width STQ PAIR1)
         if self.file.section("experts").is_some() {
+            let is_dsv41 = self.arch == "deepseek41";
             let n_expert = self
-                .kv("hy_v4_flash.expert_count")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(512) as usize;
+                .n_expert_hint
+                .or_else(|| {
+                    self.kv(if is_dsv41 {
+                        "deepseek41.expert_count"
+                    } else {
+                        "hy_v4_flash.expert_count"
+                    })
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| v as usize)
+                })
+                .unwrap_or(512);
             let all = match self.experts_ram.clone() {
                 Some(b) => b,
                 None => self.file.section_slice("experts")?,
             };
-            let gu_type = self.experts_layout.first().map(|l| l.gu_type).unwrap_or(40);
-            let dtype = crate::ggml_type_to_quant(gu_type).ok_or_else(|| {
-                engine_core::EngineError::UnsupportedArchitecture(format!(
-                    "experts of type {gu_type}"
-                ))
-            })?;
             let n_ff = self
-                .kv("hy_v4_flash.expert_feed_forward_length")
-                .and_then(serde_json::Value::as_u64)
+                .kv(if is_dsv41 {
+                    "deepseek41.expert_feed_forward_length"
+                } else {
+                    "hy_v4_flash.expert_feed_forward_length"
+                })
+                .and_then(|v| v.as_u64().or_else(|| v.as_array()?.first()?.as_u64()))
                 .unwrap_or(1536) as usize;
             let n_in = self
-                .kv("hy_v4_flash.expert_latent_length")
+                .kv(if is_dsv41 {
+                    "deepseek41.embedding_length"
+                } else {
+                    "hy_v4_flash.expert_latent_length"
+                })
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(1536) as usize;
-            let row = |n: usize| n / dtype.block_size() * dtype.bytes_per_block().unwrap();
-            let matrix = |rows: usize, cols: usize| rows * row(cols);
-            let gu_rows = matrix(n_ff, n_in);
-            let d_rows = matrix(n_in, n_ff);
-            let has_tail = gu_type == 40;
+
+            let mat_bytes = |dt: QuantType, rows: usize, cols: usize| -> Result<usize> {
+                if let QuantType::StqPair1(n) = dt {
+                    let ri = gguf::stq::stq_pair1_rate_idx(n).ok_or_else(|| {
+                        engine_core::EngineError::Format(format!("bad STQ PAIR1 n={n}"))
+                    })?;
+                    return Ok(gguf::stq::stq_pair1_trellis_bytes(rows, cols, ri));
+                }
+                let bs = dt.block_size();
+                let bpb = dt.bytes_per_block().ok_or_else(|| {
+                    engine_core::EngineError::UnsupportedArchitecture(format!("expert dtype {dt}"))
+                })?;
+                Ok(rows * (cols / bs) * bpb)
+            };
+
+            let ones_scales: Bytes = Bytes::from(
+                [1.0f32; 4]
+                    .iter()
+                    .flat_map(|s| s.to_le_bytes())
+                    .collect::<Vec<u8>>(),
+            );
             for layer in &self.experts_layout {
                 let layer_rel = layer.offset as usize;
                 for e in 0..n_expert {
-                    let at = layer_rel + e * layer.blob_bytes as usize;
+                    let (rel_in_layer, blob_bytes, gu_type, up_type, d_type) = layer.expert_spec(e);
+                    let at = layer_rel + rel_in_layer as usize;
+                    let g_dt = crate::ggml_type_to_quant(gu_type).ok_or_else(|| {
+                        engine_core::EngineError::UnsupportedArchitecture(format!(
+                            "expert gate type {gu_type}"
+                        ))
+                    })?;
+                    let u_dt = crate::ggml_type_to_quant(up_type).ok_or_else(|| {
+                        engine_core::EngineError::UnsupportedArchitecture(format!(
+                            "expert up type {up_type}"
+                        ))
+                    })?;
+                    let d_dt = crate::ggml_type_to_quant(d_type).ok_or_else(|| {
+                        engine_core::EngineError::UnsupportedArchitecture(format!(
+                            "expert down type {d_type}"
+                        ))
+                    })?;
+                    let g_len = mat_bytes(g_dt, n_ff, n_in)?;
+                    let u_len = mat_bytes(u_dt, n_ff, n_in)?;
+                    let d_len = mat_bytes(d_dt, n_in, n_ff)?;
+                    let is_stq = matches!(g_dt, QuantType::StqPair1(_));
+                    let has_nvfp4_tail = gu_type == 40;
+                    let body_len = if is_stq {
+                        g_len + u_len + d_len + gguf::stq::stq_pair1_tail_bytes(n_in, n_ff)
+                    } else {
+                        g_len + u_len + d_len
+                    };
+                    let expected_blob = body_len + if has_nvfp4_tail { 16 } else { 0 };
+                    if expected_blob != blob_bytes as usize {
+                        return Err(engine_core::EngineError::Format(format!(
+                            "blk.{}.experts.{e}: layout blob_bytes={blob_bytes} != computed {expected_blob}",
+                            layer.layer
+                        )));
+                    }
                     let prefix = format!("blk.{}.experts.{e}", layer.layer);
-                    let g = all.slice(at..at + gu_rows);
-                    let u = all.slice(at + gu_rows..at + 2 * gu_rows);
-                    let d = all.slice(at + 2 * gu_rows..at + 2 * gu_rows + d_rows);
                     backend.load_weight(
                         &format!("{prefix}.gate"),
-                        WeightData::new(vec![n_ff, n_in], dtype, g)?,
+                        WeightData::new(vec![n_ff, n_in], g_dt, all.slice(at..at + g_len))?,
                     )?;
                     backend.load_weight(
                         &format!("{prefix}.up"),
-                        WeightData::new(vec![n_ff, n_in], dtype, u)?,
+                        WeightData::new(
+                            vec![n_ff, n_in],
+                            u_dt,
+                            all.slice(at + g_len..at + g_len + u_len),
+                        )?,
                     )?;
                     backend.load_weight(
                         &format!("{prefix}.down"),
-                        WeightData::new(vec![n_in, n_ff], dtype, d)?,
+                        WeightData::new(
+                            vec![n_in, n_ff],
+                            d_dt,
+                            all.slice(at + g_len + u_len..at + g_len + u_len + d_len),
+                        )?,
                     )?;
-                    // the three matrices as one upload (a fused kernel reads the blob)
+                    // Contiguous upload/tier blob (includes trailing 6 F16 Hadamard vectors for STQ PAIR1)
                     backend.load_weight(
                         &format!("{prefix}.blob"),
                         WeightData::new(
-                            vec![1, 2 * gu_rows + d_rows],
+                            vec![1, body_len],
                             QuantType::E4M3,
-                            all.slice(at..at + 2 * gu_rows + d_rows),
+                            all.slice(at..at + body_len),
                         )?,
                     )?;
-                    let mut scales = [1.0f32; 4];
-                    if has_tail {
-                        let tail = &all[at + 2 * gu_rows + d_rows..at + 2 * gu_rows + d_rows + 16];
-                        for (i, s) in scales.iter_mut().enumerate() {
-                            *s = f32::from_le_bytes(tail[4 * i..4 * i + 4].try_into().unwrap());
-                        }
-                    }
-                    let sb: Vec<u8> = scales.iter().flat_map(|s| s.to_le_bytes()).collect();
+                    let scales_bytes = if has_nvfp4_tail {
+                        let tail = &all[at + body_len..at + body_len + 16];
+                        Bytes::copy_from_slice(tail)
+                    } else {
+                        ones_scales.clone()
+                    };
                     backend.load_weight(
                         &format!("{prefix}.scales"),
-                        WeightData::new(vec![4], engine_core::QuantType::F32, Bytes::from(sb))?,
+                        WeightData::new(vec![4], QuantType::F32, scales_bytes)?,
                     )?;
                     report.expert_matrices += 3;
                 }
@@ -547,6 +704,16 @@ impl Pack {
         }
         backend.finish_loading()?;
         Ok(report)
+    }
+
+    /// True when the pack embeds a DSpark speculative drafter GGUF (`dspark/gguf` section).
+    pub fn has_dspark(&self) -> bool {
+        self.file.section("dspark/gguf").is_some()
+    }
+
+    /// Zero-copy slice of the embedded `dspark/gguf` drafter section.
+    pub fn dspark_gguf_bytes(&self) -> Result<Bytes> {
+        self.file.section_slice("dspark/gguf")
     }
 
     /// True when the pack carries a DFly2 speculative drafter (`dfly` section + `meta.dfly2`).

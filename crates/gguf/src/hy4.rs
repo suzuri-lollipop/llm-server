@@ -172,6 +172,7 @@ pub fn read_config(file: &GgufFile) -> Result<EngineConfig> {
         tie_word_embeddings: false,
         qwen4: None,
         hy4: Some(hy4),
+        deepseek41: None,
     };
     let scheduler = SchedulerConfig {
         context_len: model.max_position_embeddings,

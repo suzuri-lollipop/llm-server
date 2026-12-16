@@ -77,6 +77,11 @@ const CASES: &[Case] = &[
         f16_at: &[208],
     },
     Case {
+        qt: QuantType::Mxfp4,
+        ggml_id: 39,
+        f16_at: &[],
+    },
+    Case {
         qt: QuantType::Nvfp4,
         ggml_id: 40,
         f16_at: &[],
@@ -84,6 +89,46 @@ const CASES: &[Case] = &[
     Case {
         qt: QuantType::E4M3,
         ggml_id: 43,
+        f16_at: &[],
+    },
+    Case {
+        qt: QuantType::Iq4Nl,
+        ggml_id: 20,
+        f16_at: &[0],
+    },
+    Case {
+        qt: QuantType::Iq3S,
+        ggml_id: 21,
+        f16_at: &[0],
+    },
+    Case {
+        qt: QuantType::Iq3Xxs,
+        ggml_id: 18,
+        f16_at: &[0],
+    },
+    Case {
+        qt: QuantType::Iq2S,
+        ggml_id: 22,
+        f16_at: &[0],
+    },
+    Case {
+        qt: QuantType::Iq2Xs,
+        ggml_id: 17,
+        f16_at: &[0],
+    },
+    Case {
+        qt: QuantType::Iq2Xxs,
+        ggml_id: 16,
+        f16_at: &[0],
+    },
+    Case {
+        qt: QuantType::Iq1S,
+        ggml_id: 19,
+        f16_at: &[0],
+    },
+    Case {
+        qt: QuantType::Iq1M,
+        ggml_id: 29,
         f16_at: &[],
     },
 ];
@@ -127,6 +172,15 @@ fn dequantizers_match_ggml() {
                     *b ^= 1;
                 }
             }),
+            // IQ1_M packs the top nibble of its FP16 scale `d` into the top
+            // nibble of `scales[3]` (bytes 54..55); keep exponent <= 30 finite.
+            QuantType::Iq1M => {
+                for blk in bytes.chunks_mut(bpb) {
+                    if (blk[55] & 0x70) == 0x70 {
+                        blk[55] &= !0x10;
+                    }
+                }
+            }
             _ => {}
         }
         let blocks = bytes.chunks_mut(bpb);

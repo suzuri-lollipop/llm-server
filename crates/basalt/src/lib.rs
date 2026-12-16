@@ -254,16 +254,43 @@ impl TensorRef {
 }
 
 /// ggml type id -> [`QuantType`] for the types a pack stores.
+/// Note: type 43 is `E4M3` in `hy4flash` packs and `MXFP8` in `deepseek41` Engram tables;
+/// use [`ggml_type_to_quant_for_tensor`] when architecture/tensor context is known.
 pub fn ggml_type_to_quant(id: u32) -> Option<QuantType> {
     Some(match id {
         0 => QuantType::F32,
         1 => QuantType::Fp16,
+        2 => QuantType::Q4_0,
+        3 => QuantType::Q4_1,
         8 => QuantType::Q8_0,
+        10 => QuantType::Q2K,
+        11 => QuantType::Q3K,
+        12 => QuantType::Q4K,
+        13 => QuantType::Q5K,
+        14 => QuantType::Q6K,
+        16 => QuantType::Iq2Xxs,
+        17 => QuantType::Iq2Xs,
+        18 => QuantType::Iq3Xxs,
+        19 => QuantType::Iq1S,
+        20 => QuantType::Iq4Nl,
+        21 => QuantType::Iq3S,
+        22 => QuantType::Iq2S,
+        29 => QuantType::Iq1M,
         30 => QuantType::Bf16,
+        39 => QuantType::Mxfp4,
         40 => QuantType::Nvfp4,
         43 => QuantType::E4M3,
+        192..=212 => QuantType::StqPair1((24 + 2 * (id - 192)) as u8),
         _ => return None,
     })
+}
+
+/// Architecture- and tensor-aware type mapping (`deepseek41` Engram type 43 = `MXFP8`).
+pub fn ggml_type_to_quant_for_tensor(id: u32, arch: &str, name: &str) -> Option<QuantType> {
+    if arch == "deepseek41" && id == 43 && name == "per_layer_token_embd.weight" {
+        return Some(QuantType::Mxfp8);
+    }
+    ggml_type_to_quant(id)
 }
 
 /// One line of `dense.index` (v3): a float tensor of the `dense` pool or a
@@ -284,16 +311,54 @@ pub struct DenseIndexRow {
     pub type_id: u32,
 }
 
-/// One line of `experts.layout` (v6).
+/// Per-expert layout entry in `experts.layout` v8 (variable per-expert rates/sizes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpertEntry {
+    pub gu_type: u32,
+    pub up_type: u32,
+    pub d_type: u32,
+    /// Relative offset inside the layer's byte range in the `experts` section.
+    pub rel_offset: u64,
+    pub blob_bytes: u64,
+}
+
+/// One layer entry of `experts.layout` (v5 / v6 / v7 / v8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExpertLayer {
     pub layer: usize,
-    /// Gate/up and down ggml type ids.
+    /// Gate, up, and down ggml/STQ type ids (for uniform layers, or max/default in v8).
     pub gu_type: u32,
+    pub up_type: u32,
     pub d_type: u32,
     /// Inside the `experts` section.
     pub offset: u64,
+    /// Uniform blob size (v5/v6/v7) or widest expert blob size in the layer (v8).
     pub blob_bytes: u64,
+    /// Non-empty for v8 layers carrying per-expert variable rates/sizes.
+    pub per_expert: Vec<ExpertEntry>,
+}
+
+impl ExpertLayer {
+    /// Resolve `(rel_offset_from_layer_start, blob_bytes, gu_type, up_type, d_type)` for expert `e`.
+    pub fn expert_spec(&self, e: usize) -> (u64, u64, u32, u32, u32) {
+        if let Some(ent) = self.per_expert.get(e) {
+            (
+                ent.rel_offset,
+                ent.blob_bytes,
+                ent.gu_type,
+                ent.up_type,
+                ent.d_type,
+            )
+        } else {
+            (
+                (e as u64) * self.blob_bytes,
+                self.blob_bytes,
+                self.gu_type,
+                self.up_type,
+                self.d_type,
+            )
+        }
+    }
 }
 
 /// The Engram table and its hash constants.
@@ -310,6 +375,10 @@ pub struct EngramMeta {
 /// A pack: the container plus everything the loaders need from `meta`.
 pub struct Pack {
     pub file: BasaltFile,
+    /// Architecture string from `meta.arch` (`"hy4flash"` or `"deepseek41"`).
+    pub arch: String,
+    /// Optional expert count declared in `experts.layout` header (`(n_expert N)`).
+    pub n_expert_hint: Option<usize>,
     /// The experts section copied into anonymous host memory (see
     /// [`Pack::stage_experts_in_ram`]), when staged.
     pub experts_ram: Option<Bytes>,
@@ -340,9 +409,9 @@ impl Pack {
         let file = BasaltFile::open(path)?;
         let meta = file.meta()?;
         let arch = meta.get("arch").and_then(Value::as_str).unwrap_or("");
-        if arch != "hy4flash" {
+        if arch != "hy4flash" && arch != "deepseek41" {
             return Err(EngineError::UnsupportedArchitecture(format!(
-                "{}: arch {arch:?}; this reader runs hy4flash packs",
+                "{}: arch {arch:?}; supported .basalt architectures are hy4flash and deepseek41",
                 file.path().display()
             )));
         }
@@ -374,10 +443,10 @@ impl Pack {
         } else {
             HashMap::new()
         };
-        let experts_layout = if file.section("experts.layout").is_some() {
-            parse_experts_layout(file.section_bytes("experts.layout")?)?
+        let (experts_layout, n_expert_hint) = if file.section("experts.layout").is_some() {
+            parse_experts_layout_full(file.section_bytes("experts.layout")?)?
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let engram = meta.get("engram").and_then(|e| {
             let section = e.get("section")?.as_str()?;
@@ -392,6 +461,8 @@ impl Pack {
         });
         Ok(Self {
             file,
+            arch: arch.to_string(),
+            n_expert_hint,
             experts_ram: None,
             engram_ram: None,
             meta,
@@ -462,12 +533,13 @@ impl Pack {
             .tensors
             .get(name)
             .ok_or_else(|| EngineError::MissingWeight(name.to_string()))?;
-        let dtype = t.quant_type().ok_or_else(|| {
-            EngineError::UnsupportedArchitecture(format!(
-                "{name}: ggml type {} is not supported",
-                t.type_id
-            ))
-        })?;
+        let dtype =
+            ggml_type_to_quant_for_tensor(t.type_id, &self.arch, name).ok_or_else(|| {
+                EngineError::UnsupportedArchitecture(format!(
+                    "{name}: ggml type {} is not supported",
+                    t.type_id
+                ))
+            })?;
         // a 2-D weight is [rows = outer dimension, cols = innermost (ne0)]
         let shape = if let Some(row) = self.dense_index.get(name) {
             if row.ne1 > 0 {
@@ -499,8 +571,21 @@ impl Pack {
         self.experts_layout.iter().find(|e| e.layer == layer)
     }
 
-    /// Expert `e` of `layer`: the blob `[gate | up | down]` and the FP32
-    /// tail `{s_gate, s_up, s_down, 0}` (ones when the type has no tail).
+    /// Maximum expert blob byte size across all layers (needed to size VRAM/RAM
+    /// tier slots safely for v8 variable-width STQ-Trellis packs).
+    pub fn max_expert_blob_bytes(&self) -> usize {
+        self.experts_layout
+            .iter()
+            .map(|l| {
+                let has_nvfp4_tail = l.per_expert.is_empty() && l.gu_type == 40;
+                (l.blob_bytes - if has_nvfp4_tail { 16 } else { 0 }) as usize
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Expert `e` of `layer`: the blob `[gate | up | down | optional STQ tail]` and
+    /// the FP32 scales `{s_gate, s_up, s_down, 0}` (ones when the type has no NVFP4 tail).
     pub fn expert_blob(&self, layer: usize, expert: usize) -> Result<(Bytes, [f32; 4])> {
         let l = self
             .expert_layer(layer)
@@ -509,11 +594,16 @@ impl Pack {
             .file
             .section("experts")
             .ok_or_else(|| EngineError::Format("no experts section".to_string()))?;
-        let has_tail = l.gu_type == 40;
-        let body = l.blob_bytes - if has_tail { 16 } else { 0 };
-        let at = (sec.offset + l.offset) as usize + expert * l.blob_bytes as usize;
+        let (rel_in_layer, blob_bytes, gu_type, _, _) = l.expert_spec(expert);
+        let has_tail = gu_type == 40;
+        let body = blob_bytes - if has_tail { 16 } else { 0 };
+        let rel = (l.offset + rel_in_layer) as usize;
+        if rel + blob_bytes as usize > sec.bytes as usize {
+            return Err(EngineError::Format(format!(
+                "layer {layer} expert {expert}: [{rel}, +{blob_bytes}) leaves experts section"
+            )));
+        }
         let all = self.file.section_slice("experts")?;
-        let rel = at - sec.offset as usize;
         let blob = all.slice(rel..rel + body as usize);
         let mut scales = [1.0f32; 4];
         if has_tail {
@@ -611,25 +701,76 @@ pub fn parse_dense_index(text: &[u8]) -> Result<HashMap<String, DenseIndexRow>> 
     Ok(out)
 }
 
-/// Parse `experts.layout` (text).
+/// Parse `experts.layout` (v5 / v6 / v7 / v8).
 pub fn parse_experts_layout(text: &[u8]) -> Result<Vec<ExpertLayer>> {
+    Ok(parse_experts_layout_full(text)?.0)
+}
+
+/// Parse `experts.layout` (v5 / v6 / v7 / v8), returning `(layers, n_expert_hint)`.
+/// Fails closed if the layout version exceeds `8`.
+pub fn parse_experts_layout_full(text: &[u8]) -> Result<(Vec<ExpertLayer>, Option<usize>)> {
     let text = std::str::from_utf8(text)
         .map_err(|_| EngineError::Format("experts.layout is not UTF-8".into()))?;
-    let mut lines = text.lines();
-    let first = lines.next().unwrap_or("");
-    if !first.starts_with("# experts v") {
-        return Err(EngineError::Format(format!(
-            "experts.layout: {first:?}, expected \"# experts vN\""
-        )));
-    }
-    let mut out = Vec::new();
-    for (n, line) in lines.enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+    let mut version: u32 = 0;
+    let mut n_expert_hint: Option<usize> = None;
+    let mut out: Vec<ExpertLayer> = Vec::new();
+    let mut elines: Vec<(usize, usize, u32, u32, u32, u64)> = Vec::new();
+
+    for (n, raw_line) in text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
             continue;
         }
+        if line.starts_with('#') {
+            if let Some(rest) = line.strip_prefix("# experts v") {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                version = digits.parse::<u32>().map_err(|_| {
+                    EngineError::Format(format!("experts.layout: bad header {line:?}"))
+                })?;
+                if version > 8 {
+                    return Err(EngineError::UnsupportedArchitecture(format!(
+                        "experts.layout version v{version} is unsupported (max v8)"
+                    )));
+                }
+            }
+            if let Some(pos) = line.find("(n_expert ") {
+                let rest = &line[pos + 10..];
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(ne) = digits.parse::<usize>() {
+                    n_expert_hint = Some(ne);
+                }
+            }
+            continue;
+        }
+        if version == 0 {
+            return Err(EngineError::Format(
+                "experts.layout: missing \"# experts vN\" header".into(),
+            ));
+        }
         let f: Vec<&str> = line.split_whitespace().collect();
-        if f.len() < 5 {
+        // v8 per-expert line: `e <layer> <expert> <gu_type> <d_type> <up_type> <blob_bytes>`
+        if version >= 8 && f.first().copied() == Some("e") {
+            if f.len() < 7 {
+                return Err(EngineError::Format(format!(
+                    "experts.layout v8 line {n}: malformed per-expert entry {line:?}"
+                )));
+            }
+            let p = |i: usize| {
+                f[i].parse::<u64>()
+                    .map_err(|e| EngineError::Format(format!("experts.layout line {n}: {e}")))
+            };
+            elines.push((
+                p(1)? as usize,
+                p(2)? as usize,
+                p(3)? as u32,
+                p(4)? as u32,
+                p(5)? as u32,
+                p(6)?,
+            ));
+            continue;
+        }
+        let min_cols = if version >= 7 { 6 } else { 5 };
+        if f.len() < min_cols {
             return Err(EngineError::Format(format!(
                 "experts.layout line {n}: {line:?}"
             )));
@@ -638,15 +779,77 @@ pub fn parse_experts_layout(text: &[u8]) -> Result<Vec<ExpertLayer>> {
             f[i].parse::<u64>()
                 .map_err(|e| EngineError::Format(format!("experts.layout line {n}: {e}")))
         };
+        let gu_type = v(1)? as u32;
+        let d_type = v(2)? as u32;
+        let offset = v(3)?;
+        let blob_bytes = v(4)?;
+        let up_type = if version >= 7 { v(5)? as u32 } else { gu_type };
         out.push(ExpertLayer {
             layer: v(0)? as usize,
-            gu_type: v(1)? as u32,
-            d_type: v(2)? as u32,
-            offset: v(3)?,
-            blob_bytes: v(4)?,
+            gu_type,
+            up_type,
+            d_type,
+            offset,
+            blob_bytes,
+            per_expert: Vec::new(),
         });
     }
-    Ok(out)
+    if version == 0 {
+        return Err(EngineError::Format(
+            "experts.layout: missing \"# experts vN\" header".into(),
+        ));
+    }
+
+    // Attach v8 per-expert entries with cumulative tight offsets inside each layer
+    if !elines.is_empty() {
+        type RawExpertLine = (usize, u32, u32, u32, u64);
+        let mut by_layer: HashMap<usize, Vec<RawExpertLine>> = HashMap::new();
+        for (l, e, gu, d, up, blob) in elines {
+            by_layer.entry(l).or_default().push((e, gu, d, up, blob));
+        }
+        for layer in &mut out {
+            let Some(mut entries) = by_layer.remove(&layer.layer) else {
+                continue;
+            };
+            entries.sort_unstable_by_key(|&(e, _, _, _, _)| e);
+            let expected_ne = n_expert_hint.unwrap_or(entries.len());
+            if entries.len() != expected_ne {
+                return Err(EngineError::Format(format!(
+                    "experts.layout v8 layer {}: got {} expert lines, expected {expected_ne}",
+                    layer.layer,
+                    entries.len()
+                )));
+            }
+            let mut cur_off = 0u64;
+            let mut per = Vec::with_capacity(entries.len());
+            for (idx, (e, gu, d, up, blob)) in entries.into_iter().enumerate() {
+                if e != idx {
+                    return Err(EngineError::Format(format!(
+                        "experts.layout v8 layer {}: missing or duplicate expert {idx} (saw {e})",
+                        layer.layer
+                    )));
+                }
+                if blob > layer.blob_bytes {
+                    return Err(EngineError::Format(format!(
+                        "experts.layout v8 layer {} expert {e}: blob {blob} > layer max {}",
+                        layer.layer, layer.blob_bytes
+                    )));
+                }
+                per.push(ExpertEntry {
+                    gu_type: gu,
+                    up_type: up,
+                    d_type: d,
+                    rel_offset: cur_off,
+                    blob_bytes: blob,
+                });
+                cur_off = cur_off.checked_add(blob).ok_or_else(|| {
+                    EngineError::Format("experts.layout v8: offset overflow".into())
+                })?;
+            }
+            layer.per_expert = per;
+        }
+    }
+    Ok((out, n_expert_hint))
 }
 
 #[cfg(test)]
@@ -676,6 +879,38 @@ mod tests {
             (l[1].layer, l[1].offset, l[1].blob_bytes),
             (2, 2038439936, 3981328)
         );
+    }
+
+    #[test]
+    fn experts_layout_v8_and_fail_closed_v9() {
+        let v8 = b"# experts v8: layer gu d off max_blob up (n_expert 3)\n\
+                   0 200 200 0 9000 200\n\
+                   e 0 0 192 196 194 7000\n\
+                   e 0 1 200 204 202 9000\n\
+                   e 0 2 196 196 196 8000\n";
+        let (layers, ne) = parse_experts_layout_full(v8).unwrap();
+        assert_eq!(ne, Some(3));
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].per_expert.len(), 3);
+        assert_eq!(layers[0].expert_spec(0), (0, 7000, 192, 194, 196));
+        assert_eq!(layers[0].expert_spec(1), (7000, 9000, 200, 202, 204));
+        assert_eq!(layers[0].expert_spec(2), (16000, 8000, 196, 196, 196));
+
+        // Fail closed on unknown future version v9
+        let v9 = b"# experts v9: future\n0 40 40 0 100 40\n";
+        assert!(parse_experts_layout_full(v9).is_err());
+
+        // Type 43 maps to MXFP8 for deepseek41 Engram and E4M3 for hy4flash
+        assert_eq!(
+            ggml_type_to_quant_for_tensor(43, "deepseek41", "per_layer_token_embd.weight"),
+            Some(QuantType::Mxfp8)
+        );
+        assert_eq!(
+            ggml_type_to_quant_for_tensor(43, "hy4flash", "per_layer_token_embd.weight"),
+            Some(QuantType::E4M3)
+        );
+        assert_eq!(ggml_type_to_quant(192), Some(QuantType::StqPair1(24)));
+        assert_eq!(ggml_type_to_quant(212), Some(QuantType::StqPair1(64)));
     }
 
     #[test]

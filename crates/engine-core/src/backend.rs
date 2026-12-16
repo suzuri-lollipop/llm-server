@@ -321,6 +321,234 @@ pub trait ComputeBackend: Send + Sync {
         self.reshape(&both, t, heads * head_dim)
     }
 
+    /// Rotary position embedding (plain or YaRN, forward or inverse) on the
+    /// trailing `rot_dim` channels of every `head_dim`-wide head in `x`
+    /// `[T, heads * head_dim]` using `RopeType::Norm` and `mscale = 1.0`.
+    /// When `inverse == true`, applies `-sin` (DeepSeek-V4.1 De-RoPE).
+    #[allow(clippy::too_many_arguments)]
+    fn rope_tail_yarn(
+        &self,
+        x: &TensorHandle,
+        positions: &[u32],
+        heads: usize,
+        head_dim: usize,
+        rot_dim: usize,
+        freq_base: f32,
+        freq_scale: f32,
+        ext_factor: f32,
+        beta_fast: f32,
+        beta_slow: f32,
+        n_ctx_orig: usize,
+        inverse: bool,
+    ) -> Result<TensorHandle> {
+        let t = x.shape()[0];
+        let mut data = self.get_floats(x)?;
+        let nope = head_dim - rot_dim;
+        let half = rot_dim / 2;
+        let sin_sign = if inverse { -1.0f32 } else { 1.0f32 };
+        let corr_dim = |n_rot: f32| -> f32 {
+            (rot_dim as f32) * (n_ctx_orig as f32 / (n_rot * 2.0 * std::f32::consts::PI)).ln()
+                / (2.0 * freq_base.ln())
+        };
+        let (low, high) = if ext_factor != 0.0 && n_ctx_orig > 0 {
+            let l = corr_dim(beta_fast).floor().max(0.0);
+            let h = corr_dim(beta_slow).ceil().min((rot_dim - 1) as f32);
+            (l, h)
+        } else {
+            (0.0, 0.0)
+        };
+        for ti in 0..t {
+            let pos = positions[ti] as f32;
+            for h in 0..heads {
+                let row =
+                    &mut data[(ti * heads + h) * head_dim + nope..(ti * heads + h + 1) * head_dim];
+                for p in 0..half {
+                    let i0 = 2 * p;
+                    let inv_freq = freq_base.powf(-(i0 as f32) / rot_dim as f32);
+                    let theta_extrap = pos * inv_freq;
+                    let theta_interp = freq_scale * theta_extrap;
+                    let theta = if ext_factor != 0.0 {
+                        let y = (p as f32 - low) / (high - low).max(0.001);
+                        let ramp = (1.0 - y.clamp(0.0, 1.0)) * ext_factor;
+                        theta_interp * (1.0 - ramp) + theta_extrap * ramp
+                    } else {
+                        theta_interp
+                    };
+                    let c = theta.cos();
+                    let s = theta.sin() * sin_sign;
+                    let x0 = row[i0];
+                    let x1 = row[i0 + 1];
+                    row[i0] = x0 * c - x1 * s;
+                    row[i0 + 1] = x0 * s + x1 * c;
+                }
+            }
+        }
+        self.host_tensor(t, heads * head_dim, data)
+    }
+
+    /// DeepSeek-V4.1 mHC Sinkhorn-Knopp mixer: from `mixes` `[T, (2 + hc) * hc]`,
+    /// `scale` `[3]` (`scale_prefix`), and `base` `[(2 + hc) * hc]` (`base_prefix`),
+    /// produces `(pre [T, hc], post [T, hc], comb [T, hc * hc])`.
+    /// `comb` is laid out row-major `[src, dst]` (dst contiguous).
+    #[allow(clippy::too_many_arguments)]
+    fn dsv41_hc_mixes(
+        &self,
+        mixes: &TensorHandle,
+        scale_prefix: &str,
+        base_prefix: &str,
+        hc: usize,
+        eps: f32,
+        sinkhorn_iters: usize,
+    ) -> Result<(TensorHandle, TensorHandle, TensorHandle)> {
+        let (t, mdim) = mixes.try_dims2("dsv41_hc_mixes")?;
+        let expect = (2 + hc) * hc;
+        if mdim != expect {
+            return Err(crate::EngineError::TensorShape(format!(
+                "dsv41_hc_mixes: expected {expect} cols, got {mdim}"
+            )));
+        }
+        let m = self.get_floats(mixes)?;
+        let sc = self.get_floats(&self.embedding(&[0], scale_prefix)?)?;
+        let base = self.get_floats(&self.embedding(&[0], base_prefix)?)?;
+        let (s_pre, s_post, s_comb) = (sc[0], sc[1], sc[2]);
+        let mut pre = vec![0f32; t * hc];
+        let mut post = vec![0f32; t * hc];
+        let mut comb = vec![0f32; t * hc * hc];
+        for ti in 0..t {
+            let mr = &m[ti * mdim..(ti + 1) * mdim];
+            for h in 0..hc {
+                let v_pre = mr[h] * s_pre + base[h];
+                pre[ti * hc + h] = 1.0 / (1.0 + (-v_pre).exp()) + eps;
+                let v_post = mr[hc + h] * s_post + base[hc + h];
+                post[ti * hc + h] = 2.0 / (1.0 + (-v_post).exp());
+            }
+            let c = &mut comb[ti * hc * hc..(ti + 1) * hc * hc];
+            for src in 0..hc {
+                let mut mx = f32::NEG_INFINITY;
+                for dst in 0..hc {
+                    let idx = 2 * hc + src * hc + dst;
+                    let v = mr[idx] * s_comb + base[idx];
+                    c[src * hc + dst] = v;
+                    mx = mx.max(v);
+                }
+                let mut rsum = 0f32;
+                for dst in 0..hc {
+                    let e = (c[src * hc + dst] - mx).exp();
+                    c[src * hc + dst] = e;
+                    rsum += e;
+                }
+                let inv = 1.0 / rsum;
+                for dst in 0..hc {
+                    c[src * hc + dst] = c[src * hc + dst] * inv + eps;
+                }
+            }
+            // Sinkhorn-Knopp: NormCols, then (iters - 1) x (NormRows -> NormCols)
+            let norm_cols = |c: &mut [f32]| {
+                for dst in 0..hc {
+                    let mut csum = eps;
+                    for src in 0..hc {
+                        csum += c[src * hc + dst];
+                    }
+                    let inv = 1.0 / csum;
+                    for src in 0..hc {
+                        c[src * hc + dst] *= inv;
+                    }
+                }
+            };
+            let norm_rows = |c: &mut [f32]| {
+                for src in 0..hc {
+                    let mut rsum = eps;
+                    for dst in 0..hc {
+                        rsum += c[src * hc + dst];
+                    }
+                    let inv = 1.0 / rsum;
+                    for dst in 0..hc {
+                        c[src * hc + dst] *= inv;
+                    }
+                }
+            };
+            norm_cols(c);
+            for _ in 1..sinkhorn_iters {
+                norm_rows(c);
+                norm_cols(c);
+            }
+        }
+        Ok((
+            self.host_tensor(t, hc, pre)?,
+            self.host_tensor(t, hc, post)?,
+            self.host_tensor(t, hc * hc, comb)?,
+        ))
+    }
+
+    /// DeepSeek-V4.1 mHC post-mix expansion:
+    /// `out[t, dst, j] = post[t, dst] * x[t, j] + sum_src comb[t, src * hc + dst] * residual[t, src, j]`.
+    fn dsv41_hc_post(
+        &self,
+        x: &TensorHandle,
+        residual: &TensorHandle,
+        post: &TensorHandle,
+        comb: &TensorHandle,
+        hc: usize,
+    ) -> Result<TensorHandle> {
+        let (t, d) = x.try_dims2("dsv41_hc_post x")?;
+        let xf = self.get_floats(x)?;
+        let rf = self.get_floats(residual)?;
+        let pf = self.get_floats(post)?;
+        let cf = self.get_floats(comb)?;
+        let mut out = vec![0f32; t * hc * d];
+        for ti in 0..t {
+            let xr = &xf[ti * d..(ti + 1) * d];
+            for dst in 0..hc {
+                let p = pf[ti * hc + dst];
+                let o = &mut out[(ti * hc + dst) * d..(ti * hc + dst + 1) * d];
+                for j in 0..d {
+                    o[j] = xr[j] * p;
+                }
+                for src in 0..hc {
+                    let w = cf[ti * hc * hc + src * hc + dst];
+                    let r = &rf[(ti * hc + src) * d..(ti * hc + src + 1) * d];
+                    for j in 0..d {
+                        o[j] += r[j] * w;
+                    }
+                }
+            }
+        }
+        self.host_tensor(t, hc * d, out)
+    }
+
+    /// DeepSeek-V4.1 single-KV MQA (`K = V`, `N_kv = 1`, `scale = 1/sqrt(head_dim)`)
+    /// with per-head attention sinks over `[raw sliding window | selected compressed rows]`.
+    /// Writes `k_raw` (`[T, head_dim]`) into `raw_layer_prefix` at `ctx.slot_mapping`.
+    /// When `comp_prefix` and `comp_selected` are `Some`, each token `t` also attends
+    /// to the leading `head_dim` values of `comp_prefix` at the slots in `comp_selected[t]`.
+    #[allow(clippy::too_many_arguments)]
+    fn dsv41_single_kv_attention(
+        &self,
+        q: &TensorHandle,
+        k_raw: &TensorHandle,
+        raw_layer_prefix: &str,
+        sinks_prefix: &str,
+        window: usize,
+        comp_prefix: Option<&str>,
+        comp_selected: Option<&[Vec<i32>]>,
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        let _ = (
+            q,
+            k_raw,
+            raw_layer_prefix,
+            sinks_prefix,
+            window,
+            comp_prefix,
+            comp_selected,
+            ctx,
+        );
+        Err(crate::EngineError::Backend(format!(
+            "{}: dsv41_single_kv_attention is not implemented",
+            self.name()
+        )))
+    }
+
     /// Gated DeltaNet log decay per head: `a_log * softplus(alpha + dt_bias)`
     /// for `alpha` `[T, H]` and the per-head vectors `dt_bias`, `a_log`
     /// (`[H]` or `[1, H]`). Keeping this on the device avoids a host round

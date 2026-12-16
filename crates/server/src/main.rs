@@ -49,6 +49,14 @@ struct Args {
     /// Per-request chunk cap.
     #[arg(long)]
     chunk_cap: Option<usize>,
+    /// Prefill token cap when sharing a step with active decode sequences
+    /// (0 = uncapped; defaults to 16 with --host-experts, else 256).
+    #[arg(long)]
+    decode_prefill_tokens: Option<usize>,
+    /// Steps between piggybacked prefill chunks while decode is active
+    /// (1 = every step; >= 2 reserves intervening steps for decode + drafter).
+    #[arg(long)]
+    decode_prefill_interval: Option<usize>,
     /// Rayon threads for the CPU backend.
     #[arg(long, default_value_t = 0)]
     threads: usize,
@@ -78,9 +86,19 @@ struct Args {
     /// MiB of GPU memory to leave free when sizing the expert tier.
     #[arg(long, default_value_t = 1536)]
     vram_reserve_mib: usize,
+    /// MiB of host RAM to leave free when sizing exclusive RAM expert staging
+    /// and the 3-tier SSD-backed cold expert cache.
+    #[arg(long, default_value_t = 4096)]
+    ram_reserve_mib: usize,
     /// Basalt routing profile (.prof) to warm the expert tier with.
     #[arg(long)]
     expert_profile: Option<String>,
+    /// Record live MoE expert routing counts into a Basalt-compatible `.prof` file.
+    #[arg(long)]
+    record_expert_profile: Option<String>,
+    /// External DSpark speculative drafter GGUF file (DeepSeek-V4.1-Flash).
+    #[arg(long)]
+    dspark: Option<String>,
     /// CUDA: the CPU computes the experts that are not GPU-resident (from
     /// NUMA-striped RAM) instead of streaming them over PCIe. Auto-enabled for
     /// `.basalt` models with `--host-experts` unless `--no-cpu-experts` is set.
@@ -183,8 +201,24 @@ fn main() -> anyhow::Result<()> {
     let (mut config, model, mut tokenizer) = if is_basalt {
         let mut pack = basalt::Pack::open(&args.model)?;
         let config = pack.config()?;
-        // Stage routed experts into NUMA-striped anonymous RAM in parallel.
-        if args.backend == "cuda" && !args.no_stage_experts {
+        let experts_bytes = pack.experts_section_bytes();
+        // Decide between full NUMA-striped RAM staging (when host RAM comfortably
+        // holds the entire experts section above --ram-reserve-mib) vs exclusive
+        // VRAM/RAM + 3-tier SSD offload (when host RAM is constrained, e.g. 64/128 GiB).
+        let stage_full_experts = args.backend == "cuda" && !args.no_stage_experts && {
+            #[cfg(feature = "cuda")]
+            {
+                let avail = backend_cuda::host_cache::mem_available_bytes();
+                let reserve = args.ram_reserve_mib.saturating_mul(1048576);
+                let budget = avail.saturating_sub(reserve);
+                avail == 0 || (experts_bytes > 0 && budget >= experts_bytes)
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                false
+            }
+        };
+        if stage_full_experts {
             let t = std::time::Instant::now();
             let bytes = pack.stage_experts_in_ram()?;
             if args.pin_experts {
@@ -209,6 +243,8 @@ fn main() -> anyhow::Result<()> {
             } else if !args.no_warm_engram {
                 pack.spawn_engram_warmer();
             }
+        } else if args.backend == "cuda" && !args.no_warm_engram && experts_bytes > 0 {
+            pack.spawn_engram_warmer();
         }
         let model = engine_core::registry::build_global(&config, "")?;
         let report = pack.load_weights(backend.as_ref())?;
@@ -226,20 +262,28 @@ fn main() -> anyhow::Result<()> {
                 "DFly2 speculative drafter loaded (Q8_0/Q4_0 projections)"
             );
         }
-        // the GPU keeps the most routed experts resident (a fixed slot pool)
+        if pack.has_dspark() {
+            let dlen = pack.dspark_gguf_bytes().map(|b| b.len()).unwrap_or(0);
+            tracing::info!(
+                gib = dlen as f64 / 1073741824.0,
+                "embedded dspark/gguf drafter section detected in .basalt pack"
+            );
+        }
+        // Initialize Tier-1 GPU expert tier + (when full RAM staging did not fit)
+        // exclusive Tier-2 RAM cache with Tier-3 SSD fallback.
         #[cfg(feature = "cuda")]
         if let Some(cuda) = cuda_backend.clone() {
-            use engine_core::ComputeBackend as _;
-            let slot_bytes = cuda
-                .weight_shape("blk.1.experts.0.blob")
-                .map(|s| s[1])
-                .unwrap_or(0);
+            let first_moe = model.as_moe().map(|m| m.first_moe_layer()).unwrap_or(0);
+            let slot_bytes = pack
+                .max_expert_blob_bytes()
+                .max(cuda.expert_slot_bytes(first_moe));
             if slot_bytes > 0 {
                 let (free, total) = cuda.memory_info()?;
                 tracing::info!(
                     free_gib = free as f64 / 1073741824.0,
                     total_gib = total as f64 / 1073741824.0,
                     slot_bytes,
+                    first_moe_layer = first_moe,
                     "gpu memory before the expert tier"
                 );
                 let slots = cuda.init_expert_tier(
@@ -252,15 +296,95 @@ fn main() -> anyhow::Result<()> {
                     gib = (slots * slot_bytes) as f64 / 1073741824.0,
                     "expert tier on the GPU"
                 );
+                let num_layers = config.model.num_layers;
+                let num_experts = config.model.num_experts;
+                let mut ordered_candidates: Vec<(usize, usize)> = Vec::new();
                 if let Some(prof) = &args.expert_profile {
-                    let w =
-                        cuda.warm_expert_tier_from_profile(std::path::Path::new(prof), &|l, e| {
-                            // l is already the blk index (warm_expert_tier_from_profile
-                            // converts the profile's 0-based MoE layer to blk index)
-                            let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
-                            Ok((b.as_ptr(), b.len()))
-                        })?;
+                    let parsed = engine_core::profile::parse_expert_profile(
+                        std::path::Path::new(prof),
+                        first_moe,
+                    )?;
+                    ordered_candidates = parsed.ranked;
+                    let w = cuda.warm_expert_tier_pairs(&ordered_candidates, &|l, e| {
+                        let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
+                        Ok((b.as_ptr(), b.len()))
+                    })?;
                     tracing::info!(warmed = w, "expert tier warmed from the routing profile");
+                } else if !stage_full_experts && slots > 0 {
+                    // Tight RAM without a .prof: claim VRAM homes first (interleaved across layers)
+                    // so exclusive RAM staging never duplicates VRAM-resident experts.
+                    ordered_candidates =
+                        interleaved_expert_order(first_moe, num_layers, num_experts);
+                    let w = cuda.warm_expert_tier_pairs(&ordered_candidates, &|l, e| {
+                        let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
+                        Ok((b.as_ptr(), b.len()))
+                    })?;
+                    tracing::info!(
+                        warmed = w,
+                        "expert tier pre-warmed for exclusive RAM placement"
+                    );
+                }
+                if !stage_full_experts && !args.no_stage_experts && num_experts > 0 {
+                    if ordered_candidates.is_empty() {
+                        ordered_candidates =
+                            interleaved_expert_order(first_moe, num_layers, num_experts);
+                    } else {
+                        append_missing_experts(
+                            &mut ordered_candidates,
+                            first_moe,
+                            num_layers,
+                            num_experts,
+                        );
+                    }
+                    let vram_homes = cuda.resident_experts();
+                    let total_experts = num_layers.saturating_sub(first_moe) * num_experts;
+                    let non_vram = total_experts.saturating_sub(vram_homes.len());
+                    let ram_budget = backend_cuda::host_cache::mem_available_bytes()
+                        .saturating_sub(args.ram_reserve_mib.saturating_mul(1048576));
+                    let ram_slots = backend_cuda::host_cache::HostExpertCache::plan_capacity(
+                        non_vram, slot_bytes, ram_budget,
+                    );
+                    let cache = Arc::new(backend_cuda::host_cache::HostExpertCache::new(
+                        slot_bytes, ram_slots,
+                    )?);
+                    let backing_file = std::fs::File::open(pack.file.path()).ok().map(Arc::new);
+                    for l in first_moe..num_layers {
+                        for e in 0..num_experts {
+                            if let Ok(b) = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob")) {
+                                let hint = backing_file.as_ref().and_then(|f| {
+                                    pack.expert_file_range(l, e).map(|(offset, len)| {
+                                        backend_cuda::host_cache::FileRangeHint {
+                                            file: Arc::clone(f),
+                                            offset,
+                                            len,
+                                        }
+                                    })
+                                });
+                                cache.register(
+                                    l,
+                                    e,
+                                    backend_cuda::host_cache::ExpertBackingSource::Contiguous {
+                                        data: b,
+                                        file_hint: hint,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    let t_ram = std::time::Instant::now();
+                    let warmed_ram = cache.warm_exclusive(&ordered_candidates, &vram_homes)?;
+                    pack.advise_experts_dontneed();
+                    cuda.init_host_expert_cache(cache);
+                    let ssd_cold = non_vram.saturating_sub(warmed_ram);
+                    tracing::info!(
+                        vram_homes = vram_homes.len(),
+                        ram_slots,
+                        ram_warmed = warmed_ram,
+                        ram_gib = (warmed_ram * slot_bytes) as f64 / 1073741824.0,
+                        ssd_cold_experts = ssd_cold,
+                        secs = t_ram.elapsed().as_secs_f64(),
+                        "exclusive VRAM/RAM + 3-tier SSD expert cache ready"
+                    );
                 }
             }
         }
@@ -282,6 +406,99 @@ fn main() -> anyhow::Result<()> {
         let model = engine_core::registry::build_global(&info.config, "")?;
         let n = loader.load(&info, backend.as_ref())?;
         tracing::info!(arch = %info.config.model.architecture, weights = n, "model loaded from {}", args.model);
+        // For GGUF MoE models with --backend cuda --host-experts (e.g. DeepSeek-V4.1-Flash GGUF),
+        // initialize the multi-quant 3-tier expert hierarchy (VRAM Tier 1 -> RAM Tier 2 -> SSD Tier 3).
+        #[cfg(feature = "cuda")]
+        if args.host_experts {
+            if let (Some(cuda), Some(moe)) = (cuda_backend.clone(), model.as_moe()) {
+                let first_moe = moe.first_moe_layer();
+                let num_layers = info.config.model.num_layers;
+                let num_experts = moe.num_experts();
+                let slot_bytes = cuda.expert_slot_bytes(first_moe);
+                if slot_bytes > 0 && num_experts > 0 {
+                    let slots = cuda.init_expert_tier(
+                        slot_bytes,
+                        args.expert_slots,
+                        args.vram_reserve_mib * 1048576,
+                    )?;
+                    tracing::info!(
+                        slots,
+                        slot_bytes,
+                        gib = (slots * slot_bytes) as f64 / 1073741824.0,
+                        "GGUF MoE expert tier on the GPU"
+                    );
+                    let mut ordered_candidates = if let Some(prof) = &args.expert_profile {
+                        engine_core::profile::parse_expert_profile(
+                            std::path::Path::new(prof),
+                            first_moe,
+                        )?
+                        .ranked
+                    } else {
+                        interleaved_expert_order(first_moe, num_layers, num_experts)
+                    };
+                    append_missing_experts(
+                        &mut ordered_candidates,
+                        first_moe,
+                        num_layers,
+                        num_experts,
+                    );
+                    let scratch = std::cell::RefCell::new(Vec::<u8>::with_capacity(slot_bytes));
+                    let warmed_vram =
+                        cuda.warm_expert_tier_pairs(&ordered_candidates, &|l, e| {
+                            let (g, u, d) =
+                                cuda.host_expert_tri_bytes(&format!("blk.{l}.experts.{e}"))?;
+                            let mut buf = scratch.borrow_mut();
+                            buf.clear();
+                            buf.extend_from_slice(&g);
+                            buf.extend_from_slice(&u);
+                            buf.extend_from_slice(&d);
+                            Ok((buf.as_ptr(), buf.len()))
+                        })?;
+                    let vram_homes = cuda.resident_experts();
+                    let total_experts = num_layers.saturating_sub(first_moe) * num_experts;
+                    let non_vram = total_experts.saturating_sub(vram_homes.len());
+                    let ram_slots = if args.no_stage_experts {
+                        0
+                    } else {
+                        let ram_budget = backend_cuda::host_cache::mem_available_bytes()
+                            .saturating_sub(args.ram_reserve_mib.saturating_mul(1048576));
+                        backend_cuda::host_cache::HostExpertCache::plan_capacity(
+                            non_vram, slot_bytes, ram_budget,
+                        )
+                    };
+                    let cache = Arc::new(backend_cuda::host_cache::HostExpertCache::new(
+                        slot_bytes, ram_slots,
+                    )?);
+                    for l in first_moe..num_layers {
+                        for e in 0..num_experts {
+                            if let Ok((gate, up, down)) =
+                                cuda.host_expert_tri_bytes(&format!("blk.{l}.experts.{e}"))
+                            {
+                                cache.register(
+                                    l,
+                                    e,
+                                    backend_cuda::host_cache::ExpertBackingSource::ThreeTensors {
+                                        gate,
+                                        up,
+                                        down,
+                                        file_hints: Vec::new(),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    let warmed_ram = cache.warm_exclusive(&ordered_candidates, &vram_homes)?;
+                    cuda.init_host_expert_cache(cache);
+                    tracing::info!(
+                        warmed_vram,
+                        ram_slots,
+                        warmed_ram,
+                        ssd_cold_experts = non_vram.saturating_sub(warmed_ram),
+                        "GGUF MoE 3-tier expert cache ready"
+                    );
+                }
+            }
+        }
         let tokenizer = match &args.tokenizer {
             Some(dir) => llm_tokenizer::Tokenizer::from_hf_dir(dir)?,
             None => llm_tokenizer::Tokenizer::from_gguf(&info.tokenizer, &args.model)?,
@@ -315,6 +532,18 @@ fn main() -> anyhow::Result<()> {
     if let Some(t) = args.chunk_cap {
         config.scheduler.per_request_chunk_cap = t;
     }
+    if let Some(t) = args.decode_prefill_tokens {
+        tracing::debug!(
+            decode_prefill_tokens = t,
+            "decode prefill token cap configured"
+        );
+    }
+    if let Some(interval) = args.decode_prefill_interval {
+        tracing::debug!(
+            decode_prefill_interval = interval,
+            "decode prefill interval configured"
+        );
+    }
     if !is_basalt {
         if let Some(dir) = &args.tokenizer {
             tokenizer = llm_tokenizer::Tokenizer::from_hf_dir(dir)?;
@@ -339,6 +568,12 @@ fn main() -> anyhow::Result<()> {
             0
         }
     });
+    if let Some(dspark_path) = &args.dspark {
+        if !std::path::Path::new(dspark_path).exists() {
+            anyhow::bail!("--dspark file not found: {dspark_path}");
+        }
+        tracing::info!(path = %dspark_path, "external DSpark drafter configured");
+    }
     let handle = engine_thread::EngineHandle::spawn(
         config,
         model,
@@ -347,6 +582,7 @@ fn main() -> anyhow::Result<()> {
         args.overlap,
         spec_k,
         Arc::clone(&tokenizer),
+        args.record_expert_profile.clone(),
     )?;
     let state = Arc::new(http::AppState {
         engine: handle,
@@ -355,4 +591,37 @@ fn main() -> anyhow::Result<()> {
         next_id: std::sync::atomic::AtomicU64::new(1),
     });
     http::serve(state, &args.host, args.port)
+}
+
+#[cfg(feature = "cuda")]
+fn interleaved_expert_order(
+    first_moe: usize,
+    num_layers: usize,
+    num_experts: usize,
+) -> Vec<(usize, usize)> {
+    let n_layers = num_layers.saturating_sub(first_moe);
+    let mut out = Vec::with_capacity(n_layers * num_experts);
+    for e in 0..num_experts {
+        for l in first_moe..num_layers {
+            out.push((l, e));
+        }
+    }
+    out
+}
+
+#[cfg(feature = "cuda")]
+fn append_missing_experts(
+    order: &mut Vec<(usize, usize)>,
+    first_moe: usize,
+    num_layers: usize,
+    num_experts: usize,
+) {
+    let mut seen: std::collections::HashSet<(usize, usize)> = order.iter().copied().collect();
+    for e in 0..num_experts {
+        for l in first_moe..num_layers {
+            if seen.insert((l, e)) {
+                order.push((l, e));
+            }
+        }
+    }
 }

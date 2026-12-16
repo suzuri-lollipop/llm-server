@@ -15,6 +15,7 @@ pub mod backend;
 pub mod config;
 pub mod error;
 pub mod model;
+pub mod profile;
 pub mod registry;
 pub mod sequence;
 pub mod tensor;
@@ -25,8 +26,9 @@ pub use backend::{
     KernelDispatchProfile, MatmulKernel,
 };
 pub use config::{
-    Dfly2Config, EngineConfig, EngramConfig, Hy4Config, ModelConfig, PleConfig, PreemptionMode,
-    QuantType, Qwen4Config, RopeType, SamplingParams, SchedulerConfig,
+    DeepSeek41Config, Dfly2Config, DsparkConfig, EngineConfig, EngramConfig, Hy4Config,
+    ModelConfig, PleConfig, PreemptionMode, QuantType, Qwen4Config, RopeType, SamplingParams,
+    SchedulerConfig,
 };
 pub use error::EngineError;
 pub use model::{

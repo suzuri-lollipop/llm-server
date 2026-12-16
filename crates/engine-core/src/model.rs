@@ -59,6 +59,11 @@ pub trait CausalLM: Send + Sync {
         self.config().head_dim()
     }
 
+    /// View as [`SupportsMoE`] when this model routes through MoE experts.
+    fn as_moe(&self) -> Option<&dyn SupportsMoE> {
+        None
+    }
+
     /// True when the model has a checkpoint-native DFly2 speculative drafter loaded.
     fn supports_dfly2(&self, _backend: &dyn ComputeBackend) -> bool {
         false
@@ -171,6 +176,12 @@ pub trait SupportsMoE: CausalLM {
     /// Weight prefix of expert `expert` in layer `layer` (without the
     /// `.{gate,up,down}_proj` suffix).
     fn expert_prefix(&self, layer: usize, expert: usize) -> String;
+
+    /// First block layer index that uses MoE experts (`0` for `deepseek41`,
+    /// `1` for `hy4flash` which has one leading dense layer).
+    fn first_moe_layer(&self) -> usize {
+        0
+    }
 
     /// Expert ids used by layer `layer` for the tokens of the last forward.
     /// Offload controllers use this to decide which experts to prefetch.

@@ -347,9 +347,196 @@ fn dequant_block(dt: QuantType, b: &[u8], y: &mut [f32]) -> Result<(), EngineErr
                 }
             }
         }
+        QuantType::Mxfp4 => {
+            let d = e8m0_to_f32_half(b[0]);
+            for j in 0..16 {
+                let byte = b[1 + j];
+                y[j] = KVALUES_FP4[(byte & 0x0f) as usize] as f32 * d;
+                y[j + 16] = KVALUES_FP4[(byte >> 4) as usize] as f32 * d;
+            }
+        }
         QuantType::E4M3 => {
             for (o, v) in y.iter_mut().enumerate() {
                 *v = e4m3_to_f32(b[o]);
+            }
+        }
+        QuantType::Mxfp8 => {
+            let d = ue8m0_to_f32_zero_nan(b[0]);
+            for j in 0..32 {
+                let v = e4m3_to_f32(b[1 + j]);
+                y[j] = if v.is_nan() { 0.0 } else { v * d };
+            }
+        }
+        QuantType::Iq4Nl => {
+            let d = f16_to_f32(rd_u16(b, 0));
+            let qs = &b[2..18];
+            for j in 0..16 {
+                y[j] = d * KVALUES_IQ4NL[(qs[j] & 0x0f) as usize] as f32;
+                y[j + 16] = d * KVALUES_IQ4NL[(qs[j] >> 4) as usize] as f32;
+            }
+        }
+        QuantType::Iq2Xxs => {
+            let d = f16_to_f32(rd_u16(b, 0));
+            for ib32 in 0..8 {
+                let off = 2 + 8 * ib32;
+                let aux1 = rd_u32(b, off + 4);
+                let db = (d * (0.5 + (aux1 >> 28) as f32)) * 0.25;
+                for l in 0..4 {
+                    let g = crate::iq_grids::KGRID_IQ2_XXS[b[off + l] as usize];
+                    let signs = ksigns_iq2xs(((aux1 >> (7 * l)) & 0x7f) as u8);
+                    for j in 0..8 {
+                        let mag = IQ2_VALS[((g >> (2 * j)) & 3) as usize] as f32;
+                        let s = if signs & (1u8 << j) != 0 { -1.0 } else { 1.0 };
+                        y[32 * ib32 + 8 * l + j] = (db * mag) * s;
+                    }
+                }
+            }
+        }
+        QuantType::Iq2Xs => {
+            let d = f16_to_f32(rd_u16(b, 0));
+            let scales = &b[66..74];
+            for ib32 in 0..8 {
+                let db = [
+                    (d * (0.5 + (scales[ib32] & 0x0f) as f32)) * 0.25,
+                    (d * (0.5 + (scales[ib32] >> 4) as f32)) * 0.25,
+                ];
+                for l in 0..4 {
+                    let q16 = rd_u16(b, 2 + 2 * (4 * ib32 + l));
+                    let g = crate::iq_grids::KGRID_IQ2_XS[(q16 & 0x1ff) as usize];
+                    let signs = ksigns_iq2xs((q16 >> 9) as u8);
+                    let dl = db[l >> 1];
+                    for j in 0..8 {
+                        let mag = IQ2_VALS[((g >> (2 * j)) & 3) as usize] as f32;
+                        let s = if signs & (1u8 << j) != 0 { -1.0 } else { 1.0 };
+                        y[32 * ib32 + 8 * l + j] = (dl * mag) * s;
+                    }
+                }
+            }
+        }
+        QuantType::Iq2S => {
+            let d = f16_to_f32(rd_u16(b, 0));
+            let qs = &b[2..34];
+            let signs_arr = &b[34..66];
+            let qh = &b[66..74];
+            let scales = &b[74..82];
+            for ib32 in 0..8 {
+                let db = [
+                    (d * (0.5 + (scales[ib32] & 0x0f) as f32)) * 0.25,
+                    (d * (0.5 + (scales[ib32] >> 4) as f32)) * 0.25,
+                ];
+                for l in 0..4 {
+                    let dl = db[l >> 1];
+                    let gidx =
+                        qs[4 * ib32 + l] as usize | ((((qh[ib32] >> (2 * l)) & 3) as usize) << 8);
+                    let g = crate::iq_grids::KGRID_IQ2_S[gidx];
+                    let sgn = signs_arr[4 * ib32 + l];
+                    for j in 0..8 {
+                        let mag = IQ2_VALS[((g >> (2 * j)) & 3) as usize] as f32;
+                        let s = if sgn & (1u8 << j) != 0 { -1.0 } else { 1.0 };
+                        y[32 * ib32 + 8 * l + j] = (dl * mag) * s;
+                    }
+                }
+            }
+        }
+        QuantType::Iq3Xxs => {
+            let d = f16_to_f32(rd_u16(b, 0));
+            let qs = &b[2..66];
+            for ib32 in 0..8 {
+                let aux32 = rd_u32(b, 66 + 4 * ib32);
+                let db = (d * (0.5 + (aux32 >> 28) as f32)) * 0.5;
+                for l in 0..4 {
+                    let signs = ksigns_iq2xs(((aux32 >> (7 * l)) & 0x7f) as u8);
+                    let g1 = crate::iq_grids::KGRID_IQ3_XXS[qs[8 * ib32 + 2 * l] as usize];
+                    let g2 = crate::iq_grids::KGRID_IQ3_XXS[qs[8 * ib32 + 2 * l + 1] as usize];
+                    for j in 0..4 {
+                        let m1 = IQ3XXS_VALS[((g1 >> (3 * j)) & 7) as usize] as f32;
+                        let m2 = IQ3XXS_VALS[((g2 >> (3 * j)) & 7) as usize] as f32;
+                        let s1 = if signs & (1u8 << j) != 0 { -1.0 } else { 1.0 };
+                        let s2 = if signs & (1u8 << (j + 4)) != 0 {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                        y[32 * ib32 + 8 * l + j] = (db * m1) * s1;
+                        y[32 * ib32 + 8 * l + j + 4] = (db * m2) * s2;
+                    }
+                }
+            }
+        }
+        QuantType::Iq3S => {
+            let d = f16_to_f32(rd_u16(b, 0));
+            let qs = &b[2..66];
+            let qh = &b[66..74];
+            let signs_arr = &b[74..106];
+            let scales = &b[106..110];
+            for ib32 in 0..8 {
+                let sc4 = if ib32 & 1 == 0 {
+                    scales[ib32 >> 1] & 0x0f
+                } else {
+                    scales[ib32 >> 1] >> 4
+                };
+                let db = d * (1 + 2 * sc4 as i32) as f32;
+                for l in 0..4 {
+                    let gidx1 = qs[8 * ib32 + 2 * l] as usize
+                        | ((((qh[ib32] >> (2 * l)) & 1) as usize) << 8);
+                    let gidx2 = qs[8 * ib32 + 2 * l + 1] as usize
+                        | ((((qh[ib32] >> (2 * l + 1)) & 1) as usize) << 8);
+                    let g1 = crate::iq_grids::KGRID_IQ3_S[gidx1];
+                    let g2 = crate::iq_grids::KGRID_IQ3_S[gidx2];
+                    let sgn = signs_arr[4 * ib32 + l];
+                    for j in 0..4 {
+                        let m1 = (2 * ((g1 >> (3 * j)) & 7) + 1) as f32;
+                        let m2 = (2 * ((g2 >> (3 * j)) & 7) + 1) as f32;
+                        let s1 = if sgn & (1u8 << j) != 0 { -1.0 } else { 1.0 };
+                        let s2 = if sgn & (1u8 << (j + 4)) != 0 {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                        y[32 * ib32 + 8 * l + j] = (db * m1) * s1;
+                        y[32 * ib32 + 8 * l + j + 4] = (db * m2) * s2;
+                    }
+                }
+            }
+        }
+        QuantType::Iq1S => {
+            let d = f16_to_f32(rd_u16(b, 0));
+            let qs = &b[2..34];
+            for ib in 0..8 {
+                let q = rd_u16(b, 34 + 2 * ib);
+                let dl = d * (2 * ((q >> 12) & 7) + 1) as f32;
+                let delta = if q & 0x8000 != 0 { -0.125f32 } else { 0.125f32 };
+                for l in 0..4 {
+                    let gidx = qs[4 * ib + l] as usize | ((((q >> (3 * l)) & 7) as usize) << 8);
+                    let g = crate::iq_grids::KGRID_IQ1_S[gidx];
+                    for j in 0..8 {
+                        let gv = (((g >> (2 * j)) & 3) as i8 - 1) as f32;
+                        y[32 * ib + 8 * l + j] = dl * (gv + delta);
+                    }
+                }
+            }
+        }
+        QuantType::Iq1M => {
+            let qs = &b[0..32];
+            let qh = &b[32..48];
+            let sc = [rd_u16(b, 48), rd_u16(b, 50), rd_u16(b, 52), rd_u16(b, 54)];
+            let d_u16 = (sc[0] >> 12)
+                | ((sc[1] >> 8) & 0x00f0)
+                | ((sc[2] >> 4) & 0x0f00)
+                | (sc[3] & 0xf000);
+            let d = f16_to_f32(d_u16);
+            for g in 0..32 {
+                let sb = g >> 1;
+                let sc3 = (sc[sb >> 2] >> (3 * (sb & 3))) & 7;
+                let dl = d * (2 * sc3 + 1) as f32;
+                let nib = (qh[g >> 1] >> (4 * (g & 1))) & 0x0f;
+                let gidx = qs[g] as usize | (((nib & 7) as usize) << 8);
+                let delta = if nib & 8 != 0 { -0.125f32 } else { 0.125f32 };
+                let grid = crate::iq_grids::KGRID_IQ1_S[gidx];
+                for j in 0..8 {
+                    let gv = (((grid >> (2 * j)) & 3) as i8 - 1) as f32;
+                    y[8 * g + j] = dl * (gv + delta);
+                }
             }
         }
         other => {
@@ -361,8 +548,45 @@ fn dequant_block(dt: QuantType, b: &[u8], y: &mut [f32]) -> Result<(), EngineErr
     Ok(())
 }
 
-/// E2M1 codebook of MXFP4 / NVFP4 (ggml `kvalues_fp4`).
+/// E2M1 codebook of MXFP4 / NVFP4 (ggml `kvalues_fp4`, 2x OCP E2M1).
 pub const KVALUES_FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Non-linear 4-bit codebook of IQ4_NL (ggml `kvalues_iq4nl`).
+pub const KVALUES_IQ4NL: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
+
+const IQ2_VALS: [u8; 4] = [8, 25, 43, 0];
+const IQ3XXS_VALS: [u8; 8] = [4, 12, 20, 28, 36, 44, 52, 62];
+
+/// Even-parity 8-bit sign mask for 7-bit IQ2/IQ3 sign index `s in 0..128`.
+#[inline]
+pub const fn ksigns_iq2xs(s: u8) -> u8 {
+    s | (((s.count_ones() as u8) & 1) << 7)
+}
+
+/// MXFP4 shared E8M0 half-scale (`0.5 * 2^(e - 127) = 2^(e - 128)`), matching
+/// `ggml_e8m0_to_fp32_half` bit-for-bit (including `e = 0, 1` subnormals and `e = 255 -> 2^127`).
+#[inline]
+pub fn e8m0_to_f32_half(e: u8) -> f32 {
+    if e < 2 {
+        f32::from_bits(0x0020_0000u32 << e)
+    } else {
+        f32::from_bits(((e - 1) as u32) << 23)
+    }
+}
+
+/// Basalt MXFP8 UE8M0 scale (`0xff -> 0.0`, `0 -> 2^-127`, else `2^(e - 127)`).
+#[inline]
+pub fn ue8m0_to_f32_zero_nan(e: u8) -> f32 {
+    if e == 0xff {
+        0.0
+    } else if e == 0 {
+        f32::from_bits(0x0040_0000)
+    } else {
+        f32::from_bits((e as u32) << 23)
+    }
+}
 
 /// UE4M3 block scale as ggml reads it (`ggml_ue4m3_to_fp32`): unsigned, 4
 /// exponent bits with bias 7 and 3 mantissa bits; 0 and the NaN code give 0,
@@ -429,6 +653,40 @@ pub fn dequantize_weight(w: &engine_core::WeightData) -> Result<Vec<f32>, Engine
 }
 
 /// Reference row quantizers (used by the test-model writer).
+pub fn quantize_row_mxfp4(x: &[f32], out: &mut Vec<u8>) {
+    for b in x.chunks(32) {
+        let max = b.iter().fold(0f32, |m, v| m.max(v.abs()));
+        // Max representable magnitude in KVALUES_FP4 is 12 * e8m0_to_f32_half(e) = 6 * 2^(e - 127).
+        let e: u8 = if max == 0.0 {
+            0
+        } else {
+            let exp = (max / 6.0).log2().ceil() as i32 + 127;
+            exp.clamp(0, 254) as u8
+        };
+        let d = e8m0_to_f32_half(e);
+        out.push(e);
+        let mut nib = [0u8; 16];
+        for (i, &v) in b.iter().enumerate() {
+            let target = if d > 0.0 { v / d } else { 0.0 };
+            let mut best = 0u8;
+            let mut best_err = f32::INFINITY;
+            for (c, &kv) in KVALUES_FP4.iter().enumerate() {
+                let err = (target - kv as f32).abs();
+                if err < best_err {
+                    best_err = err;
+                    best = c as u8;
+                }
+            }
+            if i < 16 {
+                nib[i] |= best;
+            } else {
+                nib[i - 16] |= best << 4;
+            }
+        }
+        out.extend_from_slice(&nib);
+    }
+}
+
 pub fn quantize_row_q8_0(x: &[f32], out: &mut Vec<u8>) {
     for b in x.chunks(32) {
         let max = b.iter().fold(0f32, |m, v| m.max(v.abs()));

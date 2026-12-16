@@ -13,6 +13,55 @@ extern "C" {
     fn lk_gemv_q4_0(src: *const u8, x: *const f32, k: i32) -> f32;
     fn lk_gemv_q4_k(src: *const u8, x: *const f32, k: i32) -> f32;
     fn lk_gemv_nvfp4(src: *const u8, x: *const f32, k: i32) -> f32;
+    fn lk_gemv_mxfp4(src: *const u8, x: *const f32, k: i32) -> f32;
+    fn lk_gemv_iq4_nl(src: *const u8, x: *const f32, k: i32) -> f32;
+    fn lk_mxfp4_gate_up_rows(
+        gate: *const u8,
+        up: *const u8,
+        limit: f32,
+        x_mat: *const f32,
+        m: i32,
+        k: i32,
+        n: i32,
+        row_start: i32,
+        row_end: i32,
+        act_out: *mut f32,
+    );
+    fn lk_mxfp4_down_rows(
+        down: *const u8,
+        weights: *const f32,
+        act_mat: *const f32,
+        m: i32,
+        n: i32,
+        hidden: i32,
+        row_start: i32,
+        row_end: i32,
+        tok_idx: *const i32,
+        out_acc: *mut f32,
+    );
+    fn lk_stq_pair1_matvec(
+        trellis: *const u8,
+        rate_idx: i32,
+        suh_f16: *const u8,
+        svh_f16: *const u8,
+        x: *const f32,
+        m: i32,
+        k: i32,
+        n: i32,
+        out: *mut f32,
+    );
+    fn lk_stq_pair1_expert(
+        blob: *const u8,
+        gu_rate: i32,
+        up_rate: i32,
+        d_rate: i32,
+        x: *const f32,
+        m: i32,
+        n_embd: i32,
+        n_ff: i32,
+        limit: f32,
+        out: *mut f32,
+    );
     fn lk_nvfp4_gate_up_rows(
         gate: *const u8,
         up: *const u8,
@@ -72,23 +121,37 @@ extern "C" {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn cpu_supported() -> bool {
+pub fn cpu_supported() -> bool {
     static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ONCE.get_or_init(|| unsafe { lk_cpu_has_avx2() != 0 })
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-fn cpu_supported() -> bool {
+pub fn cpu_supported() -> bool {
     false
 }
 
 /// True when a C/AVX2 kernel exists for `dtype` on this CPU.
 pub fn has_kernel(dtype: QuantType) -> bool {
-    cpu_supported() && matches!(dtype, QuantType::Q8_0 | QuantType::Q4_0 | QuantType::Q4K)
+    cpu_supported()
+        && matches!(
+            dtype,
+            QuantType::Q8_0
+                | QuantType::Q4_0
+                | QuantType::Q4K
+                | QuantType::Mxfp4
+                | QuantType::Iq4Nl
+        )
 }
 
 /// Dispatch table exposed for the benchmark tool.
-pub const KERNEL_TYPES: &[QuantType] = &[QuantType::Q8_0, QuantType::Q4_0, QuantType::Q4K];
+pub const KERNEL_TYPES: &[QuantType] = &[
+    QuantType::Q8_0,
+    QuantType::Q4_0,
+    QuantType::Q4K,
+    QuantType::Mxfp4,
+    QuantType::Iq4Nl,
+];
 
 #[inline]
 fn check(src: &[u8], x: &[f32], bpb: usize) -> (usize, usize) {
@@ -118,6 +181,156 @@ pub unsafe fn gemv_q4_k_avx2(src: &[u8], x: &[f32]) -> f32 {
     let (k, _) = check(src, x, 18); // 144 bytes per 256 weights = 18 per 32
     assert_eq!(src.len(), k / 256 * 144);
     lk_gemv_q4_k(src.as_ptr(), x.as_ptr(), k as i32)
+}
+
+/// # Safety
+/// `src` must hold one packed MXFP4 row of `x.len()` weights.
+pub unsafe fn gemv_mxfp4_avx2(src: &[u8], x: &[f32]) -> f32 {
+    let (k, _) = check(src, x, 17);
+    lk_gemv_mxfp4(src.as_ptr(), x.as_ptr(), k as i32)
+}
+
+/// # Safety
+/// `src` must hold one packed IQ4_NL row of `x.len()` weights.
+pub unsafe fn gemv_iq4_nl_avx2(src: &[u8], x: &[f32]) -> f32 {
+    let (k, _) = check(src, x, 18);
+    lk_gemv_iq4_nl(src.as_ptr(), x.as_ptr(), k as i32)
+}
+
+/// Batched MXFP4 gate+up+SwiGLU over row range `[row_start..row_end)` for `m` tokens.
+///
+/// # Safety
+/// Pointers must be valid for the given shapes and AVX2+FMA must be available.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn mxfp4_gate_up_rows(
+    gate: *const u8,
+    up: *const u8,
+    limit: f32,
+    x_mat: *const f32,
+    m: usize,
+    k: usize,
+    n: usize,
+    row_start: usize,
+    row_end: usize,
+    act_out: *mut f32,
+) {
+    lk_mxfp4_gate_up_rows(
+        gate,
+        up,
+        limit,
+        x_mat,
+        m as i32,
+        k as i32,
+        n as i32,
+        row_start as i32,
+        row_end as i32,
+        act_out,
+    );
+}
+
+/// Batched MXFP4 down projection + weighted accumulation over `[row_start..row_end)`.
+///
+/// # Safety
+/// Pointers must be valid for the given shapes and AVX2+FMA must be available.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn mxfp4_down_rows(
+    down: *const u8,
+    weights: *const f32,
+    act_mat: *const f32,
+    m: usize,
+    n: usize,
+    hidden: usize,
+    row_start: usize,
+    row_end: usize,
+    tok_idx: *const i32,
+    out_acc: *mut f32,
+) {
+    lk_mxfp4_down_rows(
+        down,
+        weights,
+        act_mat,
+        m as i32,
+        n as i32,
+        hidden as i32,
+        row_start as i32,
+        row_end as i32,
+        tok_idx,
+        out_acc,
+    );
+}
+
+/// STQ-Trellis `PAIR1` (`pair1-w16-v1`) AVX2 `q15` matrix-vector multiply.
+///
+/// # Safety
+/// Buffers must match `(m, k, n)` and `rate_idx` must be in `0..=20`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn stq_pair1_matvec_avx2(
+    trellis: &[u8],
+    rate_idx: u8,
+    suh_f16: &[u8],
+    svh_f16: &[u8],
+    x: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+    out: &mut [f32],
+) {
+    assert!(rate_idx <= 20 && k.is_multiple_of(128) && n.is_multiple_of(128));
+    let min_trellis = (n / 16) * (k / 16) * (2 * (24 + 2 * rate_idx as usize));
+    assert!(trellis.len() >= min_trellis);
+    assert!(suh_f16.len() >= 2 * k && svh_f16.len() >= 2 * n);
+    assert!(x.len() >= m * k && out.len() >= m * n);
+    lk_stq_pair1_matvec(
+        trellis.as_ptr(),
+        rate_idx as i32,
+        suh_f16.as_ptr(),
+        svh_f16.as_ptr(),
+        x.as_ptr(),
+        m as i32,
+        k as i32,
+        n as i32,
+        out.as_mut_ptr(),
+    );
+}
+
+/// Full v8 `PAIR1` SwiGLU expert evaluation using AVX2 `q15` integer accumulation.
+///
+/// # Safety
+/// `blob` must hold a valid v8 `PAIR1` expert blob for `(n_embd, n_ff, gu_rate, up_rate, d_rate)`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn stq_pair1_expert_avx2(
+    blob: &[u8],
+    gu_rate: u8,
+    up_rate: u8,
+    d_rate: u8,
+    x: &[f32],
+    m: usize,
+    n_embd: usize,
+    n_ff: usize,
+    limit: f32,
+    out: &mut [f32],
+) {
+    assert!(gu_rate <= 20 && up_rate <= 20 && d_rate <= 20);
+    assert!(n_embd.is_multiple_of(128) && n_ff.is_multiple_of(128));
+    let tb = |r: usize, c: usize, ri: u8| (r / 16) * (c / 16) * (2 * (24 + 2 * ri as usize));
+    let min_blob = tb(n_ff, n_embd, gu_rate)
+        + tb(n_ff, n_embd, up_rate)
+        + tb(n_embd, n_ff, d_rate)
+        + 6 * (n_embd + n_ff);
+    assert!(blob.len() >= min_blob);
+    assert!(x.len() >= m * n_embd && out.len() >= m * n_embd);
+    lk_stq_pair1_expert(
+        blob.as_ptr(),
+        gu_rate as i32,
+        up_rate as i32,
+        d_rate as i32,
+        x.as_ptr(),
+        m as i32,
+        n_embd as i32,
+        n_ff as i32,
+        limit,
+        out.as_mut_ptr(),
+    );
 }
 
 #[cfg(test)]
@@ -190,6 +403,139 @@ mod tests {
         let r = reference(QuantType::Q4K, &src, &x);
         let got = unsafe { gemv_q4_k_avx2(&src, &x) };
         assert!((got - r).abs() < 1e-4 * r.abs().max(1.0), "{got} vs {r}");
+    }
+
+    #[test]
+    fn mxfp4_and_iq4nl_kernels_match_reference() {
+        if !cpu_supported() {
+            return;
+        }
+        let k = 512;
+        let x = x_row(k);
+        let mut mx = Vec::new();
+        gguf::dequant::quantize_row_mxfp4(&x, &mut mx);
+        let r_mx = reference(QuantType::Mxfp4, &mx, &x);
+        let got_mx = unsafe { gemv_mxfp4_avx2(&mx, &x) };
+        assert!(
+            (got_mx - r_mx).abs() < 1e-4 * r_mx.abs().max(1.0),
+            "MXFP4: {got_mx} vs {r_mx}"
+        );
+
+        // Random valid IQ4_NL blocks
+        let mut iq4 = vec![0u8; k / 32 * 18];
+        let mut s = 1337u64;
+        for b in iq4.chunks_mut(18) {
+            for v in b.iter_mut() {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                *v = (s >> 33) as u8;
+            }
+            b[0] = 0x00;
+            b[1] = 0x38; // d = 0.5
+        }
+        let r_iq = reference(QuantType::Iq4Nl, &iq4, &x);
+        let got_iq = unsafe { gemv_iq4_nl_avx2(&iq4, &x) };
+        assert!(
+            (got_iq - r_iq).abs() < 1e-4 * r_iq.abs().max(1.0),
+            "IQ4_NL: {got_iq} vs {r_iq}"
+        );
+
+        // Batched MXFP4 gate_up + down (m=1 and m=5) vs reference
+        let n = 64;
+        let k2 = 128;
+        let mut gate = Vec::new();
+        let mut up = Vec::new();
+        let mut down = Vec::new();
+        for r in 0..n {
+            let row: Vec<f32> = (0..k2)
+                .map(|c| (((r * 13 + c * 7) % 29) as f32 - 14.0) * 0.05)
+                .collect();
+            gguf::dequant::quantize_row_mxfp4(&row, &mut gate);
+            let row2: Vec<f32> = (0..k2)
+                .map(|c| (((r * 11 + c * 5) % 23) as f32 - 11.0) * 0.05)
+                .collect();
+            gguf::dequant::quantize_row_mxfp4(&row2, &mut up);
+        }
+        for r in 0..k2 {
+            let row: Vec<f32> = (0..n)
+                .map(|c| (((r * 17 + c * 3) % 31) as f32 - 15.0) * 0.05)
+                .collect();
+            gguf::dequant::quantize_row_mxfp4(&row, &mut down);
+        }
+        let mut gdq = vec![0f32; n * k2];
+        let mut udq = vec![0f32; n * k2];
+        let mut ddq = vec![0f32; k2 * n];
+        gguf::dequant::dequantize_into(QuantType::Mxfp4, &gate, &mut gdq).unwrap();
+        gguf::dequant::dequantize_into(QuantType::Mxfp4, &up, &mut udq).unwrap();
+        gguf::dequant::dequantize_into(QuantType::Mxfp4, &down, &mut ddq).unwrap();
+        for m in [1usize, 5] {
+            let x_mat: Vec<f32> = (0..m * k2)
+                .map(|i| ((i as f32) * 0.041).sin() * 0.8)
+                .collect();
+            let weights: Vec<f32> = (0..m).map(|t| 0.25 + 0.1 * t as f32).collect();
+            let tok_idx: Vec<i32> = (0..m as i32).collect();
+            let mut act = vec![0f32; m * n];
+            let mut out = vec![0f32; m * k2];
+            unsafe {
+                mxfp4_gate_up_rows(
+                    gate.as_ptr(),
+                    up.as_ptr(),
+                    7.0,
+                    x_mat.as_ptr(),
+                    m,
+                    k2,
+                    n,
+                    0,
+                    n,
+                    act.as_mut_ptr(),
+                );
+                mxfp4_down_rows(
+                    down.as_ptr(),
+                    weights.as_ptr(),
+                    act.as_ptr(),
+                    m,
+                    n,
+                    k2,
+                    0,
+                    k2,
+                    tok_idx.as_ptr(),
+                    out.as_mut_ptr(),
+                );
+            }
+            // Reference
+            let mut out_ref = vec![0f32; m * k2];
+            for t in 0..m {
+                let xt = &x_mat[t * k2..(t + 1) * k2];
+                let mut a = vec![0f32; n];
+                for j in 0..n {
+                    let g: f32 = gdq[j * k2..(j + 1) * k2]
+                        .iter()
+                        .zip(xt)
+                        .map(|(w, v)| w * v)
+                        .sum();
+                    let u: f32 = udq[j * k2..(j + 1) * k2]
+                        .iter()
+                        .zip(xt)
+                        .map(|(w, v)| w * v)
+                        .sum();
+                    let gc = g.min(7.0);
+                    let uc = u.clamp(-7.0, 7.0);
+                    a[j] = (gc / (1.0 + (-gc).exp())) * uc;
+                }
+                for i in 0..k2 {
+                    let d: f32 = ddq[i * n..(i + 1) * n]
+                        .iter()
+                        .zip(&a)
+                        .map(|(w, v)| w * v)
+                        .sum();
+                    out_ref[t * k2 + i] += d * weights[t];
+                }
+            }
+            for (&a, &b) in out.iter().zip(&out_ref) {
+                assert!((a - b).abs() < 1e-4, "m={m}: {a} vs {b}");
+            }
+        }
     }
 }
 
@@ -544,6 +890,82 @@ mod nvfp4_tests {
             assert!(
                 rel < 0.02,
                 "m={m}: Q8_0 NVFP4 diverged from FP32: max_diff={max_diff} max_ref={max_ref} rel={rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn stq_pair1_avx2_matches_reference() {
+        if !cpu_supported() {
+            return;
+        }
+        let (n_embd, n_ff, m) = (256usize, 128usize, 3usize);
+        let mut s = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_u8 = || -> u8 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as u8
+        };
+        let x: Vec<f32> = (0..m * n_embd)
+            .map(|i| ((i as f32) * 0.071).sin() * 0.4)
+            .collect();
+
+        // Test mixed-rate v8 expert (gu=0/24, up=8/40, down=20/64)
+        for (gu_r, up_r, d_r) in [(0u8, 4u8, 12u8), (5u8, 12u8, 20u8)] {
+            let g_b = gguf::stq::stq_pair1_trellis_bytes(n_ff, n_embd, gu_r);
+            let u_b = gguf::stq::stq_pair1_trellis_bytes(n_ff, n_embd, up_r);
+            let d_b = gguf::stq::stq_pair1_trellis_bytes(n_embd, n_ff, d_r);
+            let total = gguf::stq::stq_pair1_expert_blob_bytes(n_embd, n_ff, gu_r, up_r, d_r);
+            let mut blob = vec![0u8; total];
+            for b in &mut blob[..g_b + u_b + d_b] {
+                *b = next_u8();
+            }
+            // Populate realistic small F16 Hadamard scale vectors (0.05..0.15)
+            let tail = &mut blob[g_b + u_b + d_b..];
+            for (idx, chunk) in tail.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                let sign = if idx % 3 == 0 { -1.0f32 } else { 1.0f32 };
+                let v = sign * (0.04 + 0.01 * ((idx % 7) as f32));
+                chunk.copy_from_slice(&gguf::dequant::f32_to_f16(v).to_le_bytes());
+            }
+
+            let mut ref_out = vec![0f32; m * n_embd];
+            let mut got_out = vec![0f32; m * n_embd];
+            gguf::stq::stq_pair1_expert_ref(
+                &blob,
+                gu_r,
+                up_r,
+                d_r,
+                &x,
+                m,
+                n_embd,
+                n_ff,
+                10.0,
+                &mut ref_out,
+            );
+            unsafe {
+                stq_pair1_expert_avx2(
+                    &blob,
+                    gu_r,
+                    up_r,
+                    d_r,
+                    &x,
+                    m,
+                    n_embd,
+                    n_ff,
+                    10.0,
+                    &mut got_out,
+                );
+            }
+            let max_diff = ref_out
+                .iter()
+                .zip(&got_out)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0f32, f32::max);
+            let max_ref = ref_out.iter().map(|v| v.abs()).fold(1e-6f32, f32::max);
+            assert!(
+                max_diff / max_ref < 5e-3,
+                "PAIR1 ({gu_r},{up_r},{d_r}): max_diff={max_diff:.3e} max_ref={max_ref:.3e}"
             );
         }
     }

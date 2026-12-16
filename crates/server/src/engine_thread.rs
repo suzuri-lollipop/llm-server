@@ -102,6 +102,7 @@ impl EngineHandle {
         use_stream: bool,
         spec_k: usize,
         tokenizer: Arc<llm_tokenizer::Tokenizer>,
+        record_profile: Option<String>,
     ) -> anyhow::Result<Self> {
         let (tx, rx) = std::sync::mpsc::channel::<GenerationRequest>();
         let cfg = config.clone();
@@ -109,7 +110,16 @@ impl EngineHandle {
             .name("engine-core".into())
             .spawn(move || {
                 set_thread_tokenizer(tokenizer);
-                run(config, model, backend, eos_token_id, use_stream, spec_k, rx)
+                run(
+                    config,
+                    model,
+                    backend,
+                    eos_token_id,
+                    use_stream,
+                    spec_k,
+                    record_profile,
+                    rx,
+                )
             })?;
         Ok(Self {
             tx,
@@ -125,6 +135,7 @@ impl EngineHandle {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     config: EngineConfig,
     model: Arc<dyn engine_core::CausalLM>,
@@ -132,8 +143,26 @@ fn run(
     eos: Option<u32>,
     use_stream: bool,
     spec_k: usize,
+    record_profile: Option<String>,
     rx: Receiver<GenerationRequest>,
 ) {
+    let mut prof_recorder = record_profile.and_then(|p| {
+        let moe = model.as_moe()?;
+        tracing::info!(
+            path = %p,
+            first_moe_layer = moe.first_moe_layer(),
+            layers = model.num_layers(),
+            experts = moe.num_experts(),
+            "recording live MoE expert profile"
+        );
+        Some(engine_core::profile::ExpertProfileRecorder::new(
+            std::path::PathBuf::from(p),
+            moe.first_moe_layer(),
+            model.num_layers(),
+            moe.num_experts(),
+        ))
+    });
+    let model_for_prof = Arc::clone(&model);
     let mut engine = match HighThroughputEngine::new(config.clone(), model, backend.clone()) {
         Ok(e) => e,
         Err(err) => {
@@ -235,6 +264,23 @@ fn run(
             },
             None => Vec::new(),
         };
+        if !outputs.is_empty() {
+            if let (Some(rec), Some(moe)) = (prof_recorder.as_mut(), model_for_prof.as_moe()) {
+                match rec.record_step_from_model(moe) {
+                    Ok(true) => {
+                        tracing::info!(
+                            path = %rec.path().display(),
+                            total_hits = rec.total_hits(),
+                            "flushed MoE expert routing profile"
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        tracing::warn!("expert profile flush failed: {err}");
+                    }
+                }
+            }
+        }
         let sched = engine.scheduler();
         if sched.metrics.steps % 50 == 0 && !outputs.is_empty() {
             let stats = engine.backend().stats();

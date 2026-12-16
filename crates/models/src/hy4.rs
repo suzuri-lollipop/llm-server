@@ -1056,6 +1056,10 @@ impl CausalLM for Hy4ForCausalLM {
     fn kv_cache_layer_prefix(&self, layer: usize) -> String {
         format!("blk.{layer}.attn")
     }
+
+    fn as_moe(&self) -> Option<&dyn SupportsMoE> {
+        Some(self)
+    }
 }
 
 impl SupportsMoE for Hy4ForCausalLM {
@@ -1065,6 +1069,10 @@ impl SupportsMoE for Hy4ForCausalLM {
 
     fn experts_per_tok(&self) -> usize {
         self.cfg.num_experts_per_tok
+    }
+
+    fn first_moe_layer(&self) -> usize {
+        self.hy4.dense_layers
     }
 
     fn expert_prefix(&self, layer: usize, expert: usize) -> String {

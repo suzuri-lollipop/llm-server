@@ -15,6 +15,7 @@
 | **実 Qwen4-35B-A3B on CUDA** (RTX PRO 4000 Blackwell 24 GB / Q8_0 dense + Q4_K experts 常駐) | decode **80.7〜81.2 tok/s**、CPU 参照との max logit 差 **1.43e-5** |
 | 実 Qwen4-35B-A3B on CPU (Xeon E5-2699 v4 ×2, 44 物理コア, Q8_0) | decode **3.9 tok/s** (最適化前は 2.0) |
 | **Hy4-flash 148.5 GiB (Basalt `.basalt` パック)** on CUDA、継続的バッチング | 1 列 **39.8 tok/s** (lossless, 最大 42.9) / **48.0 tok/s** (`--route-tail-skip 8`, 最大 50.3) ・ 4 列集計 **60.5 / 77.7 tok/s** ・ 8 列集計 **93.7 / 123.6 tok/s** ([docs/hy4-flash.md](docs/hy4-flash.md) §5) |
+| **DeepSeek-V4.1-Flash (`deepseek41`)** (GGUF `MXFP4`/`IQ1`–`IQ4` + `.basalt` v5/v8 `STQ-Trellis PAIR1` + `MXFP8` Engram + 3 階層 VRAM/RAM/SSD オフロード) | `llama.cpp` オラクル F32 **1.907e-6** / CUDA ⇄ CPU MXFP4 **4.335e-3** / `.basalt` v8 STQ+MXFP8 3 階層 **1.331e-4**（すべて `argmax_mm=0`、`sm_86` + `sm_120a` 両ビルド確認） |
 | 合成 MoE (256 tok prefill + 32 tok decode) | CUDA **785 tok/s** decode / **14.3k tok/s** prefill vs CPU 56 tok/s |
 | サービング | OpenAI 互換 + Anthropic 互換、SSE ストリーミング動作 |
 | 性能目標 | RTX PRO 4000 1 枚で **300 tok/s** ([docs/perf.md](docs/perf.md)) |
@@ -41,6 +42,10 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/jso
 # Hy4-flash (Basalt パック 148.5 GiB): GPU にエキスパートのホットティア、残りはページロック RAM から (docs/hy4-flash.md)
 ./target/release/llm-server --model models/Hy4-flash-NVFP4.basalt --backend cuda --host-experts \
     --expert-profile refs/basalt/data/profiles/hy4flash-42x512.prof --port 8080 --max-seqs 8
+
+# DeepSeek-V4.1-Flash (GGUF 分割シャード / Basalt v5・v8 STQ パック、3 階層オフロード + .prof 記録)
+./target/release/llm-server --model models/DeepSeek-V4.1-Flash-1214-2.50bpw.basalt --backend cuda --host-experts \
+    --ram-reserve-mib 4096 --record-expert-profile data/profiles/deepseek41-1214.prof --port 8080
 
 # 数値検証ゲート
 ./target/release/verify sched --model models/stories260K-f32.gguf   # スケジューラ不変性 (必須)
