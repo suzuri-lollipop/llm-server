@@ -37,7 +37,7 @@ pub fn propose_dfly2(
     conf_threshold: f32,
     early_stop: Option<DraftEarlyStop<'_>>,
 ) -> Result<DraftProposal> {
-    propose_dfly2_device(
+    propose_dfly2_device_with_mask(
         be,
         hy4,
         dfly,
@@ -54,6 +54,7 @@ pub fn propose_dfly2(
         max_k,
         conf_threshold,
         early_stop,
+        None,
     )
 }
 
@@ -67,7 +68,6 @@ pub fn propose_dfly2(
 ///   the target sparse indexer slots for `dfly.target_index_layers[layer_i]`
 ///   (empty / `None` means dense prefix `0..prefix_lens[b]`).
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::needless_range_loop)]
 pub fn propose_dfly2_device(
     be: &dyn ComputeBackend,
     hy4: &Hy4Config,
@@ -85,6 +85,51 @@ pub fn propose_dfly2_device(
     max_k: usize,
     conf_threshold: f32,
     early_stop: Option<DraftEarlyStop<'_>>,
+) -> Result<DraftProposal> {
+    propose_dfly2_device_with_mask(
+        be,
+        hy4,
+        dfly,
+        eps,
+        seeds,
+        positions,
+        target_hidden,
+        prefix_lens,
+        block_tables,
+        max_blocks_per_seq,
+        block_size,
+        target_selections,
+        target_selections_device,
+        max_k,
+        conf_threshold,
+        early_stop,
+        None,
+    )
+}
+
+/// Like [`propose_dfly2_device`], optionally reusing a cached `[1, hidden]`
+/// `mask_token_id` embedding tensor so host-resident `token_embd` is not
+/// re-gathered and re-uploaded on every draft round.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::needless_range_loop)]
+pub fn propose_dfly2_device_with_mask(
+    be: &dyn ComputeBackend,
+    hy4: &Hy4Config,
+    dfly: &Dfly2Config,
+    eps: f32,
+    seeds: &[u32],
+    positions: &[u32],
+    target_hidden: &TensorHandle,
+    prefix_lens: &[i32],
+    block_tables: &[i32],
+    max_blocks_per_seq: usize,
+    block_size: usize,
+    target_selections: &[Vec<Vec<i32>>],
+    target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
+    max_k: usize,
+    conf_threshold: f32,
+    early_stop: Option<DraftEarlyStop<'_>>,
+    mask_emb_cached: Option<&TensorHandle>,
 ) -> Result<DraftProposal> {
     let bsz = seeds.len();
     if bsz == 0 || max_k == 0 {
@@ -111,7 +156,10 @@ pub fn propose_dfly2_device(
 
     // 1. Embeddings + slot-0 MTP fusion
     let seed_emb = be.embedding(seeds, "token_embd")?; // [B, H]
-    let mask_emb = be.embedding(&[dfly.mask_token_id], "token_embd")?; // [1, H]
+    let mask_emb = match mask_emb_cached {
+        Some(m) => m.clone(),
+        None => be.embedding(&[dfly.mask_token_id], "token_embd")?, // [1, H]
+    };
     let e_norm = be.rmsnorm(&seed_emb, "dfly.mtp_fusion.enorm", eps)?;
     let h_norm = be.rmsnorm(target_hidden, "dfly.mtp_fusion.hnorm", eps)?;
     // Order is strictly [enorm(seed), hnorm(target_hidden)]!
@@ -236,17 +284,29 @@ pub fn propose_dfly2_device(
         let hd = be.linear(&be.silu_mul(&hg, &hu)?, "dfly.hc.down", p)?;
         let corrected = be.add(&slot_state, &hd)?; // [n_act, H]
 
-        // Evaluate confidence BEFORE the expensive lm_head so hopeless tail
-        // drafts stop without running the vocabulary projection.
-        let probs: Vec<f32> = if has_conf {
-            let clog = be.linear(&corrected, "dfly.conf.proj", p)?;
-            let clog = be.add_bias(&clog, "dfly.conf.bias")?;
-            be.get_floats(&clog)?
-                .into_iter()
-                .map(|v| 1.0 / (1.0 + (-v).exp()))
-                .collect()
+        // Evaluate confidence + vocabulary argmax:
+        // On high-acceptance early steps (`step <= 1`) and all parallel batches (`n_act >= 2`),
+        // fuse `conf` + screened `output` argmax into ONE stream sync (eliminating 1 sync/step).
+        // On solo tail steps (`n_act == 1 && step >= 2`), keep confidence-first so hopeless tail
+        // drafts still skip the 104 MB vocabulary projection.
+        let fused_head = if has_conf && (step <= 1 || n_act >= 2) {
+            be.dfly_conf_and_argmax(&corrected, "dfly.conf.proj", "dfly.conf.bias", "output", p)?
         } else {
-            vec![1.0f32; n_act]
+            None
+        };
+        let (probs, prefetched_ids): (Vec<f32>, Option<Vec<u32>>) = match fused_head {
+            Some((probs, ids)) => (probs, Some(ids)),
+            None if has_conf => {
+                let clog = be.linear(&corrected, "dfly.conf.proj", p)?;
+                let clog = be.add_bias(&clog, "dfly.conf.bias")?;
+                let probs = be
+                    .get_floats(&clog)?
+                    .into_iter()
+                    .map(|v| 1.0 / (1.0 + (-v).exp()))
+                    .collect();
+                (probs, None)
+            }
+            None => (vec![1.0f32; n_act], None),
         };
 
         let mut next_active: Vec<usize> = Vec::with_capacity(n_act);
@@ -276,12 +336,19 @@ pub fn propose_dfly2_device(
         if next_active.is_empty() {
             break;
         }
-        let corrected_kept = if kept_local.len() == n_act {
-            corrected
+        let step_ids = if let Some(all_ids) = prefetched_ids {
+            kept_local
+                .iter()
+                .map(|&li| all_ids[li as usize])
+                .collect::<Vec<u32>>()
         } else {
-            be.gather_rows(&corrected, &kept_local)?
+            let corrected_kept = if kept_local.len() == n_act {
+                corrected
+            } else {
+                be.gather_rows(&corrected, &kept_local)?
+            };
+            be.argmax_linear(&corrected_kept, "output", p)? // [kept]
         };
-        let step_ids = be.argmax_linear(&corrected_kept, "output", p)?; // [kept]
         for (k, &b) in next_active.iter().enumerate() {
             tokens[b].push(step_ids[k]);
             confidences[b].push(kept_probs[k]);

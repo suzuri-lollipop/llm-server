@@ -650,6 +650,15 @@ impl GraphState {
         }
     }
 
+    /// True when at least one captured/warming graph entry belongs to `owner`.
+    pub fn has_owner(&self, owner: u64) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|&(o, _, _)| o == owner)
+    }
+
     /// Drop all graphs of a finished request (its state buffers are gone).
     pub fn forget(&self, owner: u64) {
         self.entries

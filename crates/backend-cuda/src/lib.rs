@@ -33,8 +33,11 @@ mod ffi {
             name: *mut c_char,
             name_len: i32,
         ) -> i32;
+        pub fn lk_cuda_get_device() -> i32;
+        pub fn lk_cuda_set_device(device: i32) -> i32;
         pub fn lk_cuda_memory(device: i32, free: *mut usize, total: *mut usize) -> i32;
         pub fn lk_cuda_malloc(bytes: usize) -> *mut c_void;
+        #[allow(dead_code)]
         pub fn lk_cuda_free(p: *mut c_void);
         pub fn lk_cuda_malloc_async(bytes: usize) -> *mut c_void;
         pub fn lk_cuda_free_async(p: *mut c_void);
@@ -94,6 +97,7 @@ mod ffi {
             n_tokens: i32,
             hidden: i32,
         ) -> i32;
+        pub fn lk_dequant_e4m3_to_f32(src: *const u8, dst: *mut f32, n: i32) -> i32;
         pub fn lk_gather_rows(
             x: *const f32,
             rows: *const i32,
@@ -497,6 +501,8 @@ mod ffi {
             out: *mut f32,
         ) -> i32;
         pub fn lk_cuda_host_register(p: *mut c_void, bytes: usize) -> i32;
+        #[allow(dead_code)]
+        pub fn lk_cuda_host_unregister(p: *mut c_void) -> i32;
         pub fn lk_cuda_copy_fill(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn lk_cuda_copy_event_record() -> i32;
         pub fn lk_cuda_copy_event_wait() -> i32;
@@ -1514,12 +1520,19 @@ mod ffi {
     pub fn lk_cuda_init(_: i32, _: *mut i32, _: *mut i32, _: *mut c_char, _: i32) -> i32 {
         -1
     }
+    pub fn lk_cuda_get_device() -> i32 {
+        0
+    }
+    pub fn lk_cuda_set_device(_: i32) -> i32 {
+        -1
+    }
     pub fn lk_cuda_memory(_: i32, _: *mut usize, _: *mut usize) -> i32 {
         -1
     }
     pub fn lk_cuda_malloc(_: usize) -> *mut c_void {
         std::ptr::null_mut()
     }
+    #[allow(dead_code)]
     pub fn lk_cuda_free(_: *mut c_void) {}
     pub fn lk_cuda_malloc_async(_: usize) -> *mut c_void {
         std::ptr::null_mut()
@@ -1611,6 +1624,9 @@ mod ffi {
         -1
     }
     pub fn lk_mul_rows(_: *const f32, _: *const f32, _: *mut f32, _: i32, _: i32) -> i32 {
+        -1
+    }
+    pub fn lk_dequant_e4m3_to_f32(_: *const u8, _: *mut f32, _: i32) -> i32 {
         -1
     }
     pub fn lk_embedding(_: *const f32, _: *const i32, _: *mut f32, _: i32, _: i32) -> i32 {
@@ -2146,6 +2162,10 @@ mod ffi {
         -1
     }
     pub fn lk_cuda_host_register(_: *mut c_void, _: usize) -> i32 {
+        -1
+    }
+    #[allow(dead_code)]
+    pub fn lk_cuda_host_unregister(_: *mut c_void) -> i32 {
         -1
     }
     pub fn lk_cuda_copy_fill(_: *mut c_void, _: *const c_void, _: usize) -> i32 {
@@ -3306,12 +3326,17 @@ pub struct DeviceBuffer {
     pub len: usize,
     /// Pool size class (the allocation may be larger than `len`).
     class: usize,
+    /// CUDA device ordinal this allocation resides on.
+    device_id: i32,
     /// Allocated via stream-ordered `cudaMallocAsync` (must be freed with `cudaFreeAsync`).
     async_alloc: bool,
     /// Allocated from the isolated global `SPARSE_SEL_POOL` (never pins `cudaMallocAsync` super-slabs).
     sparse_sel: bool,
     /// A view into another buffer keeps that base alive and frees nothing.
     owner: Option<Arc<DeviceBuffer>>,
+    /// Owning thread's pool so cross-thread drops return memory to the allocating
+    /// thread's stream-ordered pool (or deferred-free queue) without leaking or racing.
+    origin: Option<Arc<OriginPool>>,
 }
 
 unsafe impl Send for DeviceBuffer {}
@@ -3322,39 +3347,125 @@ unsafe impl Sync for DeviceBuffer {}
 /// 16 KiB DFly2 handles never pin 256 MiB prefill super-slabs in the default mempool.
 struct RawCudaPtr(*mut c_void);
 unsafe impl Send for RawCudaPtr {}
+unsafe impl Sync for RawCudaPtr {}
 
-fn sparse_sel_pool() -> &'static Mutex<HashMap<usize, Vec<RawCudaPtr>>> {
-    static POOL: std::sync::OnceLock<Mutex<HashMap<usize, Vec<RawCudaPtr>>>> =
-        std::sync::OnceLock::new();
+struct OriginPool {
+    owner_tid: std::thread::ThreadId,
+    device_id: i32,
+    pool: Mutex<HashMap<usize, Vec<RawCudaPtr>>>,
+    live: Mutex<HashMap<usize, usize>>,
+    high: Mutex<HashMap<usize, usize>>,
+    deferred_free: Mutex<Vec<(RawCudaPtr, bool)>>, // (ptr, async_alloc)
+}
+
+impl Drop for OriginPool {
+    fn drop(&mut self) {
+        if let Ok(mut pool) = self.pool.lock() {
+            for (_, v) in pool.drain() {
+                for p in v {
+                    if !p.0.is_null() {
+                        unsafe { ffi::lk_cuda_free_on(self.device_id, p.0) };
+                    }
+                }
+            }
+        }
+        if let Ok(mut def) = self.deferred_free.lock() {
+            for (p, _) in def.drain(..) {
+                if !p.0.is_null() {
+                    unsafe { ffi::lk_cuda_free_on(self.device_id, p.0) };
+                }
+            }
+        }
+    }
+}
+
+type SparseSelMap = HashMap<(i32, usize), Vec<RawCudaPtr>>;
+
+fn sparse_sel_pool() -> &'static Mutex<SparseSelMap> {
+    static POOL: std::sync::OnceLock<Mutex<SparseSelMap>> = std::sync::OnceLock::new();
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn drain_sparse_sel_pool() {
-    let drained: Vec<RawCudaPtr> = sparse_sel_pool()
+    let drained: Vec<(i32, RawCudaPtr)> = sparse_sel_pool()
         .lock()
         .expect("sparse_sel_pool")
         .drain()
-        .flat_map(|(_, v)| v)
+        .flat_map(|((dev, _), v)| v.into_iter().map(move |p| (dev, p)))
         .collect();
-    for p in drained {
-        unsafe { ffi::lk_cuda_free(p.0) };
+    if !drained.is_empty() && HAS_PENDING_CPU_MOE.load(std::sync::atomic::Ordering::Acquire) {
+        flush_pending_cpu_moe();
+    }
+    for (dev, p) in drained {
+        if !p.0.is_null() {
+            unsafe { ffi::lk_cuda_free_on(dev, p.0) };
+        }
     }
 }
 
 // Size-class free list for device buffers: every op allocates its output,
 // and a cudaMalloc/cudaFree pair per op costs more than the kernel.
 //
-// The pool is per thread: a buffer returns to it on drop while its kernels
-// may still be in flight, which is only safe for the thread that issued
-// them (the engine thread). Concurrent users (unit tests) get their own.
+// Each thread + device gets an `OriginPool` shared via `Arc` by buffers it
+// allocates: a buffer dropped on another thread returns to the allocating
+// thread's pool (safe because the allocating thread reuses it strictly in
+// FIFO order on its stream) or queues into `deferred_free`.
 thread_local! {
-    static POOL: Mutex<HashMap<usize, Vec<DeviceBuffer>>> = Mutex::new(HashMap::new());
-    static POOL_LIVE: Mutex<HashMap<usize, usize>> = Mutex::new(HashMap::new());
-    static POOL_HIGH: Mutex<HashMap<usize, usize>> = Mutex::new(HashMap::new());
+    static ORIGIN_POOLS: Mutex<HashMap<i32, Arc<OriginPool>>> = Mutex::new(HashMap::new());
     /// Active while a CUDA graph is capturing on this thread: records every
     /// pooled buffer pointer handed out during capture so `pool_capture_end()`
     /// can pin those scratch buffers exclusively inside `GraphEntry.scratch`.
     static CAPTURE_USED: Mutex<Option<std::collections::HashSet<usize>>> = const { Mutex::new(None) };
+}
+
+fn current_device_id() -> i32 {
+    unsafe { ffi::lk_cuda_get_device() }
+}
+
+fn current_origin_pool() -> Arc<OriginPool> {
+    let dev = current_device_id();
+    ORIGIN_POOLS.with(|m| {
+        let mut map = m.lock().expect("origin_pools");
+        Arc::clone(map.entry(dev).or_insert_with(|| {
+            Arc::new(OriginPool {
+                owner_tid: std::thread::current().id(),
+                device_id: dev,
+                pool: Mutex::new(HashMap::new()),
+                live: Mutex::new(HashMap::new()),
+                high: Mutex::new(HashMap::new()),
+                deferred_free: Mutex::new(Vec::new()),
+            })
+        }))
+    })
+}
+
+fn drain_origin_deferred(origin: &OriginPool) {
+    let is_capturing = CAPTURE_USED.with(|c| c.lock().unwrap().is_some());
+    if is_capturing {
+        return;
+    }
+    let pending: Vec<(RawCudaPtr, bool)> = {
+        let mut g = origin.deferred_free.lock().expect("deferred_free");
+        if g.is_empty() {
+            return;
+        }
+        std::mem::take(&mut *g)
+    };
+    if pending.iter().any(|&(_, is_async)| !is_async)
+        && HAS_PENDING_CPU_MOE.load(std::sync::atomic::Ordering::Acquire)
+    {
+        flush_pending_cpu_moe();
+    }
+    for (p, is_async) in pending {
+        if p.0.is_null() {
+            continue;
+        }
+        if is_async {
+            unsafe { ffi::lk_cuda_free_async(p.0) };
+        } else {
+            unsafe { ffi::lk_cuda_free_on(origin.device_id, p.0) };
+        }
+    }
 }
 
 pub fn pool_capture_begin() {
@@ -3374,16 +3485,26 @@ pub fn pool_capture_end() -> Vec<DeviceBuffer> {
     if used.is_empty() {
         return Vec::new();
     }
+    let origin = current_origin_pool();
     let mut pinned = Vec::new();
-    let mut pool = buffer_pool().lock().unwrap();
-    let mut live = pool_live().lock().unwrap();
+    let mut pool = origin.pool.lock().unwrap();
+    let mut live = origin.live.lock().unwrap();
     for (&class, bufs) in pool.iter_mut() {
         let mut i = 0;
         while i < bufs.len() {
-            if used.contains(&(bufs[i].ptr as usize)) {
-                let b = bufs.swap_remove(i);
+            if used.contains(&(bufs[i].0 as usize)) {
+                let raw = bufs.swap_remove(i);
                 *live.entry(class).or_insert(0) += 1;
-                pinned.push(b);
+                pinned.push(DeviceBuffer {
+                    ptr: raw.0,
+                    len: 0,
+                    class,
+                    device_id: origin.device_id,
+                    async_alloc: false,
+                    sparse_sel: false,
+                    owner: None,
+                    origin: Some(Arc::clone(&origin)),
+                });
             } else {
                 i += 1;
             }
@@ -3392,33 +3513,20 @@ pub fn pool_capture_end() -> Vec<DeviceBuffer> {
     pinned
 }
 
-fn buffer_pool() -> &'static Mutex<HashMap<usize, Vec<DeviceBuffer>>> {
-    POOL.with(|p| unsafe { std::mem::transmute::<&Mutex<_>, &'static Mutex<_>>(p) })
-}
-
-/// Most buffers of each size class alive at once (seen so far).
-fn pool_high_water() -> &'static Mutex<HashMap<usize, usize>> {
-    POOL_HIGH.with(|p| unsafe { std::mem::transmute::<&Mutex<_>, &'static Mutex<_>>(p) })
-}
-
-/// Live buffers per size class (allocated and not yet returned).
-fn pool_live() -> &'static Mutex<HashMap<usize, usize>> {
-    POOL_LIVE.with(|p| unsafe { std::mem::transmute::<&Mutex<_>, &'static Mutex<_>>(p) })
-}
-
 pub fn pool_live_snapshot() -> HashMap<usize, usize> {
-    pool_live().lock().unwrap().clone()
+    current_origin_pool().live.lock().unwrap().clone()
 }
 
 pub fn pool_high_water_snapshot() -> HashMap<usize, usize> {
-    pool_high_water().lock().unwrap().clone()
+    current_origin_pool().high.lock().unwrap().clone()
 }
 
 /// Reset the pool high-water mark before a graph warm-up so prefill scratch
 /// sizes do not cause `pool_top_up` to pre-allocate hundreds of MiB for decode.
 pub fn pool_reset_high_water() {
-    let live = pool_live().lock().unwrap().clone();
-    let mut hw = pool_high_water().lock().unwrap();
+    let origin = current_origin_pool();
+    let live = origin.live.lock().unwrap().clone();
+    let mut hw = origin.high.lock().unwrap();
     hw.clear();
     for (k, v) in live {
         if v > 0 {
@@ -3440,7 +3548,10 @@ pub fn pool_drain_epoch() -> u64 {
 pub fn pool_drain_idle() {
     flush_pending_cpu_moe();
     unsafe { ffi::lk_cuda_stream_synchronize() };
-    let drained: Vec<DeviceBuffer> = buffer_pool()
+    let origin = current_origin_pool();
+    drain_origin_deferred(&origin);
+    let drained: Vec<RawCudaPtr> = origin
+        .pool
         .lock()
         .expect("pool")
         .drain()
@@ -3449,16 +3560,19 @@ pub fn pool_drain_idle() {
     if !drained.is_empty() {
         POOL_DRAIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     }
-    for mut b in drained {
-        b.class = 0;
-        drop(b);
+    for p in drained {
+        if !p.0.is_null() {
+            unsafe { ffi::lk_cuda_free_on(origin.device_id, p.0) };
+        }
     }
 }
 
 /// Ensure the thread-local buffer pool has at least `count + slack` FREE
 /// buffers for every size class in `needed` before entering CUDA graph capture.
 pub fn pool_top_up_for(needed: &HashMap<usize, usize>) -> Result<()> {
-    let mut pool = buffer_pool().lock().unwrap();
+    let origin = current_origin_pool();
+    drain_origin_deferred(&origin);
+    let mut pool = origin.pool.lock().unwrap();
     for (&class, &count) in needed {
         if count == 0 {
             continue;
@@ -3475,14 +3589,7 @@ pub fn pool_top_up_for(needed: &HashMap<usize, usize>) -> Result<()> {
                     "cuda: pool top-up failed for {bytes} bytes"
                 )));
             }
-            entry.push(DeviceBuffer {
-                ptr,
-                len: 0,
-                class,
-                async_alloc: false,
-                sparse_sel: false,
-                owner: None,
-            });
+            entry.push(RawCudaPtr(ptr));
         }
     }
     Ok(())
@@ -3567,6 +3674,9 @@ impl DeviceBuffer {
     /// Exact non-pooled device allocation (`class = 0`, freed directly on drop,
     /// never rounded up to a power-of-two size class or counted in `pool_high_water`).
     fn alloc_exact_bytes(bytes: usize) -> Result<Self> {
+        let origin = current_origin_pool();
+        let dev = origin.device_id;
+        drain_origin_deferred(&origin);
         let alloc_bytes = bytes.max(4);
         let mut ptr = unsafe { ffi::lk_cuda_malloc(alloc_bytes) };
         if ptr.is_null() {
@@ -3577,7 +3687,8 @@ impl DeviceBuffer {
                     a.used = 0;
                 }
             }
-            let drained: Vec<DeviceBuffer> = buffer_pool()
+            let drained: Vec<RawCudaPtr> = origin
+                .pool
                 .lock()
                 .expect("pool")
                 .drain()
@@ -3586,17 +3697,19 @@ impl DeviceBuffer {
             if !drained.is_empty() {
                 POOL_DRAIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
-            for mut b in drained {
-                b.class = 0;
-                drop(b);
+            for p in drained {
+                if !p.0.is_null() {
+                    unsafe { ffi::lk_cuda_free_on(dev, p.0) };
+                }
             }
+            drain_sparse_sel_pool();
             unsafe { ffi::lk_cuda_mempool_trim() };
             ptr = unsafe { ffi::lk_cuda_malloc(alloc_bytes) };
         }
         if ptr.is_null() {
             let (mut free, mut total) = (0usize, 0usize);
             unsafe {
-                ffi::lk_cuda_memory(0, &mut free, &mut total);
+                ffi::lk_cuda_memory(dev, &mut free, &mut total);
             }
             return Err(EngineError::Backend(format!(
                 "cuda: failed to allocate {alloc_bytes} bytes (free {free} of {total})"
@@ -3606,9 +3719,11 @@ impl DeviceBuffer {
             ptr,
             len: alloc_bytes.div_ceil(4),
             class: 0,
+            device_id: dev,
             async_alloc: false,
             sparse_sel: false,
             owner: None,
+            origin: Some(origin),
         })
     }
 
@@ -3626,6 +3741,7 @@ impl DeviceBuffer {
     /// safe to retain across steps and drop from any thread without polluting
     /// the thread-local pool or pinning `cudaMallocAsync` prefill super-slabs.
     fn alloc_sparse_sel(floats: usize) -> Result<Self> {
+        let dev = current_device_id();
         let len = floats.max(1);
         let class = size_class(len);
         const MAX_POOLED_FLOATS: usize = 65536; // 256 KiB cap (covers up to 32 rows x 2048 cells)
@@ -3633,16 +3749,18 @@ impl DeviceBuffer {
             if let Some(raw) = sparse_sel_pool()
                 .lock()
                 .expect("sparse_sel_pool")
-                .get_mut(&class)
+                .get_mut(&(dev, class))
                 .and_then(Vec::pop)
             {
                 return Ok(Self {
                     ptr: raw.0,
                     len,
                     class,
+                    device_id: dev,
                     async_alloc: false,
                     sparse_sel: true,
                     owner: None,
+                    origin: None,
                 });
             }
             let bytes = class * 4;
@@ -3660,9 +3778,11 @@ impl DeviceBuffer {
                 ptr,
                 len,
                 class,
+                device_id: dev,
                 async_alloc: false,
                 sparse_sel: true,
                 owner: None,
+                origin: None,
             });
         }
         Self::alloc_exact_bytes(len * 4)
@@ -3671,6 +3791,9 @@ impl DeviceBuffer {
     /// Take `len` floats from the pool (or the device); the buffer returns
     /// to the pool on drop.
     fn alloc(len: usize) -> Result<Self> {
+        let origin = current_origin_pool();
+        let dev = origin.device_id;
+        drain_origin_deferred(&origin);
         let class = if len > POOL_MAX_FLOATS {
             len
         } else {
@@ -3678,26 +3801,35 @@ impl DeviceBuffer {
         };
         if len <= POOL_MAX_FLOATS {
             {
-                let mut live = pool_live().lock().expect("live");
+                let mut live = origin.live.lock().expect("live");
                 let l = live.entry(class).or_insert(0);
                 *l += 1;
-                let mut hw = pool_high_water().lock().expect("high water");
+                let mut hw = origin.high.lock().expect("high water");
                 let h = hw.entry(class).or_insert(0);
                 *h = (*h).max(*l);
             }
-            if let Some(mut b) = buffer_pool()
+            let popped = origin
+                .pool
                 .lock()
                 .expect("pool")
                 .get_mut(&class)
-                .and_then(Vec::pop)
-            {
+                .and_then(Vec::pop);
+            if let Some(raw) = popped {
                 CAPTURE_USED.with(|c| {
                     if let Some(set) = c.lock().unwrap().as_mut() {
-                        set.insert(b.ptr as usize);
+                        set.insert(raw.0 as usize);
                     }
                 });
-                b.len = len;
-                return Ok(b);
+                return Ok(Self {
+                    ptr: raw.0,
+                    len,
+                    class,
+                    device_id: dev,
+                    async_alloc: false,
+                    sparse_sel: false,
+                    owner: None,
+                    origin: Some(origin),
+                });
             }
         }
         let bytes = class * 4;
@@ -3724,7 +3856,8 @@ impl DeviceBuffer {
                     a.used = 0;
                 }
             }
-            let drained: Vec<DeviceBuffer> = buffer_pool()
+            let drained: Vec<RawCudaPtr> = origin
+                .pool
                 .lock()
                 .expect("pool")
                 .drain()
@@ -3733,9 +3866,10 @@ impl DeviceBuffer {
             if !drained.is_empty() {
                 POOL_DRAIN_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
-            for mut b in drained {
-                b.class = 0; // force real lk_cuda_free on drop instead of re-pooling
-                drop(b);
+            for p in drained {
+                if !p.0.is_null() {
+                    unsafe { ffi::lk_cuda_free_on(dev, p.0) };
+                }
             }
             drain_sparse_sel_pool();
             unsafe { ffi::lk_cuda_mempool_trim() };
@@ -3753,9 +3887,16 @@ impl DeviceBuffer {
             };
         }
         if ptr.is_null() {
+            if len <= POOL_MAX_FLOATS {
+                if let Ok(mut live) = origin.live.lock() {
+                    if let Some(c) = live.get_mut(&class) {
+                        *c = c.saturating_sub(1);
+                    }
+                }
+            }
             let (mut free, mut total) = (0usize, 0usize);
             unsafe {
-                ffi::lk_cuda_memory(0, &mut free, &mut total);
+                ffi::lk_cuda_memory(dev, &mut free, &mut total);
             }
             return Err(EngineError::Backend(format!(
                 "cuda: failed to allocate {bytes} bytes (free {free} of {total})"
@@ -3772,9 +3913,11 @@ impl DeviceBuffer {
             ptr,
             len,
             class,
+            device_id: dev,
             async_alloc,
             sparse_sel: false,
             owner: None,
+            origin: Some(origin),
         })
     }
 
@@ -3785,9 +3928,11 @@ impl DeviceBuffer {
             ptr: unsafe { (self.ptr as *mut u8).add(offset_bytes) } as *mut c_void,
             len,
             class: 0,
+            device_id: self.device_id,
             async_alloc: false,
             sparse_sel: false,
             owner: Some(Arc::clone(self)),
+            origin: None,
         }
     }
 
@@ -3888,65 +4033,83 @@ impl DeviceBuffer {
 
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        if self.owner.is_some() {
+        if self.ptr.is_null() || self.owner.is_some() {
             return;
         }
+        let ptr = self.ptr;
+        self.ptr = std::ptr::null_mut();
         if self.sparse_sel {
-            let class = self.class;
+            let key = (self.device_id, self.class);
             let mut pool = sparse_sel_pool().lock().expect("sparse_sel_pool");
-            let entry = pool.entry(class).or_default();
-            if entry.len() < 64 {
-                entry.push(RawCudaPtr(self.ptr));
+            let entry = pool.entry(key).or_default();
+            if entry.len() < 128 {
+                entry.push(RawCudaPtr(ptr));
                 return;
             }
             drop(pool);
-            unsafe { ffi::lk_cuda_free(self.ptr) };
+            if HAS_PENDING_CPU_MOE.load(std::sync::atomic::Ordering::Acquire) {
+                flush_pending_cpu_moe();
+            }
+            unsafe { ffi::lk_cuda_free_on(self.device_id, ptr) };
             return;
         }
         if self.async_alloc {
-            unsafe { ffi::lk_cuda_free_async(self.ptr) };
+            if let Some(ref origin) = self.origin {
+                if std::thread::current().id() != origin.owner_tid {
+                    if let Ok(mut def) = origin.deferred_free.lock() {
+                        def.push((RawCudaPtr(ptr), true));
+                        return;
+                    }
+                }
+            }
+            unsafe { ffi::lk_cuda_free_async(ptr) };
             return;
         }
         let class = self.class;
         if class == 0 || class > POOL_MAX_FLOATS {
-            unsafe { ffi::lk_cuda_free(self.ptr) };
+            if let Some(ref origin) = self.origin {
+                if std::thread::current().id() != origin.owner_tid {
+                    if let Ok(mut def) = origin.deferred_free.lock() {
+                        def.push((RawCudaPtr(ptr), false));
+                        return;
+                    }
+                }
+            }
+            if HAS_PENDING_CPU_MOE.load(std::sync::atomic::Ordering::Acquire) {
+                flush_pending_cpu_moe();
+            }
+            unsafe { ffi::lk_cuda_free_on(self.device_id, ptr) };
             return;
         }
-        // the thread's pools may already be gone during thread teardown:
-        // then the buffer is simply released
-        let pooled = POOL
-            .try_with(|p| {
-                let mut pool = p.lock().expect("pool");
-                // Keep small classes well-stocked (up to 4096) for graph capture,
-                // while capping large classes (e.g. 4-16 MiB prefill scratch) so
-                // idle prefill buffers never hoard VRAM and trigger decode OOM.
-                let cap = ((64usize << 20) / (class * 4)).clamp(4, 4096);
-                let entry = pool.entry(class).or_default();
-                if entry.len() >= cap {
-                    return false;
-                }
-                entry.push(Self {
-                    ptr: self.ptr,
-                    len: 0,
-                    class,
-                    async_alloc: false,
-                    sparse_sel: false,
-                    owner: None,
-                });
-                true
-            })
-            .unwrap_or(false);
-        let _ = POOL_LIVE.try_with(|l| {
-            if let Ok(mut live) = l.lock() {
+        if let Some(ref origin) = self.origin {
+            if let Ok(mut live) = origin.live.lock() {
                 if let Some(c) = live.get_mut(&class) {
                     *c = c.saturating_sub(1);
                 }
             }
-        });
-        if pooled {
-            self.ptr = std::ptr::null_mut();
+            let cap = ((64usize << 20) / (class * 4)).clamp(4, 4096);
+            if let Ok(mut pool) = origin.pool.lock() {
+                let entry = pool.entry(class).or_default();
+                if entry.len() < cap {
+                    entry.push(RawCudaPtr(ptr));
+                    return;
+                }
+            }
+            if std::thread::current().id() != origin.owner_tid {
+                if let Ok(mut def) = origin.deferred_free.lock() {
+                    def.push((RawCudaPtr(ptr), false));
+                    return;
+                }
+            }
+            if HAS_PENDING_CPU_MOE.load(std::sync::atomic::Ordering::Acquire) {
+                flush_pending_cpu_moe();
+            }
+            unsafe { ffi::lk_cuda_free_on(origin.device_id, ptr) };
         } else {
-            unsafe { ffi::lk_cuda_free(self.ptr) };
+            if HAS_PENDING_CPU_MOE.load(std::sync::atomic::Ordering::Acquire) {
+                flush_pending_cpu_moe();
+            }
+            unsafe { ffi::lk_cuda_free_on(self.device_id, ptr) };
         }
     }
 }
@@ -5068,6 +5231,10 @@ impl PinnedHostBuf {
         }
     }
 
+    fn cap(&self) -> usize {
+        self.cap
+    }
+
     fn ensure_bytes(&mut self, bytes: usize) -> Result<*mut u8> {
         if bytes <= self.cap && !self.ptr.is_null() {
             return Ok(self.ptr);
@@ -5157,7 +5324,7 @@ impl Drop for FillWorker {
 }
 
 impl FillWorker {
-    fn spawn() -> Self {
+    fn spawn(main_device: i32) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<FillRequest>(1);
         let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let completed = Arc::new(Mutex::new(None));
@@ -5166,6 +5333,9 @@ impl FillWorker {
         let handle = std::thread::Builder::new()
             .name("tier-fill-bg".into())
             .spawn(move || {
+                unsafe {
+                    let _ = ffi::lk_cuda_set_device(main_device);
+                }
                 // Pin to node 1's reserved CPU (if dual-socket) so we never contend with
                 // CPU 0 (main engine) or any of the 42 NUMA expert workers.
                 #[cfg(target_os = "linux")]
@@ -5297,7 +5467,12 @@ pub struct ExpertTier {
 }
 
 impl ExpertTier {
-    fn new(slot_bytes: usize, slots: usize, peer: Option<PeerSlots>) -> Result<Self> {
+    fn new(
+        slot_bytes: usize,
+        slots: usize,
+        peer: Option<PeerSlots>,
+        main_device: i32,
+    ) -> Result<Self> {
         let peer_slots = peer.as_ref().map(|p| p.slots).unwrap_or(0);
         let total = slots + peer_slots;
         let resident_grid = (0..TIER_GRID_LAYERS * TIER_GRID_EXPERTS)
@@ -5317,7 +5492,7 @@ impl ExpertTier {
             misses_recent: Mutex::new(HashMap::new()),
             pinned: Mutex::new((vec![false; total], Vec::with_capacity(128))),
             evict_hand: std::sync::atomic::AtomicUsize::new(0),
-            fill_worker: FillWorker::spawn(),
+            fill_worker: FillWorker::spawn(main_device),
             freeze_tier: std::env::var_os("LK_FREEZE_TIER").is_some(),
             filled: std::sync::atomic::AtomicU64::new(0),
             clock: std::sync::atomic::AtomicU64::new(1),
@@ -5378,7 +5553,39 @@ impl ExpertTier {
             flags[s] = false;
         }
     }
+}
 
+struct PinnedTierGuard<'a>(&'a ExpertTier);
+impl Drop for PinnedTierGuard<'_> {
+    fn drop(&mut self) {
+        self.0.unpin_all();
+    }
+}
+
+struct L2PrefetchGuard {
+    active: bool,
+}
+impl L2PrefetchGuard {
+    fn new() -> Self {
+        Self { active: false }
+    }
+    fn activate(&mut self) {
+        self.active = true;
+    }
+    fn stop(&mut self) {
+        if self.active {
+            self.active = false;
+            unsafe { ffi::lk_l2_prefetch_stop() };
+        }
+    }
+}
+impl Drop for L2PrefetchGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl ExpertTier {
     pub fn resident(&self) -> usize {
         self.resident.lock().map(|m| m.len()).unwrap_or(0)
     }
@@ -6317,6 +6524,7 @@ impl CudaBackend {
             0usize
         };
         let mut deferred_fills: Vec<(usize, *const u8, usize)> = Vec::new();
+        let _tier_pin_guard = PinnedTierGuard(tier.as_ref());
         for (e, members) in by_expert.iter().enumerate() {
             if members.is_empty() {
                 continue;
@@ -6616,7 +6824,7 @@ impl CudaBackend {
         // 4c. GPU0 L2 Cache Read-Ahead: during GPU0's idle wait behind CPU MoE,
         //     prefetch up to 28 MiB of the next layer's first attention projections
         //     (or `output` lm_head after the final layer) into GPU0's 48 MiB L2.
-        let mut l2_prefetch_active = false;
+        let mut l2_prefetch = L2PrefetchGuard::new();
         if cpu_handle.is_some() && m <= 16 && tc_blobs.is_empty() && ptc_blobs.is_empty() {
             let next_layer = layer + 1;
             let cand_names = [
@@ -6656,7 +6864,7 @@ impl CudaBackend {
                 unsafe {
                     ffi::lk_l2_prefetch_begin(ptrs.as_ptr(), sizes.as_ptr(), count as i32);
                 }
-                l2_prefetch_active = true;
+                l2_prefetch.activate();
             }
         }
 
@@ -6666,9 +6874,7 @@ impl CudaBackend {
             let mut h2d_buf = self.cpu_h2d_pinned.lock().expect("h2d pinned");
             let dst = h2d_buf.as_f32_slice_mut(m * hidden)?;
             handle.join_into(dst);
-            if l2_prefetch_active {
-                unsafe { ffi::lk_l2_prefetch_stop() };
-            }
+            l2_prefetch.stop();
             cpu_pure_us = t_cpu_only.elapsed().as_micros() as u64;
             let d_cpu = DeviceBuffer::alloc(m * hidden)?;
             check(
@@ -6902,7 +7108,12 @@ impl CudaBackend {
         // is ~10x faster than reading pinned host memory from a kernel
         let peer = self.alloc_peer_tier(slot_bytes, reserve_bytes.min(384 << 20));
         let peer_slots = peer.as_ref().map(|p| p.slots).unwrap_or(0);
-        let tier = Arc::new(ExpertTier::new(slot_bytes, slots, peer)?);
+        let tier = Arc::new(ExpertTier::new(
+            slot_bytes,
+            slots,
+            peer,
+            self.options.device,
+        )?);
         let n = tier.capacity();
         eprintln!("expert tier: local {slots} slots + peer {peer_slots} slots");
         // Pre-warm GPU0/GPU1 cuBLAS handles and TC prefill ring buffers while
@@ -8040,7 +8251,13 @@ impl CudaBackend {
                     "mla kv_write f16",
                 )?;
             }
-            KvStorage::F32 | KvStorage::StdInt8 => {
+            KvStorage::StdInt8 => {
+                drop(ring_guard);
+                return Err(EngineError::Backend(format!(
+                    "mla_attention: StdInt8 KV storage invalid for MLA layer {layer_prefix}"
+                )));
+            }
+            KvStorage::F32 => {
                 check(
                     unsafe {
                         ffi::lk_kv_write_single(
@@ -8160,7 +8377,13 @@ impl CudaBackend {
                     )
                 }
             }
-            KvStorage::F32 | KvStorage::StdInt8 => {
+            KvStorage::StdInt8 => {
+                drop(ring_guard);
+                return Err(EngineError::Backend(format!(
+                    "mla_attention: StdInt8 KV storage invalid for MLA layer {layer_prefix}"
+                )));
+            }
+            KvStorage::F32 => {
                 if q_ptr.is_null() {
                     return Err(EngineError::Backend(
                         "mla_attention: null FP32 q with F32 KV storage".into(),
@@ -8195,6 +8418,68 @@ impl CudaBackend {
         drop(ring_guard);
         check(rc, "mla_attention")?;
         Ok(self.tensor(vec![n_tokens, n_heads * kv_lora], out))
+    }
+
+    /// Eagerly build the 2-bit screening index for large Q8_0 output heads during
+    /// `finish_loading()` so VRAM is reserved before KV cache / expert tier allocation
+    /// (avoiding transient low-free-VRAM fallback on first decode step).
+    fn try_prebuild_q8_screen(&self, prefix: &str) {
+        if std::env::var_os("LK_NO_SCREEN_HEAD").is_some() {
+            return;
+        }
+        let Ok(w) = self.weight(prefix) else {
+            return;
+        };
+        let CudaWeight::Packed {
+            dtype: QuantType::Q8_0,
+            rows,
+            cols,
+            data: w_q8,
+        } = &*w
+        else {
+            return;
+        };
+        let (rows, k) = (*rows, *cols);
+        if rows < 32768 || !k.is_multiple_of(64) || k > 8192 {
+            return;
+        }
+        let mut map = self.q8_screens.lock().expect("q8_screens");
+        if matches!(map.get(prefix), Some(Some(_))) {
+            return;
+        }
+        let nb64 = k / 64;
+        let codes_u32 = rows * nb64 * 4;
+        let scales_f32 = (rows * nb64).div_ceil(2);
+        let need_bytes = (codes_u32 + scales_f32) * 4;
+        let free = self.memory_info().map(|(f, _)| f).unwrap_or(0);
+        if free < need_bytes + (64 << 20) {
+            return;
+        }
+        if let (Ok(codes), Ok(scales)) = (
+            DeviceBuffer::alloc_exact_bytes(codes_u32 * 4),
+            DeviceBuffer::alloc_exact_bytes(scales_f32 * 4),
+        ) {
+            let rc = unsafe {
+                ffi::lk_build_q8_screen2(
+                    w_q8.as_ptr() as *const u8,
+                    codes.as_mut_ptr() as *mut u32,
+                    scales.as_mut_ptr() as *mut c_void,
+                    rows as i32,
+                    k as i32,
+                )
+            };
+            if rc == 0 {
+                map.insert(
+                    prefix.to_string(),
+                    Some(Arc::new(Q8Screen2 {
+                        rows,
+                        cols: k,
+                        codes,
+                        scales,
+                    })),
+                );
+            }
+        }
     }
 
     /// Run GPU paged indexer top-k + pool-to-cell expansion, staging the result
@@ -8489,7 +8774,7 @@ impl ComputeBackend for CudaBackend {
                     .upload_bytes(&rep, 8)?,
             }
         } else if packed_ok {
-            let slack = if weight.dtype == QuantType::Q8_0 {
+            let slack = if matches!(weight.dtype, QuantType::Q8_0 | QuantType::Q4_0) {
                 8
             } else {
                 0
@@ -8644,6 +8929,9 @@ impl ComputeBackend for CudaBackend {
                 }
             }
         }
+        for head in ["output", "lm_head"] {
+            self.try_prebuild_q8_screen(head);
+        }
         Ok(())
     }
 
@@ -8665,7 +8953,7 @@ impl ComputeBackend for CudaBackend {
             return Ok(false);
         }
         let (n_e, ffn, hidden) = (weight.shape[0], weight.shape[1], weight.shape[2]);
-        let slack = if weight.dtype == QuantType::Q8_0 && !weight.data.len().is_multiple_of(4) {
+        let slack = if matches!(weight.dtype, QuantType::Q8_0 | QuantType::Q4_0) {
             8
         } else {
             0
@@ -8706,10 +8994,61 @@ impl ComputeBackend for CudaBackend {
     fn embedding(&self, input_ids: &[u32], prefix: &str) -> Result<TensorHandle> {
         let w = self.weight(prefix)?;
         let hidden = w.cols();
-        let ids_int = self.host_input_u32(input_ids)?;
-        // tables gathered on the host (the PLE n-gram table, other packed
-        // tables): the rows are a graph site too, so refresh them before any
-        // replay short-circuit
+        // Fast 4x-smaller H2D path for host-resident FP8 E4M3 tables (e.g. 59 GiB
+        // Hy4 Engram `per_layer_token_embd`): gather raw 1-byte E4M3 rows on host,
+        // upload 4x fewer bytes via async pinned DMA, and dequantize bit-exact on GPU.
+        if self.graph.mode() == graph::Mode::Idle {
+            if let CudaWeight::HostPacked {
+                data,
+                dtype: QuantType::E4M3,
+                ..
+            } = &*w
+            {
+                let n_ids = input_ids.len();
+                let max_rows = data.len() / hidden.max(1);
+                if n_ids > 0
+                    && hidden > 0
+                    && data.len() == max_rows * hidden
+                    && input_ids.iter().all(|&id| (id as usize) < max_rows)
+                {
+                    let total_bytes = n_ids * hidden;
+                    let mut raw = vec![0u8; total_bytes];
+                    for (i, &id) in input_ids.iter().enumerate() {
+                        let start = id as usize * hidden;
+                        raw[i * hidden..(i + 1) * hidden]
+                            .copy_from_slice(&data[start..start + hidden]);
+                    }
+                    let d_raw = DeviceBuffer::from_bytes(&raw)?;
+                    let out = DeviceBuffer::alloc(total_bytes)?;
+                    check(
+                        unsafe {
+                            ffi::lk_dequant_e4m3_to_f32(
+                                d_raw.as_ptr() as *const u8,
+                                out.as_mut_ptr(),
+                                total_bytes as i32,
+                            )
+                        },
+                        "dequant_e4m3_to_f32",
+                    )?;
+                    return Ok(self.tensor(vec![n_ids, hidden], out));
+                }
+            }
+        }
+        let is_device_resident = matches!(
+            &*w,
+            CudaWeight::F32 { .. }
+                | CudaWeight::Packed {
+                    dtype: QuantType::Q8_0,
+                    ..
+                }
+        );
+        // Device-resident tables upload `input_ids` as a graph site; host-gathered
+        // tables upload only the gathered rows (skipping a useless `ids_int` upload).
+        let ids_int = if is_device_resident {
+            Some(self.host_input_u32(input_ids)?)
+        } else {
+            None
+        };
         let host_rows: Option<Vec<f32>> = match &*w {
             CudaWeight::HostF32 { data, .. } => {
                 let mut rows = Vec::with_capacity(input_ids.len() * hidden);
@@ -8728,24 +9067,32 @@ impl ComputeBackend for CudaBackend {
             }
             _ => None,
         };
-        let staged = match host_rows {
-            Some(rows) => Some((
-                self.graph.host_input(
-                    unsafe {
-                        std::slice::from_raw_parts(rows.as_ptr() as *const u8, rows.len() * 4)
-                    },
-                    rows.len(),
-                )?,
+        if let Some(rows) = host_rows {
+            if self.graph.mode() == graph::Mode::Idle {
+                let out = DeviceBuffer::from_slice(&rows)?;
+                return Ok(self.tensor(vec![input_ids.len(), hidden], out));
+            }
+            let staged = self.graph.host_input(
+                unsafe { std::slice::from_raw_parts(rows.as_ptr() as *const u8, rows.len() * 4) },
                 rows.len(),
-            )),
-            None => None,
-        };
+            )?;
+            if let Some(t) = self.replaying() {
+                return Ok(t);
+            }
+            let out = DeviceBuffer::alloc(input_ids.len() * hidden)?;
+            check(
+                unsafe { ffi::lk_copy_f32(staged.as_ptr(), out.as_mut_ptr(), rows.len()) },
+                "embedding rows",
+            )?;
+            return Ok(self.tensor(vec![input_ids.len(), hidden], out));
+        }
         if let Some(t) = self.replaying() {
             return Ok(t);
         }
+        let ids_int = ids_int.expect("device-resident table staged ids_int");
         let out = DeviceBuffer::alloc(input_ids.len() * hidden)?;
-        match (&*w, staged) {
-            (CudaWeight::F32 { data, .. }, _) => {
+        match &*w {
+            CudaWeight::F32 { data, .. } => {
                 check(
                     unsafe {
                         ffi::lk_embedding(
@@ -8759,14 +9106,11 @@ impl ComputeBackend for CudaBackend {
                     "embedding",
                 )?;
             }
-            (
-                CudaWeight::Packed {
-                    dtype: QuantType::Q8_0,
-                    data,
-                    ..
-                },
-                _,
-            ) => {
+            CudaWeight::Packed {
+                dtype: QuantType::Q8_0,
+                data,
+                ..
+            } => {
                 check(
                     unsafe {
                         ffi::lk_gather_q8_0(
@@ -8780,13 +9124,7 @@ impl ComputeBackend for CudaBackend {
                     "embedding q8_0",
                 )?;
             }
-            (_, Some((staged, len))) => {
-                check(
-                    unsafe { ffi::lk_copy_f32(staged.as_ptr(), out.as_mut_ptr(), len) },
-                    "embedding rows",
-                )?;
-            }
-            _ => unreachable!("host rows staged for every other table kind"),
+            _ => unreachable!("host rows returned early for every other table kind"),
         }
         Ok(self.tensor(vec![input_ids.len(), hidden], out))
     }
@@ -8839,7 +9177,7 @@ impl ComputeBackend for CudaBackend {
                     data,
                     rows,
                     ..
-                } if (2..=8).contains(&m) => {
+                } if (2..=6).contains(&m) && !(m == 6 && k >= 8192) => {
                     let out = DeviceBuffer::alloc(m * *rows)?;
                     check(
                         unsafe {
@@ -9517,8 +9855,11 @@ impl ComputeBackend for CudaBackend {
         drop(logits);
 
         let mut route_buf = self.route_pinned.lock().expect("route pinned");
-        let rh = route_buf.as_u32_slice_mut(2 * n_out)?;
         let mut d2h_buf = self.cpu_d2h_pinned.lock().expect("d2h pinned");
+        if route_buf.cap() < 2 * n_out * 4 || d2h_buf.cap() < m * hidden * 4 {
+            flush_pending_cpu_moe();
+        }
+        let rh = route_buf.as_u32_slice_mut(2 * n_out)?;
         let xh = d2h_buf.as_f32_slice_mut(m * hidden)?;
         check(
             unsafe {
@@ -9759,6 +10100,7 @@ impl ComputeBackend for CudaBackend {
             }
 
             let can_step_fill = tier.begin_layer(layer)?;
+            let _tier_pin_guard = PinnedTierGuard(tier.as_ref());
             let meta_table = self.get_expert_meta(experts_prefix, max_ex)?;
             let use_tc_prefill = m > 16 && !self.no_tc_prefill;
             let peer_dev_opt = tier.peer_device();
@@ -9823,6 +10165,9 @@ impl ComputeBackend for CudaBackend {
                 }
                 match resident {
                     Some(slot) if tier.is_peer(slot) => {
+                        if !self.options.cpu_experts {
+                            tier.pin(slot);
+                        }
                         hit_slots.push(slot);
                         if use_tc_prefill && members.len() >= 16 {
                             ptc_blobs.push(tier.ptr(slot) as usize);
@@ -9846,6 +10191,9 @@ impl ComputeBackend for CudaBackend {
                         }
                     }
                     Some(slot) => {
+                        if !self.options.cpu_experts {
+                            tier.pin(slot);
+                        }
                         hit_slots.push(slot);
                         if use_tc_prefill && members.len() >= 16 {
                             tc_blobs.push(tier.ptr(slot) as usize);
@@ -10290,7 +10638,7 @@ impl ComputeBackend for CudaBackend {
             }
 
             // GPU0 L2 Cache Read-Ahead during GPU0's idle wait behind CPU MoE
-            let mut l2_prefetch_active = false;
+            let mut l2_prefetch = L2PrefetchGuard::new();
             if (pipelined_cpu.is_some() || sync_cpu.is_some())
                 && tc_blobs.is_empty()
                 && ptc_blobs.is_empty()
@@ -10334,7 +10682,7 @@ impl ComputeBackend for CudaBackend {
                     unsafe {
                         ffi::lk_l2_prefetch_begin(ptrs.as_ptr(), sizes.as_ptr(), count as i32);
                     }
-                    l2_prefetch_active = true;
+                    l2_prefetch.activate();
                 }
             }
 
@@ -10381,9 +10729,7 @@ impl ComputeBackend for CudaBackend {
                 let mut h2d_buf = self.cpu_h2d_pinned.lock().expect("h2d pinned");
                 let dst = h2d_buf.as_f32_slice_mut(m * hidden)?;
                 let cpu_pure_us = handle.join_into_us(dst);
-                if l2_prefetch_active {
-                    unsafe { ffi::lk_l2_prefetch_stop() };
-                }
+                l2_prefetch.stop();
                 sync_pure_cpu_us = cpu_pure_us;
                 if m <= 64 {
                     self.decode_split.lock().expect("decode_split").observe_cpu(
@@ -11042,6 +11388,12 @@ impl ComputeBackend for CudaBackend {
             return Ok(t);
         }
         let (x, y) = (self.buf(a)?, self.buf(b)?);
+        if x.len != y.len {
+            return Err(EngineError::TensorShape(format!(
+                "add: len mismatch {} vs {}",
+                x.len, y.len
+            )));
+        }
         let out = DeviceBuffer::alloc(x.len)?;
         check(
             unsafe { ffi::lk_add(x.as_ptr(), y.as_ptr(), out.as_mut_ptr(), x.len as i32) },
@@ -11392,18 +11744,33 @@ impl ComputeBackend for CudaBackend {
         Ok(())
     }
     fn reset_recurrent_state(&self, request_id: u64) {
-        // Ensure every in-flight graph/kernel referencing this request's
-        // buffers has finished before freeing graphs, sites, or states.
-        unsafe { ffi::lk_cuda_stream_synchronize() };
+        // Only drain the work stream when this request actually owns a captured
+        // graph or recurrent state buffers (avoids stalling concurrent decode on
+        // stateless models / Hy4 SWA-only requests).
+        let has_graph = self.graph.has_owner(request_id);
+        let has_rec = self
+            .recurrent
+            .lock()
+            .expect("recurrent")
+            .keys()
+            .any(|&(_, id)| id == request_id);
+        if has_graph || has_rec {
+            flush_pending_cpu_moe();
+            unsafe { ffi::lk_cuda_stream_synchronize() };
+        }
         self.spec_recording
             .lock()
             .expect("spec")
             .remove(&request_id);
-        self.graph.forget(request_id);
-        self.recurrent
-            .lock()
-            .expect("recurrent")
-            .retain(|(_, id), _| *id != request_id);
+        if has_graph {
+            self.graph.forget(request_id);
+        }
+        if has_rec {
+            self.recurrent
+                .lock()
+                .expect("recurrent")
+                .retain(|(_, id), _| *id != request_id);
+        }
         for layer in self.kv.read().expect("kv").values() {
             if let Some(ring) = &layer.ring {
                 ring.lock().expect("swa ring").release(request_id);
@@ -12866,6 +13233,11 @@ impl ComputeBackend for CudaBackend {
             .ok_or_else(|| {
                 EngineError::Backend(format!("kv_write_rows: no KV cache for {layer_prefix}"))
             })?;
+        if layer.ring.is_some() {
+            return Err(EngineError::UnsupportedArchitecture(format!(
+                "kv_write_rows: SWA ring KV not supported for {layer_prefix}"
+            )));
+        }
         let (n, cols) = rows.try_dims2("kv_write_rows")?;
         if cols != layer.head_dim * layer.num_kv_heads || n != slots.len() {
             return Err(EngineError::TensorShape(format!(
@@ -12900,6 +13272,11 @@ impl ComputeBackend for CudaBackend {
             .ok_or_else(|| {
                 EngineError::Backend(format!("kv_read_rows: no KV cache for {layer_prefix}"))
             })?;
+        if layer.ring.is_some() {
+            return Err(EngineError::UnsupportedArchitecture(format!(
+                "kv_read_rows: SWA ring KV not supported for {layer_prefix}"
+            )));
+        }
         let cols = layer.head_dim * layer.num_kv_heads;
         let out = DeviceBuffer::alloc(slots.len() * cols)?;
         let d_slots = self.host_input_i32(slots)?;
@@ -13562,7 +13939,7 @@ impl ComputeBackend for CudaBackend {
         _profile: engine_core::KernelDispatchProfile,
     ) -> Result<Option<TensorHandle>> {
         let (m, k) = input.try_dims2("argmax_linear_device")?;
-        if !(1..=24).contains(&m)
+        if !(1..=32).contains(&m)
             || !k.is_multiple_of(64)
             || k > 8192
             || std::env::var_os("LK_NO_SCREEN_HEAD").is_some()
@@ -13586,8 +13963,8 @@ impl ComputeBackend for CudaBackend {
         }
         let screen_opt = {
             let mut map = self.q8_screens.lock().expect("q8_screens");
-            if let Some(cached) = map.get(prefix) {
-                cached.clone()
+            if let Some(Some(cached)) = map.get(prefix) {
+                Some(Arc::clone(cached))
             } else if self.graph.mode() == graph::Mode::Capturing {
                 None
             } else {
@@ -13631,7 +14008,9 @@ impl ComputeBackend for CudaBackend {
                 } else {
                     None
                 };
-                map.insert(prefix.to_string(), built.clone());
+                if let Some(ref sc) = built {
+                    map.insert(prefix.to_string(), Some(Arc::clone(sc)));
+                }
                 built
             }
         };
@@ -13681,6 +14060,69 @@ impl ComputeBackend for CudaBackend {
         }
         let logits = self.linear(input, prefix, profile)?;
         self.argmax(&logits)
+    }
+
+    fn dfly_conf_and_argmax(
+        &self,
+        corrected: &TensorHandle,
+        conf_proj_prefix: &str,
+        conf_bias_prefix: &str,
+        head_prefix: &str,
+        profile: engine_core::KernelDispatchProfile,
+    ) -> Result<Option<(Vec<f32>, Vec<u32>)>> {
+        if self.graph.mode() != graph::Mode::Idle {
+            return Ok(None);
+        }
+        let (m, _) = corrected.try_dims2("dfly_conf_and_argmax")?;
+        if m == 0 {
+            return Ok(Some((Vec::new(), Vec::new())));
+        }
+        let Some(keys_handle) = self.argmax_linear_device(corrected, head_prefix, profile)? else {
+            return Ok(None);
+        };
+        let clog = self.linear(corrected, conf_proj_prefix, profile)?;
+        let clog = self.add_bias(&clog, conf_bias_prefix)?;
+        let clog_buf = self.buf(&clog)?;
+        let keys_buf = self.buf(&keys_handle)?;
+        flush_pending_cpu_moe();
+        let mut pinned = self.route_pinned.lock().expect("route pinned");
+        let n_u32 = m + m * 2;
+        let host = pinned.as_u32_slice_mut(n_u32)?;
+        check(
+            unsafe {
+                ffi::lk_cuda_d2h_async(
+                    host.as_mut_ptr() as *mut c_void,
+                    clog_buf.as_ptr() as *const c_void,
+                    m * 4,
+                )
+            },
+            "dfly conf d2h async",
+        )?;
+        check(
+            unsafe {
+                ffi::lk_cuda_d2h_async(
+                    host.as_mut_ptr().add(m) as *mut c_void,
+                    keys_buf.as_ptr() as *const c_void,
+                    m * 8,
+                )
+            },
+            "dfly keys d2h async",
+        )?;
+        check(
+            unsafe { ffi::lk_cuda_stream_synchronize() },
+            "dfly conf+argmax sync",
+        )?;
+        let mut probs = Vec::with_capacity(m);
+        let mut ids = Vec::with_capacity(m);
+        for i in 0..m {
+            let v = f32::from_bits(host[i]);
+            probs.push(1.0 / (1.0 + (-v).exp()));
+            let lo = host[m + i * 2] as u64;
+            let hi = host[m + i * 2 + 1] as u64;
+            let key = lo | (hi << 32);
+            ids.push(!(key as u32));
+        }
+        Ok(Some((probs, ids)))
     }
 
     fn sample_next_tokens(
@@ -14067,6 +14509,16 @@ impl ComputeBackend for CudaBackend {
                     "dfly_mla_block: no KV cache for {target_layer_prefix}"
                 ))
             })?;
+        if layer.ring.is_some() {
+            return Err(EngineError::UnsupportedArchitecture(format!(
+                "dfly_mla_block: SWA ring KV not supported for {target_layer_prefix}"
+            )));
+        }
+        if matches!(layer.storage, KvStorage::StdInt8) {
+            return Err(EngineError::Backend(format!(
+                "dfly_mla_block: StdInt8 KV storage invalid for MLA layer {target_layer_prefix}"
+            )));
+        }
         let sinks = self.weight(sinks_prefix)?;
         let CudaWeight::F32 { data: sinks, .. } = &*sinks else {
             return Err(EngineError::MissingWeight(format!("{sinks_prefix} (f32)")));
@@ -14427,9 +14879,20 @@ impl ComputeBackend for CudaBackend {
         }
 
         if !dst_pool_slots.is_empty() {
-            let ape_ids: Vec<u32> = (0..kpool as u32).collect();
-            let ape = self.embedding(&ape_ids, ape_prefix)?;
-            let ape_b = self.buf(&ape)?;
+            let ape_w = self.weight(ape_prefix)?;
+            let _ape_fallback_handle: Option<TensorHandle>;
+            let ape_ptr: *const f32 = match &*ape_w {
+                CudaWeight::F32 {
+                    data, rows, cols, ..
+                } if *rows >= kpool && *cols == idx_dim => data.as_ptr(),
+                _ => {
+                    let ape_ids: Vec<u32> = (0..kpool as u32).collect();
+                    let ape = self.embedding(&ape_ids, ape_prefix)?;
+                    let ptr = self.buf(&ape)?.as_ptr();
+                    _ape_fallback_handle = Some(ape);
+                    ptr
+                }
+            };
             let norm_w = self.weight(norm_prefix)?;
             let CudaWeight::F32 { data: norm_b, .. } = &*norm_w else {
                 return Err(EngineError::MissingWeight(format!("{norm_prefix} (f32)")));
@@ -14445,7 +14908,7 @@ impl ComputeBackend for CudaBackend {
                         d_mems.as_ptr() as *const i32,
                         d_dsts.as_ptr() as *const i32,
                         d_ppos.as_ptr() as *const i32,
-                        ape_b.as_ptr(),
+                        ape_ptr,
                         norm_b.as_ptr(),
                         dst_pool_slots.len() as i32,
                         kpool as i32,
@@ -14943,7 +15406,7 @@ impl ComputeBackend for CudaBackend {
         let max_snaps: usize = std::env::var("LK_SWA_SNAPSHOTS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(4);
+            .unwrap_or(16);
         if max_snaps == 0 {
             return Ok(());
         }
@@ -16083,6 +16546,12 @@ mod tests {
                 eprintln!("  {name} vs device0 act maxdiff {d}");
             }
         }
+        unsafe {
+            let _ = ffi::lk_cuda_host_unregister(host.as_mut_ptr() as *mut _);
+            if !peer_ptr.is_null() {
+                let _ = ffi::lk_cuda_free_on(1, peer_ptr);
+            }
+        }
         let _ = b;
     }
 
@@ -16390,6 +16859,12 @@ mod tests {
                         pairs * 2 * n * 36 / 1048576,
                         (pairs * 2 * n * 36) as f32 / 1e6 / ms
                     );
+                }
+            }
+            if host_side {
+                unsafe {
+                    ffi::lk_cuda_stream_synchronize();
+                    let _ = ffi::lk_cuda_host_unregister(host.as_mut_ptr() as *mut _);
                 }
             }
         }
@@ -19598,6 +20073,7 @@ mod tests {
 
     #[test]
     fn gpu_batch_sampler_matches_exact_distributions_and_edge_cases() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(be) = CudaBackend::new(CudaOptions::default()) else {
             return;
         };
@@ -20994,9 +21470,9 @@ mod tests {
             }
             cpu.load_weight("opt_mla.sinks", sinks_wd).unwrap();
             b.set_kv_cache_dtype(engine_core::KvDtype::Int8).unwrap();
-            b.allocate_kv_cache("opt_mla.kv", 16, 16, 1, row_len)
+            b.allocate_kv_cache("opt_mla.attn", 16, 16, 1, row_len)
                 .unwrap();
-            cpu.allocate_kv_cache("opt_mla.kv", 16, 16, 1, row_len)
+            cpu.allocate_kv_cache("opt_mla.attn", 16, 16, 1, row_len)
                 .unwrap();
 
             for &t in &[16usize, 40usize] {
@@ -21032,7 +21508,7 @@ mod tests {
                     .mla_block(
                         &gq,
                         &gk,
-                        "opt_mla.kv",
+                        "opt_mla.attn",
                         "opt_mla.wk",
                         "opt_mla.wv",
                         &ctx_g,
@@ -21050,7 +21526,7 @@ mod tests {
                     .mla_block(
                         &cq,
                         &ck,
-                        "opt_mla.kv",
+                        "opt_mla.attn",
                         "opt_mla.wk",
                         "opt_mla.wv",
                         &ctx_c,
@@ -21605,6 +22081,291 @@ mod tests {
                 b.get_floats(&got3).unwrap(),
                 b.get_floats(&ref3).unwrap(),
                 "dfly_mla_block_device B=3 mixed != host"
+            );
+        }
+    }
+
+    #[test]
+    fn e4m3_gpu_dequant_matches_gguf_all_256_bytes() {
+        let (b, _g) = backend();
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        // Load as `per_layer_token_embd` (host-resident E4M3 table: 4 rows x 64 cols = 256 bytes)
+        let w =
+            WeightData::new(vec![4, 64], QuantType::E4M3, bytes::Bytes::from(all_bytes)).unwrap();
+        b.load_weight("per_layer_token_embd", w).unwrap();
+        let out = b.embedding(&[0, 1, 2, 3], "per_layer_token_embd").unwrap();
+        let got = b.get_floats(&out).unwrap();
+        assert_eq!(got.len(), 256);
+        let expected = e4m3_lut();
+        for i in 0..256 {
+            assert_eq!(
+                got[i].to_bits(),
+                expected[i].to_bits(),
+                "E4M3 byte 0x{i:02x}: gpu bits=0x{:08x} != gguf bits=0x{:08x}",
+                got[i].to_bits(),
+                expected[i].to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn dfly_mla_i8_mq_matches_cpu_all_widths() {
+        let (b, _g) = backend();
+        let cpu = backend_cpu::CpuBackend::new(backend_cpu::CpuBackendOptions::default());
+        let (heads, kv_lora, nope, rope, val_mla) =
+            (16usize, 512usize, 192usize, 64usize, 256usize);
+        let row_len = kv_lora + rope;
+        let bs = 16usize;
+        let num_blocks = 32usize;
+        let lp = "mq_dfly_i8.attn";
+        b.set_kv_cache_dtype(engine_core::KvDtype::Int8).unwrap();
+        cpu.set_kv_cache_dtype(engine_core::KvDtype::Int8).unwrap();
+        b.allocate_kv_cache(lp, num_blocks, bs, 1, row_len).unwrap();
+        cpu.allocate_kv_cache(lp, num_blocks, bs, 1, row_len)
+            .unwrap();
+
+        let f32_bytes = |v: &[f32]| -> bytes::Bytes {
+            bytes::Bytes::from(v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+        };
+        let q8_bytes = |v: &[f32], rows: usize, cols: usize| -> bytes::Bytes {
+            let mut out = Vec::with_capacity(rows * (cols / 32) * 34);
+            for r in 0..rows {
+                for blk in 0..(cols / 32) {
+                    let s = &v[r * cols + blk * 32..r * cols + (blk + 1) * 32];
+                    let amax = s.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+                    let d = amax / 127.0;
+                    let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+                    out.extend_from_slice(&gguf::dequant::f32_to_f16(d).to_le_bytes());
+                    for &x in s {
+                        out.push((x * inv).round().clamp(-127.0, 127.0) as i8 as u8);
+                    }
+                }
+            }
+            bytes::Bytes::from(out)
+        };
+
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut next_f = || -> f32 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed as u32) as f32 / u32::MAX as f32) * 0.4 - 0.2
+        };
+
+        // Load wk_b [heads * kv_lora, nope], wv_b [heads * val_mla, kv_lora], sinks [heads]
+        let wk_f: Vec<f32> = (0..heads * kv_lora * nope).map(|_| next_f()).collect();
+        let wv_f: Vec<f32> = (0..heads * val_mla * kv_lora).map(|_| next_f()).collect();
+        let sinks_f: Vec<f32> = (0..heads).map(|i| -0.5 + 0.05 * i as f32).collect();
+        let wk_raw = q8_bytes(&wk_f, heads * kv_lora, nope);
+        let wv_raw = q8_bytes(&wv_f, heads * val_mla, kv_lora);
+        let sinks_raw = f32_bytes(&sinks_f);
+        for be in [&b as &dyn ComputeBackend, &cpu as &dyn ComputeBackend] {
+            be.load_weight(
+                "mq_wk",
+                WeightData::new(vec![heads * kv_lora, nope], QuantType::Q8_0, wk_raw.clone())
+                    .unwrap(),
+            )
+            .unwrap();
+            be.load_weight(
+                "mq_wv",
+                WeightData::new(
+                    vec![heads * val_mla, kv_lora],
+                    QuantType::Q8_0,
+                    wv_raw.clone(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            be.load_weight(
+                "mq_sinks",
+                WeightData::new(vec![heads], QuantType::F32, sinks_raw.clone()).unwrap(),
+            )
+            .unwrap();
+        }
+        // `dfly_mla_block_generic` on CPU loads per-head `mq_wk.h{h}` and `mq_wv.h{h}`
+        let wk_head_bytes = kv_lora * (nope / 32) * 34;
+        let wv_head_bytes = val_mla * (kv_lora / 32) * 34;
+        for h in 0..heads {
+            cpu.load_weight(
+                &format!("mq_wk.h{h}"),
+                WeightData::new(
+                    vec![kv_lora, nope],
+                    QuantType::Q8_0,
+                    wk_raw.slice(h * wk_head_bytes..(h + 1) * wk_head_bytes),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            cpu.load_weight(
+                &format!("mq_wv.h{h}"),
+                WeightData::new(
+                    vec![val_mla, kv_lora],
+                    QuantType::Q8_0,
+                    wv_raw.slice(h * wv_head_bytes..(h + 1) * wv_head_bytes),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        }
+
+        // Populate 192 target KV slots (blocks 0..12) so max_kv >= 128 exercises split_k=4!
+        let n_kv_fill = 192usize;
+        let k_fill: Vec<f32> = (0..n_kv_fill * row_len).map(|_| next_f()).collect();
+        let slots: Vec<i32> = (0..n_kv_fill as i32).collect();
+        let cu1 = [0i32, n_kv_fill as i32];
+        let sl1 = [n_kv_fill as i32];
+        let bt1: Vec<i32> = (0..12).collect();
+        let fill_k_gpu = b.host_tensor(n_kv_fill, row_len, k_fill.clone()).unwrap();
+        let fill_k_cpu = cpu.host_tensor(n_kv_fill, row_len, k_fill).unwrap();
+        let fill_q_gpu = b
+            .host_tensor(
+                n_kv_fill,
+                heads * row_len,
+                vec![0.0; n_kv_fill * heads * row_len],
+            )
+            .unwrap();
+        let fill_q_cpu = cpu
+            .host_tensor(
+                n_kv_fill,
+                heads * row_len,
+                vec![0.0; n_kv_fill * heads * row_len],
+            )
+            .unwrap();
+        let ctx_gpu = ForwardContext {
+            profile: engine_core::KernelDispatchProfile::HighThroughputBatched,
+            cu_seqlens_q: &cu1,
+            slot_mapping: &slots,
+            seq_lens: &sl1,
+            block_tables: &bt1,
+            max_blocks_per_seq: bt1.len(),
+            max_seq_len: n_kv_fill,
+            block_size: bs,
+            backend: &b,
+            seq_ids: &[1],
+            history: &[],
+        };
+        let ctx_cpu = ForwardContext {
+            backend: &cpu,
+            ..ctx_gpu
+        };
+        let _ = b
+            .mla_attention(
+                &fill_q_gpu,
+                &fill_k_gpu,
+                lp,
+                &ctx_gpu,
+                kv_lora,
+                nope + rope,
+                "mq_sinks",
+                0,
+                None,
+            )
+            .unwrap();
+        let _ = cpu
+            .mla_attention(
+                &fill_q_cpu,
+                &fill_k_cpu,
+                lp,
+                &ctx_cpu,
+                kv_lora,
+                nope + rope,
+                "mq_sinks",
+                0,
+                None,
+            )
+            .unwrap();
+
+        // Test all WQ paths: width = 2 (<2>), 3 (<3>), 4 (<4>, 1 group), 6 (<4>, 2 groups)
+        // across B=1 (split_k=4 at pref=160) and B=2 (dense + sparse mixed)
+        for &(bsz, width, pref0, pref1, sparse) in &[
+            (1usize, 2usize, 160i32, 0i32, false),
+            (1, 3, 144, 0, false),
+            (1, 4, 80, 0, false),
+            (1, 6, 160, 0, true),
+            (2, 5, 160, 48, false),
+            (2, 4, 140, 120, true),
+        ] {
+            let t = bsz * width;
+            let q_vals: Vec<f32> = (0..t * heads * (nope + rope)).map(|_| next_f()).collect();
+            let kb_vals: Vec<f32> = (0..t * row_len).map(|_| next_f()).collect();
+            let q_gpu = b
+                .host_tensor(t, heads * (nope + rope), q_vals.clone())
+                .unwrap();
+            let kb_gpu = b.host_tensor(t, row_len, kb_vals.clone()).unwrap();
+            let q_cpu = cpu.host_tensor(t, heads * (nope + rope), q_vals).unwrap();
+            let kb_cpu = cpu.host_tensor(t, row_len, kb_vals).unwrap();
+            let prefs: Vec<i32> = if bsz == 1 {
+                vec![pref0]
+            } else {
+                vec![pref0, pref1]
+            };
+            let mut bts = Vec::with_capacity(bsz * 12);
+            for _ in 0..bsz {
+                bts.extend_from_slice(&bt1);
+            }
+            let sel_vecs: Option<Vec<Vec<i32>>> = if sparse {
+                let mut v = vec![(0..pref0).step_by(2).collect::<Vec<i32>>()];
+                if bsz == 2 {
+                    v.push((1..pref1).step_by(3).collect::<Vec<i32>>());
+                }
+                Some(v)
+            } else {
+                None
+            };
+            let got = b
+                .dfly_mla_block(
+                    &q_gpu,
+                    &kb_gpu,
+                    lp,
+                    "mq_wk",
+                    "mq_wv",
+                    "mq_sinks",
+                    &prefs,
+                    &bts,
+                    12,
+                    bs,
+                    sel_vecs.as_deref(),
+                    bsz,
+                    width,
+                    kv_lora,
+                    nope + rope,
+                    nope,
+                    val_mla,
+                    nope + rope,
+                )
+                .unwrap();
+            let want = cpu
+                .dfly_mla_block(
+                    &q_cpu,
+                    &kb_cpu,
+                    lp,
+                    "mq_wk",
+                    "mq_wv",
+                    "mq_sinks",
+                    &prefs,
+                    &bts,
+                    12,
+                    bs,
+                    sel_vecs.as_deref(),
+                    bsz,
+                    width,
+                    kv_lora,
+                    nope + rope,
+                    nope,
+                    val_mla,
+                    nope + rope,
+                )
+                .unwrap();
+            let gf = b.get_floats(&got).unwrap();
+            let wf = cpu.get_floats(&want).unwrap();
+            let max_diff = gf
+                .iter()
+                .zip(wf.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 2.5e-3,
+                "dfly_mla_i8_mq B={bsz} W={width} sparse={sparse}: max |delta| = {max_diff:.3e}"
             );
         }
     }

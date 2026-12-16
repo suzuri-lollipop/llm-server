@@ -285,8 +285,12 @@ fn qwen4_recurrent_spec_rollback_cpu() {
 }
 
 #[cfg(feature = "cuda")]
+static CUDA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(feature = "cuda")]
 #[test]
 fn qwen4_recurrent_spec_rollback_cuda() {
+    let _cuda_guard = CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let qsa_path = manifest.join("../../models/synthetic/q4-qsa-f32.gguf");
     if qsa_path.exists() {
@@ -341,4 +345,137 @@ fn suffix_drafter_hybrid_and_policy_regression() {
         pol.observe_lookup(4, 4, 0);
     }
     assert!(pol.lookup_rate(4) < 0.35);
+}
+
+#[test]
+fn hy4_low_latency_ngram_speculative_matches_greedy() {
+    use verify::synthetic_hy4::{write_hy4, Hy4Shape};
+
+    let dir = std::env::temp_dir().join(format!("hy4-ll-spec-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hy4-f32.gguf");
+    let shape = Hy4Shape {
+        vocab: 32,
+        ..Hy4Shape::default()
+    };
+    write_hy4(&path, &shape, engine_core::QuantType::F32, 17).unwrap();
+
+    let run_backend = |label: &str, backend: Arc<dyn engine_core::ComputeBackend>| {
+        let loaded = verify::load_model(&path, backend.clone()).unwrap();
+        let mut cfg = loaded.info.config.clone();
+        cfg.scheduler.num_kv_blocks = 128;
+        cfg.scheduler.context_len = 128 * cfg.scheduler.block_size;
+        let prompt: Vec<u32> = (1..=20).map(|x| x % 31 + 1).collect();
+
+        // Greedy reference (no speculative drafting)
+        let mut a =
+            engines::LowLatencyEngine::new(cfg.clone(), loaded.model.clone(), backend.clone())
+                .unwrap();
+        let mut ra = engine_core::SequenceRequest::new(1, prompt.clone())
+            .with_sampling(engine_core::SamplingParams::greedy(32));
+        let mut sa = engines::SequenceState::default();
+        a.start_sequence(&mut ra, &mut sa).unwrap();
+        a.generate(&mut ra, &mut sa, |_, _| {}).unwrap();
+        a.finish_sequence(&ra, &mut sa);
+
+        // Speculative n-gram drafting via forward_export single-sequence path
+        let mut b =
+            engines::LowLatencyEngine::new(cfg, loaded.model.clone(), backend.clone()).unwrap();
+        b.spec_ngram = 2;
+        b.spec_max_drafts = 4;
+        let mut rb = engine_core::SequenceRequest::new(2, prompt)
+            .with_sampling(engine_core::SamplingParams::greedy(32));
+        let mut sb = engines::SequenceState::default();
+        b.start_sequence(&mut rb, &mut sb).unwrap();
+        b.generate(&mut rb, &mut sb, |_, _| {}).unwrap();
+        b.finish_sequence(&rb, &mut sb);
+
+        assert_eq!(
+            ra.generated_tokens, rb.generated_tokens,
+            "{label}: Hy4 LowLatencyEngine speculative output diverged from greedy"
+        );
+        assert!(
+            b.stats.draft_tokens > 0,
+            "{label}: expected n-gram drafts to be proposed on Hy4"
+        );
+    };
+
+    run_backend("cpu", verify::cpu_backend());
+
+    #[cfg(feature = "cuda")]
+    {
+        let _cuda_guard = CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let cuda_be: Arc<dyn engine_core::ComputeBackend> = Arc::new(
+            backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+                packed: true,
+                ..Default::default()
+            })
+            .expect("cuda backend"),
+        );
+        run_backend("cuda", cuda_be);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn hy4_cuda_tiled_absorb_and_sparse_determinism() {
+    let _cuda_guard = CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use verify::synthetic_hy4::{write_hy4, Hy4Shape};
+
+    let dir = std::env::temp_dir().join(format!("hy4-tiled-det-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("hy4-f32.gguf");
+    let shape = Hy4Shape::default();
+    write_hy4(&path, &shape, engine_core::QuantType::F32, 23).unwrap();
+
+    // prompt_len = 36 > 16 exercises k_mla_absorb_tiled / k_mla_vproj_tiled and
+    // sparse indexer selection with 36 / 4 = 9 pools > keep_pools = 2.
+    let prompt: Vec<u32> = (0..36).map(|i| ((i * 19 + 7) % 250 + 1) as u32).collect();
+    let steps = 8usize;
+
+    let cpu_loaded = verify::load_model(&path, verify::cpu_backend()).unwrap();
+    let cpu_logits = verify::low_latency_logits(&cpu_loaded, &prompt, steps, |c| {
+        c.scheduler.num_kv_blocks = 128;
+        c.scheduler.context_len = 128 * c.scheduler.block_size;
+    })
+    .unwrap();
+
+    let cuda_be: Arc<dyn engine_core::ComputeBackend> = Arc::new(
+        backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+            packed: true,
+            ..Default::default()
+        })
+        .expect("cuda backend"),
+    );
+    let cuda_loaded = verify::load_model(&path, cuda_be).unwrap();
+    let cuda_run1 = verify::low_latency_logits(&cuda_loaded, &prompt, steps, |c| {
+        c.scheduler.num_kv_blocks = 128;
+        c.scheduler.context_len = 128 * c.scheduler.block_size;
+    })
+    .unwrap();
+    let cuda_run2 = verify::low_latency_logits(&cuda_loaded, &prompt, steps, |c| {
+        c.scheduler.num_kv_blocks = 128;
+        c.scheduler.context_len = 128 * c.scheduler.block_size;
+    })
+    .unwrap();
+
+    let cross = verify::compare_logits(&cpu_logits, &cuda_run1);
+    assert!(
+        cross.passes(5e-3),
+        "Hy4 CUDA vs CPU (prompt_len=36 tiled absorb + sparse): max |delta|={:.3e}, argmax mismatches={}",
+        cross.max_abs,
+        cross.argmax_mismatches
+    );
+
+    let det = verify::compare_logits(&cuda_run1, &cuda_run2);
+    assert_eq!(
+        det.max_abs, 0.0,
+        "Hy4 CUDA repeated runs must be bit-identical (got max |delta|={:.3e})",
+        det.max_abs
+    );
+    assert_eq!(det.argmax_mismatches, 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

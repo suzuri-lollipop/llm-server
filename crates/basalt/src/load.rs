@@ -297,6 +297,39 @@ impl Pack {
                 )
             };
             if ptr != libc::MAP_FAILED {
+                // Spread the 59 GiB Engram table evenly across all online NUMA nodes
+                // before parallel copy threads fault in pages (doubles memory BW on
+                // dual-socket hosts; silently ignored if unsupported or single-node).
+                if let Ok(online) = std::fs::read_to_string("/sys/devices/system/node/online") {
+                    let mut mask = 0u64;
+                    for part in online.trim().split(',') {
+                        if let Some((a, b)) = part.split_once('-') {
+                            if let (Ok(lo), Ok(hi)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                                for n in lo..=hi.min(63) {
+                                    mask |= 1u64 << n;
+                                }
+                            }
+                        } else if let Ok(n) = part.parse::<u32>() {
+                            if n < 64 {
+                                mask |= 1u64 << n;
+                            }
+                        }
+                    }
+                    if mask.count_ones() >= 2 {
+                        const MPOL_INTERLEAVE: libc::c_int = 3;
+                        unsafe {
+                            let _ = libc::syscall(
+                                libc::SYS_mbind,
+                                ptr,
+                                len,
+                                MPOL_INTERLEAVE,
+                                &mask as *const u64,
+                                64usize,
+                                0u32,
+                            );
+                        }
+                    }
+                }
                 let src_addr = src.as_ptr() as usize;
                 let dst_addr = ptr as usize;
                 let nthr = std::thread::available_parallelism()
@@ -1097,13 +1130,20 @@ pub fn weight_names(pack: &Pack) -> HashMap<String, Vec<String>> {
         } else if pack.tensors[name].shape.len() == 3 {
             let (stem, _) = split_suffix(name);
             let n = pack.tensors[name].shape[2] as usize;
-            out.insert(
-                name.clone(),
-                (0..n).map(|h| format!("{stem}.h{h}")).collect(),
-            );
+            let mut list = Vec::with_capacity(n + 1);
+            list.push(stem.clone());
+            for h in 0..n {
+                list.push(format!("{stem}.h{h}"));
+            }
+            out.insert(name.clone(), list);
         } else {
-            let (stem, _) = split_suffix(name);
-            out.insert(name.clone(), vec![stem]);
+            let (stem, kind) = split_suffix(name);
+            let mut list = vec![stem.clone()];
+            if kind == "hc_attn_base" || kind == "hc_ffn_base" {
+                list.push(format!("{stem}.pre"));
+                list.push(format!("{stem}.post"));
+            }
+            out.insert(name.clone(), list);
         }
     }
     out

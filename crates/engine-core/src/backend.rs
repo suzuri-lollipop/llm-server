@@ -1173,6 +1173,27 @@ pub trait ComputeBackend: Send + Sync {
         self.host_tensor(bsz * width, hidden, out)
     }
 
+    /// Fused DFly2 confidence-head + screened vocabulary argmax executed with a
+    /// single stream synchronization when supported by the backend (`Ok(None)`
+    /// falls back to the separate `linear + add_bias + get_floats` / `argmax_linear` path).
+    fn dfly_conf_and_argmax(
+        &self,
+        corrected: &TensorHandle,
+        conf_proj_prefix: &str,
+        conf_bias_prefix: &str,
+        head_prefix: &str,
+        profile: KernelDispatchProfile,
+    ) -> Result<Option<(Vec<f32>, Vec<u32>)>> {
+        let _ = (
+            corrected,
+            conf_proj_prefix,
+            conf_bias_prefix,
+            head_prefix,
+            profile,
+        );
+        Ok(None)
+    }
+
     /// Read-only MLA attention block for DFly2 drafting: absorbs `q` through
     /// `wk_b_prefix`, attends target layer `target_layer_prefix`'s KV cache
     /// read-only (using `selected[b]` when non-empty, else `0..prefix_lens[b]`

@@ -160,7 +160,7 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | `LK_NO_DIRECT_NVFP4_TC` | GPU 側オンチップ直接 NVFP4 Tensor Core MoE prefill (`k_moe_nvfp4_tc_{gate_up,down}`, `mma.sync.m16n8k16`) を無効化して cuBLAS FP16 逆量子化経路へ戻す |
 | `LK_KV_DTYPE` | KV ストレージ型の上書き (`auto` / `f32` / `f16` / `int8`、`--kv` / `--kv-cache-dtype` と同等) |
 | `LK_KV_F32` | KV を FP32 保持に強制 (`LK_KV_DTYPE=f32` より優先) |
-| `LK_NO_SWA_RING` / `LK_SWA_SNAPSHOTS` | SWA リング KV 無効化 / Prefix Cache 再利用用の SWA テールスナップショット保持上限 (既定 4) |
+| `LK_NO_SWA_RING` / `LK_SWA_SNAPSHOTS` | SWA リング KV 無効化 / Prefix Cache 再利用用の SWA テールスナップショット保持上限 (既定 16) |
 | `LK_NO_BF16_ROUTER` / `LK_GPU_EMBD` | exact-BF16 ルーター圧縮を無効化 / `token_embd`・`model.embed_tokens` を GPU 常駐に |
 | `LK_HY4_NO_DOORBELL` | GPU→CPU ルーティング待機を mapped pinned doorbell から `cudaEventSynchronize` へ戻す |
 | `LK_NO_DECODE_PCIE_SPLIT` / `LK_DECODE_PCIE_SHARE` | decode 時 CPU+PCIe ハイブリッド miss 分散を無効化 (`--no-decode-pcie-split`) / 分散比率の手動上書き |
@@ -170,7 +170,7 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | `LK_NO_PEER` / `LK_PEER_SLOTS` / `LK_PEER_DIRECT` | 2 GPU の compute peer を無効 / スロット上限 / バルクコピーせず直接読み (docs/p2p.md) |
 | `LK_FREEZE_TIER` | エキスパートティアの非同期充填を止める (再現性) |
 | `LK_ROUTE_TAIL_SKIP` / `LK_ROUTE_PRIOR` | 損失的 decode ルーティング (`--route-tail-skip` / `--route-prior` と同じ) |
-| `LK_SPEC_MAX_BATCH` / `LK_SPEC_FIXED_K` / `LK_SPEC_CONF_THRESH` / `LK_SPEC_TIMING` / `LK_NO_MIXED_SPEC` | 投機的デコードのバッチ上限 / 固定 k / 信頼度閾値 (既定 0.25) / ラウンド計測 / decode+prefill 混在ステップでの DFly2 投機を無効化 |
+| `LK_SPEC_MAX_BATCH` / `LK_SPEC_FIXED_K` / `LK_SPEC_CONF_THRESH` / `LK_SPEC_TIMING` / `LK_NO_MIXED_SPEC` | 投機的デコードのバッチ上限 (既定 8、`B = 5..8` は適応 `k = 1..2`) / 固定 k / 信頼度閾値 (既定 0.25) / ラウンド計測 / decode+prefill 混在ステップでの DFly2 投機を無効化 |
 | `LK_HY4_PROFILE` / `LK_DFLY_PROFILE` | Hy4 / DFly2 の演算プロファイル出力 |
 | `LK_TRACE_DIR` / `LK_TRACE_STEPS` | `verify cross` で両バックエンドの op 列をファイルに記録 (`models/inspect/cmp_trace.py` で比較) |
 | `RUST_LOG` | tracing のフィルタ (既定 `info`) |

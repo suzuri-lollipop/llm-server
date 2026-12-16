@@ -38,16 +38,49 @@ struct CpuExpertJob {
     x_offset: usize,
 }
 
+/// 64-byte cache-line aligned byte buffer for AVX2 `lk_q8_act64_t` blocks
+/// (satisfies C11 `aligned(32)` contract and eliminates 50% L1D split loads).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct CacheLine([u8; 64]);
+
+struct AlignedBytes64 {
+    lines: Vec<CacheLine>,
+}
+
+impl AlignedBytes64 {
+    fn new() -> Self {
+        Self { lines: Vec::new() }
+    }
+
+    fn ensure_bytes(&mut self, bytes: usize) {
+        let need_lines = bytes.div_ceil(64);
+        if self.lines.len() < need_lines {
+            self.lines.resize(need_lines, CacheLine([0u8; 64]));
+        }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        self.lines.as_ptr() as *const u8
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.lines.as_mut_ptr() as *mut u8
+    }
+}
+
 struct SharedBatch {
     jobs: Vec<CpuExpertJob>,
     all_tokens: Vec<i32>,
     all_weights: Vec<f32>,
     all_x_packed: Vec<f32>,
-    all_x_q8: Vec<u8>,
+    all_x_q8: AlignedBytes64,
     /// Per-pair raw pointers into `all_x_q8` (stored as `usize` for `Send`).
     all_x_q8_ptrs: Vec<usize>,
     act_buf: Vec<f32>,
-    act_q8_buf: Vec<u8>,
+    act_q8_buf: AlignedBytes64,
     out_acc: Vec<f32>,
     /// Optional external destination buffer (e.g. mapped pinned `h_out`).
     /// When non-zero, Phase 2 writes directly here instead of `out_acc`.
@@ -364,10 +397,10 @@ impl NumaExpertPool {
                 all_tokens: Vec::new(),
                 all_weights: Vec::new(),
                 all_x_packed: Vec::new(),
-                all_x_q8: Vec::new(),
+                all_x_q8: AlignedBytes64::new(),
                 all_x_q8_ptrs: Vec::new(),
                 act_buf: Vec::new(),
-                act_q8_buf: Vec::new(),
+                act_q8_buf: AlignedBytes64::new(),
                 out_acc: Vec::new(),
                 out_dst_ptr: 0,
                 doorbell_ptr: 0,
@@ -515,15 +548,23 @@ impl NumaExpertPool {
                 let x_q8_stride = (hidden / 64) * kernels_c::NVFP4_Q8_BLOCK_BYTES;
                 batch.x_q8_row_bytes = x_q8_stride;
                 let need_xq = total_m * x_q8_stride;
-                if batch.all_x_q8.len() < need_xq {
-                    batch.all_x_q8.resize(need_xq, 0);
-                }
-                // For large sync batches (`total_m > 32`, `x_host` borrowed for the entire
-                // handle lifetime), offload `nvfp4_quant_act` to the NUMA workers in Phase 0.
-                let par_q8 = total_m > 32 && !wrote_direct;
+                batch.all_x_q8.ensure_bytes(need_xq);
+                // Offload `nvfp4_quant_act` to the 42 NUMA workers in Phase 0 once
+                // `total_m >= 16`. In zero-copy pipelined mode (`wrote_direct`), copy
+                // the compact `[total_m, hidden]` activation into `batch.all_x_packed`
+                // so `x_host` can be safely reused on the engine thread immediately.
+                let par_q8 = total_m >= 16;
                 batch.parallel_x_q8 = par_q8;
-                batch.x_host_ptr = if par_q8 { x_host.as_ptr() as usize } else { 0 };
-                if !par_q8 {
+                if par_q8 {
+                    if wrote_direct {
+                        batch.all_x_packed.clear();
+                        batch.all_x_packed.extend_from_slice(&x_host[..total_elems]);
+                        batch.x_host_ptr = batch.all_x_packed.as_ptr() as usize;
+                    } else {
+                        batch.x_host_ptr = x_host.as_ptr() as usize;
+                    }
+                } else {
+                    batch.x_host_ptr = 0;
                     for t in 0..total_m {
                         unsafe {
                             kernels_c::nvfp4_quant_act(
@@ -558,9 +599,7 @@ impl NumaExpertPool {
                 let act_q8_row = (ffn / 64) * kernels_c::NVFP4_Q8_BLOCK_BYTES;
                 batch.act_q8_row_bytes = act_q8_row;
                 let need_aq = total_pairs * act_q8_row;
-                if batch.act_q8_buf.len() < need_aq {
-                    batch.act_q8_buf.resize(need_aq, 0);
-                }
+                batch.act_q8_buf.ensure_bytes(need_aq);
             } else {
                 batch.all_x_packed.clear();
                 batch.all_x_packed.extend_from_slice(&x_host[..total_elems]);

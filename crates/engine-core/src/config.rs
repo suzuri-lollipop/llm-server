@@ -371,14 +371,14 @@ impl EngramConfig {
         (self.ngram_size - 1) * self.heads_per_ngram
     }
 
-    /// Row ids of the `ngram_size - 1` hashed n-grams ending at `token`,
-    /// whose `ngram_size - 1` predecessors are `prev` (oldest first, padded
-    /// with the pad id when the history is short). `None` for a token that
-    /// cannot be hashed (an image position).
-    pub fn hash(&self, module: usize, token: u32, prev: &[u32]) -> (Vec<u32>, bool) {
+    /// Write the `num_heads()` hashed n-gram row ids ending at `token` into
+    /// `out_rows[..num_heads()]` with zero heap allocations, returning `true`
+    /// when `token` is hashable (non-image token).
+    pub fn hash_into(&self, module: usize, token: u32, prev: &[u32], out_rows: &mut [u32]) -> bool {
         let n_gram = self.ngram_size;
         let n_head = self.heads_per_ngram;
         let cols = self.num_heads();
+        debug_assert!(out_rows.len() >= cols);
         let mult = &self.layer_multipliers[module * n_gram..(module + 1) * n_gram];
         let offs = &self.head_offsets[module * cols..(module + 1) * cols];
         let sizes = &self.head_vocab_sizes[module * cols..(module + 1) * cols];
@@ -390,7 +390,14 @@ impl EngramConfig {
                 .filter(|&c| c >= 0)
         };
         let pad = cid(self.pad_token_id).unwrap_or(0) as u64;
-        let mut toks = vec![0u64; n_gram];
+        let mut stack_toks = [0u64; 16];
+        let mut heap_toks: Vec<u64> = Vec::new();
+        let toks: &mut [u64] = if n_gram <= stack_toks.len() {
+            &mut stack_toks[..n_gram]
+        } else {
+            heap_toks.resize(n_gram, 0);
+            &mut heap_toks[..n_gram]
+        };
         let valid = match cid(token) {
             Some(c) => {
                 toks[0] = c as u64;
@@ -410,15 +417,24 @@ impl EngramConfig {
                 cid(prev[idx as usize]).map(|c| c as u64).unwrap_or(pad)
             };
         }
-        let mut rows = Vec::with_capacity(cols);
         let mut rolling = toks[0].wrapping_mul(mult[0]);
         for o in 1..n_gram {
             rolling ^= toks[o].wrapping_mul(mult[o]);
             for h in 0..n_head {
                 let col = (o - 1) * n_head + h;
-                rows.push((rolling % sizes[col] + offs[col]) as u32);
+                out_rows[col] = (rolling % sizes[col] + offs[col]) as u32;
             }
         }
+        valid
+    }
+
+    /// Row ids of the `ngram_size - 1` hashed n-grams ending at `token`,
+    /// whose `ngram_size - 1` predecessors are `prev` (oldest first, padded
+    /// with the pad id when the history is short). `false` for a token that
+    /// cannot be hashed (an image position).
+    pub fn hash(&self, module: usize, token: u32, prev: &[u32]) -> (Vec<u32>, bool) {
+        let mut rows = vec![0u32; self.num_heads()];
+        let valid = self.hash_into(module, token, prev, &mut rows);
         (rows, valid)
     }
 }

@@ -53,6 +53,9 @@ pub struct Hy4ForCausalLM {
     /// Per layer router selection bias `blk.{l}.exp_probs_b`, cached once on
     /// host so generic/CPU routing does not re-read from the device every step.
     router_biases: Mutex<Option<Vec<Option<Vec<f32>>>>>,
+    /// Cached `[1, hidden]` DFly2 mask-token embedding on device so host-resident
+    /// `token_embd` is not re-gathered and re-uploaded every speculative round.
+    dfly_mask_emb: Mutex<Option<TensorHandle>>,
     /// KV block size of the scheduler configuration (the indexer caches
     /// mirror the attention caches' geometry).
     block_size: usize,
@@ -66,8 +69,23 @@ impl Hy4ForCausalLM {
             names: Mutex::new(HashMap::new()),
             scales: Mutex::new(None),
             router_biases: Mutex::new(None),
+            dfly_mask_emb: Mutex::new(None),
             block_size: config.scheduler.block_size,
         }
+    }
+
+    fn cached_dfly_mask_emb(
+        &self,
+        be: &dyn ComputeBackend,
+        mask_token_id: u32,
+    ) -> Result<TensorHandle> {
+        let mut guard = self.dfly_mask_emb.lock().expect("dfly_mask_emb");
+        if let Some(ref h) = *guard {
+            return Ok(h.clone());
+        }
+        let emb = be.embedding(&[mask_token_id], "token_embd")?;
+        *guard = Some(emb.clone());
+        Ok(emb)
     }
 
     fn n(&self, layer: usize, suffix: &'static str) -> Arc<str> {
@@ -275,28 +293,53 @@ impl Hy4ForCausalLM {
     ) -> Result<TensorHandle> {
         let eng = self.hy4.engram.as_ref().expect("engram");
         let cols = eng.num_heads();
-        // row ids and validity per token
-        let mut rows: Vec<u32> = Vec::with_capacity(input_ids.len() * cols);
-        let mut valid: Vec<f32> = Vec::with_capacity(input_ids.len());
-        for seq in 0..ctx.seq_ids.len() {
+        if !ctx.seq_ids.is_empty() && ctx.seq_ids.len() != ctx.seq_lens.len() {
+            return Err(EngineError::InvalidArgument(format!(
+                "engram: seq_ids len {} != seq_lens len {}",
+                ctx.seq_ids.len(),
+                ctx.seq_lens.len()
+            )));
+        }
+        // row ids and validity per token (zero per-token heap allocations)
+        let t = input_ids.len();
+        let mut rows: Vec<u32> = vec![0u32; t * cols];
+        let mut valid: Vec<f32> = Vec::with_capacity(t);
+        let mut all_valid = true;
+        let mut all_scratch: Vec<u32> = Vec::new();
+        let mut tok_idx = 0usize;
+        for seq in 0..ctx.seq_lens.len() {
             let (qs, qe) = (
                 ctx.cu_seqlens_q[seq] as usize,
                 ctx.cu_seqlens_q[seq + 1] as usize,
             );
             let hist = ctx.history.get(seq).map(|h| h.as_slice()).unwrap_or(&[]);
-            let mut all: Vec<u32> = hist.to_vec();
-            all.extend_from_slice(&input_ids[qs..qe]);
             let base = hist.len();
+            let all_slice: &[u32] = if hist.is_empty() {
+                &input_ids[qs..qe]
+            } else {
+                all_scratch.clear();
+                all_scratch.reserve(base + (qe - qs));
+                all_scratch.extend_from_slice(hist);
+                all_scratch.extend_from_slice(&input_ids[qs..qe]);
+                &all_scratch
+            };
             for i in qs..qe {
-                let t = i - qs + base;
-                let start = t.saturating_sub(eng.ngram_size - 1);
-                let prev = &all[start..t];
-                let (r, v) = eng.hash(module, input_ids[i], prev);
-                rows.extend(r);
+                let pos_in_all = i - qs + base;
+                let start = pos_in_all.saturating_sub(eng.ngram_size - 1);
+                let prev = &all_slice[start..pos_in_all];
+                let v = eng.hash_into(
+                    module,
+                    input_ids[i],
+                    prev,
+                    &mut rows[tok_idx * cols..(tok_idx + 1) * cols],
+                );
+                if !v {
+                    all_valid = false;
+                }
                 valid.push(if v { 1.0 } else { 0.0 });
+                tok_idx += 1;
             }
         }
-        let t = input_ids.len();
         const ENGRAM_SUB_CHUNK: usize = 512;
         if t > ENGRAM_SUB_CHUNK {
             let mut parts = Vec::with_capacity(t.div_ceil(ENGRAM_SUB_CHUNK));
@@ -304,11 +347,14 @@ impl Hy4ForCausalLM {
                 let s1 = (s0 + ENGRAM_SUB_CHUNK).min(t);
                 let sub_t = s1 - s0;
                 let x_sub = be.slice_rows(x, s0, sub_t)?;
+                let sub_valid = &valid[s0..s1];
+                let sub_all_valid = all_valid || sub_valid.iter().all(|&v| v == 1.0);
                 let part = self.engram_chunk(
                     be,
                     &x_sub,
                     &rows[s0 * cols..s1 * cols],
-                    valid[s0..s1].to_vec(),
+                    sub_valid,
+                    sub_all_valid,
                     layer,
                     p,
                 )?;
@@ -317,15 +363,17 @@ impl Hy4ForCausalLM {
             let refs: Vec<&TensorHandle> = parts.iter().collect();
             return be.concat_rows(&refs);
         }
-        self.engram_chunk(be, x, &rows, valid, layer, p)
+        self.engram_chunk(be, x, &rows, &valid, all_valid, layer, p)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn engram_chunk(
         &self,
         be: &dyn ComputeBackend,
         x: &TensorHandle,
         rows: &[u32],
-        valid: Vec<f32>,
+        valid: &[f32],
+        all_valid: bool,
         layer: usize,
         p: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
@@ -341,8 +389,13 @@ impl Hy4ForCausalLM {
             cols,
             ENGRAM_EPS,
         )?;
-        let valid_t = be.host_tensor(t, 1, valid)?;
-        let r = be.mul_rows(&r, &valid_t)?;
+        let (valid_t, r) = if all_valid {
+            (None, r)
+        } else {
+            let vt = be.host_tensor(t, 1, valid.to_vec())?;
+            let r_masked = be.mul_rows(&r, &vt)?;
+            (Some(vt), r_masked)
+        };
         let kv = be.linear(&r, &self.n(layer, "engram_kv"), p)?; // [T, n*(hc+1)]
         let kv = be.add_bias(&kv, &self.n(layer, "engram_kv_b"))?;
         let (key, value) = be.split_cols(&kv, n * hc)?; // key [T, hc*n], value [T, n]
@@ -368,7 +421,10 @@ impl Hy4ForCausalLM {
         drop(gate_wide);
         let delta = be.mul(&be.repeat_groups(&signal, hc)?, &scale)?;
         drop(scale);
-        let delta = be.mul_rows(&delta, &valid_t)?;
+        let delta = match valid_t {
+            Some(ref vt) => be.mul_rows(&delta, vt)?,
+            None => delta,
+        };
         be.add(x, &delta)
     }
 
@@ -454,9 +510,7 @@ impl Hy4ForCausalLM {
                         sub_block_tables
                             .extend_from_slice(&ctx.block_tables[base..base + max_blocks]);
                     }
-                    if let Some(&sid) = ctx.seq_ids.get(seq) {
-                        sub_seq_ids.push(sid);
-                    }
+                    sub_seq_ids.push(ctx.seq_ids.get(seq).copied().unwrap_or(seq as u64));
                 }
                 let sub_max_seq = sub_seq_lens.iter().copied().max().unwrap_or(0) as usize;
                 let sub_ctx = ForwardContext {
@@ -465,11 +519,7 @@ impl Hy4ForCausalLM {
                     seq_lens: &sub_seq_lens,
                     block_tables: &sub_block_tables,
                     max_seq_len: sub_max_seq,
-                    seq_ids: if ctx.seq_ids.is_empty() {
-                        &[]
-                    } else {
-                        &sub_seq_ids
-                    },
+                    seq_ids: &sub_seq_ids,
                     ..*ctx
                 };
                 let part = if let Some((rows, dst_host, dst_dev)) = export_sel.as_mut() {
@@ -1423,7 +1473,8 @@ impl CausalLM for Hy4ForCausalLM {
         let dfly = self.hy4.dfly2.as_ref().ok_or_else(|| {
             EngineError::UnsupportedArchitecture("hy4flash: no DFly2 drafter configured".into())
         })?;
-        crate::dfly2::propose_dfly2(
+        let mask_emb = self.cached_dfly_mask_emb(backend, dfly.mask_token_id)?;
+        crate::dfly2::propose_dfly2_device_with_mask(
             backend,
             &self.hy4,
             dfly,
@@ -1436,9 +1487,11 @@ impl CausalLM for Hy4ForCausalLM {
             max_blocks_per_seq,
             block_size,
             target_selections,
+            &[],
             max_k,
             conf_threshold,
             early_stop,
+            Some(&mask_emb),
         )
     }
 
@@ -1461,7 +1514,8 @@ impl CausalLM for Hy4ForCausalLM {
         let dfly = self.hy4.dfly2.as_ref().ok_or_else(|| {
             EngineError::UnsupportedArchitecture("hy4flash: no DFly2 drafter configured".into())
         })?;
-        crate::dfly2::propose_dfly2_device(
+        let mask_emb = self.cached_dfly_mask_emb(backend, dfly.mask_token_id)?;
+        crate::dfly2::propose_dfly2_device_with_mask(
             backend,
             &self.hy4,
             dfly,
@@ -1478,6 +1532,7 @@ impl CausalLM for Hy4ForCausalLM {
             max_k,
             conf_threshold,
             early_stop,
+            Some(&mask_emb),
         )
     }
 

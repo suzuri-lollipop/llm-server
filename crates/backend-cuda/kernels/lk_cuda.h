@@ -13,6 +13,7 @@ int lk_mla_attention(const float * q, const float * kc, const float * sinks, con
                      const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
                      const int * selected, const int * n_sel, int max_sel, const int * ring_bases, int ring_cap, int n_tokens, float * out);
 int lk_cuda_host_register(void * p, size_t bytes);
+int lk_cuda_host_unregister(void * p);
 int lk_cuda_copy_fill(void * dst, const void * src, size_t bytes);
 int lk_cuda_copy_event_record();
 int lk_cuda_copy_event_wait();
@@ -163,6 +164,7 @@ int lk_add(const float * a, const float * b, float * out, int n);
 int lk_sigmoid(const float * x, float * out, int n);
 int lk_mul_rows(const float * x, const float * s, float * out, int m, int n);
 int lk_embedding(const float * table, const int * ids, float * out, int n_tokens, int hidden);
+int lk_dequant_e4m3_to_f32(const uint8_t * src, float * dst, int n);
 int lk_gather_rows(const float * x, const int * rows, float * out, int n_rows, int cols);
 int lk_cuda_gemv_f32(const float * x, const float * w, float * out, int m, int k, int n);
 int lk_gemm_f32(const float * x, const float * w, float * out, int m, int k, int n);
@@ -296,6 +298,8 @@ int lk_peer_moe_nvfp4_stream(int main_dev, int peer_dev, int m, int hidden, int 
                              const int * host_exp_first, const int * host_exp_len, int n_experts,
                              const int * host_pair_tokens, const float * host_pair_weights, int n_pairs);
 int lk_prefill_tc_warmup(int main_dev, int peer_dev, size_t slot_bytes, int hidden, int ffn);
+int lk_cuda_get_device(void);
+int lk_cuda_set_device(int device);
 /* Exact-BF16 router GEMV and stream-ordered D2D copy for SWA snapshots */
 int lk_cuda_linear_bf16(const float * x, const uint16_t * w_bf16, float * out, int m, int k, int n);
 int lk_cuda_memcpy_d2d_stream(void * dst, const void * src, size_t bytes);

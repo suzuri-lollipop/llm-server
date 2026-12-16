@@ -215,6 +215,7 @@ impl LowLatencyEngine {
         if self.pool.num_free_blocks() < 2 {
             self.cache.evict(8, &mut self.pool);
         }
+        self.backend.reset_recurrent_state(req.request_id);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -479,26 +480,69 @@ impl LowLatencyEngine {
             .map(|&p| state.blocks.slot_of(p as usize, bs).unwrap())
             .collect();
         let tables = state.blocks.blocks.clone();
-        let cu: Vec<i32> = (0..=n as i32).collect();
-        let seq_lens: Vec<i32> = (1..=n).map(|j| (p0 + j) as i32).collect();
-        let mut flat_tables = Vec::with_capacity(n * tables.len());
-        for _ in 0..n {
-            flat_tables.extend_from_slice(&tables);
+        // Committed tokens prior to p0 (for Engram / PLE n-gram hashing).
+        let plen = req.prompt_tokens.len();
+        let h_start = p0.saturating_sub(16);
+        let mut hist = Vec::with_capacity(p0 - h_start);
+        for p in h_start..p0 {
+            if p < plen {
+                hist.push(req.prompt_tokens[p]);
+            } else if let Some(&tok) = req.generated_tokens.get(p - plen) {
+                hist.push(tok);
+            }
         }
-        let empty: Vec<Vec<u32>> = Vec::new();
-        let ctx = self.context(
+        let cu_single = [0i32, n as i32];
+        let seq_lens_single = [(p0 + n) as i32];
+        let all_rows: Vec<u32> = (0..n as u32).collect();
+        let ctx_single = self.context(
             &input_ids,
             &positions,
             &slots,
-            &cu,
-            &seq_lens,
-            &flat_tables,
+            &cu_single,
+            &seq_lens_single,
+            &tables,
             tables.len(),
             KernelDispatchProfile::LowLatencySingle,
             std::slice::from_ref(&req.request_id),
-            &empty,
+            std::slice::from_ref(&hist),
         );
-        let logits = self.model.forward(&input_ids, &positions, &ctx)?;
+        let logits = match self
+            .model
+            .forward_export(&input_ids, &positions, &ctx_single, &all_rows)
+        {
+            Ok(exp) => exp.logits,
+            Err(engine_core::EngineError::UnsupportedArchitecture(_)) => {
+                // Stateless models that do not implement `forward_export` fall back
+                // to `n` single-token causal segments sharing the same block table.
+                let cu: Vec<i32> = (0..=n as i32).collect();
+                let seq_lens: Vec<i32> = (1..=n).map(|j| (p0 + j) as i32).collect();
+                let mut flat_tables = Vec::with_capacity(n * tables.len());
+                for _ in 0..n {
+                    flat_tables.extend_from_slice(&tables);
+                }
+                let seq_ids = vec![req.request_id; n];
+                let mut histories = Vec::with_capacity(n);
+                for j in 0..n {
+                    let mut h = hist.clone();
+                    h.extend_from_slice(&input_ids[..j]);
+                    histories.push(h);
+                }
+                let ctx = self.context(
+                    &input_ids,
+                    &positions,
+                    &slots,
+                    &cu,
+                    &seq_lens,
+                    &flat_tables,
+                    tables.len(),
+                    KernelDispatchProfile::LowLatencySingle,
+                    &seq_ids,
+                    &histories,
+                );
+                self.model.forward(&input_ids, &positions, &ctx)?
+            }
+            Err(e) => return Err(e),
+        };
         self.last_logits = Some(logits.clone());
         let greedy = self.backend.argmax(&logits)?;
         let mut accepted = 0usize;
