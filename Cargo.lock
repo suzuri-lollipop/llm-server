@@ -207,7 +207,9 @@ dependencies = [
  "engine-core",
  "engines",
  "gguf",
+ "llm-tokenizer",
  "models",
+ "scheduler",
  "serde_json",
  "verify",
 ]

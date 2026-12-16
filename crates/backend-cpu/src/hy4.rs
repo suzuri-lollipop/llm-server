@@ -83,8 +83,26 @@ pub(crate) fn mla_attention(
             ctx.slot_mapping.len()
         )));
     }
-    // 1) write the new rows
+    // 1) write the new rows (matching CUDA's KV quantization when Int8/F16 is selected)
     write_rows(&mut layer, kv, ctx.slot_mapping)?;
+    let kv_dt = be.effective_kv_dtype();
+    if kv_dt == engine_core::KvDtype::Int8 && kv_lora.is_multiple_of(64) {
+        for &slot in ctx.slot_mapping {
+            if slot >= 0 {
+                let r = layer.row(slot as usize);
+                let dst = &mut layer.k[r];
+                crate::quantize_group64_i8_roundtrip(&mut dst[..kv_lora]);
+                crate::roundtrip_f16_slice(&mut dst[kv_lora..]);
+            }
+        }
+    } else if kv_dt == engine_core::KvDtype::F16 {
+        for &slot in ctx.slot_mapping {
+            if slot >= 0 {
+                let r = layer.row(slot as usize);
+                crate::roundtrip_f16_slice(&mut layer.k[r]);
+            }
+        }
+    }
     // 2) attend: one task per query token over all heads
     let tok_seq = token_seqs(ctx);
     let scale = 1.0 / (scale_dim as f32).sqrt();

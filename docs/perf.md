@@ -11,15 +11,24 @@
 | 投機的デコード | DFlash2 ドラフター (構造化: 受理率 94.5%、draft 長 6.9) | 会話・文章でも 1.4〜2.4 トークン/ステップ |
 | ホスト RAM | 31〜189 GB (31 GB のランでも 310 tok/s) | PLE テーブル (IQ4_NL 10.7 GB) は RAM/SSD から 1 トークンあたり 16 行だけ読む |
 
-帯域の見積り: 1 トークンあたりの実効読み出しはエキスパート (FP4, 約 1.0 B 参数) 約 0.5 GB + dense 部 (int8/FP8, 約 1.6 B) 約 1.6 GB + 出力ヘッド (int8) 約 0.5 GB ≈ **2.6 GB/トークン**。RTX PRO 4000 Blackwell の GDDR7 帯域 (約 1.3 TB/s) に対して理論上限は約 500 tok/s で、300 tok/s は「帯域の 6 割を出す」ことに相当します。GGUF Q8_0 のまま (約 3.4 GB/トークン) でも上限は約 380 tok/s なので、**量子化形式よりも「VRAM に全部載せる」「ホスト往復をゼロにする」「小演算を融合する」こと**が先決です。
+帯域の見積り: 1 トークンあたりの実効読み出しはエキスパート (FP4, 約 1.0 B パラメータ) 約 0.5 GB + dense 部 (int8/FP8, 約 1.6 B) 約 1.6 GB + 出力ヘッド (int8) 約 0.5 GB ≈ **2.6 GB/トークン** (GGUF Q8_0 dense + Q4_K experts は約 3.1 GB/トークン)。RTX PRO 4000 Blackwell の GDDR7 帯域は **672 GB/s** (TDP 145 W) のため、非投機の理論上限は NVFP4 で約 258 tok/s、Q8_0+Q4_K で約 217 tok/s です。したがって単体 250〜300+ tok/s には **(1) VRAM 全常駐・CUDA Graph・融合カーネルで実効帯域を引き出すこと** と **(2) 262k int8 KV 上での投機的デコード (in-file MTP / DFlash2)** が不可欠です。
 
 ## 2. 現在の位置 (2026-12-15)
 
 | 環境 | decode | 備考 |
 | :-- | :-- | :-- |
-| **RTX PRO 4000 Blackwell 1 枚 (24 GB)**, Q8_0 dense + **Q4_K エキスパートを VRAM 常駐** (21 GB), PLE テーブルはホスト | **80.7〜81.2 tok/s** (12.3〜12.4 ms/トークン), prefill 16 トークン 166–194 ms (82–97 tok/s)。HTTP サーバ経由で 120 トークン 2.4 s | CPU との logit 差 **1.43e-5** (`verify cross`, argmax 不一致 0)。`k_gemv_q8_0_m1`/`multi` のスピル根絶 + `__half2float` + `RPW=2` 展開 + 非ブロッキングストリームで 70.7 → **81.2 tok/s** |
+| **RTX PRO 4000 Blackwell 1 枚 (24 GB)**, Q8_0 dense + **Q4_K エキスパートを VRAM 常駐**, **`--context-len 262144 --kv int8`**, **in-file `blk.40` MTP** | **282.8 tok/s** (`--spec 5`, Rust コード 512p/256d, 100% accept) / **261.4 tok/s** (`--spec 4`, 96.2%) ・ 会話 QA **274.1 / 263.6 tok/s** ・ 文章 **246.9 / 244.3 tok/s** ・ **4K live QSA 257.6 / 242.4 tok/s** (`--verify-spec` すべて **0 mismatches**)。コールド 32p 自然プロンプト **138〜152 tok/s** (accept 38〜43%)、HTTP ストリーミング **~191 tok/s** (accept 60.3%) | 非投機ベースも **119.1 tok/s** (512p) / **108.7 tok/s** (4K live QSA) へ到達 (従来の 81.2 tok/s から +47%)。CPU との logit 差 **1.43e-5** (FP32 KV) / **4.65e-3** (int8 KV 合成実次元)、ロールバック検証 CPU `0.000e0` / CUDA f32 `1.11e-6` / CUDA int8 `2.31e-3` |
+| 同上 (最適化前, 2026-12-14 ベースライン) | 80.7〜81.2 tok/s (非投機, FP32 KV, 512 ブロック) | `k_gemv_q8_0_m1`/`multi` スピル根絶 + `RPW=2` 展開時点 |
 | 同上, エキスパートをホストからストリーミング (`--host-experts`) | 1.9 tok/s | 1 トークンあたり 1 GB の PCIe 転送。検証用の構成 |
 | CPU (Xeon E5-2699 v4 ×2, 44 物理コア, Q8_0) | 3.9 tok/s | §2.1 の最適化後 |
+
+### 2.0b 262k + int8 KV + QSA + in-file MTP 最適化 (2026-12-15)
+
+| 変更 | 効果 |
+| :-- | :-- |
+| **grouped-64 symmetric int8 KV + QSA sparse indexer** (`top_k=2048, kpool=4`, INT8+FP16 プール圧縮 160 → 82.5 MiB, `2048/2048` 一致) + Qwen4 CUDA カーネル融合 (`k_hc_up_mix_q8_0_qwen4`, `k_moe_gate_up_h2`/`down_fused_h2`, `k_q8_screen2_topk`, `k_gemv_q8_0_multi_m_r1`, `k_gemv_f32_split_m`) | 非投機ベース **81.2 → 119.1 tok/s** (262k + int8 KV 収容、4K live QSA **108.7 tok/s**)、全カーネル `STACK: 0 LOCAL: 0` |
+| **in-file `blk.40` MTP 投機デコード + リカレント状態ロールバック** (`begin_recurrent_spec_verify` / `commit_recurrent_spec_verify`、`k_gdn_rows` / `k_gdn_prep` インラインスナップショットで毎ラウンド 61 本の `cudaMemcpyAsync` を排除) | 512p 構造化 **282.8 tok/s** (`--spec 5`) / **261.4 tok/s** (`--spec 4`)、会話 **274.1 tok/s**、文章 **246.9 tok/s**、4K live QSA **257.6 tok/s** (すべて `--verify-spec` **0 mismatches**) |
+| **CUDA Graph 安全性・ゼロストール化** (`GraphEntry` の `(owner, tag, n_tokens)` キー化、`pool_capture_begin/end` によるキャプチャ専用スクラッチ固定、`POOL_DRAIN_EPOCH` 無効化、`UploadArena.live` / `graph::Arena.live` 撤去) | デコード途中の 43.77 ms (`9,093 × cudaFree`) ストールと ~100–150 MiB 断片化、および異ステップ間のバッファエイリアシングを根絶 |
 
 ### 2.0 GPU 側の実施内容 (RTX PRO 4000, 2026-12-14)
 
@@ -75,13 +84,18 @@ CPU の帯域律速の理論値は約 14 tok/s (3.4 GB/トークン) なので�
 | M1 | ホスト側の構造 (§2.1): トークンごとのホスト往返ゼロ、射影の統合、MoE の並列化 | **完了** (CPU で検証) |
 | M2 | **CUDA に Qwen4 の層を実装** — **完了**: gated attention (head_dim 256 のタイルカーネル)、gated DeltaNet (ヘッドごとの状態)、hyper-connection の grouped 演算、PLE (ゲートと depthwise conv)、MoE (top-k をデバイスで行い gate|up / down の 2 カーネルに融合)。合成モデル 6 種と実モデルで `verify cross` PASS、単体テスト 8 件: (a) gated attention (head_dim 256, GQA 16/2, paged, int8 KV), (b) gated DeltaNet (decode: ヘッドごとの状態 [128×128]×32 を rank-1 更新、prefill: チャンク再帰), (c) hyper-connection ミキサーの融合カーネル, (d) PLE (160 M 行のテーブルから 16 行 gather + norm + gate + depthwise conv), (e) MoE (top-8 の grouped GEMM。まず Q8_0 / int8、次に NVFP4), (f) int8 の出力ヘッド | `verify cross` (CUDA vs CPU) が合成モデルと実モデルで 1e-2 以内。`llm-server --backend cuda` で実モデルが応答 |
 | M3 | **24 GB VRAM に収める** — **完了 (Q4_K)**: エキスパートを `llama-quantize --tensor-type ffn_*_exps=Q4_K` で再量子化し、エキスパートテンソル単位で 1 回のアップロード (確保単位の無駄を回避)、埋め込みは packed のまま、PLE テーブルはホスト (1 トークン 16 行)、KV は既定 512 ブロック。31 tok/s: エキスパートを NVFP4 (約 20 GB) で VRAM 常駐、dense 部は int8/FP8、PLE テーブルはホスト RAM からトークンごとに 16 行 (8 KB) 転送、KV は int8 | 実モデルが 1 枚で動作、`nvidia-smi` で VRAM < 24 GB |
-| M4 | **投機的デコード (DFlash2)** と起動オーバーヘッドの削減 — CUDA Graph による再生、射影の融合、共有エキスパートの内蔵、MoE 行内積のベクトル化、hc ミキサーの融合、デバイス側サンプリングは完了 (75 tok/s)。GEMV の帯域向上 (int8 テンソルコアパスの検討) と DFlash2 が残る | 会話 200 / 構造化 400 tok/s 超え |
+| M4 | **投機的デコード (in-file MTP / DFlash2)** と起動オーバーヘッドの削減 — **in-file `blk.40` MTP + 262k int8 KV + QSA 完了**: CUDA Graph・射影融合・共有エキスパート内蔵・IEEE-754 `__half2` Q4_K MoE・exact-FP32 sub-warp hc ミキサー・SoA 2-bit スクリーニング・インライン状態スナップショットにより 512p **282.8 tok/s** (`--spec 5`) / **261.4 tok/s** (`--spec 4`)、4K live QSA **257.6 tok/s** 到達。外部 RadixArk DFlash2 + NVFP4 チェックポイント直接ロードが残る | 262k int8 KV で 250+ tok/s (**達成**: 最大 282.8 tok/s)。NVFP4 + DFlash2 で 300〜400+ tok/s |
 
-M2 の各カーネルは `docs/ir/03-moe-speculative.md` の仕様と Basalt / Strata の設計 (`refs/`) が参照先です。GPU の検証は `PATH=/usr/local/cuda/bin:$PATH cargo build --release -p verify -p server -p bench --features cuda` でビルドし、`verify cross` (CUDA vs CPU) と `bench run --backend cuda` で行います。エキスパートの再量子化は `models/qwen4-35b-a3b-gguf/Q8_0-q4k-experts/` (Q8_0 のままだと 34 GB のエキスパートが 24 GB に載らない)。NVFP4 チェックポイント (RadixArk) のローダーは未着手で、これが Basalt と同じ帯域の木 фактически に届くための最終形です。
+M2 の各カーネルは `docs/ir/03-moe-speculative.md` の仕様と Basalt / Strata の設計 (`refs/`) が参照先です。GPU の検証は `PATH=/usr/local/cuda/bin:$PATH cargo build --release -p verify -p server -p bench --features cuda` でビルドし、`verify cross` (CUDA vs CPU) と `bench run --backend cuda` で行います。エキスパートの再量子化は `models/qwen4-35b-a3b-gguf/Q8_0-q4k-experts/` (Q8_0 のままだと 34 GB のエキスパートが 24 GB に載らない)。NVFP4 チェックポイント (RadixArk) と外部 DFlash2 のローダーは未着手で、これが Basalt と同じ NVFP4 帯域に届くための最終形です。
 
 ## 4. 計測方法
 
 ```bash
+# CUDA 262k + int8 KV + in-file MTP (実モデル, 数値一致検証付き)
+./target/release/bench run \
+    --model models/qwen4-35b-a3b-gguf/Q8_0-q4k-experts/Qwen4-35B-A3B-Q8_0Q4K-00001-of-00002.gguf \
+    --backend cuda --context-len 262144 --kv int8 --spec 5 --verify-spec \
+    --prompt-tokens 512 --decode-tokens 256 --prompt-text "fn main() { ... }"
 # CPU decode / prefill (実モデル)
 ./target/release/bench run --model models/qwen4-35b-a3b-gguf/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf \
     --backend cpu --prompt-tokens 16 --decode-tokens 16
@@ -91,4 +105,4 @@ cargo run --release -p verify --example profile -- models/qwen4-35b-a3b-gguf/Q8_
 cargo run --release -p backend-cpu --example gbench -- 8192 2048 20 44
 ```
 
-Basalt と同じ 3 種 (会話 / 文章 / 構造化) のプロンプトセットでの比較は `bench` にまだ無いため、GPU 検証時に追加します。
+`bench run` は `--prompt-text` による任意プロンプト投入に対応済みです。Basalt と同じ 3 種 (会話 / 文章 / 構造化) の組み込みプリセット追加は今後の課題です。

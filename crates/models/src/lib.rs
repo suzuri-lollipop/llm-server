@@ -31,6 +31,11 @@ pub fn model_is_recurrent(model: &dyn CausalLM) -> bool {
     model.architecture() == "qwen4exp"
 }
 
+/// True when the model has any sliding-window attention layer (`layer_kv_window > 0`).
+pub fn model_has_swa_layers(model: &dyn CausalLM) -> bool {
+    (0..model.num_layers()).any(|l| model.layer_kv_window(l) > 0)
+}
+
 /// Factory for Hy4-flash (`hy4flash`).
 pub fn hy4_factory(config: &EngineConfig, prefix: &str) -> Arc<dyn CausalLM> {
     Arc::new(Hy4ForCausalLM::new(config, prefix))

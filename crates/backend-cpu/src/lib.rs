@@ -10,7 +10,7 @@
 //!   to the GPU backends, so the scheduler logic is exercised end-to-end on
 //!   the CPU.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 
 use engine_core::{
@@ -62,12 +62,34 @@ impl KvLayer {
     }
 }
 
+struct VerifyGdnCpu {
+    k: Vec<f32>,
+    v: Vec<f32>,
+    g: Vec<f32>,
+    beta: Vec<f32>,
+    k_heads: usize,
+    heads: usize,
+    dk: usize,
+    dv: usize,
+}
+
 /// Per-request recurrent state of one layer (DeltaNet state + conv history).
 #[derive(Default)]
 struct RecurrentLayer {
     layout: Option<(usize, usize, usize, usize)>, // conv_channels, conv_hist, heads, state_dim
     conv: HashMap<u64, Vec<f32>>,
     state: HashMap<u64, Vec<f32>>,
+    snap_conv: HashMap<u64, Vec<f32>>,
+    snap_state: HashMap<u64, Vec<f32>>,
+    verify_conv: HashMap<u64, (Vec<f32>, usize, usize)>, // (x[n, c], hist_rows, c)
+    verify_gdn: HashMap<u64, VerifyGdnCpu>,
+}
+
+struct QsaCpuLayer {
+    num_slots: usize,
+    idx_dim: usize,
+    raw_k: Vec<f32>,
+    raw_pos: Vec<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -92,7 +114,10 @@ impl Default for CpuBackendOptions {
 pub struct CpuBackend {
     weights: RwLock<HashMap<String, Arc<Weight>>>,
     kv: RwLock<HashMap<String, Arc<RwLock<KvLayer>>>>,
+    kv_dtype: RwLock<engine_core::KvDtype>,
+    qsa_raw: Mutex<HashMap<String, QsaCpuLayer>>,
     recurrent: Mutex<HashMap<String, RecurrentLayer>>,
+    spec_recording: Mutex<HashSet<u64>>,
     pub options: CpuBackendOptions,
     rng: Mutex<SmallRng>,
 }
@@ -101,6 +126,101 @@ impl Default for CpuBackend {
     fn default() -> Self {
         Self::new(CpuBackendOptions::default())
     }
+}
+
+/// Symmetric grouped-64 INT8 quantize/dequantize round-trip (matches CUDA's
+/// grouped-64 INT8 KV layout with FP32 scales `amax / 127.0`).
+pub(crate) fn quantize_group64_i8_roundtrip(slice: &mut [f32]) {
+    for chunk in slice.as_chunks_mut::<64>().0 {
+        let mut amax = 0.0f32;
+        for &v in chunk.iter() {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        if amax == 0.0 {
+            continue;
+        }
+        let scale = amax / 127.0;
+        let inv = 127.0 / amax;
+        for v in chunk.iter_mut() {
+            let q = (*v * inv).round_ties_even().clamp(-127.0, 127.0);
+            *v = q * scale;
+        }
+    }
+}
+
+/// Symmetric grouped-64 INT8 quantize/dequantize round-trip with FP16 scales
+/// (matches CUDA's `StdInt8` KV layout `[int8_t q[row_len] | __half scale[row_len/64]]`).
+pub(crate) fn quantize_group64_i8_f16scale_roundtrip(slice: &mut [f32]) {
+    for chunk in slice.as_chunks_mut::<64>().0 {
+        let mut amax = 0.0f32;
+        for &v in chunk.iter() {
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        if amax == 0.0 {
+            continue;
+        }
+        let scale =
+            gguf::dequant::f16_to_f32(f32_to_f16_rn((amax / 127.0).clamp(-65504.0, 65504.0)));
+        let inv = 127.0 / amax;
+        for v in chunk.iter_mut() {
+            let q = (*v * inv).round_ties_even().clamp(-127.0, 127.0);
+            *v = q * scale;
+        }
+    }
+}
+
+/// Round-trip a slice through IEEE-754 binary16 (matching CUDA `__float2half_rn`).
+pub(crate) fn roundtrip_f16_slice(slice: &mut [f32]) {
+    for v in slice.iter_mut() {
+        let clamped = v.clamp(-65504.0, 65504.0);
+        *v = gguf::dequant::f16_to_f32(f32_to_f16_rn(clamped));
+    }
+}
+
+#[inline]
+fn f32_to_f16_rn(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let frac = bits & 0x7fffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if frac != 0 { 0x0200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7bff;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = frac | 0x800000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let round = (m >> shift)
+            + u32::from(
+                (m & (half * 2 - 1)) > half
+                    || ((m & (half * 2 - 1)) == half && ((m >> shift) & 1) != 0),
+            );
+        return sign | (round as u16);
+    }
+    let half = 1u32 << 12;
+    let rem = frac & 0x1fff;
+    let mant = (frac >> 13) + u32::from(rem > half || (rem == half && ((frac >> 13) & 1) != 0));
+    if mant >= 0x400 {
+        let ne = e + 1;
+        if ne >= 31 {
+            return sign | 0x7bff;
+        }
+        return sign | ((ne as u16) << 10);
+    }
+    sign | ((e as u16) << 10) | (mant as u16)
 }
 
 /// Physical cores of the machine: logical CPUs divided by the SMT width
@@ -149,7 +269,10 @@ impl CpuBackend {
         Self {
             weights: RwLock::new(HashMap::new()),
             kv: RwLock::new(HashMap::new()),
+            kv_dtype: RwLock::new(engine_core::KvDtype::Auto),
+            qsa_raw: Mutex::new(HashMap::new()),
             recurrent: Mutex::new(HashMap::new()),
+            spec_recording: Mutex::new(HashSet::new()),
             options,
             rng: Mutex::new(SmallRng::new(SmallRng::seed_from_entropy())),
         }
@@ -162,6 +285,22 @@ impl CpuBackend {
             .get(prefix)
             .cloned()
             .ok_or_else(|| EngineError::MissingWeight(prefix.to_string()))
+    }
+
+    pub(crate) fn effective_kv_dtype(&self) -> engine_core::KvDtype {
+        if std::env::var_os("LK_KV_F32").is_some() {
+            return engine_core::KvDtype::F32;
+        }
+        let configured = *self.kv_dtype.read().expect("kv_dtype");
+        if configured != engine_core::KvDtype::Auto {
+            return configured;
+        }
+        if let Ok(v) = std::env::var("LK_KV_DTYPE") {
+            if let Ok(dt) = engine_core::KvDtype::parse(&v) {
+                return dt;
+            }
+        }
+        engine_core::KvDtype::Auto
     }
 
     pub fn weight_types(&self) -> HashMap<String, engine_core::QuantType> {
@@ -635,6 +774,7 @@ impl ComputeBackend for CpuBackend {
             }
         }
         let row_len = n_kv_heads * hd;
+        let kv_dtype = self.effective_kv_dtype();
         // 1) write new K/V into their slots (inverse map keeps the closure `Fn`)
         {
             let mut token_at_slot = vec![usize::MAX; layer.num_blocks * bs];
@@ -654,6 +794,13 @@ impl ComputeBackend for CpuBackend {
                     t => {
                         kd.copy_from_slice(&kv[t * row_len..(t + 1) * row_len]);
                         vd.copy_from_slice(&vv[t * row_len..(t + 1) * row_len]);
+                        if kv_dtype == engine_core::KvDtype::Int8 && hd.is_multiple_of(64) {
+                            quantize_group64_i8_f16scale_roundtrip(kd);
+                            quantize_group64_i8_f16scale_roundtrip(vd);
+                        } else if kv_dtype == engine_core::KvDtype::F16 {
+                            roundtrip_f16_slice(kd);
+                            roundtrip_f16_slice(vd);
+                        }
                     }
                 });
         }
@@ -689,6 +836,279 @@ impl ComputeBackend for CpuBackend {
                             continue;
                         }
                         let r = layer.row(slot_of(p));
+                        let vr = &layer.v[r.start + kvh * hd..r.start + (kvh + 1) * hd];
+                        for d in 0..hd {
+                            o[d] += prob * vr[d];
+                        }
+                    }
+                }
+            });
+        Ok(TensorHandle::matrix(n_tokens, q_cols, Arc::new(out)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attention_qsa(
+        &self,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        v: &TensorHandle,
+        q_idx: &TensorHandle,
+        k_raw: &TensorHandle,
+        layer_prefix: &str,
+        idx_k_norm: &str,
+        positions: &[u32],
+        ctx: &ForwardContext,
+        kpool: usize,
+        top_k: usize,
+        rope_theta: f32,
+        rope_dim: usize,
+        rms_norm_eps: f32,
+    ) -> Result<TensorHandle> {
+        let qv = self.tensor(q)?;
+        let kv = self.tensor(k)?;
+        let vv = self.tensor(v)?;
+        let qiv = self.tensor(q_idx)?;
+        let krv = self.tensor(k_raw)?;
+        let (n_tokens, q_cols) = q.try_dims2("attention_qsa q")?;
+        let (n_kv, kv_cols) = k.try_dims2("attention_qsa k")?;
+        let (n_qi, qi_cols) = q_idx.try_dims2("attention_qsa q_idx")?;
+        let (n_kr, idx_dim) = k_raw.try_dims2("attention_qsa k_raw")?;
+        if n_kv != n_tokens || vv.len() != kv.len() || n_qi != n_tokens || n_kr != n_tokens {
+            return Err(EngineError::TensorShape(
+                "attention_qsa: token counts differ".into(),
+            ));
+        }
+        if kpool < 2
+            || !top_k.is_multiple_of(kpool)
+            || idx_dim == 0
+            || !qi_cols.is_multiple_of(idx_dim)
+        {
+            return Err(EngineError::TensorShape(format!(
+                "attention_qsa: invalid geometry kpool={kpool} top_k={top_k} qi_cols={qi_cols} idx_dim={idx_dim}"
+            )));
+        }
+        let idx_heads = qi_cols / idx_dim;
+        let knorm_w = self.weight(idx_k_norm)?;
+        let Weight::F32 { data: knorm, .. } = &*knorm_w else {
+            return Err(EngineError::MissingWeight(format!(
+                "{idx_k_norm} (norm weights must be f32)"
+            )));
+        };
+        if knorm.len() != idx_dim {
+            return Err(EngineError::WeightShape {
+                prefix: idx_k_norm.into(),
+                expected: vec![idx_dim],
+                got: vec![knorm.len()],
+            });
+        }
+        let layer_arc = self
+            .kv
+            .read()
+            .expect("kv poisoned")
+            .get(layer_prefix)
+            .cloned()
+            .ok_or_else(|| {
+                EngineError::Backend(format!(
+                    "attention_qsa: no KV cache allocated for {layer_prefix}"
+                ))
+            })?;
+        let mut layer = layer_arc.write().expect("layer poisoned");
+        let hd = layer.head_dim;
+        let n_heads = q_cols / hd;
+        let n_kv_heads = layer.num_kv_heads;
+        if kv_cols != n_kv_heads * hd {
+            return Err(EngineError::TensorShape(format!(
+                "attention_qsa: k has {kv_cols} cols, cache expects {}",
+                n_kv_heads * hd
+            )));
+        }
+        let bs = layer.block_size;
+        let num_slots = layer.num_blocks * bs;
+        let attn = ctx.attention_metadata();
+        if attn.slot_mapping.len() != n_tokens || positions.len() != n_tokens {
+            return Err(EngineError::TensorShape(format!(
+                "attention_qsa: slots {} positions {} for {n_tokens} tokens",
+                attn.slot_mapping.len(),
+                positions.len()
+            )));
+        }
+        let mut tok_seq: Vec<(usize, usize)> = vec![(0, 0); n_tokens];
+        for seq in 0..attn.num_seqs() {
+            let (qs, qe) = (
+                attn.cu_seqlens_q[seq] as usize,
+                attn.cu_seqlens_q[seq + 1] as usize,
+            );
+            for (j, t) in (qs..qe).enumerate() {
+                if t < n_tokens {
+                    tok_seq[t] = (seq, j);
+                }
+            }
+        }
+        let row_len = n_kv_heads * hd;
+        let kv_dtype = self.effective_kv_dtype();
+        // 1) write new K/V into their slots
+        {
+            let mut token_at_slot = vec![usize::MAX; num_slots];
+            for (t, &slot) in attn.slot_mapping.iter().enumerate() {
+                token_at_slot[slot as usize] = t;
+            }
+            let kv = &kv[..];
+            let vv = &vv[..];
+            let KvLayer {
+                k: kbuf, v: vbuf, ..
+            } = &mut *layer;
+            kbuf.par_chunks_exact_mut(row_len)
+                .zip(vbuf.par_chunks_exact_mut(row_len))
+                .enumerate()
+                .for_each(|(slot, (kd, vd))| match token_at_slot[slot] {
+                    usize::MAX => {}
+                    t => {
+                        kd.copy_from_slice(&kv[t * row_len..(t + 1) * row_len]);
+                        vd.copy_from_slice(&vv[t * row_len..(t + 1) * row_len]);
+                        if kv_dtype == engine_core::KvDtype::Int8 && hd.is_multiple_of(64) {
+                            quantize_group64_i8_f16scale_roundtrip(kd);
+                            quantize_group64_i8_f16scale_roundtrip(vd);
+                        } else if kv_dtype == engine_core::KvDtype::F16 {
+                            roundtrip_f16_slice(kd);
+                            roundtrip_f16_slice(vd);
+                        }
+                    }
+                });
+        }
+        // 2) write raw indexer keys + positions and compute completed pooled keys per sequence
+        let keep_pools = top_k / kpool;
+        let inv_kpool = 1.0f32 / kpool as f32;
+        let rot_dim = rope_dim.min(idx_dim);
+        let seq_pooled: Vec<Vec<f32>> = {
+            let mut map = self.qsa_raw.lock().expect("qsa_raw poisoned");
+            let ql = map
+                .entry(layer_prefix.to_string())
+                .or_insert_with(|| QsaCpuLayer {
+                    num_slots,
+                    idx_dim,
+                    raw_k: vec![0f32; num_slots * idx_dim],
+                    raw_pos: vec![0u32; num_slots],
+                });
+            if ql.num_slots != num_slots || ql.idx_dim != idx_dim {
+                *ql = QsaCpuLayer {
+                    num_slots,
+                    idx_dim,
+                    raw_k: vec![0f32; num_slots * idx_dim],
+                    raw_pos: vec![0u32; num_slots],
+                };
+            }
+            for t in 0..n_tokens {
+                let slot = attn.slot_mapping[t] as usize;
+                ql.raw_k[slot * idx_dim..(slot + 1) * idx_dim]
+                    .copy_from_slice(&krv[t * idx_dim..(t + 1) * idx_dim]);
+                ql.raw_pos[slot] = positions[t];
+            }
+            let mut per_seq = Vec::with_capacity(attn.num_seqs());
+            for seq in 0..attn.num_seqs() {
+                let kv_len = attn.seq_lens[seq] as usize;
+                let n_pools = kv_len / kpool;
+                if n_pools <= keep_pools {
+                    per_seq.push(Vec::new());
+                    continue;
+                }
+                let table = &attn.block_tables[seq * attn.max_blocks_per_seq..];
+                let slot_of = |p: usize| -> usize { (table[p / bs] as usize) * bs + p % bs };
+                let mut pooled = vec![0f32; n_pools * idx_dim];
+                let mut tmp = vec![0f32; idx_dim];
+                for b in 0..n_pools {
+                    tmp.fill(0.0);
+                    for m in 0..kpool {
+                        let s = slot_of(b * kpool + m);
+                        let src = &ql.raw_k[s * idx_dim..(s + 1) * idx_dim];
+                        for d in 0..idx_dim {
+                            tmp[d] += src[d];
+                        }
+                    }
+                    for v in &mut tmp {
+                        *v *= inv_kpool;
+                    }
+                    let dst = &mut pooled[b * idx_dim..(b + 1) * idx_dim];
+                    kernels::rmsnorm_rows(&tmp, 1, idx_dim, knorm, rms_norm_eps, dst);
+                    let first_pos = ql.raw_pos[slot_of(b * kpool)];
+                    kernels::rope_row(
+                        dst,
+                        1,
+                        idx_dim,
+                        first_pos,
+                        rope_theta,
+                        engine_core::RopeType::NeoX,
+                        rot_dim,
+                    );
+                    roundtrip_f16_slice(dst);
+                }
+                per_seq.push(pooled);
+            }
+            per_seq
+        };
+        // 3) attend (dense when n_pools <= keep_pools, QSA top-k pools + tail otherwise)
+        let mut out = vec![0f32; n_tokens * q_cols];
+        let scale = 1.0 / (hd as f32).sqrt();
+        let group = n_heads / n_kv_heads;
+        out.par_chunks_exact_mut(q_cols)
+            .zip(&tok_seq)
+            .for_each(|(orow, &(seq, j))| {
+                let q_start = attn.cu_seqlens_q[seq] as usize;
+                let t = q_start + j;
+                let kv_len = attn.seq_lens[seq] as usize;
+                let n_new = attn.cu_seqlens_q[seq + 1] as usize - q_start;
+                let pos = kv_len - n_new + j;
+                let n_vis = pos + 1;
+                let n_pools = n_vis / kpool;
+                let table = &attn.block_tables[seq * attn.max_blocks_per_seq..];
+                let slot_of = |p: usize| -> usize { (table[p / bs] as usize) * bs + p % bs };
+                let sel_cells: Vec<usize> = if n_pools <= keep_pools {
+                    (0..n_vis).collect()
+                } else {
+                    let pooled = &seq_pooled[seq];
+                    let mut pscores: Vec<(f32, usize)> = (0..n_pools)
+                        .map(|b| {
+                            let prow = &pooled[b * idx_dim..(b + 1) * idx_dim];
+                            let mut s = 0f32;
+                            for h in 0..idx_heads {
+                                let qh = &qiv[(t * idx_heads + h) * idx_dim
+                                    ..(t * idx_heads + h + 1) * idx_dim];
+                                let dot = kernels::dot_f32(qh, prow);
+                                if dot > 0.0 {
+                                    s += dot;
+                                }
+                            }
+                            (s, b)
+                        })
+                        .collect();
+                    pscores.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                    let mut cells = Vec::with_capacity(top_k + kpool);
+                    for &(_, b) in pscores.iter().take(keep_pools) {
+                        for m in 0..kpool {
+                            cells.push(b * kpool + m);
+                        }
+                    }
+                    for p in n_pools * kpool..n_vis {
+                        cells.push(p);
+                    }
+                    cells
+                };
+                let mut scores = vec![0f32; sel_cells.len()];
+                for h in 0..n_heads {
+                    let kvh = h / group;
+                    let qrow = &qv[t * q_cols + h * hd..t * q_cols + (h + 1) * hd];
+                    for (idx, &p) in sel_cells.iter().enumerate() {
+                        let r = layer.row(slot_of(p));
+                        let kr = &layer.k[r.start + kvh * hd..r.start + (kvh + 1) * hd];
+                        scores[idx] = kernels::dot_f32(qrow, kr) * scale;
+                    }
+                    kernels::softmax_in_place(&mut scores);
+                    let o = &mut orow[h * hd..(h + 1) * hd];
+                    o.iter_mut().for_each(|x| *x = 0.0);
+                    for (idx, &prob) in scores.iter().enumerate() {
+                        if prob == 0.0 {
+                            continue;
+                        }
+                        let r = layer.row(slot_of(sel_cells[idx]));
                         let vr = &layer.v[r.start + kvh * hd..r.start + (kvh + 1) * hd];
                         for d in 0..hd {
                             o[d] += prob * vr[d];
@@ -1225,11 +1645,105 @@ impl ComputeBackend for CpuBackend {
     }
 
     fn reset_recurrent_state(&self, request_id: u64) {
+        self.spec_recording
+            .lock()
+            .expect("spec")
+            .remove(&request_id);
         let mut rec = self.recurrent.lock().expect("recurrent");
         for l in rec.values_mut() {
             l.conv.remove(&request_id);
             l.state.remove(&request_id);
+            l.snap_conv.remove(&request_id);
+            l.snap_state.remove(&request_id);
+            l.verify_conv.remove(&request_id);
+            l.verify_gdn.remove(&request_id);
         }
+    }
+
+    fn begin_recurrent_spec_verify(&self, request_id: u64) -> Result<()> {
+        let mut rec = self.recurrent.lock().expect("recurrent");
+        for l in rec.values_mut() {
+            if let Some(c) = l.conv.get(&request_id) {
+                l.snap_conv.insert(request_id, c.clone());
+            } else {
+                l.snap_conv.remove(&request_id);
+            }
+            if let Some(s) = l.state.get(&request_id) {
+                l.snap_state.insert(request_id, s.clone());
+            } else {
+                l.snap_state.remove(&request_id);
+            }
+            l.verify_conv.remove(&request_id);
+            l.verify_gdn.remove(&request_id);
+        }
+        self.spec_recording.lock().expect("spec").insert(request_id);
+        Ok(())
+    }
+
+    fn commit_recurrent_spec_verify(
+        &self,
+        request_id: u64,
+        n_keep: usize,
+        n_total: usize,
+    ) -> Result<()> {
+        self.spec_recording
+            .lock()
+            .expect("spec")
+            .remove(&request_id);
+        let mut rec = self.recurrent.lock().expect("recurrent");
+        for l in rec.values_mut() {
+            let vconv = l.verify_conv.remove(&request_id);
+            let vgdn = l.verify_gdn.remove(&request_id);
+            if n_keep >= n_total {
+                continue;
+            }
+            if let Some((vx, hist, c)) = vconv {
+                let mut padded = l
+                    .snap_conv
+                    .get(&request_id)
+                    .cloned()
+                    .unwrap_or_else(|| vec![0f32; hist * c]);
+                padded.extend_from_slice(&vx[..n_keep * c]);
+                let keep_from = padded.len() - hist * c;
+                l.conv.insert(request_id, padded[keep_from..].to_vec());
+            }
+            if let Some(vg) = vgdn {
+                let mut st = l
+                    .snap_state
+                    .get(&request_id)
+                    .cloned()
+                    .unwrap_or_else(|| vec![0f32; vg.heads * vg.dv * vg.dk]);
+                let (k_heads, heads, dk, dv) = (vg.k_heads, vg.heads, vg.dk, vg.dv);
+                st.par_chunks_exact_mut(dv * dk)
+                    .enumerate()
+                    .for_each(|(h, s)| {
+                        let kh = h % k_heads;
+                        let mut delta = vec![0f32; dv];
+                        for t in 0..n_keep {
+                            let kt = &vg.k[(t * k_heads + kh) * dk..(t * k_heads + kh + 1) * dk];
+                            let vt = &vg.v[(t * heads + h) * dv..(t * heads + h + 1) * dv];
+                            let decay = vg.g[t * heads + h].exp();
+                            let b = vg.beta[t * heads + h];
+                            for x in s.iter_mut() {
+                                *x *= decay;
+                            }
+                            for j in 0..dv {
+                                let row = &s[j * dk..(j + 1) * dk];
+                                let sum: f32 = row.iter().zip(kt).map(|(a, b)| a * b).sum();
+                                delta[j] = (vt[j] - sum) * b;
+                            }
+                            for j in 0..dv {
+                                let row = &mut s[j * dk..(j + 1) * dk];
+                                for i in 0..dk {
+                                    row[i] += kt[i] * delta[j];
+                                }
+                            }
+                        }
+                    });
+                l.state.insert(request_id, st);
+            }
+        }
+        Ok(())
     }
 
     fn depthwise_conv1d(
@@ -1273,6 +1787,12 @@ impl ComputeBackend for CpuBackend {
                 ctx.cu_seqlens_q[seq + 1] as usize,
             );
             let id = ctx.seq_ids[seq];
+            let recording = self.spec_recording.lock().expect("spec").contains(&id);
+            if recording {
+                layer
+                    .verify_conv
+                    .insert(id, (v[start * c..end * c].to_vec(), hist, c));
+            }
             let history = layer
                 .conv
                 .entry(id)
@@ -1350,6 +1870,22 @@ impl ComputeBackend for CpuBackend {
                 ctx.cu_seqlens_q[seq + 1] as usize,
             );
             let id = ctx.seq_ids[seq];
+            let recording = self.spec_recording.lock().expect("spec").contains(&id);
+            if recording {
+                layer.verify_gdn.insert(
+                    id,
+                    VerifyGdnCpu {
+                        k: kv[start * k_heads * dk..end * k_heads * dk].to_vec(),
+                        v: vv[start * heads * dv..end * heads * dv].to_vec(),
+                        g: gv[start * heads..end * heads].to_vec(),
+                        beta: bv[start * heads..end * heads].to_vec(),
+                        k_heads,
+                        heads,
+                        dk,
+                        dv,
+                    },
+                );
+            }
             let mut st: Vec<f32> = layer
                 .state
                 .remove(&id)
@@ -1403,6 +1939,11 @@ impl ComputeBackend for CpuBackend {
         Ok(TensorHandle::matrix(rows, heads * dv, Arc::new(out)))
     }
 
+    fn set_kv_cache_dtype(&self, dtype: engine_core::KvDtype) -> Result<()> {
+        *self.kv_dtype.write().expect("kv_dtype") = dtype;
+        Ok(())
+    }
+
     fn allocate_kv_cache(
         &self,
         layer_prefix: &str,
@@ -1431,6 +1972,7 @@ impl ComputeBackend for CpuBackend {
                 head_dim,
             ))),
         );
+        self.qsa_raw.lock().expect("qsa_raw").remove(layer_prefix);
         Ok(())
     }
 

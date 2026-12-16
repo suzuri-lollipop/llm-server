@@ -14,7 +14,7 @@
 
 use engine_core::{
     ComputeBackend, Dfly2Config, DraftEarlyStop, DraftProposal, Hy4Config, KernelDispatchProfile,
-    Result, RopeType, TensorHandle,
+    Result, TensorHandle,
 };
 
 /// Run one DFly2 block draft pass for a batch of `B = seeds.len()` decoding
@@ -97,23 +97,29 @@ pub fn propose_dfly2(
         let target_kv = format!("blk.{target_layer}.attn");
         let h_in = be.rmsnorm(&x, &format!("{lp}.input_layernorm"), eps)?;
 
-        // Attention projections (fused when backend supports multi-linear)
+        // Attention projections: fuse Q8_0 (q_a + kv_a) separately from Q4_0 (attn_gate)
+        // so both hit their respective fused Q8_1 __dp4a paths on CUDA!
         let q_a_name = format!("{lp}.q_a");
         let kv_a_name = format!("{lp}.kv_a");
         let gate_name = format!("{lp}.attn_gate");
-        let mut proj = be.linears(&h_in, &[&q_a_name, &kv_a_name, &gate_name], p)?;
-        let gate_raw = proj.pop().unwrap();
+        let mut proj = be.linears(&h_in, &[&q_a_name, &kv_a_name], p)?;
         let kv_a = proj.pop().unwrap();
         let q_a = proj.pop().unwrap();
+        let gate_raw = be.linear(&h_in, &gate_name, p)?;
 
         let qr = be.rmsnorm(&q_a, &format!("{lp}.q_a_norm"), eps)?;
         let q = be.linear(&qr, &format!("{lp}.q_b"), p)?;
         let q = be.rope_tail(&q, &block_pos, heads, key_mla, rope, theta)?;
 
-        let (c_kv, k_pe) = be.split_cols(&kv_a, kv_lora)?;
-        let c_kv = be.rmsnorm(&c_kv, &format!("{lp}.kv_a_norm"), eps)?;
-        let k_pe = be.rope(&k_pe, &block_pos, theta, RopeType::Norm, rope, rope)?;
-        let k_block = be.concat_cols(&c_kv, &k_pe)?; // [B*W, 576]
+        let k_block = be.hy4_kv_norm_rope(
+            &kv_a,
+            &format!("{lp}.kv_a_norm"),
+            &block_pos,
+            kv_lora,
+            rope,
+            theta,
+            eps,
+        )?; // [B*W, 576]
 
         let sel_slice = target_selections.get(i).map(|v| v.as_slice());
         let attn = be.dfly_mla_block(
@@ -389,23 +395,25 @@ impl DraftPolicy {
     /// Estimate the effective upper bound `k in 1..=hard_cap` worth drafting
     /// BEFORE running the 5 DFly2 transformer layers, so DFly2 can shrink its
     /// block width `W = 1 + k` whenever higher windows cannot beat shorter ones
-    /// even under optimistic (`max_rate`) confidence.
+    /// even under high-confidence acceptance.
     pub fn effective_max_k(&self, hard_cap: usize) -> usize {
         let cap = hard_cap.clamp(1, 7);
         // Keep full width early on and periodically every 16 rounds to probe.
-        if self.rounds < 16 || self.rounds.is_multiple_of(16) {
+        if self.rounds < 12 || self.rounds.is_multiple_of(16) {
             return cap;
         }
-        let max_rate = self.empirical_rate(0.999);
+        // Use high-but-realistic confidence (0.95) rather than 0.999 so stochastic
+        // workloads with lower empirical top-bin acceptance shrink DFly2 width promptly.
+        let high_rate = self.empirical_rate(0.95);
         let mut best_tps = 1.0 / self.cost_ms[1].max(1.0);
         let mut exp_tok = 1.0;
         let mut prod = 1.0;
         let mut max_useful = 1usize;
         for k in 1..=cap {
-            prod *= max_rate;
+            prod *= high_rate;
             exp_tok += prod;
             let tps = exp_tok / self.cost_ms[k + 1].max(1.0);
-            if tps >= best_tps * 0.95 {
+            if tps >= best_tps * 0.97 {
                 max_useful = k;
                 if tps > best_tps {
                     best_tps = tps;

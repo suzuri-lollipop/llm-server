@@ -122,6 +122,191 @@ fn hot_swap_keeps_engine_usable() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Verify that Qwen4 `m=4` speculative verify + partial recurrent rollback
+/// (`n_keep = 1, 2, 3`) across a `block_size = 16` boundary matches sequential
+/// `m=1` execution (both logit values and argmax) on CPU and CUDA (with CUDA
+/// graphs + INT8 KV enabled).
+fn run_qwen4_spec_rollback_check(
+    path: &std::path::Path,
+    backend: Arc<dyn engine_core::ComputeBackend>,
+    kv_dtype: &str,
+    tol: f32,
+) {
+    let loaded = verify::load_model(path, backend.clone()).unwrap();
+    let mut cfg = loaded.info.config.clone();
+    cfg.kv_cache_dtype = kv_dtype.to_string();
+    cfg.scheduler.block_size = 16;
+    cfg.scheduler.num_kv_blocks = 16;
+    cfg.scheduler.context_len = 256;
+    let bs = cfg.scheduler.block_size;
+    let model = loaded.model.clone();
+    for l in 0..cfg.model.num_layers {
+        if model.layer_needs_kv_cache(l) {
+            backend
+                .allocate_kv_cache(
+                    &model.kv_cache_layer_prefix(l),
+                    cfg.scheduler.num_kv_blocks,
+                    bs,
+                    cfg.model.num_kv_heads(),
+                    cfg.model.head_dim(),
+                )
+                .unwrap();
+        }
+    }
+    let vocab = cfg.model.vocab_size as u32;
+    let tok = |i: usize| ((i * 37 + 5) % (vocab as usize - 1) + 1) as u32;
+    let prompt: Vec<u32> = (0..13).map(tok).collect(); // ends at pos 12, crosses block boundary 16 during verify!
+    let true_stream: Vec<u32> = (13..35).map(tok).collect();
+    let bogus =
+        |step: usize, j: usize| ((step * 101 + j * 19 + 3) % (vocab as usize - 1) + 1) as u32;
+
+    let run_forward = |req_id: u64,
+                       ids: &[u32],
+                       start_pos: usize,
+                       hist: &[u32],
+                       block_base: i32,
+                       graph_tag: Option<u32>|
+     -> Vec<f32> {
+        let n = ids.len();
+        let positions: Vec<u32> = (0..n).map(|i| (start_pos + i) as u32).collect();
+        let slots: Vec<i32> = (0..n)
+            .map(|i| {
+                let p = start_pos + i;
+                (block_base + (p / bs) as i32) * bs as i32 + (p % bs) as i32
+            })
+            .collect();
+        let n_blks = (start_pos + n).div_ceil(bs);
+        let table: Vec<i32> = (0..n_blks).map(|b| block_base + b as i32).collect();
+        let cu = [0i32, n as i32];
+        let sl = [(start_pos + n) as i32];
+        let seq_ids = [req_id];
+        let history = vec![hist.to_vec()];
+        let logit_rows: Vec<u32> = (0..n as u32).collect();
+        let ctx = engine_core::ForwardContext {
+            profile: if n <= 8 {
+                engine_core::KernelDispatchProfile::LowLatencySingle
+            } else {
+                engine_core::KernelDispatchProfile::HighThroughputBatched
+            },
+            cu_seqlens_q: &cu,
+            slot_mapping: &slots,
+            seq_lens: &sl,
+            block_tables: &table,
+            max_blocks_per_seq: table.len(),
+            max_seq_len: start_pos + n,
+            block_size: bs,
+            backend: backend.as_ref(),
+            seq_ids: &seq_ids,
+            history: &history,
+        };
+        if let Some(tag) = graph_tag {
+            backend.begin_step_tagged(req_id, tag, ids);
+        }
+        let out = model.forward_export(ids, &positions, &ctx, &logit_rows);
+        let out = if graph_tag.is_some() {
+            match (out, backend.end_step()) {
+                (Ok(v), Ok(())) => v,
+                (Err(e), _) | (_, Err(e)) => panic!("graphed forward failed: {e}"),
+            }
+        } else {
+            out.unwrap()
+        };
+        backend.get_floats(&out.logits).unwrap()
+    };
+
+    // 1) Reference: req_id=1, blocks 0..8, prefill prompt then sequential m=1 tokens.
+    let _ = run_forward(1, &prompt, 0, &[], 0, None);
+    let mut ref_logits: Vec<Vec<f32>> = Vec::new();
+    let mut ref_hist = prompt.clone();
+    for (i, &t) in true_stream.iter().enumerate() {
+        let pos = prompt.len() + i;
+        let h_start = ref_hist.len().saturating_sub(16);
+        let l = run_forward(1, &[t], pos, &ref_hist[h_start..], 0, None);
+        ref_logits.push(l);
+        ref_hist.push(t);
+    }
+
+    // 2) Speculative verify with rollback (n_keep cycling 1, 2, 3, 4) + CUDA graphs (tag 104):
+    //    req_id=2, blocks 8..16.
+    let _ = run_forward(2, &prompt, 0, &[], 8, None);
+    let mut spec_hist = prompt.clone();
+    let mut cur = 0usize;
+    let mut round = 0usize;
+    let keep_pattern = [1usize, 2, 3, 4, 1, 3, 2, 1, 2, 3];
+    let mut max_diff = 0.0f32;
+    while cur < true_stream.len() {
+        let k_keep = keep_pattern[round % keep_pattern.len()].min(true_stream.len() - cur);
+        let mut batch = Vec::with_capacity(4);
+        for j in 0..4 {
+            if j < k_keep && cur + j < true_stream.len() {
+                batch.push(true_stream[cur + j]);
+            } else {
+                batch.push(bogus(round, j));
+            }
+        }
+        let pos = prompt.len() + cur;
+        let h_start = spec_hist.len().saturating_sub(16);
+        backend.begin_recurrent_spec_verify(2).unwrap();
+        let logits = run_forward(2, &batch, pos, &spec_hist[h_start..], 8, Some(104));
+        backend.commit_recurrent_spec_verify(2, k_keep, 4).unwrap();
+        for j in 0..k_keep {
+            let row = &logits[j * vocab as usize..(j + 1) * vocab as usize];
+            let rrow = &ref_logits[cur + j];
+            let mut row_max = 0.0f32;
+            for (a, b) in row.iter().zip(rrow.iter()) {
+                row_max = row_max.max((a - b).abs());
+            }
+            max_diff = max_diff.max(row_max);
+            assert!(
+                row_max <= tol,
+                "round {round} pos {} (j={j}, keep={k_keep}): max |delta| = {row_max:.3e} > {tol:.3e}",
+                pos + j
+            );
+            spec_hist.push(true_stream[cur + j]);
+        }
+        cur += k_keep;
+        round += 1;
+    }
+    eprintln!(
+        "qwen4 spec verify+rollback ({kv_dtype}, {round} rounds): max |delta| = {max_diff:.3e}"
+    );
+    backend.reset_recurrent_state(1);
+    backend.reset_recurrent_state(2);
+}
+
+#[test]
+fn qwen4_recurrent_spec_rollback_cpu() {
+    let dir = std::env::temp_dir().join(format!("q4-spec-cpu-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("q4-f32.gguf");
+    verify::synthetic::write_qwen4(&path, engine_core::QuantType::F32, 13).unwrap();
+    run_qwen4_spec_rollback_check(&path, verify::cpu_backend(), "f32", 1e-4);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn qwen4_recurrent_spec_rollback_cuda() {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let qsa_path = manifest.join("../../models/synthetic/q4-qsa-f32.gguf");
+    if qsa_path.exists() {
+        let be: Arc<dyn engine_core::ComputeBackend> = Arc::new(
+            backend_cuda::CudaBackend::new(backend_cuda::CudaOptions::default())
+                .expect("cuda backend"),
+        );
+        run_qwen4_spec_rollback_check(&qsa_path, be, "f32", 1e-4);
+    }
+    let path = manifest.join("../../models/synthetic/q4-realdims-q8.gguf");
+    if !path.exists() {
+        eprintln!("skipping: {} not found", path.display());
+        return;
+    }
+    let be: Arc<dyn engine_core::ComputeBackend> = Arc::new(
+        backend_cuda::CudaBackend::new(backend_cuda::CudaOptions::default()).expect("cuda backend"),
+    );
+    run_qwen4_spec_rollback_check(&path, be, "int8", 5e-3);
+}
+
 #[test]
 fn suffix_drafter_hybrid_and_policy_regression() {
     use engines::SuffixDrafter;

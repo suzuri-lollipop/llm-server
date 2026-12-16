@@ -34,8 +34,7 @@ use std::sync::{Arc, Mutex};
 
 use engine_core::{
     CausalLM, ComputeBackend, DraftProposal, EngineConfig, EngineError, ForwardContext, Hy4Config,
-    KernelDispatchProfile, ModelConfig, Result, RopeType, SupportsMoE, TensorHandle,
-    VerifyForwardOutput,
+    KernelDispatchProfile, ModelConfig, Result, SupportsMoE, TensorHandle, VerifyForwardOutput,
 };
 
 /// Norm epsilon of the Engram module (the reference leaves eps unset, so
@@ -300,48 +299,33 @@ impl Hy4ForCausalLM {
         let t = input_ids.len();
         let gathered = be.embedding(&rows, "per_layer_token_embd")?; // [T*cols, 96]
         let table = be.reshape(&gathered, t, cols * eng.head_dim)?;
-        drop(gathered);
         let r = be.rmsnorm_groups(
             &table,
             &self.n(layer, "engram_lookup_norm"),
             cols,
             ENGRAM_EPS,
         )?;
-        drop(table);
         let valid_t = be.host_tensor(t, 1, valid)?;
         let r = be.mul_rows(&r, &valid_t)?;
         let kv = be.linear(&r, &self.n(layer, "engram_kv"), p)?; // [T, n*(hc+1)]
-        drop(r);
         let kv = be.add_bias(&kv, &self.n(layer, "engram_kv_b"))?;
         let (key, value) = be.split_cols(&kv, n * hc)?; // key [T, hc*n], value [T, n]
-        drop(kv);
-        // gate = sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot)),
-        // dot = rms(x) . (egate * rms(key)) / sqrt(n)
-        let keyn = self.norm_streams(be, &key, hc, n)?;
-        drop(key);
+                                                        // gate = sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot)),
+                                                        // dot = rms(x) . (egate * rms(key)) / sqrt(n)
         let xn = be.rmsnorm_groups(x, &self.n(layer, "engram_gate"), hc, ENGRAM_EPS)?;
+        let keyn = self.norm_streams(be, &key, hc, n)?;
         let gate = be.ple_gate(&xn, &keyn, hc)?; // [T, hc]
-        drop(xn);
-        drop(keyn);
         let signal = be.rmsnorm(&value, &self.n(layer, "engram_pre_gamma"), ENGRAM_EPS)?; // [T, n]
-        drop(value);
-        // the gate is per stream: [T, hc] -> [T*hc, 1] -> [T*hc, n] -> [T, hc*n],
-        // so stream s's gate precedes its n channels (repeat_groups copies rows)
-        let gate_wide = {
-            let g1 = be.reshape(&gate, t * hc, 1)?;
-            let g2 = be.repeat_groups(&g1, n)?;
-            be.reshape(&g2, t, hc * n)?
-        };
-        drop(gate);
+                                                                                          // the gate is per stream: [T, hc] -> [T*hc, 1] -> [T*hc, n] -> [T, hc*n],
+                                                                                          // so stream s's gate precedes its n channels (repeat_groups copies rows)
+        let gate_wide = be.reshape(
+            &be.repeat_groups(&be.reshape(&gate, t * hc, 1)?, n)?,
+            t,
+            hc * n,
+        )?;
         let scale = be.add_bias(&gate_wide, &self.n(layer, "engram_hc_scale"))?; // [T, hc*n]
-        drop(gate_wide);
-        let signal_rep = be.repeat_groups(&signal, hc)?;
-        drop(signal);
-        let delta = be.mul(&signal_rep, &scale)?;
-        drop(signal_rep);
-        drop(scale);
+        let delta = be.mul(&be.repeat_groups(&signal, hc)?, &scale)?;
         let delta = be.mul_rows(&delta, &valid_t)?;
-        drop(valid_t);
         be.add(x, &delta)
     }
 
@@ -393,32 +377,27 @@ impl Hy4ForCausalLM {
         let n_kva = self.n(layer, "attn_kv_a_mqa");
         let n_gate = self.n(layer, "attn_gate");
         let projs = be.linears(cur, &[&n_qa, &n_kva, &n_gate], p)?;
-        let mut projs = projs.into_iter();
-        let qr_raw = projs.next().unwrap();
-        let kv_pe = projs.next().unwrap();
-        let gate_raw = projs.next().unwrap();
+        let (qr_raw, kv_pe, gate_raw) = (&projs[0], &projs[1], &projs[2]);
         // q: low-rank query, per head [nope | rope]
-        let qr = be.rmsnorm(&qr_raw, &self.n(layer, "attn_q_a_norm"), self.eps())?;
-        drop(qr_raw);
-        let q = {
-            let q_raw = be.linear(&qr, &self.n(layer, "attn_q_b"), p)?; // [T, H*key_mla]
-            self.rope_tail(be, &q_raw, positions, heads, h4.key_length_mla, rope, theta)?
-        };
-        // k / v: the compressed row [c_kv | k_pe]; v = c_kv
-        let (c_kv, k_pe) = be.split_cols(&kv_pe, kv_lora)?;
-        drop(kv_pe);
-        let c_kv = be.rmsnorm(&c_kv, &self.n(layer, "attn_kv_a_norm"), self.eps())?;
-        let k_pe = be.rope(&k_pe, positions, theta, RopeType::Norm, rope, rope)?;
-        let k = be.concat_cols(&c_kv, &k_pe)?; // [T, 576]
-        drop(c_kv);
-        drop(k_pe);
+        let qr = be.rmsnorm(qr_raw, &self.n(layer, "attn_q_a_norm"), self.eps())?;
+        let q = be.linear(&qr, &self.n(layer, "attn_q_b"), p)?; // [T, H*key_mla]
+        let q = self.rope_tail(be, &q, positions, heads, h4.key_length_mla, rope, theta)?;
+        // k / v: fused [rmsnorm(c_kv) | rope(k_pe)] -> [T, 576]
+        let k = be.hy4_kv_norm_rope(
+            kv_pe,
+            &self.n(layer, "attn_kv_a_norm"),
+            positions,
+            kv_lora,
+            rope,
+            theta,
+            self.eps(),
+        )?;
         // sparse selection for long contexts
         let selected = if h4.is_indexed(layer) {
             self.indexer_select(be, cur, &qr, positions, ctx, layer, p)?
         } else {
             None
         };
-        drop(qr);
         if let Some((rows, dst)) = export_sel {
             dst.clear();
             dst.reserve(rows.len());
@@ -457,10 +436,7 @@ impl Hy4ForCausalLM {
             window,
             selected.as_deref(),
         )?; // [T, H*value_mla]
-        drop(q);
-        drop(k);
-        let attn = be.mul_sigmoid(&attn, &gate_raw)?;
-        drop(gate_raw);
+        let attn = be.mul_sigmoid(&attn, gate_raw)?;
         be.linear(&attn, &self.n(layer, "attn_output"), p)
     }
 
@@ -483,9 +459,89 @@ impl Hy4ForCausalLM {
         let h4 = &self.hy4;
         let idx_dim = h4.indexer_key_length;
         let kpool = h4.indexer_kpool;
-        let cache_prefix = format!("blk.{layer}.attn.indexer");
-        // the indexer cache mirrors the layer's cache geometry
         let main = format!("blk.{layer}.attn");
+        let cache_prefix = format!("blk.{layer}.attn.indexer");
+        // key side of the new tokens
+        let ik = be.linear(cur, &self.n(layer, "indexer.attn_k"), p)?;
+        let ik = be.rmsnorm(&ik, &self.n(layer, "indexer.k_norm"), self.eps())?;
+        let n_iv = self.n(layer, "indexer_compressor_value");
+        let n_ig = self.n(layer, "indexer_compressor_gate");
+        let vg = be.linears(&ik, &[&n_iv, &n_ig], p)?;
+        let packed = be.concat_cols(&vg[0], &vg[1])?; // [T, 2*idx_dim]
+        let longest = ctx.seq_lens.iter().copied().max().unwrap_or(0) as usize;
+        // a query at rank r sees r / kpool pools before it; every pool fits
+        // while r < kpool * (top_k / kpool - select_tail)
+        let keep_pools = h4.indexer_top_k / kpool - usize::from(h4.indexer_select_tail);
+
+        // Fast incremental path: stores ONLY completed 4-token FP16 pooled keys
+        // (16x smaller than raw FP32 [val|gate] cache, O(1) per decode token!)
+        // and scores paged pooled keys directly on GPU up to 262k+ context.
+        let used_incremental = be.hy4_indexer_update_pools(
+            &main,
+            &packed,
+            positions,
+            ctx,
+            &self.n(layer, "indexer_compressor_ape"),
+            &self.n(layer, "indexer_compressor_norm"),
+            kpool,
+            idx_dim,
+            h4.rope_dim,
+            h4.rope_theta,
+            self.eps(),
+        )?;
+        if used_incremental {
+            if longest <= keep_pools * kpool {
+                return Ok(None);
+            }
+            let heads = h4.indexer_heads;
+            let rope = h4.rope_dim;
+            let iq = be.linear(qr, &self.n(layer, "indexer.attn_q_b"), p)?;
+            let iq = self.rope_tail(be, &iq, positions, heads, idx_dim, rope, h4.rope_theta)?;
+            let w = be.linear(cur, &self.n(layer, "indexer.proj"), p)?;
+            let w = be.scale(&w, 1.0 / ((idx_dim * heads) as f32).sqrt())?;
+            if let Some(top_pools) =
+                be.hy4_indexer_paged_topk(&main, &iq, &w, ctx, kpool, heads, idx_dim, keep_pools)?
+            {
+                let bs = self.cfg_block_size(ctx);
+                let ranks: Vec<(usize, usize)> = token_seqs(ctx)
+                    .iter()
+                    .map(|&(seq, j)| {
+                        let kv_len = ctx.seq_lens[seq] as usize;
+                        let n_new =
+                            ctx.cu_seqlens_q[seq + 1] as usize - ctx.cu_seqlens_q[seq] as usize;
+                        (seq, kv_len - n_new + j)
+                    })
+                    .collect();
+                let mut selected: Vec<Vec<i32>> = Vec::with_capacity(ranks.len());
+                for (ti, &(seq, rank)) in ranks.iter().enumerate() {
+                    let group = rank / kpool;
+                    let table = &ctx.block_tables[seq * ctx.max_blocks_per_seq..];
+                    let mut cells: Vec<i32> = Vec::with_capacity(h4.indexer_top_k);
+                    for &g in &top_pools[ti] {
+                        let base_pos = g * kpool;
+                        let blk = table[base_pos / bs] * bs as i32;
+                        let off = (base_pos % bs) as i32;
+                        for m in 0..kpool as i32 {
+                            cells.push(blk + off + m);
+                        }
+                    }
+                    for m in 0..kpool {
+                        let rm = group * kpool + m;
+                        if rm <= rank {
+                            cells.push(table[rm / bs] * bs as i32 + (rm % bs) as i32);
+                        }
+                    }
+                    cells.dedup();
+                    selected.push(cells);
+                }
+                return Ok(Some(selected));
+            }
+            return Err(EngineError::Backend(format!(
+                "hy4_indexer_paged_topk returned None after hy4_indexer_update_pools succeeded for {main}"
+            )));
+        }
+
+        // Generic / CPU fallback: keep raw [val|gate] rows in a shadow KV cache.
         let blocks = be.kv_num_blocks(&main).ok_or_else(|| {
             EngineError::Backend(format!(
                 "no KV cache for {main}; allocate it before the first forward"
@@ -500,18 +556,7 @@ impl Hy4ForCausalLM {
                 2 * idx_dim,
             )?;
         }
-        // key side of the new tokens
-        let ik = be.linear(cur, &self.n(layer, "indexer.attn_k"), p)?;
-        let ik = be.rmsnorm(&ik, &self.n(layer, "indexer.k_norm"), self.eps())?;
-        let n_iv = self.n(layer, "indexer_compressor_value");
-        let n_ig = self.n(layer, "indexer_compressor_gate");
-        let vg = be.linears(&ik, &[&n_iv, &n_ig], p)?;
-        let packed = be.concat_cols(&vg[0], &vg[1])?; // [T, 2*idx_dim]
         be.kv_write_rows(&cache_prefix, &packed, ctx.slot_mapping)?;
-        let longest = ctx.seq_lens.iter().copied().max().unwrap_or(0) as usize;
-        // a query at rank r sees r / kpool pools before it; every pool fits
-        // while r < kpool * (top_k / kpool - select_tail)
-        let keep_pools = h4.indexer_top_k / kpool - usize::from(h4.indexer_select_tail);
         if longest <= keep_pools * kpool {
             return Ok(None);
         }
@@ -726,9 +771,7 @@ impl Hy4ForCausalLM {
             let n_g = self.n(layer, "ffn_gate");
             let n_u = self.n(layer, "ffn_up");
             let gu = be.linears(cur, &[&n_g, &n_u], p)?;
-            let act = be.silu_mul(&gu[0], &gu[1])?;
-            drop(gu);
-            let out = be.linear(&act, &self.n(layer, "ffn_down"), p)?;
+            let out = be.linear(&be.silu_mul(&gu[0], &gu[1])?, &self.n(layer, "ffn_down"), p)?;
             return Ok((out, None));
         }
         if let Some((moe, shared)) = be.hy4_ffn_fused(
@@ -834,10 +877,11 @@ impl Hy4ForCausalLM {
         Ok((ids, weights))
     }
 
-    /// Core forward implementation shared by [`CausalLM::forward`] and
-    /// [`CausalLM::forward_export`]. When `export_rows` is `Some(rows)`,
-    /// returns logits, post-`output_norm` hidden states, and DFly2 target
-    /// sparse selections for `rows`; otherwise returns only last-token logits.
+    /// Core forward implementation shared by [`CausalLM::forward`],
+    /// [`CausalLM::forward_export`], and [`CausalLM::forward_export_greedy`].
+    /// When `export_rows` is `Some(rows)`, returns logits (or 2-bit screened
+    /// argmax keys when `greedy_head` is true), post-`output_norm` hidden
+    /// states, and DFly2 target sparse selections for `rows`.
     #[allow(clippy::needless_range_loop)]
     fn forward_impl(
         &self,
@@ -845,6 +889,7 @@ impl Hy4ForCausalLM {
         positions: &[u32],
         ctx: &ForwardContext,
         export_rows: Option<&[u32]>,
+        greedy_head: bool,
     ) -> Result<VerifyForwardOutput> {
         let be = ctx.backend;
         let p = ctx.profile;
@@ -860,7 +905,6 @@ impl Hy4ForCausalLM {
         let scales = self.mixer_scales(be)?;
         let emb = be.embedding(input_ids, &self.g("token_embd"))?;
         let mut x = be.repeat_groups(&emb, hc)?; // [T, hc*n]
-        drop(emb);
         let module_of = |l: usize| -> Option<usize> {
             self.hy4
                 .engram
@@ -922,8 +966,6 @@ impl Hy4ForCausalLM {
                 &post,
                 hc,
             )?;
-            drop(cur);
-            drop(post);
             if prof {
                 attn_us += ta.elapsed().as_micros();
             }
@@ -947,32 +989,15 @@ impl Hy4ForCausalLM {
                 &post,
                 hc,
             )?;
-            drop(cur);
-            drop(cur_b);
-            drop(post);
             if prof {
                 ffn_us += tf.elapsed().as_micros();
             }
         }
-        // head: a final mix of the streams, the output norm and the vocabulary
+        // head: gather emitting rows FIRST so prefill skips unused rows, and
+        // speculative verify (`all_rows`) avoids a redundant gather_rows copy.
         let th = std::time::Instant::now();
         let t = input_ids.len();
         let n = self.cfg.hidden_size;
-        let flat = be.reshape(&x, t, hc * n)?;
-        let normed = be.rmsnorm_plain(&flat, self.eps())?;
-        drop(flat);
-        let mixes = be.linear(&normed, &self.g("output_hc_fn"), p)?; // [T, hc]
-        drop(normed);
-        let pre = be.add_bias(
-            &be.scale(&mixes, scales[self.cfg.num_layers][0])?,
-            &self.g("output_hc_base"),
-        )?;
-        let pre = be.add_scalar(&be.sigmoid(&pre)?, self.hy4.hc_eps)?;
-        let cur = be.scale(
-            &be.group_mean(&be.mul_group_scale(&x, &pre, hc)?, hc)?,
-            hc as f32,
-        )?;
-        let cur = be.rmsnorm(&cur, &self.g("output_norm"), self.eps())?;
         let default_rows: Vec<u32>;
         let rows: &[u32] = match export_rows {
             Some(r) => r,
@@ -983,8 +1008,38 @@ impl Hy4ForCausalLM {
                 &default_rows
             }
         };
-        let hidden = be.gather_rows(&cur, rows)?;
-        let logits = be.linear(&hidden, &self.g("output"), p)?;
+        let all_rows = rows.len() == t && rows.iter().enumerate().all(|(i, &r)| r as usize == i);
+        let x_rows = if all_rows {
+            x
+        } else {
+            be.gather_rows(&x, rows)?
+        };
+        let r_cnt = rows.len();
+        let flat = be.reshape(&x_rows, r_cnt, hc * n)?;
+        let normed = be.rmsnorm_plain(&flat, self.eps())?;
+        let mixes = be.linear(&normed, &self.g("output_hc_fn"), p)?; // [R, hc]
+        let pre = be.add_bias(
+            &be.scale(&mixes, scales[self.cfg.num_layers][0])?,
+            &self.g("output_hc_base"),
+        )?;
+        let pre = be.add_scalar(&be.sigmoid(&pre)?, self.hy4.hc_eps)?;
+        let cur = be.scale(
+            &be.group_mean(&be.mul_group_scale(&x_rows, &pre, hc)?, hc)?,
+            hc as f32,
+        )?;
+        let hidden = be.rmsnorm(&cur, &self.g("output_norm"), self.eps())?;
+        let (logits, greedy_argmax_keys) = if greedy_head {
+            if let Some(keys) = be.argmax_linear_device(&hidden, &self.g("output"), p)? {
+                (
+                    TensorHandle::matrix(0, 0, Arc::new(Vec::<f32>::new())),
+                    Some(keys),
+                )
+            } else {
+                (be.linear(&hidden, &self.g("output"), p)?, None)
+            }
+        } else {
+            (be.linear(&hidden, &self.g("output"), p)?, None)
+        };
         if prof {
             let head_us = th.elapsed().as_micros();
             let tot_us = t_step0.elapsed().as_micros();
@@ -1002,6 +1057,8 @@ impl Hy4ForCausalLM {
             logits,
             hidden,
             target_selections,
+            mtp_all_hidden: None,
+            greedy_argmax_keys,
         })
     }
 }
@@ -1021,7 +1078,9 @@ impl CausalLM for Hy4ForCausalLM {
         positions: &[u32],
         ctx: &ForwardContext,
     ) -> Result<TensorHandle> {
-        Ok(self.forward_impl(input_ids, positions, ctx, None)?.logits)
+        Ok(self
+            .forward_impl(input_ids, positions, ctx, None, false)?
+            .logits)
     }
 
     fn supports_dfly2(&self, backend: &dyn ComputeBackend) -> bool {
@@ -1043,7 +1102,17 @@ impl CausalLM for Hy4ForCausalLM {
         ctx: &ForwardContext,
         logit_rows: &[u32],
     ) -> Result<VerifyForwardOutput> {
-        self.forward_impl(input_ids, positions, ctx, Some(logit_rows))
+        self.forward_impl(input_ids, positions, ctx, Some(logit_rows), false)
+    }
+
+    fn forward_export_greedy(
+        &self,
+        input_ids: &[u32],
+        positions: &[u32],
+        ctx: &ForwardContext,
+        logit_rows: &[u32],
+    ) -> Result<VerifyForwardOutput> {
+        self.forward_impl(input_ids, positions, ctx, Some(logit_rows), true)
     }
 
     fn draft_dfly2(
@@ -1099,11 +1168,11 @@ impl CausalLM for Hy4ForCausalLM {
         Some(self)
     }
 
-    fn layer_sliding_window(&self, layer: usize) -> Option<usize> {
-        if self.hy4.is_swa(layer) && self.hy4.sliding_window > 0 {
-            Some(self.hy4.sliding_window)
+    fn layer_kv_window(&self, layer: usize) -> usize {
+        if self.hy4.is_swa(layer) {
+            self.hy4.sliding_window
         } else {
-            None
+            0
         }
     }
 
@@ -1114,14 +1183,15 @@ impl CausalLM for Hy4ForCausalLM {
         block_size: usize,
     ) -> Result<()> {
         let idx_dim = self.hy4.indexer_key_length;
+        let kpool = self.hy4.indexer_kpool;
         for (layer, &is_indexed) in self.hy4.is_indexed.iter().enumerate() {
             if is_indexed {
-                backend.allocate_kv_cache(
+                backend.allocate_hy4_indexer_pool(
                     &format!("blk.{layer}.attn.indexer"),
                     num_blocks,
                     block_size,
-                    1,
-                    2 * idx_dim,
+                    kpool,
+                    idx_dim,
                 )?;
             }
         }

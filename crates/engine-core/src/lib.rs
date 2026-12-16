@@ -26,7 +26,7 @@ pub use backend::{
     KernelDispatchProfile, MatmulKernel,
 };
 pub use config::{
-    DeepSeek41Config, Dfly2Config, DsparkConfig, EngineConfig, EngramConfig, Hy4Config,
+    DeepSeek41Config, Dfly2Config, DsparkConfig, EngineConfig, EngramConfig, Hy4Config, KvDtype,
     ModelConfig, PleConfig, PreemptionMode, QuantType, Qwen4Config, RopeType, SamplingParams,
     SchedulerConfig,
 };

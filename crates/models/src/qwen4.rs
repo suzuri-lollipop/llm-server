@@ -26,6 +26,7 @@ use std::collections::HashMap;
 use engine_core::{
     CausalLM, ComputeBackend, EngineConfig, ForwardContext, KernelDispatchProfile, ModelConfig,
     Qwen4Config, Result, RopeType, SupportsMTP, SupportsRecurrentState, TensorHandle,
+    VerifyForwardOutput,
 };
 
 pub struct Qwen4ForCausalLM {
@@ -86,40 +87,37 @@ impl Qwen4ForCausalLM {
 
     /// Hyper-connection mixer over the residual `res` `[T, hc*n]`.
     /// Returns `(mixed [T, n], inject [T, hc])`.
+    #[allow(clippy::too_many_arguments)]
     fn hc_mix(
         &self,
         be: &dyn ComputeBackend,
         res: &TensorHandle,
         lp: &str,
-        which: &str,
+        w_norm: &'static str,
+        w_down_inject: &'static str,
+        w_down: &'static str,
+        w_inject: &'static str,
+        w_up: &'static str,
         p: KernelDispatchProfile,
         has_inject: bool,
     ) -> Result<(TensorHandle, TensorHandle)> {
         let hc = self.q4.hc_count;
         let inv_hc = 1.0 / hc as f32;
-        let merged = format!("{lp}.hc_{which}.down_inject");
-        if has_inject && be.has_weight(&merged) {
-            if let Some((mixed, inject)) = be.hc_mix(
-                res,
-                &format!("{lp}.hc_{which}.norm"),
-                &merged,
-                &format!("{lp}.hc_{which}.up"),
-                hc,
-                self.cfg.rms_norm_eps,
-            )? {
+        let merged = self.n(lp, w_down_inject);
+        let norm_name = self.n(lp, w_norm);
+        let up_name = self.n(lp, w_up);
+        if has_inject && be.has_weight(merged) {
+            if let Some((mixed, inject)) =
+                be.hc_mix(res, norm_name, merged, up_name, hc, self.cfg.rms_norm_eps)?
+            {
                 return Ok((mixed, inject));
             }
         }
-        let xn = be.rmsnorm_groups(
-            res,
-            &format!("{lp}.hc_{which}.norm"),
-            hc,
-            self.cfg.rms_norm_eps,
-        )?;
-        let (lo, inject) = if has_inject && be.has_weight(&merged) {
+        let xn = be.rmsnorm_groups(res, norm_name, hc, self.cfg.rms_norm_eps)?;
+        let (lo, inject) = if has_inject && be.has_weight(merged) {
             // one projection over the merged [down | inject] rows, then a
             // zero-copy split of the output columns
-            let both = linear(be, &xn, &merged, p)?;
+            let both = linear(be, &xn, merged, p)?;
             let cols = both.shape()[1];
             let (lo, inject) = be.split_cols(&both, cols - hc)?;
             (
@@ -128,28 +126,16 @@ impl Qwen4ForCausalLM {
             )
         } else if has_inject {
             // files with separate down / inject tensors
-            let lo = scale_host(
-                be,
-                &linear(be, &xn, &format!("{lp}.hc_{which}.down"), p)?,
-                inv_hc,
-            )?;
-            let inject = scale_host(
-                be,
-                &linear(be, &xn, &format!("{lp}.hc_{which}.inject"), p)?,
-                inv_hc,
-            )?;
+            let lo = scale_host(be, &linear(be, &xn, self.n(lp, w_down), p)?, inv_hc)?;
+            let inject = scale_host(be, &linear(be, &xn, self.n(lp, w_inject), p)?, inv_hc)?;
             (lo, inject)
         } else {
-            let lo = scale_host(
-                be,
-                &linear(be, &xn, &format!("{lp}.hc_{which}.down"), p)?,
-                1.0 / hc as f32,
-            )?;
+            let lo = scale_host(be, &linear(be, &xn, self.n(lp, w_down), p)?, inv_hc)?;
             (lo, TensorHandle::matrix(0, 0, Arc::new(Vec::<f32>::new())))
         };
         let lo = be.silu(&lo)?;
-        let gate = linear(be, &lo, &format!("{lp}.hc_{which}.up"), p)?;
-        let gated = be.mul(&xn, &be.sigmoid(&gate)?)?;
+        let gate = linear(be, &lo, up_name, p)?;
+        let gated = be.mul_sigmoid(&xn, &gate)?;
         let mixed = be.group_mean(&gated, hc)?;
         Ok((mixed, inject))
     }
@@ -162,8 +148,7 @@ impl Qwen4ForCausalLM {
         block: &TensorHandle,
         inject: &TensorHandle,
     ) -> Result<TensorHandle> {
-        let w = scale_host(be, &be.sigmoid(inject)?, 2.0)?;
-        be.add_grouped_scale(res, block, &w, self.q4.hc_count)
+        be.hc_combine(res, block, inject, self.q4.hc_count)
     }
 
     /// PLE n-gram hash embeddings; `table_rows` are gathered per token by the host side.
@@ -237,26 +222,6 @@ impl Qwen4ForCausalLM {
             )?
             .try_into()
             .map_err(|_| engine_core::EngineError::TensorShape("linears: 4 outputs".into()))?; // qkv: [T, (2Hk+Hv)D]
-        let conv = be.depthwise_conv1d(
-            self.n(lp, "linear_attn.conv"),
-            &qkv,
-            self.n(lp, "linear_attn.conv1d"),
-            1,
-            ctx,
-        )?;
-        let conv = be.silu(&conv)?;
-        let (q, rest) = be.split_cols(&conv, hk * d)?;
-        let (k, v) = be.split_cols(&rest, hk * d)?;
-        let eps = self.cfg.rms_norm_eps;
-        let (q, k) = (
-            be.l2norm_groups(&q, hk, eps)?,
-            be.l2norm_groups(&k, hk, eps)?,
-        );
-        // the loader split [beta | alpha] into two weights
-        let beta = be.sigmoid(&beta_p)?; // [T, H]
-                                         // g = -exp(A_log) * softplus(alpha + dt_bias) per head, on the device
-        let dt_bias = be.embedding(&[0], self.n(lp, "linear_attn.dt_bias"))?;
-        let a_log = be.embedding(&[0], self.n(lp, "linear_attn.a_log"))?;
         if alpha.shape()[1] != hv {
             return Err(engine_core::EngineError::WeightShape {
                 prefix: format!("{lp}.linear_attn.alpha_proj"),
@@ -264,15 +229,31 @@ impl Qwen4ForCausalLM {
                 got: vec![alpha.shape()[1]],
             });
         }
-        let g = be.gdn_log_decay(&alpha, &dt_bias, &a_log)?;
+        let eps = self.cfg.rms_norm_eps;
+        let (q, k, v, g, beta) = be.gdn_prep(
+            self.n(lp, "linear_attn.conv"),
+            &qkv,
+            self.n(lp, "linear_attn.conv1d"),
+            &beta_p,
+            &alpha,
+            self.n(lp, "linear_attn.dt_bias"),
+            self.n(lp, "linear_attn.a_log"),
+            hk,
+            hv,
+            d,
+            eps,
+            ctx,
+        )?;
         let o = be.gated_delta_net(self.n(lp, "linear_attn.state"), &q, &k, &v, &g, &beta, ctx)?; // [T, H, D]
-        let normed = be.rmsnorm_per_head(&o, self.n(lp, "linear_attn.norm"), eps, d)?;
-        let out = be.mul(&normed, &be.sigmoid(&z)?)?;
+        let out =
+            be.rmsnorm_per_head_mul_sigmoid(&o, &z, self.n(lp, "linear_attn.norm"), eps, d)?;
         linear(be, &out, self.n(lp, "linear_attn.out_proj"), p)
     }
 
-    /// Full attention with sigmoid output gate.
-    fn full_attention(
+    /// Dense gated attention (used by `blk.40` MTP drafter over its compact local
+    /// KV ring so drafting never allocates a 262k KV/QSA pool or runs QSA top-k).
+    #[allow(clippy::too_many_arguments)]
+    fn full_attention_dense(
         &self,
         be: &dyn ComputeBackend,
         cur: &TensorHandle,
@@ -281,18 +262,6 @@ impl Qwen4ForCausalLM {
         ctx: &ForwardContext,
         p: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
-        // QSA sparse selection is not implemented. Dense attention is exact
-        // only while every sequence fits the selection budget: the reference
-        // then keeps every pool and attends densely. Refuse longer sequences.
-        if let Some(top_k) = self.q4.qsa_top_k {
-            if let Some(&longest) = ctx.seq_lens.iter().max() {
-                if longest as usize > top_k {
-                    return Err(engine_core::EngineError::UnsupportedArchitecture(format!(
-                        "qwen4exp: {longest} attention cells exceed the sparse-attention budget {top_k}; QSA selection is not implemented"
-                    )));
-                }
-            }
-        }
         let (dh, eps) = (self.cfg.head_dim(), self.cfg.rms_norm_eps);
         let [q, gate, k, v] = be
             .linears(
@@ -307,31 +276,166 @@ impl Qwen4ForCausalLM {
             )?
             .try_into()
             .map_err(|_| engine_core::EngineError::TensorShape("linears: 4 outputs".into()))?;
-        let q = be.rmsnorm_per_head(&q, self.n(lp, "self_attn.q_norm"), eps, dh)?;
-        let k = be.rmsnorm_per_head(&k, self.n(lp, "self_attn.k_norm"), eps, dh)?;
-        // IM-RoPE: for text tokens every section carries the same position, so
-        // the rotation is the rotate-half (NEOX) one.
         let theta = self.cfg.rope_theta;
+        let rot_dim = self.cfg.rope_dimension_count.unwrap_or(dh);
         let (q, k) = (
-            be.rope(
+            be.rmsnorm_rope(
                 &q,
+                self.n(lp, "self_attn.q_norm"),
                 positions,
                 theta,
                 RopeType::NeoX,
                 dh,
-                self.cfg.rope_dimension_count.unwrap_or(dh),
+                rot_dim,
+                eps,
             )?,
-            be.rope(
+            be.rmsnorm_rope(
                 &k,
+                self.n(lp, "self_attn.k_norm"),
                 positions,
                 theta,
                 RopeType::NeoX,
                 dh,
-                self.cfg.rope_dimension_count.unwrap_or(dh),
+                rot_dim,
+                eps,
             )?,
         );
         let a = be.attention(&q, &k, &v, self.n(lp, "self_attn"), ctx)?;
-        let a = be.mul(&a, &be.sigmoid(&gate)?)?;
+        let a = be.mul_sigmoid(&a, &gate)?;
+        linear(be, &a, self.n(lp, "self_attn.o_proj"), p)
+    }
+
+    /// Build a private rotating-ring `(block_table, slots, seq_len)` for the MTP
+    /// layer's compact KV cache (`cap_blocks * block_size` physical slots),
+    /// supporting arbitrary positions `0..262144` with zero trunk-KV interference.
+    fn mtp_ring_layout(
+        start_pos: u32,
+        n: usize,
+        cap_blocks: usize,
+        block_size: usize,
+    ) -> (Vec<i32>, Vec<i32>, usize) {
+        let cap_tokens = cap_blocks * block_size;
+        let end_pos = start_pos as usize + n.saturating_sub(1);
+        let slots: Vec<i32> = (0..n)
+            .map(|i| ((start_pos as usize + i) % cap_tokens) as i32)
+            .collect();
+        if end_pos < cap_tokens {
+            let need_blks = (end_pos / block_size + 1).min(cap_blocks);
+            let table: Vec<i32> = (0..need_blks as i32).collect();
+            (table, slots, end_pos + 1)
+        } else {
+            let cur_blk = (end_pos / block_size) % cap_blocks;
+            let cur_off = end_pos % block_size;
+            let table: Vec<i32> = (0..cap_blocks)
+                .map(|i| ((cur_blk + 1 + i) % cap_blocks) as i32)
+                .collect();
+            let seq_len = (cap_blocks - 1) * block_size + cur_off + 1;
+            (table, slots, seq_len)
+        }
+    }
+
+    /// Full attention (dense or QSA sparse) with sigmoid output gate.
+    #[allow(clippy::too_many_arguments)]
+    fn full_attention(
+        &self,
+        be: &dyn ComputeBackend,
+        cur: &TensorHandle,
+        lp: &str,
+        layer: usize,
+        positions: &[u32],
+        ctx: &ForwardContext,
+        p: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        let (dh, eps) = (self.cfg.head_dim(), self.cfg.rms_norm_eps);
+        let [q, gate, k, v] = be
+            .linears(
+                cur,
+                &[
+                    self.n(lp, "self_attn.q_proj"),
+                    self.n(lp, "self_attn.gate_proj"),
+                    self.n(lp, "self_attn.k_proj"),
+                    self.n(lp, "self_attn.v_proj"),
+                ],
+                p,
+            )?
+            .try_into()
+            .map_err(|_| engine_core::EngineError::TensorShape("linears: 4 outputs".into()))?;
+        // IM-RoPE: for text tokens every section carries the same position, so
+        // the rotation is the rotate-half (NEOX) one. Fused per-head RMSNorm + RoPE.
+        let theta = self.cfg.rope_theta;
+        let rot_dim = self.cfg.rope_dimension_count.unwrap_or(dh);
+        let (q, k) = (
+            be.rmsnorm_rope(
+                &q,
+                self.n(lp, "self_attn.q_norm"),
+                positions,
+                theta,
+                RopeType::NeoX,
+                dh,
+                rot_dim,
+                eps,
+            )?,
+            be.rmsnorm_rope(
+                &k,
+                self.n(lp, "self_attn.k_norm"),
+                positions,
+                theta,
+                RopeType::NeoX,
+                dh,
+                rot_dim,
+                eps,
+            )?,
+        );
+        let kpool = self.q4.qsa_compress(layer);
+        let a = if kpool > 0 {
+            let top_k = self.q4.qsa_top_k.ok_or_else(|| {
+                engine_core::EngineError::UnsupportedArchitecture(
+                    "qwen4exp: QSA compress_ratio set without qsa_top_k".into(),
+                )
+            })?;
+            let idx_dim = self.q4.qsa_idx_dim;
+            let [q_idx, k_raw] = be
+                .linears(
+                    cur,
+                    &[
+                        self.n(lp, "self_attn.indexer.q_proj"),
+                        self.n(lp, "self_attn.indexer.k_proj"),
+                    ],
+                    p,
+                )?
+                .try_into()
+                .map_err(|_| engine_core::EngineError::TensorShape("linears: 2 outputs".into()))?;
+            let idx_rot = rot_dim.min(idx_dim);
+            let q_idx = be.rmsnorm_rope(
+                &q_idx,
+                self.n(lp, "self_attn.indexer.q_norm"),
+                positions,
+                theta,
+                RopeType::NeoX,
+                idx_dim,
+                idx_rot,
+                eps,
+            )?;
+            be.attention_qsa(
+                &q,
+                &k,
+                &v,
+                &q_idx,
+                &k_raw,
+                self.n(lp, "self_attn"),
+                self.n(lp, "self_attn.indexer.k_norm"),
+                positions,
+                ctx,
+                kpool,
+                top_k,
+                theta,
+                idx_rot,
+                eps,
+            )?
+        } else {
+            be.attention(&q, &k, &v, self.n(lp, "self_attn"), ctx)?
+        };
+        let a = be.mul_sigmoid(&a, &gate)?;
         linear(be, &a, self.n(lp, "self_attn.o_proj"), p)
     }
 
@@ -421,18 +525,9 @@ impl Qwen4ForCausalLM {
         }
         rows
     }
-}
-
-impl CausalLM for Qwen4ForCausalLM {
-    fn architecture(&self) -> &str {
-        "qwen4exp"
-    }
-
-    fn config(&self) -> &ModelConfig {
-        &self.cfg
-    }
-
-    fn forward(
+    /// Run trunk layers `0..num_layers` and return the pre-head `hc`-wide
+    /// residual `[T, hc * hidden]`.
+    fn forward_trunk(
         &self,
         input_ids: &[u32],
         positions: &[u32],
@@ -461,23 +556,395 @@ impl CausalLM for Qwen4ForCausalLM {
                 )?;
                 res = self.ple(be, &res, &table, &lp, ctx, p)?;
             }
-            let (cur, inject) = self.hc_mix(be, &res, &lp, "attn", p, true)?;
+            let (cur, inject) = self.hc_mix(
+                be,
+                &res,
+                &lp,
+                "hc_attn.norm",
+                "hc_attn.down_inject",
+                "hc_attn.down",
+                "hc_attn.inject",
+                "hc_attn.up",
+                p,
+                true,
+            )?;
             let cur = if self.q4.is_recurrent(l) {
                 self.linear_attention(be, &cur, &lp, ctx, p)?
             } else {
-                self.full_attention(be, &cur, &lp, positions, ctx, p)?
+                self.full_attention(be, &cur, &lp, l, positions, ctx, p)?
             };
             res = self.hc_combine(be, &res, &cur, &inject)?;
-            let (cur, inject) = self.hc_mix(be, &res, &lp, "ffn", p, true)?;
+            let (cur, inject) = self.hc_mix(
+                be,
+                &res,
+                &lp,
+                "hc_ffn.norm",
+                "hc_ffn.down_inject",
+                "hc_ffn.down",
+                "hc_ffn.inject",
+                "hc_ffn.up",
+                p,
+                true,
+            )?;
             let cur = self.ffn(be, &cur, &lp, p)?;
             res = self.hc_combine(be, &res, &cur, &inject)?;
         }
-        let (cur, _) = self.hc_mix(be, &res, &mp, "head", p, false)?;
-        let last: Vec<u32> = (0..ctx.seq_ids.len())
+        Ok(res)
+    }
+
+    /// Run one forward step of the in-file MTP block (`layer = num_layers`) on
+    /// `(tokens, h [T, hc*n])`, updating its own KV cache and returning the
+    /// output `hc`-wide residual `[T, hc*n]`.
+    fn mtp_step(
+        &self,
+        be: &dyn ComputeBackend,
+        tokens: &[u32],
+        h: &TensorHandle,
+        positions: &[u32],
+        ctx: &ForwardContext,
+        p: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        let l = self.cfg.num_layers;
+        let mp = join(&self.prefix, "model");
+        let lp = format!("{mp}.layers.{l}");
+        let hc = self.q4.hc_count;
+        let n = self.cfg.hidden_size;
+        let eps = self.cfg.rms_norm_eps;
+        let t_len = tokens.len();
+
+        let e = be.embedding(tokens, &format!("{mp}.embed_tokens"))?;
+        // Single RMSNorm across the full `hc * n` residual, and `n` for token embd.
+        let h_norm = be.rmsnorm(h, self.n(&lp, "nextn.hnorm"), eps)?;
+        let e_norm = be.rmsnorm(&e, self.n(&lp, "nextn.enorm"), eps)?;
+        let e_rep = be.repeat_groups(&e_norm, hc)?;
+        let e_2d = be.reshape(&e_rep, t_len * hc, n)?;
+        let h_2d = be.reshape(&h_norm, t_len * hc, n)?;
+        let eh_in = be.concat_cols(&e_2d, &h_2d)?; // [T * hc, 2 * n]
+        let res_2d = linear(be, &eh_in, self.n(&lp, "nextn.eh_proj"), p)?; // [T * hc, n]
+        let mut res = be.reshape(&res_2d, t_len, hc * n)?;
+
+        let (cur, inject) = self.hc_mix(
+            be,
+            &res,
+            &lp,
+            "hc_attn.norm",
+            "hc_attn.down_inject",
+            "hc_attn.down",
+            "hc_attn.inject",
+            "hc_attn.up",
+            p,
+            true,
+        )?;
+        let cur = self.full_attention_dense(be, &cur, &lp, positions, ctx, p)?;
+        res = self.hc_combine(be, &res, &cur, &inject)?;
+
+        let (cur, inject) = self.hc_mix(
+            be,
+            &res,
+            &lp,
+            "hc_ffn.norm",
+            "hc_ffn.down_inject",
+            "hc_ffn.down",
+            "hc_ffn.inject",
+            "hc_ffn.up",
+            p,
+            true,
+        )?;
+        let cur = self.ffn(be, &cur, &lp, p)?;
+        self.hc_combine(be, &res, &cur, &inject)
+    }
+
+    fn mtp_head_argmax(
+        &self,
+        be: &dyn ComputeBackend,
+        h_last: &TensorHandle,
+        p: KernelDispatchProfile,
+    ) -> Result<u32> {
+        let l = self.cfg.num_layers;
+        let mp = join(&self.prefix, "model");
+        let lp = format!("{mp}.layers.{l}");
+        let (cur, _) = self.hc_mix(
+            be,
+            h_last,
+            &lp,
+            "nextn.hc_head.norm",
+            "nextn.hc_head.down_inject",
+            "nextn.hc_head.down",
+            "nextn.hc_head.inject",
+            "nextn.hc_head.up",
+            p,
+            false,
+        )?;
+        let ids = be.argmax_linear(&cur, "lm_head", p)?;
+        Ok(ids[0])
+    }
+}
+
+impl CausalLM for Qwen4ForCausalLM {
+    fn architecture(&self) -> &str {
+        "qwen4exp"
+    }
+
+    fn config(&self) -> &ModelConfig {
+        &self.cfg
+    }
+
+    fn forward(
+        &self,
+        input_ids: &[u32],
+        positions: &[u32],
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        let be = ctx.backend;
+        let p = ctx.profile;
+        let mp = join(&self.prefix, "model");
+        let res = self.forward_trunk(input_ids, positions, ctx)?;
+        let last_ids: Vec<u32> = (0..ctx.seq_ids.len())
             .map(|s| (ctx.cu_seqlens_q[s + 1] - 1) as u32)
             .collect();
-        let last = be.gather_rows(&cur, &last)?;
-        be.lm_head(&last, p)
+        let last_res = if last_ids.len() == input_ids.len()
+            && last_ids.iter().enumerate().all(|(i, &r)| r as usize == i)
+        {
+            res
+        } else {
+            be.gather_rows(&res, &last_ids)?
+        };
+        let (cur, _) = self.hc_mix(
+            be,
+            &last_res,
+            &mp,
+            "hc_head.norm",
+            "hc_head.down_inject",
+            "hc_head.down",
+            "hc_head.inject",
+            "hc_head.up",
+            p,
+            false,
+        )?;
+        be.lm_head(&cur, p)
+    }
+
+    fn forward_export(
+        &self,
+        input_ids: &[u32],
+        positions: &[u32],
+        ctx: &ForwardContext,
+        logit_rows: &[u32],
+    ) -> Result<VerifyForwardOutput> {
+        let be = ctx.backend;
+        let p = ctx.profile;
+        let mp = join(&self.prefix, "model");
+        let res = self.forward_trunk(input_ids, positions, ctx)?;
+        let all_rows = logit_rows.len() == input_ids.len()
+            && logit_rows.iter().enumerate().all(|(i, &r)| r as usize == i);
+        let rows_res = if all_rows {
+            res.clone()
+        } else {
+            be.gather_rows(&res, logit_rows)?
+        };
+        let (cur, _) = self.hc_mix(
+            be,
+            &rows_res,
+            &mp,
+            "hc_head.norm",
+            "hc_head.down_inject",
+            "hc_head.down",
+            "hc_head.inject",
+            "hc_head.up",
+            p,
+            false,
+        )?;
+        let logits = be.lm_head(&cur, p)?;
+        Ok(VerifyForwardOutput {
+            logits,
+            hidden: rows_res,
+            target_selections: Vec::new(),
+            mtp_all_hidden: (!all_rows).then_some(res),
+            greedy_argmax_keys: None,
+        })
+    }
+
+    fn forward_export_greedy(
+        &self,
+        input_ids: &[u32],
+        positions: &[u32],
+        ctx: &ForwardContext,
+        logit_rows: &[u32],
+    ) -> Result<VerifyForwardOutput> {
+        let be = ctx.backend;
+        let p = ctx.profile;
+        let mp = join(&self.prefix, "model");
+        let res = self.forward_trunk(input_ids, positions, ctx)?;
+        let all_rows = logit_rows.len() == input_ids.len()
+            && logit_rows.iter().enumerate().all(|(i, &r)| r as usize == i);
+        let rows_res = if all_rows {
+            res.clone()
+        } else {
+            be.gather_rows(&res, logit_rows)?
+        };
+        let (cur, _) = self.hc_mix(
+            be,
+            &rows_res,
+            &mp,
+            "hc_head.norm",
+            "hc_head.down_inject",
+            "hc_head.down",
+            "hc_head.inject",
+            "hc_head.up",
+            p,
+            false,
+        )?;
+        if let Some(keys) = be.argmax_linear_device(&cur, "lm_head", p)? {
+            return Ok(VerifyForwardOutput {
+                logits: TensorHandle::matrix(0, 0, Arc::new(Vec::<f32>::new())),
+                hidden: rows_res,
+                target_selections: Vec::new(),
+                mtp_all_hidden: (!all_rows).then_some(res),
+                greedy_argmax_keys: Some(keys),
+            });
+        }
+        let logits = be.lm_head(&cur, p)?;
+        Ok(VerifyForwardOutput {
+            logits,
+            hidden: rows_res,
+            target_selections: Vec::new(),
+            mtp_all_hidden: (!all_rows).then_some(res),
+            greedy_argmax_keys: None,
+        })
+    }
+
+    fn extra_kv_cache_layers(&self, backend: &dyn ComputeBackend) -> Vec<String> {
+        if self.supports_mtp(backend) {
+            vec![self.kv_cache_layer_prefix(self.cfg.num_layers)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn supports_mtp(&self, backend: &dyn ComputeBackend) -> bool {
+        if !self.q4.mtp_block {
+            return false;
+        }
+        let mp = join(&self.prefix, "model");
+        let lp = format!("{mp}.layers.{}", self.cfg.num_layers);
+        backend.has_weight(self.n(&lp, "nextn.eh_proj"))
+    }
+
+    fn mtp_max_draft_tokens(&self) -> usize {
+        if self.q4.mtp_block {
+            5
+        } else {
+            0
+        }
+    }
+
+    fn mtp_sync_and_draft(
+        &self,
+        be: &dyn ComputeBackend,
+        request_id: u64,
+        sync_tokens: &[u32],
+        sync_hiddens: Option<&TensorHandle>,
+        seed_token: Option<u32>,
+        seed_hidden: Option<&TensorHandle>,
+        start_pos: u32,
+        block_table: &[i32],
+        block_size: usize,
+        max_k: usize,
+    ) -> Result<Vec<u32>> {
+        let mut tokens0: Vec<u32> = Vec::with_capacity(sync_tokens.len() + 1);
+        tokens0.extend_from_slice(sync_tokens);
+        if let Some(st) = seed_token {
+            tokens0.push(st);
+        }
+        if tokens0.is_empty() {
+            return Ok(Vec::new());
+        }
+        let h0 = match (sync_hiddens, seed_hidden) {
+            (Some(sh), Some(th)) => be.stack_rows(&[sh, th])?,
+            (Some(sh), None) => sh.clone(),
+            (None, Some(th)) => th.clone(),
+            (None, None) => {
+                return Err(engine_core::EngineError::TensorShape(
+                    "mtp_sync_and_draft: missing hidden state".into(),
+                ));
+            }
+        };
+        let n0 = tokens0.len();
+        let positions0: Vec<u32> = (0..n0 as u32).map(|i| start_pos + i).collect();
+        let mtp_kv_prefix = self.kv_cache_layer_prefix(self.cfg.num_layers);
+        let cap_blocks = be
+            .kv_num_blocks(&mtp_kv_prefix)
+            .unwrap_or(block_table.len())
+            .max(1);
+        let (ring_table0, slots0, seq_len0) =
+            Self::mtp_ring_layout(start_pos, n0, cap_blocks, block_size);
+        let p = if n0 <= 8 {
+            KernelDispatchProfile::LowLatencySingle
+        } else {
+            KernelDispatchProfile::HighThroughputBatched
+        };
+        let cu0 = [0i32, n0 as i32];
+        let seq_lens0 = [seq_len0 as i32];
+        let seq_ids = [request_id];
+        let ctx0 = ForwardContext {
+            profile: p,
+            cu_seqlens_q: &cu0,
+            slot_mapping: &slots0,
+            seq_lens: &seq_lens0,
+            block_tables: &ring_table0,
+            max_blocks_per_seq: ring_table0.len(),
+            max_seq_len: seq_len0,
+            block_size,
+            backend: be,
+            seq_ids: &seq_ids,
+            history: &[],
+        };
+        let res_hc = self.mtp_step(be, &tokens0, &h0, &positions0, &ctx0, p)?;
+        if max_k == 0 || seed_token.is_none() {
+            return Ok(Vec::new());
+        }
+        let mut h_cur = if n0 == 1 {
+            res_hc
+        } else {
+            be.gather_rows(&res_hc, &[(n0 - 1) as u32])?
+        };
+        let mut drafts = Vec::with_capacity(max_k);
+        let mut tok = self.mtp_head_argmax(be, &h_cur, KernelDispatchProfile::LowLatencySingle)?;
+        drafts.push(tok);
+
+        for step in 1..max_k {
+            let next_pos = start_pos + (n0 + step - 1) as u32;
+            let (ring_table, slot, seq_len) =
+                Self::mtp_ring_layout(next_pos, 1, cap_blocks, block_size);
+            let pos_arr = [next_pos];
+            let tok_arr = [tok];
+            let cu = [0i32, 1i32];
+            let sl = [seq_len as i32];
+            let ctx_step = ForwardContext {
+                profile: KernelDispatchProfile::LowLatencySingle,
+                cu_seqlens_q: &cu,
+                slot_mapping: &slot,
+                seq_lens: &sl,
+                block_tables: &ring_table,
+                max_blocks_per_seq: ring_table.len(),
+                max_seq_len: seq_len,
+                block_size,
+                backend: be,
+                seq_ids: &seq_ids,
+                history: &[],
+            };
+            h_cur = self.mtp_step(
+                be,
+                &tok_arr,
+                &h_cur,
+                &pos_arr,
+                &ctx_step,
+                KernelDispatchProfile::LowLatencySingle,
+            )?;
+            tok = self.mtp_head_argmax(be, &h_cur, KernelDispatchProfile::LowLatencySingle)?;
+            drafts.push(tok);
+        }
+        Ok(drafts)
     }
 
     fn get_input_embeddings(

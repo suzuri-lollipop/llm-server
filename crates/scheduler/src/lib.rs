@@ -128,6 +128,9 @@ pub struct Scheduler {
     /// Models with recurrent state cannot resume from a cached prefix (the
     /// state at the prefix end is not cached), so prefix reuse is disabled.
     pub recurrent: bool,
+    /// Disable prefix reuse explicitly (e.g. when a backend cannot snapshot
+    /// sliding-window ring buffers across requests).
+    pub disable_prefix_cache: bool,
     /// Reserved PD-disaggregation hook (plan 3.1-3); no-op on a single node.
     pub kv_connector: std::sync::Arc<dyn KVConnector>,
     /// Remaining decode-only steps before the next piggybacked prefill chunk
@@ -147,6 +150,7 @@ impl Scheduler {
             eos_token_id: None,
             watermark_blocks: 1,
             recurrent: false,
+            disable_prefix_cache: false,
             kv_connector: std::sync::Arc::new(NoopKVConnector),
             decode_prefill_countdown: 0,
         }
@@ -459,9 +463,12 @@ impl Scheduler {
         // Leave at least one prompt token uncached so the first step computes
         // logits for that token (prevents matched == prompt_tokens.len()).
         let match_len = e.seq.prompt_tokens.len().saturating_sub(1);
-        let (mut matched, cached) = self
-            .cache
-            .prefix_match(&e.seq.prompt_tokens[..match_len], &mut self.pool);
+        let (mut matched, cached) = if self.recurrent || self.disable_prefix_cache {
+            (0, Vec::new())
+        } else {
+            self.cache
+                .prefix_match(&e.seq.prompt_tokens[..match_len], &mut self.pool)
+        };
         e.blocks = KvBlockTable::from_blocks(cached.clone());
         e.cached_blocks = cached;
         e.num_cached_tokens = matched;
@@ -828,7 +835,7 @@ impl Scheduler {
 
     /// Insert the sequence's full blocks that are not cached yet and lock them.
     fn cache_filled_blocks(&mut self, e: &mut SequenceEntry) {
-        if self.recurrent {
+        if self.recurrent || self.disable_prefix_cache {
             return;
         }
         let bs = self.config.block_size;
@@ -860,6 +867,7 @@ impl Scheduler {
         let full_blocks = computed / bs;
         if full_blocks > 0
             && !self.recurrent
+            && !self.disable_prefix_cache
             && matches!(e.seq.status, engine_core::SequenceStatus::Finished(_))
         {
             let mut tokens = e.seq.prompt_tokens.clone();

@@ -71,17 +71,10 @@ impl LowLatencyEngine {
         model: Arc<dyn CausalLM>,
         backend: Arc<dyn ComputeBackend>,
     ) -> Result<Self> {
+        let kv_dtype = engine_core::KvDtype::parse(&config.kv_cache_dtype)?;
+        backend.set_kv_cache_dtype(kv_dtype)?;
+        Self::allocate_model_kv_caches(&config, model.as_ref(), backend.as_ref())?;
         let (blocks, bs) = (config.scheduler.num_kv_blocks, config.scheduler.block_size);
-        for l in (0..model.num_layers()).filter(|&l| model.layer_needs_kv_cache(l)) {
-            backend.allocate_kv_cache(
-                &model.kv_cache_layer_prefix(l),
-                blocks,
-                bs,
-                model.num_kv_heads(),
-                model.head_dim(),
-            )?;
-        }
-        model.allocate_aux_kv_caches(backend.as_ref(), blocks, bs)?;
         let spec_ngram = if models::model_is_recurrent(model.as_ref()) {
             0
         } else {
@@ -99,6 +92,44 @@ impl LowLatencyEngine {
             eos_token_id: None,
             last_logits: None,
         })
+    }
+
+    fn allocate_model_kv_caches(
+        config: &EngineConfig,
+        model: &dyn CausalLM,
+        backend: &dyn ComputeBackend,
+    ) -> Result<()> {
+        let (blocks, bs) = (config.scheduler.num_kv_blocks, config.scheduler.block_size);
+        let pool_tokens = blocks * bs;
+        let max_chunk = config
+            .scheduler
+            .max_num_batched_tokens
+            .min(config.scheduler.context_len.max(1));
+        for l in (0..model.num_layers()).filter(|&l| model.layer_needs_kv_cache(l)) {
+            let win = model.layer_kv_window(l);
+            if win > 0 && pool_tokens > win * 2 {
+                let ring_cap = (win + max_chunk + 64).div_ceil(64) * 64;
+                backend.allocate_kv_cache_window(
+                    &model.kv_cache_layer_prefix(l),
+                    blocks,
+                    bs,
+                    model.num_kv_heads(),
+                    model.head_dim(),
+                    win,
+                    ring_cap,
+                )?;
+            } else {
+                backend.allocate_kv_cache(
+                    &model.kv_cache_layer_prefix(l),
+                    blocks,
+                    bs,
+                    model.num_kv_heads(),
+                    model.head_dim(),
+                )?;
+            }
+        }
+        model.allocate_aux_kv_caches(backend, blocks, bs)?;
+        Ok(())
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -120,21 +151,14 @@ impl LowLatencyEngine {
             || model.head_dim() != self.model.head_dim()
             || model.num_kv_heads() != self.model.num_kv_heads()
         {
-            for l in (0..model.num_layers()).filter(|&l| model.layer_needs_kv_cache(l)) {
-                self.backend.allocate_kv_cache(
-                    &model.kv_cache_layer_prefix(l),
-                    self.config.scheduler.num_kv_blocks,
-                    self.config.scheduler.block_size,
-                    model.num_kv_heads(),
-                    model.head_dim(),
-                )?;
-            }
+            Self::allocate_model_kv_caches(&self.config, model.as_ref(), self.backend.as_ref())?;
+        } else {
+            model.allocate_aux_kv_caches(
+                self.backend.as_ref(),
+                self.config.scheduler.num_kv_blocks,
+                self.config.scheduler.block_size,
+            )?;
         }
-        model.allocate_aux_kv_caches(
-            self.backend.as_ref(),
-            self.config.scheduler.num_kv_blocks,
-            self.config.scheduler.block_size,
-        )?;
         self.cache.reset(&mut self.pool);
         self.model = model;
         Ok(())
@@ -154,10 +178,15 @@ impl LowLatencyEngine {
     ) -> Result<()> {
         let tokens = Self::full_tokens(req);
         state.reset(&mut self.pool, &mut self.cache, &tokens);
+        let skip_prefix = models::model_is_recurrent(self.model.as_ref())
+            || models::model_has_swa_layers(self.model.as_ref());
         let match_len = req.prompt_tokens.len().saturating_sub(1);
-        let (matched, cached) = self
-            .cache
-            .prefix_match(&req.prompt_tokens[..match_len], &mut self.pool);
+        let (matched, cached) = if skip_prefix {
+            (0, Vec::new())
+        } else {
+            self.cache
+                .prefix_match(&req.prompt_tokens[..match_len], &mut self.pool)
+        };
         state.blocks = KvBlockTable::from_blocks(cached.clone());
         state.cached_blocks = cached;
         state.num_cached_tokens = matched;
@@ -172,7 +201,9 @@ impl LowLatencyEngine {
         let bs = self.config.scheduler.block_size;
         let full = req.num_computed_tokens / bs;
         let tokens = Self::full_tokens(req);
-        if full > 0 && state.blocks.len() >= full {
+        let skip_prefix = models::model_is_recurrent(self.model.as_ref())
+            || models::model_has_swa_layers(self.model.as_ref());
+        if !skip_prefix && full > 0 && state.blocks.len() >= full {
             self.cache.insert(
                 &tokens[..full * bs],
                 &state.blocks.blocks[..full],

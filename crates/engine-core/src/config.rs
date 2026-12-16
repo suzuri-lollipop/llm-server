@@ -256,10 +256,13 @@ pub struct Qwen4Config {
     pub mtp_block: bool,
     /// QSA sparse attention: the per-token selection budget (`attention.
     /// indexer.top_k`) when any `attention.compress_ratios` entry is nonzero.
-    /// The engine runs those layers densely, which is exact while every
-    /// sequence has at most `qsa_top_k` attention cells; longer sequences
-    /// are refused.
     pub qsa_top_k: Option<usize>,
+    /// Per-layer QSA pool size (`attention.compress_ratios`, `0` = dense).
+    pub qsa_compress_ratios: Vec<usize>,
+    /// QSA indexer query heads (`attention.indexer.head_count`).
+    pub qsa_idx_heads: usize,
+    /// QSA indexer key/query head width (`attention.indexer.key_length`).
+    pub qsa_idx_dim: usize,
 }
 
 /// PLE ("per-layer embedding") n-gram hash embeddings.
@@ -297,6 +300,11 @@ impl Qwen4Config {
             .as_ref()
             .map(|p| (p.ngram_size - 1) * p.heads_per_ngram)
             .unwrap_or(0)
+    }
+
+    /// QSA pooling factor (`compress_ratios[layer]`), or `0` for dense attention.
+    pub fn qsa_compress(&self, layer: usize) -> usize {
+        self.qsa_compress_ratios.get(layer).copied().unwrap_or(0)
     }
 }
 
@@ -782,7 +790,7 @@ impl EngineConfig {
             model,
             scheduler,
             layer_quant_policy: HashMap::new(),
-            kv_cache_dtype: "f32".to_string(),
+            kv_cache_dtype: "auto".to_string(),
         }
     }
 
@@ -916,6 +924,47 @@ mod hy4_tests {
         let (rows, _) = e.hash(0, 4, &[9]);
         let r1 = (4u64 * 3) ^ (9 * 5);
         assert_eq!(rows[0], (r1 % 1000 + 10) as u32);
+    }
+}
+
+/// Numeric storage format for the paged KV cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum KvDtype {
+    /// Backend default (FP32 for standard attention, FP16 for MLA unless overridden
+    /// via `LK_KV_DTYPE` / `LK_KV_F32`).
+    #[default]
+    Auto,
+    /// Full-precision FP32 KV cache (exact reference).
+    F32,
+    /// Half-precision FP16 KV cache.
+    F16,
+    /// Grouped-64 symmetric INT8 KV cache (+ FP16 RoPE tail for MLA).
+    Int8,
+}
+
+impl KvDtype {
+    /// Parse a CLI or config string (`"auto"`, `"f32"`, `"f16"`, `"int8"`).
+    pub fn parse(s: &str) -> crate::Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "f32" | "fp32" | "float32" => Ok(Self::F32),
+            "f16" | "fp16" | "float16" => Ok(Self::F16),
+            "int8" | "i8" | "q8" | "q8_0" => Ok(Self::Int8),
+            other => Err(crate::EngineError::InvalidArgument(format!(
+                "unsupported kv cache dtype '{other}' (expected auto, f32, f16, or int8)"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for KvDtype {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::F32 => f.write_str("f32"),
+            Self::F16 => f.write_str("f16"),
+            Self::Int8 => f.write_str("int8"),
+        }
     }
 }
 

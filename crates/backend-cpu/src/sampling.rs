@@ -17,30 +17,104 @@ pub fn argmax(row: &[f32]) -> u32 {
 }
 
 /// Sample one token id from `row`.
+///
+/// Exact order: `top_k` (if > 0) -> temperature scaling -> `top_p` nucleus
+/// truncation (if < 1.0) -> multinomial draw.
 pub fn sample(row: &[f32], params: &SamplingParams, rng: &mut SmallRng) -> u32 {
-    if params.is_greedy() {
+    if params.is_greedy() || params.top_k == 1 {
         return argmax(row);
     }
+    let temp = params.temperature.max(1e-6);
+    let inv_t = 1.0f32 / temp;
+
+    // Fast path: pure temperature + top_p without sorting the entire vocab.
+    if params.top_k == 0 && params.top_p < 1.0 && row.len() > 2048 {
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        if !max.is_finite() {
+            return 0;
+        }
+        let mut total_mass = 0.0f64;
+        for &v in row {
+            let dz = (max - v) * inv_t;
+            if dz < 80.0 {
+                total_mass += (-dz).exp() as f64;
+            }
+        }
+        if total_mass <= 0.0 {
+            return argmax(row);
+        }
+        // Any token with p_i >= 1/2048: by pigeonhole, at most 2048 tokens qualify.
+        // If their mass already covers `top_p`, sorting only them is 100% exact.
+        let cutoff = total_mass / 2048.0;
+        let mut cands: Vec<(usize, f32, f32)> = Vec::with_capacity(256);
+        let mut kept_mass = 0.0f64;
+        for (i, &v) in row.iter().enumerate() {
+            let dz = (max - v) * inv_t;
+            if dz < 80.0 {
+                let w = (-dz).exp();
+                if (w as f64) >= cutoff {
+                    cands.push((i, v, w));
+                    kept_mass += w as f64;
+                }
+            }
+        }
+        if kept_mass >= (params.top_p as f64) * total_mass * (1.0 + 1e-6) && !cands.is_empty() {
+            cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut cum = 0.0f64;
+            let mut keep = cands.len();
+            for (i, &(_, _, w)) in cands.iter().enumerate() {
+                cum += w as f64;
+                if cum / total_mass > params.top_p as f64 {
+                    keep = i + 1;
+                    break;
+                }
+            }
+            let r = (rng.next_f32() as f64) * cum;
+            let mut acc = 0.0f64;
+            for &(idx, _, w) in &cands[..keep] {
+                acc += w as f64;
+                if acc >= r {
+                    return idx as u32;
+                }
+            }
+            return cands[keep - 1].0 as u32;
+        }
+    }
+
     let mut candidates: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
     if params.top_k > 0 && params.top_k < candidates.len() {
         // partial sort: keep the k largest
-        candidates.select_nth_unstable_by(params.top_k - 1, |a, b| b.1.total_cmp(&a.1));
+        candidates.select_nth_unstable_by(params.top_k - 1, |a, b| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
         candidates.truncate(params.top_k);
     }
     if params.top_p < 1.0 {
-        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let max = candidates[0].1;
-        let exp: f32 = candidates.iter().map(|(_, v)| (v - max).exp()).sum();
-        let mut cum = 0f32;
+        let weights: Vec<f32> = candidates
+            .iter()
+            .map(|(_, v)| ((v - max) * inv_t).exp())
+            .collect();
+        let total: f64 = weights.iter().map(|&w| w as f64).sum();
+        let mut cum = 0.0f64;
         let mut keep = candidates.len();
-        for (i, (_, v)) in candidates.iter().enumerate() {
-            cum += (v - max).exp() / exp;
-            if cum > params.top_p {
+        for (i, &w) in weights.iter().enumerate() {
+            cum += w as f64;
+            if cum / total > params.top_p as f64 {
                 keep = i + 1;
                 break;
             }
         }
-        candidates.truncate(keep);
+        let r = (rng.next_f32() as f64) * cum;
+        let mut acc = 0.0f64;
+        for (&(idx, _), &w) in candidates[..keep].iter().zip(&weights[..keep]) {
+            acc += w as f64;
+            if acc >= r {
+                return idx as u32;
+            }
+        }
+        return candidates[keep - 1].0 as u32;
     }
     let max = candidates
         .iter()
@@ -48,15 +122,15 @@ pub fn sample(row: &[f32], params: &SamplingParams, rng: &mut SmallRng) -> u32 {
         .fold(f32::NEG_INFINITY, f32::max);
     let weights: Vec<f32> = candidates
         .iter()
-        .map(|(_, v)| ((v - max) / params.temperature).exp())
+        .map(|(_, v)| ((v - max) * inv_t).exp())
         .collect();
-    let sum: f32 = weights.iter().sum();
-    let r = rng.next_f32() * sum;
-    let mut acc = 0f32;
-    for ((idx, _), w) in candidates.iter().zip(&weights) {
-        acc += w;
+    let sum: f64 = weights.iter().map(|&w| w as f64).sum();
+    let r = (rng.next_f32() as f64) * sum;
+    let mut acc = 0.0f64;
+    for (&(idx, _), &w) in candidates.iter().zip(&weights) {
+        acc += w as f64;
         if acc >= r {
-            return *idx as u32;
+            return idx as u32;
         }
     }
     candidates[candidates.len() - 1].0 as u32

@@ -45,30 +45,42 @@ pub struct Tokenizer {
 pub struct ChatMessage {
     pub role: String,
     pub content: serde_json::Value,
-    pub reasoning_content: Option<String>,
 }
 
-/// Optional controls forwarded into chat templates that support thinking /
-/// reasoning modes (e.g. Qwen `enable_thinking`, Hy4 `reasoning_effort`).
+/// Optional chat-template rendering inputs (tools, thinking mode, extra kwargs).
 #[derive(Clone, Debug, Default)]
 pub struct ChatTemplateOptions {
+    pub add_generation_prompt: bool,
+    pub tools: Option<Vec<serde_json::Value>>,
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
+    pub preserved_thinking: Option<bool>,
+    pub extra_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
-/// Known special `(open, close)` think-tag pairs across reasoning models.
-const THINK_TAG_PAIRS: &[(&str, &str)] = &[
-    ("<think:opensource>", "</think:opensource>"),
-    ("<think>", "</think>"),
-    ("<thought>", "</thought>"),
-    ("<|thought|>", "<|/thought|>"),
-    ("<|channel>thought", "<channel|>"),
-    ("<|content_thinking|>", "<|end_message|>"),
-    ("<|begin_of_thought|>", "<|end_of_thought|>"),
-];
+/// Structural tag dialect detected from the model's chat template.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChatDialect {
+    /// Tencent Hy4-flash (`<think{suffix}>`, `</think{suffix}>`, `<tool_calls{suffix}>`, ...).
+    Hy4Flash { suffix: String },
+    /// Standard `<think>`/`</think>` and `<tool_call>`/`</tool_call>` (Qwen4/Qwen3/DeepSeek/generic).
+    Standard,
+}
 
-fn is_hy4_reasoning_template(tpl: &str) -> bool {
-    tpl.contains("reasoning_effort") && tpl.contains("no_think")
+impl ChatDialect {
+    pub fn think_open(&self) -> String {
+        match self {
+            ChatDialect::Hy4Flash { suffix } => format!("<think{suffix}>"),
+            ChatDialect::Standard => "<think>".into(),
+        }
+    }
+
+    pub fn think_close(&self) -> String {
+        match self {
+            ChatDialect::Hy4Flash { suffix } => format!("</think{suffix}>"),
+            ChatDialect::Standard => "</think>".into(),
+        }
+    }
 }
 
 impl Tokenizer {
@@ -246,93 +258,101 @@ impl Tokenizer {
             .map_err(TokenizerError::Tokenizer)
     }
 
-    /// If the vocabulary defines a known special `(open, close)` think-tag pair,
-    /// return their token IDs. Used to separate reasoning tokens from visible
-    /// content before `skip_special_tokens` strips control tokens.
-    pub fn think_token_ids(&self) -> Option<(u32, u32)> {
-        for &(open, close) in THINK_TAG_PAIRS {
-            if let (Some(o), Some(c)) =
-                (self.inner.token_to_id(open), self.inner.token_to_id(close))
-            {
-                return Some((o, c));
-            }
+    /// Detect the structural tag dialect from the model's chat template.
+    pub fn chat_dialect(&self) -> ChatDialect {
+        let Some(tpl) = &self.chat_template else {
+            return ChatDialect::Standard;
+        };
+        if let Some(suffix) = extract_hy4_suffix(tpl) {
+            return ChatDialect::Hy4Flash { suffix };
+        }
+        if tpl.contains("<｜hy_start") || tpl.contains("<think:opensource>") {
+            return ChatDialect::Hy4Flash {
+                suffix: ":opensource".into(),
+            };
+        }
+        ChatDialect::Standard
+    }
+
+    /// Supported `reasoning_effort` values advertised by `/v1/models` when the
+    /// chat template accepts effort tiers.
+    pub fn supported_reasoning_efforts(&self) -> Option<&'static [&'static str]> {
+        let tpl = self.chat_template.as_deref()?;
+        if matches!(self.chat_dialect(), ChatDialect::Hy4Flash { .. })
+            || (tpl.contains("reasoning_effort") && tpl.contains("no_think"))
+        {
+            return Some(&["none", "high", "max"]);
+        }
+        if tpl.contains("'xhigh'") && tpl.contains("'off'") {
+            return Some(&["off", "low", "medium", "high", "xhigh"]);
         }
         None
     }
 
-    /// Returns true when the tokenized generation prompt leaves a think block
-    /// open at the end (e.g. Hy4's `<think:opensource>` or Qwen's `<think>\n`).
-    /// Only trailing whitespace tokens after the open tag are skipped so a user
-    /// message mentioning the literal tag cannot false-trigger thinking mode.
-    pub fn prompt_starts_in_thinking(&self, prompt_tokens: &[u32]) -> bool {
-        let Some((open_id, close_id)) = self.think_token_ids() else {
-            return false;
-        };
-        for &id in prompt_tokens.iter().rev() {
-            if id == open_id {
-                return true;
-            }
-            if id == close_id {
-                return false;
-            }
-            let piece = self.decode(&[id], false).unwrap_or_default();
-            if piece.is_empty() || !piece.chars().all(char::is_whitespace) {
-                return false;
-            }
+    /// True when the rendered prompt ends with an open thinking tag (so model
+    /// generation begins inside reasoning rather than final content).
+    pub fn prompt_opens_thinking(&self, rendered_prompt: &str) -> bool {
+        let trimmed = rendered_prompt.trim_end();
+        let dialect = self.chat_dialect();
+        if trimmed.ends_with(&dialect.think_open()) {
+            return true;
+        }
+        if matches!(dialect, ChatDialect::Standard) {
+            const EXTRA_OPEN_TAGS: &[&str] = &[
+                "<thought>",
+                "<|thought|>",
+                "<|channel>thought",
+                "<|content_thinking|>",
+                "<|begin_of_thought|>",
+            ];
+            return EXTRA_OPEN_TAGS.iter().any(|tag| trimmed.ends_with(tag));
         }
         false
     }
 
-    /// Advertised reasoning effort levels (OpenAI / launcher vocabulary) when
-    /// the model's chat template supports explicit effort tiers.
-    pub fn supported_reasoning_efforts(&self) -> Option<&'static [&'static str]> {
-        let tpl = self.chat_template.as_deref()?;
-        if is_hy4_reasoning_template(tpl) {
-            Some(&["none", "high", "max"])
-        } else {
-            None
-        }
-    }
-
-    /// Apply the chat template to a list of messages with default options.
+    /// Apply the chat template to a list of messages.
     pub fn apply_chat_template(
         &self,
         messages: &[ChatMessage],
         add_generation_prompt: bool,
     ) -> Result<String, TokenizerError> {
+        let raw: Vec<serde_json::Value> = messages
+            .iter()
+            .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+            .collect();
         self.apply_chat_template_with_options(
-            messages,
-            add_generation_prompt,
-            &ChatTemplateOptions::default(),
+            &raw,
+            &ChatTemplateOptions {
+                add_generation_prompt,
+                ..Default::default()
+            },
         )
     }
 
-    /// Apply the chat template to a list of messages with optional thinking controls.
+    /// Apply the chat template with full OpenAI/Anthropic message JSON objects
+    /// (including `tool_calls`, `tool_call_id`, `reasoning_content`), `tools`,
+    /// `reasoning_effort`, `enable_thinking`, and extra template kwargs.
     pub fn apply_chat_template_with_options(
         &self,
-        messages: &[ChatMessage],
-        add_generation_prompt: bool,
-        opts: &ChatTemplateOptions,
+        messages: &[serde_json::Value],
+        options: &ChatTemplateOptions,
     ) -> Result<String, TokenizerError> {
         let Some(tpl) = &self.chat_template else {
             // minimal fallback that works for most chat models
             let mut out = String::new();
             for m in messages {
-                out.push_str(&format!(
-                    "<|im_start|>{}\n{}<|im_end|>\n",
-                    m.role,
-                    m.content.as_str().unwrap_or("")
-                ));
+                let role = m.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+                let content = m.get("content").and_then(|v| v.as_str()).unwrap_or("");
+                out.push_str(&format!("<|im_start|>{role}\n{content}<|im_end|>\n"));
             }
-            if add_generation_prompt {
+            if options.add_generation_prompt {
                 out.push_str("<|im_start|>assistant\n");
             }
             return Ok(out);
         };
-        let hy4_tpl = is_hy4_reasoning_template(tpl);
         let mut env = minijinja::Environment::new();
-        let tpl = rewrite_format_calls(&rewrite_get_calls(&rewrite_generation_tags(tpl)));
-        env.add_template("chat", &tpl)
+        let tpl_rewritten = rewrite_format_calls(&rewrite_get_calls(&rewrite_generation_tags(tpl)));
+        env.add_template("chat", &tpl_rewritten)
             .map_err(|e| TokenizerError::Template(e.to_string()))?;
         // `map.get(key[, default])` of HF templates, rewritten to a call
         env.add_function(
@@ -365,30 +385,174 @@ impl Tokenizer {
             let _ = fmt;
             now.to_string()
         });
-        let messages: Vec<serde_json::Value> = messages
-            .iter()
-            .map(|m| {
-                let mut obj = serde_json::Map::new();
-                obj.insert("role".into(), serde_json::Value::String(m.role.clone()));
-                obj.insert("content".into(), m.content.clone());
-                if let Some(r) = &m.reasoning_content {
-                    if !r.is_empty() {
-                        obj.insert(
-                            "reasoning_content".into(),
-                            serde_json::Value::String(r.clone()),
-                        );
+        // Override `tojson` so HF templates using `tojson(ensure_ascii=False)` or
+        // `tojson(indent=2)` render cleanly instead of failing on unknown kwargs.
+        env.add_filter(
+            "tojson",
+            |val: minijinja::Value,
+             kwargs: minijinja::value::Kwargs|
+             -> Result<String, minijinja::Error> {
+                let ensure_ascii: Option<bool> = kwargs.get("ensure_ascii").ok().flatten();
+                let indent: Option<minijinja::Value> = kwargs.get("indent").ok().flatten();
+                let json_val = serde_json::to_value(&val).map_err(|e| {
+                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+                })?;
+                let pretty = match indent {
+                    Some(v) if v.is_true() => true,
+                    Some(v) if v.as_i64().is_some_and(|n| n > 0) => true,
+                    _ => false,
+                };
+                let mut s = if pretty {
+                    serde_json::to_string_pretty(&json_val)
+                } else {
+                    serde_json::to_string(&json_val)
+                }
+                .map_err(|e| {
+                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+                })?;
+                if ensure_ascii == Some(true) {
+                    s = escape_json_non_ascii(&s);
+                }
+                Ok(s)
+            },
+        );
+        // Python dict & string method compatibility for Jinja2 HF templates.
+        env.set_unknown_method_callback(|_state, value, method, args| {
+            use minijinja::{Error, ErrorKind, Value};
+            match value.kind() {
+                minijinja::value::ValueKind::Map => match method {
+                    "items" => {
+                        let mut out = Vec::new();
+                        if let Ok(iter) = value.try_iter() {
+                            for k in iter {
+                                let v = value.get_item(&k).unwrap_or(Value::UNDEFINED);
+                                out.push(Value::from(vec![k, v]));
+                            }
+                        }
+                        Ok(Value::from(out))
+                    }
+                    "keys" => {
+                        let out: Vec<Value> =
+                            value.try_iter().map(|it| it.collect()).unwrap_or_default();
+                        Ok(Value::from(out))
+                    }
+                    "values" => {
+                        let mut out = Vec::new();
+                        if let Ok(iter) = value.try_iter() {
+                            for k in iter {
+                                out.push(value.get_item(&k).unwrap_or(Value::UNDEFINED));
+                            }
+                        }
+                        Ok(Value::from(out))
+                    }
+                    "get" => {
+                        let k = args.first().cloned().unwrap_or(Value::UNDEFINED);
+                        let default = args.get(1).cloned().unwrap_or_else(|| Value::from(()));
+                        let found = k
+                            .as_str()
+                            .and_then(|name| value.get_attr(name).ok())
+                            .filter(|x| !x.is_undefined())
+                            .or_else(|| value.get_item(&k).ok().filter(|x| !x.is_undefined()));
+                        Ok(found.unwrap_or(default))
+                    }
+                    _ => Err(Error::from(ErrorKind::UnknownMethod)),
+                },
+                minijinja::value::ValueKind::String => {
+                    let s = value.as_str().unwrap_or("");
+                    match method {
+                        "strip" => {
+                            let res = match args.first().and_then(|a| a.as_str()) {
+                                Some(chars) => s.trim_matches(|c| chars.contains(c)),
+                                None => s.trim(),
+                            };
+                            Ok(Value::from(res))
+                        }
+                        "lstrip" => {
+                            let res = match args.first().and_then(|a| a.as_str()) {
+                                Some(chars) => s.trim_start_matches(|c| chars.contains(c)),
+                                None => s.trim_start(),
+                            };
+                            Ok(Value::from(res))
+                        }
+                        "rstrip" => {
+                            let res = match args.first().and_then(|a| a.as_str()) {
+                                Some(chars) => s.trim_end_matches(|c| chars.contains(c)),
+                                None => s.trim_end(),
+                            };
+                            Ok(Value::from(res))
+                        }
+                        "startswith" => {
+                            let pat = args.first().cloned().unwrap_or(Value::UNDEFINED);
+                            let matched = if let Some(p) = pat.as_str() {
+                                s.starts_with(p)
+                            } else if let Ok(iter) = pat.try_iter() {
+                                iter.filter_map(|x| x.as_str().map(str::to_string))
+                                    .any(|p| s.starts_with(&p))
+                            } else {
+                                false
+                            };
+                            Ok(Value::from(matched))
+                        }
+                        "endswith" => {
+                            let pat = args.first().cloned().unwrap_or(Value::UNDEFINED);
+                            let matched = if let Some(p) = pat.as_str() {
+                                s.ends_with(p)
+                            } else if let Ok(iter) = pat.try_iter() {
+                                iter.filter_map(|x| x.as_str().map(str::to_string))
+                                    .any(|p| s.ends_with(&p))
+                            } else {
+                                false
+                            };
+                            Ok(Value::from(matched))
+                        }
+                        "split" => {
+                            let parts: Vec<String> = match args.first().and_then(|a| a.as_str()) {
+                                Some(sep) => s.split(sep).map(str::to_string).collect(),
+                                None => s.split_whitespace().map(str::to_string).collect(),
+                            };
+                            Ok(Value::from(parts))
+                        }
+                        "replace" => {
+                            let from = args.first().and_then(|a| a.as_str()).unwrap_or("");
+                            let to = args.get(1).and_then(|a| a.as_str()).unwrap_or("");
+                            Ok(Value::from(s.replace(from, to)))
+                        }
+                        "lower" => Ok(Value::from(s.to_lowercase())),
+                        "upper" => Ok(Value::from(s.to_uppercase())),
+                        "format" => {
+                            let mut out = String::with_capacity(s.len());
+                            let mut rest = s;
+                            let mut idx = 0usize;
+                            while let Some(pos) = rest.find("{}") {
+                                out.push_str(&rest[..pos]);
+                                if let Some(arg) = args.get(idx) {
+                                    out.push_str(&arg.to_string());
+                                }
+                                idx += 1;
+                                rest = &rest[pos + 2..];
+                            }
+                            out.push_str(rest);
+                            Ok(Value::from(out))
+                        }
+                        _ => Err(Error::from(ErrorKind::UnknownMethod)),
                     }
                 }
-                serde_json::Value::Object(obj)
-            })
-            .collect();
-        let mut ctx = serde_json::Map::new();
-        ctx.insert("messages".into(), serde_json::Value::Array(messages));
-        ctx.insert(
-            "add_generation_prompt".into(),
-            serde_json::Value::Bool(add_generation_prompt),
+                _ => Err(Error::from(ErrorKind::UnknownMethod)),
+            }
+        });
+
+        let normalized_messages: Vec<serde_json::Value> =
+            messages.iter().map(normalize_template_message).collect();
+        let mut ctx_map = serde_json::Map::new();
+        ctx_map.insert(
+            "messages".into(),
+            serde_json::Value::Array(normalized_messages),
         );
-        ctx.insert(
+        ctx_map.insert(
+            "add_generation_prompt".into(),
+            serde_json::Value::Bool(options.add_generation_prompt),
+        );
+        ctx_map.insert(
             "bos_token".into(),
             serde_json::Value::String(
                 self.bos_token_id
@@ -396,7 +560,7 @@ impl Tokenizer {
                     .unwrap_or_default(),
             ),
         );
-        ctx.insert(
+        ctx_map.insert(
             "eos_token".into(),
             serde_json::Value::String(
                 self.eos_token_id
@@ -404,7 +568,7 @@ impl Tokenizer {
                     .unwrap_or_default(),
             ),
         );
-        ctx.insert(
+        ctx_map.insert(
             "pad_token".into(),
             serde_json::Value::String(
                 self.pad_token_id
@@ -412,46 +576,119 @@ impl Tokenizer {
                     .unwrap_or_default(),
             ),
         );
-        if hy4_tpl {
-            let mapped: Option<String> = if opts.enable_thinking == Some(false) {
-                Some("no_think".to_string())
-            } else if let Some(eff) = opts.reasoning_effort.as_deref() {
-                let norm = eff.trim().to_ascii_lowercase();
-                Some(match norm.as_str() {
-                    "none" | "off" | "no_think" | "disabled" | "false" => "no_think".to_string(),
-                    "max" | "xhigh" => "max".to_string(),
-                    "high" | "medium" | "low" | "minimal" | "on" | "enabled" | "true" => {
-                        "high".to_string()
-                    }
-                    _ => eff.to_string(),
-                })
-            } else if opts.enable_thinking == Some(true) {
-                Some("high".to_string())
-            } else {
-                None
-            };
-            if let Some(val) = mapped {
-                ctx.insert("reasoning_effort".into(), serde_json::Value::String(val));
-            }
-        } else {
-            if let Some(et) = opts.enable_thinking {
-                ctx.insert("enable_thinking".into(), serde_json::Value::Bool(et));
-            } else if let Some(eff) = opts.reasoning_effort.as_deref() {
-                if matches!(
-                    eff.trim().to_ascii_lowercase().as_str(),
-                    "none" | "off" | "no_think" | "disabled"
-                ) {
-                    ctx.insert("enable_thinking".into(), serde_json::Value::Bool(false));
-                }
-            }
-            if let Some(eff) = &opts.reasoning_effort {
-                ctx.insert(
-                    "reasoning_effort".into(),
-                    serde_json::Value::String(eff.clone()),
-                );
+        if let Some(tools) = &options.tools {
+            if !tools.is_empty() {
+                ctx_map.insert("tools".into(), serde_json::Value::Array(tools.clone()));
             }
         }
-        let ctx = serde_json::Value::Object(ctx);
+
+        let dialect = self.chat_dialect();
+        let extra_enable_thinking = options
+            .extra_kwargs
+            .as_ref()
+            .and_then(|m| m.get("enable_thinking"))
+            .and_then(|v| v.as_bool());
+        let extra_reasoning_effort = options
+            .extra_kwargs
+            .as_ref()
+            .and_then(|m| m.get("reasoning_effort"))
+            .and_then(|v| v.as_str());
+        let eff_enable_thinking = options.enable_thinking.or(extra_enable_thinking);
+        let eff_reasoning_effort = options
+            .reasoning_effort
+            .as_deref()
+            .or(extra_reasoning_effort);
+        let mut normalized_effort_from_extra = false;
+        let mut normalized_thinking_from_extra = false;
+
+        match dialect {
+            ChatDialect::Hy4Flash { .. } => {
+                // Hy4-flash expects `reasoning_effort` in {"no_think", "high", "max"}
+                // and `preserved_thinking` (bool). Explicit `enable_thinking: false`
+                // takes precedence over `reasoning_effort` so Playground "off" always
+                // maps cleanly to `no_think`.
+                let eff = if eff_enable_thinking == Some(false) {
+                    Some("no_think".to_string())
+                } else if let Some(e) = eff_reasoning_effort {
+                    let trimmed = e.trim();
+                    Some(match trimmed.to_ascii_lowercase().as_str() {
+                        "none" | "off" | "no_think" | "disabled" | "false" => {
+                            "no_think".to_string()
+                        }
+                        "max" | "xhigh" => "max".to_string(),
+                        "low" | "medium" | "high" | "minimal" | "on" | "enabled" | "true" => {
+                            "high".to_string()
+                        }
+                        _ => trimmed.to_string(),
+                    })
+                } else if eff_enable_thinking == Some(true) {
+                    Some("high".to_string())
+                } else {
+                    None
+                };
+                if let Some(e) = eff {
+                    ctx_map.insert("reasoning_effort".into(), serde_json::Value::String(e));
+                }
+                normalized_effort_from_extra = true;
+                normalized_thinking_from_extra = true;
+                if let Some(p) = options.preserved_thinking {
+                    ctx_map.insert("preserved_thinking".into(), serde_json::Value::Bool(p));
+                }
+            }
+            ChatDialect::Standard => {
+                let qwen4_efforts = tpl.contains("'xhigh'") && tpl.contains("'off'");
+                if let Some(en) = eff_enable_thinking {
+                    ctx_map.insert("enable_thinking".into(), serde_json::Value::Bool(en));
+                    normalized_thinking_from_extra = true;
+                }
+                if let Some(e) = eff_reasoning_effort {
+                    let trimmed = e.trim();
+                    let lower = trimmed.to_ascii_lowercase();
+                    let is_off = matches!(
+                        lower.as_str(),
+                        "none" | "off" | "no_think" | "disabled" | "false"
+                    );
+                    if !qwen4_efforts && eff_enable_thinking.is_none() && is_off {
+                        ctx_map.insert("enable_thinking".into(), serde_json::Value::Bool(false));
+                    }
+                    let mapped = if qwen4_efforts {
+                        match lower.as_str() {
+                            "none" | "off" | "no_think" | "disabled" | "false" => "off".to_string(),
+                            "max" | "xhigh" => "xhigh".to_string(),
+                            "low" | "minimal" => "low".to_string(),
+                            "medium" | "high" | "on" | "enabled" | "true" => "high".to_string(),
+                            _ => trimmed.to_string(),
+                        }
+                    } else {
+                        trimmed.to_string()
+                    };
+                    // Avoid conflicting settings when enable_thinking=false
+                    if eff_enable_thinking != Some(false) || mapped == "off" {
+                        ctx_map
+                            .insert("reasoning_effort".into(), serde_json::Value::String(mapped));
+                    }
+                    normalized_effort_from_extra = true;
+                }
+                if let Some(p) = options.preserved_thinking {
+                    ctx_map.insert("preserve_thinking".into(), serde_json::Value::Bool(p));
+                    ctx_map.insert("preserved_thinking".into(), serde_json::Value::Bool(p));
+                }
+            }
+        }
+        // Apply remaining caller-supplied `chat_template_kwargs` without clobbering
+        // already dialect-normalized `enable_thinking` / `reasoning_effort` keys.
+        if let Some(extra) = &options.extra_kwargs {
+            for (k, v) in extra {
+                if k == "enable_thinking" && normalized_thinking_from_extra && v.is_boolean() {
+                    continue;
+                }
+                if k == "reasoning_effort" && normalized_effort_from_extra && v.is_string() {
+                    continue;
+                }
+                ctx_map.insert(k.clone(), v.clone());
+            }
+        }
+        let ctx = serde_json::Value::Object(ctx_map);
         let tmpl = env
             .get_template("chat")
             .map_err(|e| TokenizerError::Template(e.to_string()))?;
@@ -462,6 +699,83 @@ impl Tokenizer {
     fn token_text(&self, id: u32) -> String {
         self.decode(&[id], false).unwrap_or_default()
     }
+}
+
+/// Extract Hy4-flash's `HYTK` token suffix from `{%- set HYTK = ':opensource' %}`.
+fn extract_hy4_suffix(tpl: &str) -> Option<String> {
+    let idx = tpl.find("set HYTK")?;
+    let after = &tpl[idx + "set HYTK".len()..];
+    let eq = after.find('=')?;
+    let val = after[eq + 1..].trim_start();
+    let quote = val.chars().next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let rest = &val[1..];
+    let end = rest.find(quote)?;
+    Some(rest[..end].to_string())
+}
+
+/// Normalize a chat message before passing it into HF/Hy4/Qwen4 Jinja templates:
+/// OpenAI passes `tool_calls[].function.arguments` as a JSON string, whereas
+/// Jinja templates iterate `arguments.items()` expecting a JSON object.
+fn normalize_template_message(msg: &serde_json::Value) -> serde_json::Value {
+    let Some(obj) = msg.as_object() else {
+        return msg.clone();
+    };
+    let mut out = obj.clone();
+    // Accept OpenAI-compatible `reasoning` alias when `reasoning_content` is omitted.
+    if !out.contains_key("reasoning_content") {
+        if let Some(r) = out.get("reasoning").and_then(|v| v.as_str()) {
+            out.insert(
+                "reasoning_content".into(),
+                serde_json::Value::String(r.to_string()),
+            );
+        }
+    }
+    if let Some(tcs) = out.get_mut("tool_calls").and_then(|v| v.as_array_mut()) {
+        for tc in tcs {
+            if let Some(tc_obj) = tc.as_object_mut() {
+                if let Some(func) = tc_obj.get_mut("function").and_then(|v| v.as_object_mut()) {
+                    if let Some(serde_json::Value::String(s)) = func.get("arguments") {
+                        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                            if parsed.is_object() {
+                                func.insert("arguments".into(), parsed);
+                            }
+                        } else if s.trim().is_empty() {
+                            func.insert(
+                                "arguments".into(),
+                                serde_json::Value::Object(serde_json::Map::new()),
+                            );
+                        }
+                    }
+                } else if let Some(serde_json::Value::String(s)) = tc_obj.get("arguments") {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                        if parsed.is_object() {
+                            tc_obj.insert("arguments".into(), parsed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    serde_json::Value::Object(out)
+}
+
+/// Escape non-ASCII characters in a JSON string as `\uXXXX` (for `tojson(ensure_ascii=True)`).
+fn escape_json_non_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
 }
 
 /// Rewrite `expr.get(a, b)` into `get(expr, a, b)`: minijinja maps have no
@@ -746,185 +1060,6 @@ mod tests {
         assert!(text.contains("Once upon a time"), "{text}");
         assert!(text.contains("little girl"), "{text}");
     }
-
-    fn synthetic_bpe_tokenizer(extra_special: &[&str], chat_template: Option<&str>) -> Tokenizer {
-        let mut tokens: Vec<String> = vec!["<unk>".into(), "<s>".into(), "</s>".into()];
-        let mut token_types: Vec<i32> = vec![2, 3, 3];
-        // Add single-byte tokens for ASCII + newlines so simple strings encode cleanly.
-        for b in [
-            "a", "b", "c", "h", "i", "o", "u", "s", "e", "r", "t", "n", " ", "Ċ", "H", ":",
-        ] {
-            tokens.push(b.into());
-            token_types.push(1);
-        }
-        for &sp in extra_special {
-            tokens.push(sp.into());
-            token_types.push(4);
-        }
-        let meta = gguf::TokenizerMeta {
-            model: "gpt2".into(),
-            tokens,
-            scores: Vec::new(),
-            token_types,
-            merges: Vec::new(),
-            pre: Some("hy_v4".into()),
-            bos_token_id: Some(1),
-            eos_token_id: Some(2),
-            pad_token_id: None,
-            add_bos: false,
-            add_eos: false,
-            chat_template: chat_template.map(str::to_string),
-        };
-        Tokenizer::from_gguf(&meta, "synthetic").unwrap()
-    }
-
-    #[test]
-    fn hy4_think_tokens_and_template_options() {
-        let tpl = concat!(
-            "{%- set HYTK = ':opensource' -%}",
-            "{%- set think_begin = '<think{}>'.format(HYTK) -%}",
-            "{%- set think_end = '</think{}>'.format(HYTK) -%}",
-            "{%- if not reasoning_effort is defined -%}{%- set reasoning_effort = 'high' -%}",
-            "{%- elif reasoning_effort not in ['max', 'high', 'no_think'] -%}",
-            "{{- raise_exception('bad effort: ' ~ reasoning_effort) -}}{%- endif -%}",
-            "mode:{{ reasoning_effort }}|",
-            "{%- for m in messages -%}{{ m.role }}:{{ m.content }}",
-            "{%- if m.reasoning_content is defined -%}[R:{{ m.reasoning_content }}]{%- endif -%}|",
-            "{%- endfor -%}",
-            "{%- if add_generation_prompt -%}",
-            "{%- if reasoning_effort == 'no_think' -%}{{ think_begin }}{{ think_end }}",
-            "{%- else -%}{{ think_begin }}{%- endif -%}",
-            "{%- endif -%}",
-        );
-        let tok =
-            synthetic_bpe_tokenizer(&["<think:opensource>", "</think:opensource>"], Some(tpl));
-        let (open_id, close_id) = tok.think_token_ids().expect("Hy4 think pair detected");
-        assert_ne!(open_id, close_id);
-        assert_eq!(
-            tok.supported_reasoning_efforts(),
-            Some(&["none", "high", "max"][..])
-        );
-
-        let msgs = [ChatMessage {
-            role: "user".into(),
-            content: serde_json::Value::String("hi".into()),
-            reasoning_content: None,
-        }];
-
-        // Default -> high -> ends with open <think:opensource>
-        let p_def = tok.apply_chat_template(&msgs, true).unwrap();
-        assert!(p_def.starts_with("mode:high|"), "{p_def}");
-        assert!(p_def.ends_with("<think:opensource>"), "{p_def}");
-        let ids_def = tok.encode(&p_def, false).unwrap();
-        assert!(tok.prompt_starts_in_thinking(&ids_def));
-
-        // Playground "off" sends enable_thinking=false + reasoning_effort="none"
-        let p_off = tok
-            .apply_chat_template_with_options(
-                &msgs,
-                true,
-                &ChatTemplateOptions {
-                    enable_thinking: Some(false),
-                    reasoning_effort: Some("none".into()),
-                },
-            )
-            .unwrap();
-        assert!(p_off.starts_with("mode:no_think|"), "{p_off}");
-        assert!(
-            p_off.ends_with("<think:opensource></think:opensource>"),
-            "{p_off}"
-        );
-        let ids_off = tok.encode(&p_off, false).unwrap();
-        assert!(!tok.prompt_starts_in_thinking(&ids_off));
-
-        // Playground "max" sends enable_thinking=true + reasoning_effort="max"
-        let p_max = tok
-            .apply_chat_template_with_options(
-                &msgs,
-                true,
-                &ChatTemplateOptions {
-                    enable_thinking: Some(true),
-                    reasoning_effort: Some("max".into()),
-                },
-            )
-            .unwrap();
-        assert!(p_max.starts_with("mode:max|"), "{p_max}");
-        assert!(p_max.ends_with("<think:opensource>"), "{p_max}");
-
-        // Invalid effort fails closed via raise_exception
-        let err = tok.apply_chat_template_with_options(
-            &msgs,
-            true,
-            &ChatTemplateOptions {
-                enable_thinking: None,
-                reasoning_effort: Some("invalid_level".into()),
-            },
-        );
-        assert!(err.is_err());
-
-        // Assistant reasoning_content propagates into template context
-        let multi = [
-            ChatMessage {
-                role: "user".into(),
-                content: serde_json::Value::String("hi".into()),
-                reasoning_content: None,
-            },
-            ChatMessage {
-                role: "assistant".into(),
-                content: serde_json::Value::String("a".into()),
-                reasoning_content: Some("b".into()),
-            },
-        ];
-        let p_hist = tok.apply_chat_template(&multi, false).unwrap();
-        assert!(p_hist.contains("assistant:a[R:b]|"), "{p_hist}");
-    }
-
-    #[test]
-    fn qwen_think_prompt_whitespace_and_user_mention_guard() {
-        let tpl = concat!(
-            "{%- for m in messages -%}{{ m.role }}:{{ m.content }}\n{%- endfor -%}",
-            "{%- if add_generation_prompt -%}assistant:\n",
-            "{%- if enable_thinking is defined and not enable_thinking -%}",
-            "<think>\n</think>\n",
-            "{%- else -%}<think>\n{%- endif -%}{%- endif -%}",
-        );
-        let tok = synthetic_bpe_tokenizer(&["<think>", "</think>"], Some(tpl));
-        assert!(tok.think_token_ids().is_some());
-        assert_eq!(tok.supported_reasoning_efforts(), None);
-
-        let msgs = [ChatMessage {
-            role: "user".into(),
-            content: serde_json::Value::String("hi".into()),
-            reasoning_content: None,
-        }];
-        let p_on = tok
-            .apply_chat_template_with_options(
-                &msgs,
-                true,
-                &ChatTemplateOptions {
-                    enable_thinking: Some(true),
-                    reasoning_effort: None,
-                },
-            )
-            .unwrap();
-        assert!(tok.prompt_starts_in_thinking(&tok.encode(&p_on, false).unwrap()));
-
-        let p_off = tok
-            .apply_chat_template_with_options(
-                &msgs,
-                true,
-                &ChatTemplateOptions {
-                    enable_thinking: Some(false),
-                    reasoning_effort: None,
-                },
-            )
-            .unwrap();
-        assert!(!tok.prompt_starts_in_thinking(&tok.encode(&p_off, false).unwrap()));
-
-        // A user mentioning `<think>` followed by a non-thinking assistant prefix must NOT start in thinking.
-        let ids_user_mention = tok.encode("user:<think> assistant:", false).unwrap();
-        assert!(!tok.prompt_starts_in_thinking(&ids_user_mention));
-    }
 }
 
 #[cfg(test)]
@@ -939,5 +1074,360 @@ mod format_rewrite_tests {
             out,
             "{%- set a = '<｜hy_start' ~ HYTK ~ '｜>' %}\n{%- set b = 'x' ~ HYTK ~ '' -%}\nplain .format( text\n"
         );
+    }
+
+    fn dummy_tokenizer(chat_template: Option<String>) -> Tokenizer {
+        let mut vocab = ahash::AHashMap::new();
+        vocab.insert("<unk>".to_string(), 0u32);
+        let bpe = BPE::builder()
+            .vocab_and_merges(vocab, vec![])
+            .unk_token("<unk>".into())
+            .build()
+            .unwrap();
+        Tokenizer {
+            inner: HfTokenizer::new(ModelWrapper::BPE(bpe)),
+            bos_token_id: None,
+            eos_token_id: None,
+            pad_token_id: None,
+            add_bos: false,
+            chat_template,
+            model_name: "test".into(),
+        }
+    }
+
+    #[test]
+    fn hy4_template_tools_and_reasoning_modes() {
+        let tpl = r#"{%- set HYTK = ':opensource' %}
+{%- set think_begin = '<think{}>'.format(HYTK) %}
+{%- set think_end = '</think{}>'.format(HYTK) %}
+{%- if not reasoning_effort is defined %}{%- set reasoning_effort = 'high' %}{%- endif %}
+{%- macro tool_to_json(tool) -%}{{- '{' -}}{%- for k, v in tool.items() -%}{%- if not loop.first %}, {% endif -%}{{- '"' ~ k ~ '": ' ~ (v | tojson(ensure_ascii=False)) -}}{%- endfor -%}{{- '}' -}}{%- endmacro -%}
+{%- if tools -%}<tools>{%- for t in tools -%}{{- tool_to_json(t['function']) -}}{%- endfor -%}</tools>{%- endif -%}
+{%- for m in messages -%}
+{%- if m['role'] == 'assistant' and m['tool_calls'] is defined and m['tool_calls'] -%}
+{%- for tc in m['tool_calls'] -%}{{- tc['function']['name'] -}}{%- for k, v in tc['function']['arguments'].items() -%}|{{ k }}={{ v }}{%- endfor -%}{%- endfor -%}
+{%- else -%}[{{ m['role'] }}:{{ m['content'] }}]{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{%- if reasoning_effort == 'no_think' -%}{{- think_begin ~ think_end -}}{%- else -%}{{- think_begin -}}{%- endif -%}
+{%- endif -%}"#;
+        let tok = dummy_tokenizer(Some(tpl.to_string()));
+        assert_eq!(
+            tok.chat_dialect(),
+            ChatDialect::Hy4Flash {
+                suffix: ":opensource".into()
+            }
+        );
+
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "東京の天気",
+                "parameters": {"type": "object"}
+            }
+        })];
+        let msgs = vec![
+            serde_json::json!({"role": "user", "content": "hi"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\": \"Tokyo\"}"}
+                }]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "call_1", "content": "sunny"}),
+        ];
+
+        // Default thinking on: opens <think:opensource>, renders Japanese tool description cleanly,
+        // and parses stringified JSON tool_call arguments into a map for `.items()`.
+        let rendered = tok
+            .apply_chat_template_with_options(
+                &msgs,
+                &ChatTemplateOptions {
+                    add_generation_prompt: true,
+                    tools: Some(tools.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(rendered.contains("東京の天気"), "{rendered}");
+        assert!(rendered.contains("get_weather|city=Tokyo"), "{rendered}");
+        assert!(tok.prompt_opens_thinking(&rendered), "{rendered}");
+
+        // enable_thinking = false translates to reasoning_effort = "no_think" -> closes think tag
+        let no_think = tok
+            .apply_chat_template_with_options(
+                &msgs,
+                &ChatTemplateOptions {
+                    add_generation_prompt: true,
+                    tools: Some(tools),
+                    enable_thinking: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            no_think.ends_with("<think:opensource></think:opensource>"),
+            "{no_think}"
+        );
+        assert!(!tok.prompt_opens_thinking(&no_think), "{no_think}");
+    }
+
+    #[test]
+    fn real_hy4_and_qwen4_templates_render_with_tools_and_reasoning() {
+        // 1) Test against real Hy4-flash chat_template.jinja from .basalt pack if present.
+        let basalt_paths = [
+            "/home/suzuri/projects/llm-launcher/module/basalt/models/Hy4-flash-NVFP4.basalt",
+            "models/Hy4-flash-NVFP4.basalt",
+        ];
+        if let Some(p) = basalt_paths.iter().find(|p| Path::new(p).exists()) {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut f = std::fs::File::open(p).unwrap();
+            let mut hdr = vec![0u8; 65536];
+            f.read_exact(&mut hdr).unwrap();
+            let n_sec = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+            let mut tpl_str = None;
+            for i in 0..n_sec {
+                let at = 64 + i * 128;
+                let name = std::str::from_utf8(&hdr[at..at + 64])
+                    .unwrap_or("")
+                    .trim_end_matches('\0');
+                if name == "tokenizer/chat_template.jinja" {
+                    let off = u64::from_le_bytes(hdr[at + 64..at + 72].try_into().unwrap());
+                    let sz = u64::from_le_bytes(hdr[at + 72..at + 80].try_into().unwrap()) as usize;
+                    f.seek(SeekFrom::Start(off)).unwrap();
+                    let mut buf = vec![0u8; sz];
+                    f.read_exact(&mut buf).unwrap();
+                    tpl_str = Some(String::from_utf8(buf).unwrap());
+                    break;
+                }
+            }
+            if let Some(tpl) = tpl_str {
+                let tok = dummy_tokenizer(Some(tpl));
+                assert_eq!(
+                    tok.chat_dialect(),
+                    ChatDialect::Hy4Flash {
+                        suffix: ":opensource".into()
+                    }
+                );
+                let tools = vec![serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "天気を取得する",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"city": {"type": "string"}},
+                            "required": ["city"]
+                        }
+                    }
+                })];
+                let msgs = vec![
+                    serde_json::json!({"role": "system", "content": "Be helpful."}),
+                    serde_json::json!({"role": "user", "content": "Tokyo weather?"}),
+                    serde_json::json!({
+                        "role": "assistant",
+                        "content": "",
+                        "reasoning_content": "Need weather tool",
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": "{\"city\": \"Tokyo\"}"}
+                        }]
+                    }),
+                    serde_json::json!({"role": "tool", "tool_call_id": "call_1", "content": "22C sunny"}),
+                ];
+                let rendered = tok
+                    .apply_chat_template_with_options(
+                        &msgs,
+                        &ChatTemplateOptions {
+                            add_generation_prompt: true,
+                            tools: Some(tools.clone()),
+                            ..Default::default()
+                        },
+                    )
+                    .expect("real hy4 template render with tools");
+                assert!(
+                    rendered.contains("<｜hy_start:opensource｜>system"),
+                    "{rendered}"
+                );
+                assert!(rendered.contains("天気を取得する"), "{rendered}");
+                assert!(
+                    rendered.contains("<tool_call:opensource>get_weather"),
+                    "{rendered}"
+                );
+                assert!(
+                    rendered.contains("<arg_key:opensource>city</arg_key:opensource>"),
+                    "{rendered}"
+                );
+                assert!(
+                    rendered.contains("<arg_value:opensource>Tokyo</arg_value:opensource>"),
+                    "{rendered}"
+                );
+                assert!(
+                    rendered
+                        .contains("<tool_response:opensource>22C sunny</tool_response:opensource>"),
+                    "{rendered}"
+                );
+                assert!(tok.prompt_opens_thinking(&rendered), "{rendered}");
+
+                let no_think = tok
+                    .apply_chat_template_with_options(
+                        &msgs,
+                        &ChatTemplateOptions {
+                            add_generation_prompt: true,
+                            tools: Some(tools),
+                            enable_thinking: Some(false),
+                            ..Default::default()
+                        },
+                    )
+                    .expect("real hy4 template render no_think");
+                assert!(no_think.contains("reasoning_effort:no_think"), "{no_think}");
+                assert!(!tok.prompt_opens_thinking(&no_think), "{no_think}");
+            }
+        }
+        // 2) Test against real Qwen4 chat_template.jinja if present.
+        let qwen_tpl_path = Path::new("../../models/inspect/chat_template.jinja");
+        if qwen_tpl_path.exists() {
+            let tpl = std::fs::read_to_string(qwen_tpl_path).unwrap();
+            let tok = dummy_tokenizer(Some(tpl));
+            assert_eq!(tok.chat_dialect(), ChatDialect::Standard);
+            let tools = vec![serde_json::json!({
+                "type": "function",
+                "function": {"name": "calc", "parameters": {"type": "object"}}
+            })];
+            let msgs = vec![
+                serde_json::json!({"role": "user", "content": "1+1"}),
+                serde_json::json!({
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "easy",
+                    "tool_calls": [{
+                        "id": "c1",
+                        "type": "function",
+                        "function": {"name": "calc", "arguments": "{\"expr\": \"1+1\"}"}
+                    }]
+                }),
+                serde_json::json!({"role": "tool", "tool_call_id": "c1", "content": "2"}),
+            ];
+            let rendered = tok
+                .apply_chat_template_with_options(
+                    &msgs,
+                    &ChatTemplateOptions {
+                        add_generation_prompt: true,
+                        tools: Some(tools),
+                        ..Default::default()
+                    },
+                )
+                .expect("real qwen4 template render");
+            assert!(rendered.contains("<function=calc>"), "{rendered}");
+            assert!(tok.prompt_opens_thinking(&rendered), "{rendered}");
+        }
+    }
+
+    #[test]
+    fn effort_precedence_extra_kwargs_and_standard_guards() {
+        let hy4_tpl = concat!(
+            "{%- set HYTK = ':opensource' -%}",
+            "{%- set eff = reasoning_effort if reasoning_effort is defined else 'high' -%}",
+            "{%- if eff not in ['no_think', 'high', 'max'] -%}",
+            "{{ raise_exception('bad effort: ' ~ eff) }}",
+            "{%- endif -%}",
+            "mode:{{ eff }}|",
+            "{%- for m in messages -%}{{ m.role }}:{{ m.content }}",
+            "{%- if m.reasoning_content is defined -%}[R:{{ m.reasoning_content }}]{%- endif -%}|",
+            "{%- endfor -%}",
+            "{%- if add_generation_prompt -%}",
+            "{%- if eff == 'no_think' -%}<think:opensource></think:opensource>",
+            "{%- else -%}<think:opensource>{%- endif -%}{%- endif -%}",
+        );
+        let tok = dummy_tokenizer(Some(hy4_tpl.into()));
+        assert_eq!(
+            tok.supported_reasoning_efforts(),
+            Some(&["none", "high", "max"][..])
+        );
+        let msgs = vec![
+            serde_json::json!({"role": "user", "content": "hi"}),
+            serde_json::json!({"role": "assistant", "content": "ok", "reasoning": "plan"}),
+        ];
+        // enable_thinking=false wins over reasoning_effort="high"
+        let off = tok
+            .apply_chat_template_with_options(
+                &msgs,
+                &ChatTemplateOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: Some(false),
+                    reasoning_effort: Some("high".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(off.starts_with("mode:no_think|"), "{off}");
+        assert!(off.contains("assistant:ok[R:plan]|"), "{off}");
+        assert!(!tok.prompt_opens_thinking(&off));
+
+        // extra_kwargs reasoning_effort="none" is dialect-normalized rather than triggering raise_exception
+        let mut extra = serde_json::Map::new();
+        extra.insert("reasoning_effort".into(), serde_json::json!(" none "));
+        let off2 = tok
+            .apply_chat_template_with_options(
+                &msgs,
+                &ChatTemplateOptions {
+                    add_generation_prompt: true,
+                    extra_kwargs: Some(extra),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(off2.starts_with("mode:no_think|"), "{off2}");
+
+        // Invalid effort fails closed via raise_exception
+        let bad = tok.apply_chat_template_with_options(
+            &msgs,
+            &ChatTemplateOptions {
+                add_generation_prompt: true,
+                reasoning_effort: Some("invalid_level".into()),
+                ..Default::default()
+            },
+        );
+        assert!(bad.is_err());
+
+        // Non-Qwen4 Standard template: reasoning_effort="none" sets enable_thinking=false,
+        // and user literal `<think>` does not trigger prompt_opens_thinking.
+        let std_tpl = concat!(
+            "{%- for m in messages -%}{{ m.role }}:{{ m.content }}\n{%- endfor -%}",
+            "{%- if add_generation_prompt -%}assistant:\n",
+            "{%- if enable_thinking is defined and not enable_thinking -%}",
+            "<think>\n</think>\n",
+            "{%- else -%}<think>\n{%- endif -%}{%- endif -%}",
+        );
+        let std_tok = dummy_tokenizer(Some(std_tpl.into()));
+        assert_eq!(std_tok.supported_reasoning_efforts(), None);
+        let p_on = std_tok
+            .apply_chat_template_with_options(
+                &[serde_json::json!({"role": "user", "content": "hi"})],
+                &ChatTemplateOptions {
+                    add_generation_prompt: true,
+                    enable_thinking: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(std_tok.prompt_opens_thinking(&p_on));
+        let p_off = std_tok
+            .apply_chat_template_with_options(
+                &[serde_json::json!({"role": "user", "content": "hi"})],
+                &ChatTemplateOptions {
+                    add_generation_prompt: true,
+                    reasoning_effort: Some("none".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!std_tok.prompt_opens_thinking(&p_off));
+        assert!(!std_tok.prompt_opens_thinking("user:<think> assistant:"));
     }
 }

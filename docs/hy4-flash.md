@@ -1,7 +1,7 @@
 # Hy4-flash (`hy4flash`) — Basalt パックの並列推論実装
 
 Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NVFP4`, 148.5 GiB) から読み、
-本エンジンの High-Throughput エンジン (継続的バッチング) で動かす実装です。2026-12-14 時点の状態を示します。
+本エンジンの High-Throughput エンジン (継続的バッチング) で動かす実装です。2026-12-15 時点 (262,144 コンテキスト + grouped-64 int8 MLA KV 対応済み) の状態を示します。
 
 ## 1. 対象と目的
 
@@ -52,10 +52,10 @@ Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NV
 
 ## 4. GPU メモリ構成 / 実行方式 (RTX PRO 4000 Blackwell 24 GB × 2)
 
-* dense 重み (Q8_0 + F32 + BF16 head): 約 11 GiB 常駐 (GPU0)。KV は 14.6 KB / トークン。
+* dense 重み (Q8_0 + F32 + BF16 head): 約 11 GiB 常駐 (GPU0)。grouped-64 symmetric int8 MLA KV (`--kv int8`) により **262,144 コンテキストを約 2.23 GiB** (`kv_est_gib=2.23`) で収容。
 * **エキスパートティア**: GPU0 ローカル + **GPU1 compute peer** にホットエキスパートをインターリーブ配置
   (プロファイル `refs/basalt/data/profiles/hy4flash-42x512.prof` で事前充填、ランク減衰初期ヒート + 使用回数ベース置換)。
-  実測で local 3,359 + peer 6,152 = **9,511 スロット** (35.27 GiB 常駐、既定 `--vram-reserve-mib 1536`)。
+  実測で 8k FP32 KV 時 local 3,359 + peer 6,152 = **9,511 スロット** (35.27 GiB)、**262k int8 KV 時 local 3,172 + peer 6,152 = 9,324 スロット** (34.57 GiB 常駐、既定 `--vram-reserve-mib 1536`)。
 * **NUMA 厳密バインド staging**: `stage_experts_in_ram` で各ソケットスレッドに `MPOL_BIND` を張り、コピー直後に
   `POSIX_FADV_DONTNEED` で重複する 78 GiB の `experts` ファイルページキャッシュを解放。Node 0/1 各 39 GiB の
   ローカル配置を保証し、59 GiB の Engram テーブルの追い出しを防ぐ。
@@ -73,7 +73,8 @@ Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NV
 
 | 項目 | 従来 (lossless / tail-skip 8) | **最適化後 (lossless)** | **最適化後 (`--route-tail-skip 8`)** |
 | :-- | :-- | :-- | :-- |
-| decode, 1 ストリーム (128 tok 平均) | 26.5 tok/s / ~27.6 tok/s | **39.8 tok/s** (36.7–42.9, **+50%**) | **48.0 tok/s** (45.7–50.3, **+74%**) |
+| decode, 1 ストリーム (**262k + `--kv int8`**) | — | — | **53.62 tok/s** (262k int8 MLA KV 最適化後; 4,657 tok live sparse decode **~45.8 tok/s**; コールド HTTP 初回 128 tok ~42.7 tok/s, accept 60–63%, tier hit 82.2%) |
+| decode, 1 ストリーム (8k FP32 KV, 128 tok 平均) | 26.5 tok/s / ~27.6 tok/s | **39.8 tok/s** (36.7–42.9, **+50%**) | **48.0 tok/s** (45.7–50.3, **+74%**) |
 | decode, 4 ストリーム (4×96 tok) | 集計 35.1 tok/s (9.8/req) | **集計 60.5 tok/s** (17.1/req, **+72%**) | **集計 77.7 tok/s** (22.2/req, **+121%**) |
 | decode, 8 ストリーム (8×96 tok) | 集計 61.5 tok/s (8.2/req) / 77.6 | **集計 93.7 tok/s** (12.8/req, **+52%**) | **集計 123.6 tok/s** (17.3/req, **+59%**) |
 | TTFT (プロンプト 39–40 tok) | ~800 ms | **358–393 ms** | **364–438 ms** |
@@ -91,6 +92,7 @@ Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NV
    * 単一パス split-K `k_hy4_hc_dots_f32_sp4` + `norm_w` 融合 `k_hy4_hc_combine_norm` + `k_mul_sigmoid` + `k_hy4_add_rmsnorm_hc_post`（`routed_up + shared_out` 加算込み）で 1 ステップあたり 250+ カーネル起動と DRAM 往復を削減（全カーネル `STACK:0`）。
    * 低優先ストリーム上のゼロ PCIe `cp.async.bulk.prefetch.L2.global` (`k_l2_prefetch_bulk`, 16 MiB) で GPU0 の CPU 待ち時間に次層 attention 重みを 48 MiB L2 へ先読み（`LK_NO_L2_PREFETCH=1` で無効化可能）。
 5. **DFly2 2-bit Lloyd-Max `__dp4a` スクリーニング `argmax_linear` + 校正済み `DraftPolicy`**: 2-bit 索引で 1,024 候補へ絞り厳密 Q8_0 再スコア（2.7× 高速化、厳密 argmax 一致）。`DraftPolicy` に非均一高信頼度ビン・コールドスパイク耐性・古い窓の減衰・`effective_max_k` による動的 DFly2 ブロック幅縮小を導入。
+6. **262,144 コンテキスト + grouped-64 symmetric INT8 MLA KV (`--kv int8`) + SWA テールスナップショット + ハイブリッド最適化統合**: MLA 576 要素行を 64 要素グループ単位で対称 int8 量子化し、262k コンテキスト分の KV プールを ~2.23 GiB に圧縮（SWA 30 層リング KV バッファ + 128-bit prefix hash テールスナップショットでマルチターン Prefix Cache を維持、FP16 ページ化 sparse indexer プールを起動時先行確保、exact-BF16 ルーター、ホスト常駐 `token_embd`、層別初期ヒート、mapped pinned route doorbell + ゼロコピー CPU MoE doorbell リング、3-gram `SuffixDrafter`、`--pin-experts` 時デュアル GPU decode PCIe ハイブリッド分散をすべて統合）。単体 decode **53.62 tok/s** (`--route-tail-skip 8`)、4,657 トークンの live sparse-indexed decode で **~45.8 tok/s** を達成。HTTP スモークテスト (`/health`, `/v1/chat/completions`, `/v1/messages`, stream true/false) すべて通過。
 
 ### 検証ゲート
 
@@ -108,24 +110,10 @@ decode 窓限定で「わずかな精度と引き換えに miss エキスパー�
 * `--route-prior L` (`LK_ROUTE_PRIOR`): 駐留エキスパートの選択スコアに L を加算して top-k が駐留を優先
   （重みはルーター本来のまま）。`k_hy4_route_topk` で実装、decode/verify (t≤32) 限定、prefill は厳密ルーティング。
 
-実測（`--route-tail-skip 8`）: 単体 **45.7〜50.3 tok/s** (平均 **48.0 tok/s**)、4 ストリーム集計 **77.7 tok/s** (要求ごと **22.2 tok/s**)、8 ストリーム集計 **123.6 tok/s** (要求ごと **17.3 tok/s**)。
+実測（`--route-tail-skip 8`）: **262k + `--kv int8` 単体 53.62 tok/s** (4,657 tok live sparse ~45.8 tok/s)、8k FP32 KV 単体 45.7〜50.3 tok/s (平均 48.0 tok/s)、4 ストリーム集計 **77.7 tok/s** (要求ごと **22.2 tok/s**)、8 ストリーム集計 **123.6 tok/s** (要求ごと **17.3 tok/s**)。
 品質は維持（フランスの首都 greedy 完全一致）。
 
-**さらなる高速化の余地**: lossless 単体最大 42.9 tok/s (8 列 93.7 tok/s) / `--route-tail-skip 8` 単体最大 **50.3 tok/s** (4 列 77.7 / 8 列 **123.6 tok/s**) に到達（8K コンテキスト）。
-
-### 131K コンテキスト最適化 (2026-12-16 実測)
-
-長コンテキスト (`--context-len 131072 --kv-blocks 8192`) で GPU0 エキスパート枠を圧迫していた KV・重み消費および非 greedy 同期・層間バブルを解消する以下 5 項目を実装（全 CI ゲート・39/39 CUDA 単体テスト・`verify sched` `0.000e0`・`verify cross` `7.629e-6` PASS）:
-
-1. **SWA 30 層リング KV バッファ + 128-bit Prefix Hash テールスナップショット** (`LK_NO_SWA_RING=1` で無効化可)
-2. **FP8 E4M3 MLA KV (`656 B/行`, `--kv-cache-dtype fp8`) + FP16 Indexer KV + ホスト `token_embd` (`LK_GPU_EMBD=1`) + BF16 ルーター + 層別初期ヒート** → 131K 時 GPU0 空き VRAM `6.88 → 12.54 GiB` (+5.66 GiB)、常駐スロット `7,514 → 9,129` (local 2,977 + peer 6,152)、ヒット率 **89.4%**。
-3. **GPU 側厳密確率的検証カーネル (`k_verify_sample_rows`) + 増分 3-gram `SuffixDrafter`** (`--no-suffix-draft` / `LK_HOST_SAMPLE=1` で比較可): 非 greedy 時の全語彙 D2H・ホストソートを排除し、コード/反復では最大 7 ドラフト（窓幅 8）へ拡張。
-4. **Mapped Pinned Route Doorbell + ゼロバブル非同期 CPU→GPU MoE Join** (`LK_HY4_NO_DOORBELL=1` / `LK_HY4_NO_ASYNC_JOIN=1` で比較可): 毎層 `cpu_join` ホスト停止を `234 → 14 µs` へ削減（単独 A/B **+3.81 tok/s / +8.1%**）。
-5. **デュアル GPU decode PCIe ハイブリッド miss 分散** (`--no-decode-pcie-split` / `LK_DECODE_PCIE_SHARE`): `--pin-experts` によるゼロコピー DMA 有効時に自動発動。
-
-実測（131K / `--kv-blocks 8192 --kv-cache-dtype fp8`, 起動 18.6〜20.1 s, スワップ 0）:
-* `--route-tail-skip 8`: 単体 `T=0.7` **50.2〜54.0 tok/s**（SWA スナップショット再ヒット TTFT **43〜47 ms**）、コード/サフィックス `T=0.0` **56.8〜57.9 tok/s**、マルチターン **48.9〜54.0 tok/s**、4 並列集計 **71.6〜73.6 tok/s** (20〜25/req)。
-* `--route-tail-skip 0` (完全ロスレス): 単体 `T=0.7` **46.8 tok/s**、コード `T=0.0` **45.7 tok/s**、4 並列集計 **58.7 tok/s**。
+**さらなる高速化の余地**: 262k + int8 KV で単体 **53.62 tok/s** (lossless 8k 単体最大 42.9 / 8 列 93.7、`--route-tail-skip 8` 4 列 77.7 / 8 列 **123.6 tok/s**) に到達。残りの主律速は DDR4 側の非駐留エキスパート帯域および大バッチ時の NVFP4 `OMMA.SF.16864` テンソルコア MMA 化。
 
 ## 6. 使い方
 
@@ -133,17 +121,18 @@ decode 窓限定で「わずかな精度と引き換えに miss エキスパー�
 cargo build --release -p server --features cuda
 ./target/release/llm-server --model models/Hy4-flash-NVFP4.basalt --backend cuda --host-experts \
     --expert-profile refs/basalt/data/profiles/hy4flash-42x512.prof \
-    --context-len 131072 --kv-blocks 8192 --kv-cache-dtype fp8 --max-seqs 4 --route-tail-skip 8
+    --context-len 262144 --kv int8 --route-tail-skip 8 --max-seqs 8
 ```
 
-`--kv-cache-dtype auto|fp8|fp16|f32` (Hy4 CUDA 既定 `fp8`)、`--spec N` (投機ドラフト数、既定 5、0 で無効)、`--no-suffix-draft` (履歴 n-gram 投機無効)、`--no-decode-pcie-split` (decode PCIe 分散無効)、`--decode-prefill-tokens N` (decode 共存時の prefill チャンク上限、`--host-experts` 既定 16、0 で無制限)、`--decode-prefill-interval N` (decode 共存時の prefill 挿入間隔、既定 1、2 以上で間引きステップに DFly2 投機を維持)、`--route-tail-skip R` / `--route-prior L` (lossy decode routing、既定 off)、
-`--expert-slots N`、`--vram-reserve-mib`、`--no-stage-experts`、`--cpu-experts` / `--no-cpu-experts`、`--pin-experts`、
+`--kv auto|f32|f16|int8` (`--kv-cache-dtype` エイリアス、既定 `auto`、262k は `--kv int8` を指定)、`--spec N` (投機ドラフト数、既定 5、0 で無効)、`--no-suffix-draft`、`--decode-prefill-tokens` / `--decode-prefill-interval`、`--route-tail-skip R` / `--route-prior L` (lossy decode routing、既定 off)、
+`--expert-slots N`、`--vram-reserve-mib`、`--no-stage-experts`、`--cpu-experts` / `--no-cpu-experts`、`--no-decode-pcie-split`、`--pin-experts`、
 `LK_NO_PEER=1` (compute peer 無効)。CPU 参照は `--backend cpu`。
-速度優先の推奨: `--host-experts --kv-cache-dtype fp8 --route-tail-skip 8`（品質わずかにトレード）。
+速度優先の推奨: `--host-experts --context-len 262144 --kv int8 --route-tail-skip 8`（品質わずかにトレード）。
 
 ## 7. 未対応 / 既知の制限
 
 * vision (`vision/mmproj`) は読み込まない (DFly2 ドラフターは対応済み)。
+* KV は grouped-64 int8 (`--kv int8`) / FP16 / FP32 に対応済み（Basalt の `--kv fp8` 相当の FP8 KV は未実装）。
 * `--max-context` 1M は KV プール次第。indexer の選択はホスト側 (Rust、並列) で、prefill が長いとボトルネックになる。
 * ルーティングの softmax モード (`expert_gating_func = 1`) は実装済みだが実パックでは未検証。
 * compute peer は P2P が有効な 2 GPU 構成で動作。単一 GPU / P2P 不可の場合は自動的にローカルティアへフォールバック。
