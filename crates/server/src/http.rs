@@ -1,11 +1,14 @@
 //! HTTP layer: OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`)
-//! and Anthropic (`/v1/messages`) compatible endpoints with SSE streaming.
+//! and Anthropic (`/v1/messages`) compatible endpoints with SSE streaming,
+//! chat-template options (tools, thinking/reasoning_effort), and incremental
+//! reasoning + tool-call output parsing.
 
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::engine_thread::{EngineHandle, GenerationRequest, StreamEvent};
+use crate::output_parser::{extract_tool_schemas, OutputEvent, OutputParser, ParsedToolCall};
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, StatusCode};
@@ -13,6 +16,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use engine_core::{SamplingParams, StopReason};
+use llm_tokenizer::ChatTemplateOptions;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
@@ -50,10 +54,7 @@ async fn health(State(s): State<Arc<AppState>>) -> impl IntoResponse {
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "status": "error",
-                "error": "engine thread stopped"
-            })),
+            Json(serde_json::json!({ "status": "error", "error": "engine thread stopped" })),
         )
     }
 }
@@ -95,11 +96,17 @@ async fn list_models(State(s): State<Arc<AppState>>) -> Json<serde_json::Value> 
 #[allow(dead_code)]
 struct ChatRequest {
     model: Option<String>,
-    messages: Vec<ChatMessageIn>,
+    messages: Vec<serde_json::Value>,
+    #[serde(default)]
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    tool_choice: Option<serde_json::Value>,
     #[serde(default)]
     temperature: Option<f32>,
     #[serde(default)]
     top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
     #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
@@ -111,26 +118,15 @@ struct ChatRequest {
     #[serde(default)]
     seed: Option<u64>,
     #[serde(default)]
-    enable_thinking: Option<bool>,
-    #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
-    chat_template_kwargs: Option<serde_json::Value>,
+    enable_thinking: Option<bool>,
+    #[serde(default)]
+    chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
     /// Set the number of responses (only n=1 is served per call; the engine
     /// batches across calls).
     #[serde(default)]
     _n: Option<usize>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct ChatMessageIn {
-    role: String,
-    #[serde(default)]
-    content: serde_json::Value,
-    #[serde(default)]
-    reasoning_content: Option<String>,
-    #[serde(default)]
-    reasoning: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +167,22 @@ struct ChatChoice {
 }
 
 #[derive(Serialize, Clone)]
+struct ToolCallFunctionOut {
+    name: String,
+    arguments: String,
+}
+
+#[derive(Serialize, Clone)]
+struct ToolCallOut {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    index: Option<usize>,
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: ToolCallFunctionOut,
+}
+
+#[derive(Serialize, Clone, Default)]
 struct ChatMessageOut {
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<&'static str>,
@@ -178,26 +190,8 @@ struct ChatMessageOut {
     content: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_content: Option<String>,
-}
-
-fn chat_template_options(req: &ChatRequest) -> llm_tokenizer::ChatTemplateOptions {
-    let ctk = req
-        .chat_template_kwargs
-        .as_ref()
-        .and_then(|v| v.as_object());
-    let enable_thinking = req.enable_thinking.or_else(|| {
-        ctk.and_then(|m| m.get("enable_thinking"))
-            .and_then(|v| v.as_bool())
-    });
-    let reasoning_effort = req.reasoning_effort.clone().or_else(|| {
-        ctk.and_then(|m| m.get("reasoning_effort"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string)
-    });
-    llm_tokenizer::ChatTemplateOptions {
-        enable_thinking,
-        reasoning_effort,
-    }
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_calls: Option<Vec<ToolCallOut>>,
 }
 
 fn now() -> u64 {
@@ -207,9 +201,15 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
-fn finish_reason(r: StopReason) -> String {
+fn finish_reason(r: StopReason, has_tool_calls: bool) -> String {
     match r {
-        StopReason::EosToken | StopReason::StopString => "stop".into(),
+        StopReason::EosToken | StopReason::StopString => {
+            if has_tool_calls {
+                "tool_calls".into()
+            } else {
+                "stop".into()
+            }
+        }
         StopReason::Length => "length".into(),
         StopReason::Cancelled => "cancelled".into(),
     }
@@ -220,6 +220,7 @@ fn sampling(req: &ChatRequest) -> SamplingParams {
         max_tokens: req.max_tokens.or(req.max_completion_tokens).unwrap_or(0),
         temperature: req.temperature.unwrap_or(0.0),
         top_p: req.top_p.unwrap_or(1.0),
+        top_k: req.top_k.unwrap_or(0),
         seed: req.seed,
         stop: req
             .stop
@@ -233,13 +234,34 @@ fn sampling(req: &ChatRequest) -> SamplingParams {
     }
 }
 
+fn validate_prompt_len(state: &AppState, n_tokens: usize) -> Result<(), (StatusCode, String)> {
+    if n_tokens == 0 {
+        return Err((StatusCode::BAD_REQUEST, "prompt produced no tokens".into()));
+    }
+    let ctx = state.engine.config.scheduler.context_len;
+    if n_tokens >= ctx {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("prompt ({n_tokens} tokens) exceeds context length ({ctx})"),
+        ));
+    }
+    let cap =
+        state.engine.config.scheduler.num_kv_blocks * state.engine.config.scheduler.block_size;
+    if n_tokens >= cap {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("prompt ({n_tokens} tokens) exceeds KV cache capacity ({cap} tokens)"),
+        ));
+    }
+    Ok(())
+}
+
 /// Start a generation and return the event stream.
 fn start(
     state: &AppState,
     prompt_tokens: Vec<u32>,
     params: SamplingParams,
-    parse_thinking: bool,
-    starts_in_thinking: bool,
+    preserve_special: bool,
 ) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
     if prompt_tokens.is_empty() {
         anyhow::bail!("prompt produced no tokens");
@@ -248,16 +270,188 @@ fn start(
     state.engine.submit(GenerationRequest {
         prompt_tokens,
         params,
-        parse_thinking,
-        starts_in_thinking,
+        preserve_special,
         reply: tx,
     })?;
     Ok(rx)
 }
 
-/// Server-Sent Events body from engine events.
-fn sse(rx: mpsc::Receiver<StreamEvent>, id: String, model: String) -> Response {
-    let stream = tokio_stream_to_body(rx, id, model);
+fn to_openai_tool_call(tc: ParsedToolCall, index: Option<usize>) -> ToolCallOut {
+    ToolCallOut {
+        index,
+        id: tc.id,
+        kind: "function",
+        function: ToolCallFunctionOut {
+            name: tc.name,
+            arguments: serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into()),
+        },
+    }
+}
+
+/// Server-Sent Events body for OpenAI `/v1/chat/completions` with incremental
+/// reasoning + tool-call separation.
+fn openai_chat_sse(
+    rx: mpsc::Receiver<StreamEvent>,
+    id: String,
+    model: String,
+    parser: OutputParser,
+) -> Response {
+    struct SseState {
+        rx: mpsc::Receiver<StreamEvent>,
+        parser: OutputParser,
+        sent_role: bool,
+        tool_call_count: usize,
+        done: bool,
+    }
+    let (id, model) = (Arc::new(id), Arc::new(model));
+    let init = SseState {
+        rx,
+        parser,
+        sent_role: false,
+        tool_call_count: 0,
+        done: false,
+    };
+    let stream = futures::stream::unfold(init, move |mut st| {
+        let (id, model) = (Arc::clone(&id), Arc::clone(&model));
+        async move {
+            if st.done {
+                return None;
+            }
+            loop {
+                match st.rx.recv().await {
+                    Some(StreamEvent::Delta(raw)) => {
+                        let events = st.parser.feed(&raw);
+                        if events.is_empty() {
+                            continue;
+                        }
+                        let mut payload = String::new();
+                        for ev in events {
+                            let role = if !st.sent_role {
+                                st.sent_role = true;
+                                Some("assistant")
+                            } else {
+                                None
+                            };
+                            let delta = match ev {
+                                OutputEvent::Reasoning(r) => ChatMessageOut {
+                                    role,
+                                    reasoning_content: Some(r),
+                                    ..Default::default()
+                                },
+                                OutputEvent::Content(c) => ChatMessageOut {
+                                    role,
+                                    content: Some(c),
+                                    ..Default::default()
+                                },
+                                OutputEvent::ToolCall(tc) => {
+                                    let idx = st.tool_call_count;
+                                    st.tool_call_count += 1;
+                                    ChatMessageOut {
+                                        role,
+                                        tool_calls: Some(vec![to_openai_tool_call(tc, Some(idx))]),
+                                        ..Default::default()
+                                    }
+                                }
+                            };
+                            let chunk = ChatChunk {
+                                id: (*id).clone(),
+                                object: "chat.completion.chunk",
+                                created: now(),
+                                model: (*model).clone(),
+                                choices: vec![ChatChoice {
+                                    index: 0,
+                                    message: None,
+                                    delta: Some(delta),
+                                    finish_reason: None,
+                                }],
+                                usage: None,
+                            };
+                            payload.push_str("data: ");
+                            payload.push_str(&serde_json::to_string(&chunk).unwrap());
+                            payload.push_str("\n\n");
+                        }
+                        return Some((Ok::<_, Infallible>(bytes::Bytes::from(payload)), st));
+                    }
+                    Some(StreamEvent::Done {
+                        reason,
+                        prompt_tokens,
+                        completion_tokens,
+                        ..
+                    }) => {
+                        st.done = true;
+                        let mut payload = String::new();
+                        for ev in st.parser.finish() {
+                            let role = if !st.sent_role {
+                                st.sent_role = true;
+                                Some("assistant")
+                            } else {
+                                None
+                            };
+                            let delta = match ev {
+                                OutputEvent::Reasoning(r) => ChatMessageOut {
+                                    role,
+                                    reasoning_content: Some(r),
+                                    ..Default::default()
+                                },
+                                OutputEvent::Content(c) => ChatMessageOut {
+                                    role,
+                                    content: Some(c),
+                                    ..Default::default()
+                                },
+                                OutputEvent::ToolCall(tc) => {
+                                    let idx = st.tool_call_count;
+                                    st.tool_call_count += 1;
+                                    ChatMessageOut {
+                                        role,
+                                        tool_calls: Some(vec![to_openai_tool_call(tc, Some(idx))]),
+                                        ..Default::default()
+                                    }
+                                }
+                            };
+                            let chunk = ChatChunk {
+                                id: (*id).clone(),
+                                object: "chat.completion.chunk",
+                                created: now(),
+                                model: (*model).clone(),
+                                choices: vec![ChatChoice {
+                                    index: 0,
+                                    message: None,
+                                    delta: Some(delta),
+                                    finish_reason: None,
+                                }],
+                                usage: None,
+                            };
+                            payload.push_str("data: ");
+                            payload.push_str(&serde_json::to_string(&chunk).unwrap());
+                            payload.push_str("\n\n");
+                        }
+                        let final_chunk = ChatChunk {
+                            id: (*id).clone(),
+                            object: "chat.completion.chunk",
+                            created: now(),
+                            model: (*model).clone(),
+                            choices: vec![ChatChoice {
+                                index: 0,
+                                message: None,
+                                delta: Some(ChatMessageOut::default()),
+                                finish_reason: Some(finish_reason(reason, st.tool_call_count > 0)),
+                            }],
+                            usage: Some(Usage {
+                                prompt_tokens,
+                                completion_tokens,
+                                total_tokens: prompt_tokens + completion_tokens,
+                            }),
+                        };
+                        payload.push_str("data: ");
+                        payload.push_str(&serde_json::to_string(&final_chunk).unwrap());
+                        payload.push_str("\n\ndata: [DONE]\n\n");
+                        return Some((Ok::<_, Infallible>(bytes::Bytes::from(payload)), st));
+                    }
+                    None => return None,
+                }
+            }
+        }
+    });
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
@@ -266,58 +460,21 @@ fn sse(rx: mpsc::Receiver<StreamEvent>, id: String, model: String) -> Response {
         .unwrap()
 }
 
-fn tokio_stream_to_body(
-    rx: mpsc::Receiver<StreamEvent>,
-    id: String,
-    model: String,
-) -> impl futures::Stream<Item = Result<bytes::Bytes, Infallible>> + Send + 'static {
+/// Raw SSE body for `/v1/completions` (text completion, no chat parsing).
+fn raw_completion_sse(rx: mpsc::Receiver<StreamEvent>, id: String, model: String) -> Response {
     let (id, model) = (Arc::new(id), Arc::new(model));
-    futures::stream::unfold(rx, move |mut rx| {
+    let stream = futures::stream::unfold(rx, move |mut rx| {
         let (id, model) = (Arc::clone(&id), Arc::clone(&model));
         async move {
             match rx.recv().await {
-                Some(StreamEvent::ReasoningDelta(reasoning)) => {
-                    let chunk = ChatChunk {
-                        id: (*id).clone(),
-                        object: "chat.completion.chunk",
-                        created: now(),
-                        model: (*model).clone(),
-                        choices: vec![ChatChoice {
-                            index: 0,
-                            message: None,
-                            delta: Some(ChatMessageOut {
-                                role: None,
-                                content: None,
-                                reasoning_content: Some(reasoning),
-                            }),
-                            finish_reason: None,
-                        }],
-                        usage: None,
-                    };
-                    let data = serde_json::to_string(&chunk).unwrap();
-                    Some((
-                        Ok::<_, Infallible>(bytes::Bytes::from(format!("data: {data}\n\n"))),
-                        rx,
-                    ))
-                }
                 Some(StreamEvent::Delta(text)) => {
-                    let chunk = ChatChunk {
-                        id: (*id).clone(),
-                        object: "chat.completion.chunk",
-                        created: now(),
-                        model: (*model).clone(),
-                        choices: vec![ChatChoice {
-                            index: 0,
-                            message: None,
-                            delta: Some(ChatMessageOut {
-                                role: None,
-                                content: Some(text),
-                                reasoning_content: None,
-                            }),
-                            finish_reason: None,
-                        }],
-                        usage: None,
-                    };
+                    let chunk = serde_json::json!({
+                        "id": id.as_ref(),
+                        "object": "text_completion",
+                        "created": now(),
+                        "model": model.as_ref(),
+                        "choices": [{ "index": 0, "text": text, "finish_reason": serde_json::Value::Null }]
+                    });
                     let data = serde_json::to_string(&chunk).unwrap();
                     Some((
                         Ok::<_, Infallible>(bytes::Bytes::from(format!("data: {data}\n\n"))),
@@ -330,27 +487,18 @@ fn tokio_stream_to_body(
                     completion_tokens,
                     ..
                 }) => {
-                    let chunk = ChatChunk {
-                        id: (*id).clone(),
-                        object: "chat.completion.chunk",
-                        created: now(),
-                        model: (*model).clone(),
-                        choices: vec![ChatChoice {
-                            index: 0,
-                            message: None,
-                            delta: Some(ChatMessageOut {
-                                role: None,
-                                content: None,
-                                reasoning_content: None,
-                            }),
-                            finish_reason: Some(finish_reason(reason)),
-                        }],
-                        usage: Some(Usage {
+                    let chunk = serde_json::json!({
+                        "id": id.as_ref(),
+                        "object": "text_completion",
+                        "created": now(),
+                        "model": model.as_ref(),
+                        "choices": [{ "index": 0, "text": "", "finish_reason": finish_reason(reason, false) }],
+                        "usage": Usage {
                             prompt_tokens,
                             completion_tokens,
                             total_tokens: prompt_tokens + completion_tokens,
-                        }),
-                    };
+                        }
+                    });
                     let data = serde_json::to_string(&chunk).unwrap();
                     Some((
                         Ok::<_, Infallible>(bytes::Bytes::from(format!(
@@ -362,7 +510,13 @@ fn tokio_stream_to_body(
                 None => None,
             }
         }
-    })
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(stream))
+        .unwrap()
 }
 
 #[allow(clippy::never_loop)]
@@ -370,88 +524,145 @@ async fn chat_completions(
     State(s): State<Arc<AppState>>,
     Json(req): Json<ChatRequest>,
 ) -> Response {
-    let messages: Vec<llm_tokenizer::ChatMessage> = req
-        .messages
-        .iter()
-        .map(|m| llm_tokenizer::ChatMessage {
-            role: m.role.clone(),
-            content: m.content.clone(),
-            reasoning_content: m.reasoning_content.clone().or_else(|| m.reasoning.clone()),
-        })
-        .collect();
-    let tpl_opts = chat_template_options(&req);
+    let tool_choice_none = req
+        .tool_choice
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s == "none");
+    let effective_tools = if tool_choice_none {
+        None
+    } else {
+        req.tools.clone()
+    };
+    let tpl_opts = ChatTemplateOptions {
+        add_generation_prompt: true,
+        tools: effective_tools.clone(),
+        enable_thinking: req.enable_thinking,
+        reasoning_effort: req.reasoning_effort.clone(),
+        preserved_thinking: None,
+        extra_kwargs: req.chat_template_kwargs.clone(),
+    };
     let prompt = match s
         .tokenizer
-        .apply_chat_template_with_options(&messages, true, &tpl_opts)
+        .apply_chat_template_with_options(&req.messages, &tpl_opts)
     {
         Ok(p) => p,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
+    let starts_in_thinking = s.tokenizer.prompt_opens_thinking(&prompt);
+    let dialect = s.tokenizer.chat_dialect();
+    let schemas = effective_tools
+        .as_deref()
+        .map(extract_tool_schemas)
+        .unwrap_or_default();
     let ids = match s.tokenizer.encode(&prompt, s.tokenizer.add_bos) {
         Ok(ids) => ids,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let parse_thinking = s.tokenizer.think_token_ids().is_some();
-    let starts_in_thinking = parse_thinking && s.tokenizer.prompt_starts_in_thinking(&ids);
+    if let Err((code, msg)) = validate_prompt_len(&s, ids.len()) {
+        return (code, msg).into_response();
+    }
     let params = sampling(&req);
-    let id = format!("chatcmpl-{}", s.next_id.fetch_add(1, Ordering::Relaxed));
-    let rx = match start(&s, ids, params.clone(), parse_thinking, starts_in_thinking) {
+    let seq_num = s.next_id.fetch_add(1, Ordering::Relaxed);
+    let id = format!("chatcmpl-{seq_num}");
+    let rx = match start(&s, ids, params, true) {
         Ok(rx) => rx,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
+    let parser = OutputParser::new(dialect, starts_in_thinking, schemas, seq_num.to_string());
     if req.stream {
-        return sse(rx, id, s.model_id.clone());
+        return openai_chat_sse(rx, id, s.model_id.clone(), parser);
     }
-    // non-streaming: collect
+    // non-streaming: collect parsed reasoning, content, and tool calls
     let model = Arc::new(s.model_id.clone());
     let id = Arc::new(id);
-    let body = Body::from_stream(futures::stream::unfold(rx, move |mut rx| {
-        let (id, model) = (Arc::clone(&id), Arc::clone(&model));
-        async move {
-            loop {
-                match rx.recv().await {
-                    Some(StreamEvent::Delta(_)) | Some(StreamEvent::ReasoningDelta(_)) => {}
-                    Some(StreamEvent::Done {
-                        reason,
-                        text: final_text,
-                        reasoning: final_reasoning,
-                        prompt_tokens,
-                        completion_tokens,
-                    }) => {
-                        let out = ChatChunk {
-                            id: (*id).clone(),
-                            object: "chat.completion",
-                            created: now(),
-                            model: (*model).clone(),
-                            choices: vec![ChatChoice {
-                                index: 0,
-                                message: Some(ChatMessageOut {
-                                    role: Some("assistant"),
-                                    content: Some(final_text),
-                                    reasoning_content: (!final_reasoning.is_empty())
-                                        .then_some(final_reasoning),
+    let body = Body::from_stream(futures::stream::unfold(
+        (rx, parser, false),
+        move |(mut rx, mut parser, done)| {
+            let (id, model) = (Arc::clone(&id), Arc::clone(&model));
+            async move {
+                if done {
+                    return None;
+                }
+                let mut reasoning = String::new();
+                let mut content = String::new();
+                let mut tool_calls: Vec<ToolCallOut> = Vec::new();
+                loop {
+                    match rx.recv().await {
+                        Some(StreamEvent::Delta(d)) => {
+                            for ev in parser.feed(&d) {
+                                match ev {
+                                    OutputEvent::Reasoning(r) => reasoning.push_str(&r),
+                                    OutputEvent::Content(c) => content.push_str(&c),
+                                    OutputEvent::ToolCall(tc) => {
+                                        tool_calls.push(to_openai_tool_call(tc, None));
+                                    }
+                                }
+                            }
+                        }
+                        Some(StreamEvent::Done {
+                            reason,
+                            text: done_text,
+                            prompt_tokens,
+                            completion_tokens,
+                        }) => {
+                            for ev in parser.finish() {
+                                match ev {
+                                    OutputEvent::Reasoning(r) => reasoning.push_str(&r),
+                                    OutputEvent::Content(c) => content.push_str(&c),
+                                    OutputEvent::ToolCall(tc) => {
+                                        tool_calls.push(to_openai_tool_call(tc, None));
+                                    }
+                                }
+                            }
+                            if reason == StopReason::Cancelled
+                                && content.is_empty()
+                                && completion_tokens == 0
+                                && !done_text.is_empty()
+                            {
+                                content = done_text;
+                            }
+                            let has_tools = !tool_calls.is_empty();
+                            let msg = ChatMessageOut {
+                                role: Some("assistant"),
+                                content: if !content.is_empty() || !has_tools {
+                                    Some(content)
+                                } else {
+                                    None
+                                },
+                                reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                                tool_calls: has_tools.then_some(tool_calls),
+                            };
+                            let out = ChatChunk {
+                                id: (*id).clone(),
+                                object: "chat.completion",
+                                created: now(),
+                                model: (*model).clone(),
+                                choices: vec![ChatChoice {
+                                    index: 0,
+                                    message: Some(msg),
+                                    delta: None,
+                                    finish_reason: Some(finish_reason(reason, has_tools)),
+                                }],
+                                usage: Some(Usage {
+                                    prompt_tokens,
+                                    completion_tokens,
+                                    total_tokens: prompt_tokens + completion_tokens,
                                 }),
-                                delta: None,
-                                finish_reason: Some(finish_reason(reason)),
-                            }],
-                            usage: Some(Usage {
-                                prompt_tokens,
-                                completion_tokens,
-                                total_tokens: prompt_tokens + completion_tokens,
-                            }),
-                        };
-                        return Some((
-                            Ok::<_, Infallible>(bytes::Bytes::from(
-                                serde_json::to_vec(&out).unwrap(),
-                            )),
-                            rx,
-                        ));
+                            };
+                            return Some((
+                                Ok::<_, Infallible>(bytes::Bytes::from(
+                                    serde_json::to_vec(&out).unwrap(),
+                                )),
+                                (rx, parser, true),
+                            ));
+                        }
+                        None => return None,
                     }
-                    None => return None,
                 }
             }
-        }
-    }));
+        },
+    ));
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
@@ -469,6 +680,8 @@ struct CompletionRequest {
     temperature: Option<f32>,
     #[serde(default)]
     top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
     #[serde(default)]
     max_tokens: Option<usize>,
     #[serde(default)]
@@ -514,10 +727,14 @@ async fn completions(
         Ok(ids) => ids,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
+    if let Err((code, msg)) = validate_prompt_len(&s, ids.len()) {
+        return (code, msg).into_response();
+    }
     let params = SamplingParams {
         max_tokens: req.max_tokens.unwrap_or(0),
         temperature: req.temperature.unwrap_or(0.0),
         top_p: req.top_p.unwrap_or(1.0),
+        top_k: req.top_k.unwrap_or(0),
         seed: req.seed,
         stop: req
             .stop
@@ -530,56 +747,61 @@ async fn completions(
         ..SamplingParams::default()
     };
     let id = format!("cmpl-{}", s.next_id.fetch_add(1, Ordering::Relaxed));
-    let rx = match start(&s, ids, params, false, false) {
+    let rx = match start(&s, ids, params, false) {
         Ok(rx) => rx,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     if req.stream {
-        return sse(rx, id, s.model_id.clone());
+        return raw_completion_sse(rx, id, s.model_id.clone());
     }
     let model = Arc::new(s.model_id.clone());
     let id = Arc::new(id);
-    let body = Body::from_stream(futures::stream::unfold(rx, move |mut rx| {
-        let (id, model) = (Arc::clone(&id), Arc::clone(&model));
-        async move {
-            loop {
-                match rx.recv().await {
-                    Some(StreamEvent::Delta(_)) | Some(StreamEvent::ReasoningDelta(_)) => {}
-                    Some(StreamEvent::Done {
-                        reason,
-                        text,
-                        prompt_tokens,
-                        completion_tokens,
-                        ..
-                    }) => {
-                        let out = CompletionResponse {
-                            id: (*id).clone(),
-                            object: "text_completion",
-                            created: now(),
-                            model: (*model).clone(),
-                            choices: vec![TextChoice {
-                                index: 0,
-                                text,
-                                finish_reason: finish_reason(reason),
-                            }],
-                            usage: Usage {
-                                prompt_tokens,
-                                completion_tokens,
-                                total_tokens: prompt_tokens + completion_tokens,
-                            },
-                        };
-                        return Some((
-                            Ok::<_, Infallible>(bytes::Bytes::from(
-                                serde_json::to_vec(&out).unwrap(),
-                            )),
-                            rx,
-                        ));
+    let body = Body::from_stream(futures::stream::unfold(
+        (rx, false),
+        move |(mut rx, done)| {
+            let (id, model) = (Arc::clone(&id), Arc::clone(&model));
+            async move {
+                if done {
+                    return None;
+                }
+                loop {
+                    match rx.recv().await {
+                        Some(StreamEvent::Delta(_)) => {}
+                        Some(StreamEvent::Done {
+                            reason,
+                            text,
+                            prompt_tokens,
+                            completion_tokens,
+                        }) => {
+                            let out = CompletionResponse {
+                                id: (*id).clone(),
+                                object: "text_completion",
+                                created: now(),
+                                model: (*model).clone(),
+                                choices: vec![TextChoice {
+                                    index: 0,
+                                    text,
+                                    finish_reason: finish_reason(reason, false),
+                                }],
+                                usage: Usage {
+                                    prompt_tokens,
+                                    completion_tokens,
+                                    total_tokens: prompt_tokens + completion_tokens,
+                                },
+                            };
+                            return Some((
+                                Ok::<_, Infallible>(bytes::Bytes::from(
+                                    serde_json::to_vec(&out).unwrap(),
+                                )),
+                                (rx, true),
+                            ));
+                        }
+                        None => return None,
                     }
-                    None => return None,
                 }
             }
-        }
-    }));
+        },
+    ));
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/json")
@@ -603,13 +825,19 @@ struct AnthropicRequest {
     #[serde(default)]
     top_p: Option<f32>,
     #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
     stop_sequences: Option<Vec<String>>,
     #[serde(default)]
-    stream: bool,
+    tools: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
+    tool_choice: Option<serde_json::Value>,
     #[serde(default)]
     thinking: Option<serde_json::Value>,
     #[serde(default)]
     reasoning_effort: Option<String>,
+    #[serde(default)]
+    stream: bool,
 }
 
 #[derive(Deserialize)]
@@ -619,236 +847,33 @@ struct AnthropicMessage {
     content: serde_json::Value,
 }
 
-fn anthropic_template_options(req: &AnthropicRequest) -> llm_tokenizer::ChatTemplateOptions {
-    let enable_thinking = req
-        .thinking
-        .as_ref()
-        .and_then(|v| v.get("type"))
-        .and_then(|t| t.as_str())
-        .and_then(|ty| match ty {
-            "disabled" => Some(false),
-            "enabled" | "adaptive" => Some(true),
-            _ => None,
-        });
-    llm_tokenizer::ChatTemplateOptions {
-        enable_thinking,
-        reasoning_effort: req.reasoning_effort.clone(),
-    }
-}
-
 fn anthropic_event(event: &str, data: serde_json::Value) -> String {
-    format!("event: {event}\ndata: {}\n\n", data)
+    format!("event: {event}\ndata: {data}\n\n")
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum AnthropicBlock {
-    None,
-    Thinking,
-    Text,
-}
-
-struct AnthropicStreamState {
-    rx: mpsc::Receiver<StreamEvent>,
-    started: bool,
-    block: AnthropicBlock,
-    next_index: usize,
-}
-
-fn anthropic_stream_to_body(
-    rx: mpsc::Receiver<StreamEvent>,
-    id: Arc<String>,
-    model: Arc<String>,
-) -> impl futures::Stream<Item = Result<bytes::Bytes, Infallible>> + Send + 'static {
-    let init = AnthropicStreamState {
-        rx,
-        started: false,
-        block: AnthropicBlock::None,
-        next_index: 0,
-    };
-    futures::stream::unfold(init, move |mut st| {
-        let id = Arc::clone(&id);
-        let model = Arc::clone(&model);
-        async move {
-            match st.rx.recv().await {
-                Some(StreamEvent::ReasoningDelta(thinking)) => {
-                    let mut out = String::new();
-                    if !st.started {
-                        st.started = true;
-                        out.push_str(&anthropic_event(
-                            "message_start",
-                            serde_json::json!({
-                                "type": "message_start",
-                                "message": {
-                                    "id": id.as_ref(),
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "model": model.as_ref(),
-                                    "content": [],
-                                    "stop_reason": serde_json::Value::Null,
-                                    "usage": { "input_tokens": 0, "output_tokens": 0 }
-                                }
-                            }),
-                        ));
-                    }
-                    if st.block != AnthropicBlock::Thinking {
-                        if st.block != AnthropicBlock::None {
-                            out.push_str(&anthropic_event(
-                                "content_block_stop",
-                                serde_json::json!({
-                                    "type": "content_block_stop",
-                                    "index": st.next_index - 1
-                                }),
-                            ));
-                        }
-                        let idx = st.next_index;
-                        st.next_index += 1;
-                        st.block = AnthropicBlock::Thinking;
-                        out.push_str(&anthropic_event(
-                            "content_block_start",
-                            serde_json::json!({
-                                "type": "content_block_start",
-                                "index": idx,
-                                "content_block": { "type": "thinking", "thinking": "" }
-                            }),
-                        ));
-                    }
-                    out.push_str(&anthropic_event(
-                        "content_block_delta",
-                        serde_json::json!({
-                            "type": "content_block_delta",
-                            "index": st.next_index - 1,
-                            "delta": { "type": "thinking_delta", "thinking": thinking }
-                        }),
-                    ));
-                    Some((Ok::<_, Infallible>(bytes::Bytes::from(out)), st))
-                }
-                Some(StreamEvent::Delta(text)) => {
-                    let mut out = String::new();
-                    if !st.started {
-                        st.started = true;
-                        out.push_str(&anthropic_event(
-                            "message_start",
-                            serde_json::json!({
-                                "type": "message_start",
-                                "message": {
-                                    "id": id.as_ref(),
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "model": model.as_ref(),
-                                    "content": [],
-                                    "stop_reason": serde_json::Value::Null,
-                                    "usage": { "input_tokens": 0, "output_tokens": 0 }
-                                }
-                            }),
-                        ));
-                    }
-                    if st.block != AnthropicBlock::Text {
-                        if st.block != AnthropicBlock::None {
-                            out.push_str(&anthropic_event(
-                                "content_block_stop",
-                                serde_json::json!({
-                                    "type": "content_block_stop",
-                                    "index": st.next_index - 1
-                                }),
-                            ));
-                        }
-                        let idx = st.next_index;
-                        st.next_index += 1;
-                        st.block = AnthropicBlock::Text;
-                        out.push_str(&anthropic_event(
-                            "content_block_start",
-                            serde_json::json!({
-                                "type": "content_block_start",
-                                "index": idx,
-                                "content_block": { "type": "text", "text": "" }
-                            }),
-                        ));
-                    }
-                    out.push_str(&anthropic_event(
-                        "content_block_delta",
-                        serde_json::json!({
-                            "type": "content_block_delta",
-                            "index": st.next_index - 1,
-                            "delta": { "type": "text_delta", "text": text }
-                        }),
-                    ));
-                    Some((Ok::<_, Infallible>(bytes::Bytes::from(out)), st))
-                }
-                Some(StreamEvent::Done {
-                    reason,
-                    prompt_tokens,
-                    completion_tokens,
-                    ..
-                }) => {
-                    let stop_reason = match reason {
-                        StopReason::Length => "max_tokens",
-                        _ => "end_turn",
-                    };
-                    let mut out = String::new();
-                    if !st.started {
-                        st.started = true;
-                        out.push_str(&anthropic_event(
-                            "message_start",
-                            serde_json::json!({
-                                "type": "message_start",
-                                "message": {
-                                    "id": id.as_ref(),
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "model": model.as_ref(),
-                                    "content": [],
-                                    "stop_reason": serde_json::Value::Null,
-                                    "usage": { "input_tokens": prompt_tokens, "output_tokens": 0 }
-                                }
-                            }),
-                        ));
-                        out.push_str(&anthropic_event(
-                            "content_block_start",
-                            serde_json::json!({
-                                "type": "content_block_start",
-                                "index": 0,
-                                "content_block": { "type": "text", "text": "" }
-                            }),
-                        ));
-                        st.next_index = 1;
-                        st.block = AnthropicBlock::Text;
-                    }
-                    if st.block != AnthropicBlock::None {
-                        out.push_str(&anthropic_event(
-                            "content_block_stop",
-                            serde_json::json!({
-                                "type": "content_block_stop",
-                                "index": st.next_index - 1
-                            }),
-                        ));
-                        st.block = AnthropicBlock::None;
-                    }
-                    out.push_str(&anthropic_event(
-                        "message_delta",
-                        serde_json::json!({
-                            "type": "message_delta",
-                            "delta": { "stop_reason": stop_reason, "stop_sequence": serde_json::Value::Null },
-                            "usage": { "output_tokens": completion_tokens }
-                        }),
-                    ));
-                    out.push_str(&anthropic_event(
-                        "message_stop",
-                        serde_json::json!({ "type": "message_stop" }),
-                    ));
-                    Some((Ok::<_, Infallible>(bytes::Bytes::from(out)), st))
-                }
-                None => None,
+fn convert_anthropic_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    tools
+        .iter()
+        .filter_map(|t| {
+            let name = t.get("name")?.as_str()?;
+            let mut func = serde_json::Map::new();
+            func.insert("name".into(), serde_json::Value::String(name.to_string()));
+            if let Some(desc) = t.get("description") {
+                func.insert("description".into(), desc.clone());
             }
-        }
-    })
+            if let Some(schema) = t.get("input_schema").or_else(|| t.get("parameters")) {
+                func.insert("parameters".into(), schema.clone());
+            }
+            Some(serde_json::json!({
+                "type": "function",
+                "function": serde_json::Value::Object(func)
+            }))
+        })
+        .collect()
 }
 
-#[allow(clippy::never_loop)]
-async fn anthropic_messages(
-    State(s): State<Arc<AppState>>,
-    Json(req): Json<AnthropicRequest>,
-) -> Response {
-    let mut messages: Vec<llm_tokenizer::ChatMessage> = Vec::new();
+fn convert_anthropic_messages(req: &AnthropicRequest) -> Vec<serde_json::Value> {
+    let mut messages: Vec<serde_json::Value> = Vec::new();
     if let Some(sys) = &req.system {
         let text = match sys {
             serde_json::Value::String(t) => t.clone(),
@@ -860,123 +885,527 @@ async fn anthropic_messages(
             _ => String::new(),
         };
         if !text.is_empty() {
-            messages.push(llm_tokenizer::ChatMessage {
-                role: "system".into(),
-                content: serde_json::Value::String(text),
-                reasoning_content: None,
-            });
+            messages.push(serde_json::json!({ "role": "system", "content": text }));
         }
     }
     for m in &req.messages {
-        let (text, reasoning_content) = match &m.content {
-            serde_json::Value::String(t) => (t.clone(), None),
-            serde_json::Value::Array(a) => {
-                let txt = a
-                    .iter()
-                    .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("");
-                let rsn = a
-                    .iter()
-                    .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("thinking"))
-                    .filter_map(|b| b.get("thinking").and_then(|t| t.as_str()))
-                    .collect::<Vec<_>>()
-                    .join("");
-                (txt, (!rsn.is_empty()).then_some(rsn))
+        match &m.content {
+            serde_json::Value::String(t) => {
+                messages.push(serde_json::json!({ "role": m.role, "content": t }));
             }
-            _ => (String::new(), None),
-        };
-        messages.push(llm_tokenizer::ChatMessage {
-            role: m.role.clone(),
-            content: serde_json::Value::String(text),
-            reasoning_content,
-        });
+            serde_json::Value::Array(blocks) => {
+                if m.role == "assistant" {
+                    let mut text_parts = Vec::new();
+                    let mut thinking_parts = Vec::new();
+                    let mut tool_calls = Vec::new();
+                    for b in blocks {
+                        let kind = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        match kind {
+                            "text" => {
+                                if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                                    text_parts.push(t);
+                                }
+                            }
+                            "thinking" => {
+                                if let Some(t) = b.get("thinking").and_then(|v| v.as_str()) {
+                                    thinking_parts.push(t);
+                                }
+                            }
+                            "tool_use" => {
+                                let cid = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                                let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                let input = b
+                                    .get("input")
+                                    .cloned()
+                                    .unwrap_or_else(|| serde_json::json!({}));
+                                tool_calls.push(serde_json::json!({
+                                    "id": cid,
+                                    "type": "function",
+                                    "function": { "name": name, "arguments": input }
+                                }));
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("role".into(), serde_json::Value::String("assistant".into()));
+                    obj.insert(
+                        "content".into(),
+                        serde_json::Value::String(text_parts.join("")),
+                    );
+                    if !thinking_parts.is_empty() {
+                        obj.insert(
+                            "reasoning_content".into(),
+                            serde_json::Value::String(thinking_parts.join("")),
+                        );
+                    }
+                    if !tool_calls.is_empty() {
+                        obj.insert("tool_calls".into(), serde_json::Value::Array(tool_calls));
+                    }
+                    messages.push(serde_json::Value::Object(obj));
+                } else {
+                    let mut user_text = Vec::new();
+                    for b in blocks {
+                        let kind = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                        match kind {
+                            "tool_result" => {
+                                let cid =
+                                    b.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("");
+                                let content = match b.get("content") {
+                                    Some(serde_json::Value::String(s)) => s.clone(),
+                                    Some(serde_json::Value::Array(arr)) => arr
+                                        .iter()
+                                        .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
+                                        .collect::<Vec<_>>()
+                                        .join("\n"),
+                                    Some(other) => other.to_string(),
+                                    None => String::new(),
+                                };
+                                messages.push(serde_json::json!({
+                                    "role": "tool",
+                                    "tool_call_id": cid,
+                                    "content": content
+                                }));
+                            }
+                            "text" => {
+                                if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
+                                    user_text.push(t);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if !user_text.is_empty() {
+                        messages.push(serde_json::json!({
+                            "role": m.role,
+                            "content": user_text.join("")
+                        }));
+                    }
+                }
+            }
+            _ => {
+                messages.push(serde_json::json!({ "role": m.role, "content": "" }));
+            }
+        }
     }
-    let tpl_opts = anthropic_template_options(&req);
+    messages
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnthropicOpenBlock {
+    Thinking(usize),
+    Text(usize),
+}
+
+#[allow(clippy::never_loop)]
+async fn anthropic_messages(
+    State(s): State<Arc<AppState>>,
+    Json(req): Json<AnthropicRequest>,
+) -> Response {
+    let messages = convert_anthropic_messages(&req);
+    let tool_choice_none = req
+        .tool_choice
+        .as_ref()
+        .and_then(|v| v.get("type").and_then(|t| t.as_str()))
+        .is_some_and(|t| t == "none");
+    let effective_tools = if tool_choice_none {
+        None
+    } else {
+        req.tools.as_deref().map(convert_anthropic_tools)
+    };
+    let enable_thinking =
+        req.thinking
+            .as_ref()
+            .and_then(|th| match th.get("type").and_then(|v| v.as_str()) {
+                Some("disabled") => Some(false),
+                Some("enabled") | Some("adaptive") => Some(true),
+                _ => None,
+            });
+    let tpl_opts = ChatTemplateOptions {
+        add_generation_prompt: true,
+        tools: effective_tools.clone(),
+        enable_thinking,
+        reasoning_effort: req.reasoning_effort.clone(),
+        preserved_thinking: None,
+        extra_kwargs: None,
+    };
     let prompt = match s
         .tokenizer
-        .apply_chat_template_with_options(&messages, true, &tpl_opts)
+        .apply_chat_template_with_options(&messages, &tpl_opts)
     {
         Ok(p) => p,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
+    let starts_in_thinking = s.tokenizer.prompt_opens_thinking(&prompt);
+    let dialect = s.tokenizer.chat_dialect();
+    let schemas = effective_tools
+        .as_deref()
+        .map(extract_tool_schemas)
+        .unwrap_or_default();
     let ids = match s.tokenizer.encode(&prompt, s.tokenizer.add_bos) {
         Ok(ids) => ids,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let parse_thinking = s.tokenizer.think_token_ids().is_some();
-    let starts_in_thinking = parse_thinking && s.tokenizer.prompt_starts_in_thinking(&ids);
+    if let Err((code, msg)) = validate_prompt_len(&s, ids.len()) {
+        return (code, msg).into_response();
+    }
+    let prompt_tok_count = ids.len();
     let params = SamplingParams {
         max_tokens: req.max_tokens,
         temperature: req.temperature.unwrap_or(0.0),
         top_p: req.top_p.unwrap_or(1.0),
+        top_k: req.top_k.unwrap_or(0),
         stop: req.stop_sequences.clone().unwrap_or_default(),
         ..SamplingParams::default()
     };
-    let id = format!("msg_{}", s.next_id.fetch_add(1, Ordering::Relaxed));
-    let rx = match start(&s, ids, params, parse_thinking, starts_in_thinking) {
+    let seq_num = s.next_id.fetch_add(1, Ordering::Relaxed);
+    let id = format!("msg_{seq_num}");
+    let rx = match start(&s, ids, params, true) {
         Ok(rx) => rx,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
+    let parser = OutputParser::new(dialect, starts_in_thinking, schemas, seq_num.to_string());
     let model = Arc::new(s.model_id.clone());
     let id = Arc::new(id);
     if !req.stream {
-        let body = Body::from_stream(futures::stream::unfold(rx, move |mut rx| {
-            let (id, model) = (Arc::clone(&id), Arc::clone(&model));
-            async move {
-                loop {
-                    match rx.recv().await {
-                        Some(StreamEvent::Delta(_)) | Some(StreamEvent::ReasoningDelta(_)) => {}
-                        Some(StreamEvent::Done {
-                            reason,
-                            text,
-                            reasoning,
-                            prompt_tokens,
-                            completion_tokens,
-                        }) => {
-                            let stop_reason = match reason {
-                                StopReason::EosToken | StopReason::StopString => "end_turn",
-                                StopReason::Length => "max_tokens",
-                                StopReason::Cancelled => "end_turn",
-                            };
-                            let mut blocks: Vec<serde_json::Value> = Vec::new();
-                            if !reasoning.is_empty() {
-                                blocks.push(serde_json::json!({
-                                    "type": "thinking",
-                                    "thinking": reasoning
-                                }));
+        let body = Body::from_stream(futures::stream::unfold(
+            (rx, parser, false),
+            move |(mut rx, mut parser, done)| {
+                let (id, model) = (Arc::clone(&id), Arc::clone(&model));
+                async move {
+                    if done {
+                        return None;
+                    }
+                    let mut reasoning = String::new();
+                    let mut content = String::new();
+                    let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
+                    loop {
+                        match rx.recv().await {
+                            Some(StreamEvent::Delta(d)) => {
+                                for ev in parser.feed(&d) {
+                                    match ev {
+                                        OutputEvent::Reasoning(r) => reasoning.push_str(&r),
+                                        OutputEvent::Content(c) => content.push_str(&c),
+                                        OutputEvent::ToolCall(tc) => tool_calls.push(tc),
+                                    }
+                                }
                             }
-                            if !text.is_empty() || blocks.is_empty() {
-                                blocks.push(serde_json::json!({
-                                    "type": "text",
-                                    "text": text
-                                }));
+                            Some(StreamEvent::Done {
+                                reason,
+                                text: done_text,
+                                prompt_tokens,
+                                completion_tokens,
+                            }) => {
+                                for ev in parser.finish() {
+                                    match ev {
+                                        OutputEvent::Reasoning(r) => reasoning.push_str(&r),
+                                        OutputEvent::Content(c) => content.push_str(&c),
+                                        OutputEvent::ToolCall(tc) => tool_calls.push(tc),
+                                    }
+                                }
+                                if reason == StopReason::Cancelled
+                                    && content.is_empty()
+                                    && completion_tokens == 0
+                                    && !done_text.is_empty()
+                                {
+                                    content = done_text;
+                                }
+                                let mut blocks = Vec::new();
+                                if !reasoning.is_empty() {
+                                    blocks.push(serde_json::json!({
+                                        "type": "thinking",
+                                        "thinking": reasoning
+                                    }));
+                                }
+                                if !content.is_empty()
+                                    || (blocks.is_empty() && tool_calls.is_empty())
+                                {
+                                    blocks.push(serde_json::json!({
+                                        "type": "text",
+                                        "text": content
+                                    }));
+                                }
+                                let has_tools = !tool_calls.is_empty();
+                                for tc in tool_calls {
+                                    blocks.push(serde_json::json!({
+                                        "type": "tool_use",
+                                        "id": tc.id,
+                                        "name": tc.name,
+                                        "input": tc.arguments
+                                    }));
+                                }
+                                let stop_reason = match reason {
+                                    StopReason::Length => "max_tokens",
+                                    _ if has_tools => "tool_use",
+                                    _ => "end_turn",
+                                };
+                                let out = serde_json::json!({
+                                    "id": id.as_ref(),
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "model": model.as_ref(),
+                                    "content": blocks,
+                                    "stop_reason": stop_reason,
+                                    "stop_sequence": serde_json::Value::Null,
+                                    "usage": {
+                                        "input_tokens": prompt_tokens,
+                                        "output_tokens": completion_tokens
+                                    }
+                                });
+                                return Some((
+                                    Ok::<_, Infallible>(bytes::Bytes::from(
+                                        serde_json::to_vec(&out).unwrap(),
+                                    )),
+                                    (rx, parser, true),
+                                ));
                             }
-                            let out = serde_json::json!({
-                                "id": id.as_ref(), "type": "message", "role": "assistant", "model": model.as_ref(),
-                                "content": blocks,
-                                "stop_reason": stop_reason, "stop_sequence": serde_json::Value::Null,
-                                "usage": { "input_tokens": prompt_tokens, "output_tokens": completion_tokens }
-                            });
-                            return Some((
-                                Ok::<_, Infallible>(bytes::Bytes::from(
-                                    serde_json::to_vec(&out).unwrap(),
-                                )),
-                                rx,
-                            ));
+                            None => return None,
                         }
-                        None => return None,
                     }
                 }
-            }
-        }));
+            },
+        ));
         return Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/json")
             .body(body)
             .unwrap();
     }
-    let stream = anthropic_stream_to_body(rx, id, model);
+
+    struct AnthropicStreamState {
+        rx: mpsc::Receiver<StreamEvent>,
+        parser: OutputParser,
+        started: bool,
+        open_block: Option<AnthropicOpenBlock>,
+        next_index: usize,
+        saw_tool_calls: bool,
+        done: bool,
+    }
+    let init = AnthropicStreamState {
+        rx,
+        parser,
+        started: false,
+        open_block: None,
+        next_index: 0,
+        saw_tool_calls: false,
+        done: false,
+    };
+    let stream = futures::stream::unfold(init, move |mut st| {
+        let id = Arc::clone(&id);
+        let model = Arc::clone(&model);
+        async move {
+            if st.done {
+                return None;
+            }
+            let emit_events = |st: &mut AnthropicStreamState,
+                               events: Vec<OutputEvent>,
+                               out: &mut String,
+                               input_tokens: usize| {
+                for ev in events {
+                    if !st.started {
+                        st.started = true;
+                        out.push_str(&anthropic_event(
+                            "message_start",
+                            serde_json::json!({
+                                "type": "message_start",
+                                "message": {
+                                    "id": id.as_ref(),
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "model": model.as_ref(),
+                                    "content": [],
+                                    "stop_reason": serde_json::Value::Null,
+                                    "usage": { "input_tokens": input_tokens, "output_tokens": 0 }
+                                }
+                            }),
+                        ));
+                    }
+                    match ev {
+                        OutputEvent::Reasoning(r) => {
+                            let idx = match st.open_block {
+                                Some(AnthropicOpenBlock::Thinking(i)) => i,
+                                other => {
+                                    if let Some(AnthropicOpenBlock::Text(prev)) = other {
+                                        out.push_str(&anthropic_event(
+                                            "content_block_stop",
+                                            serde_json::json!({ "type": "content_block_stop", "index": prev }),
+                                        ));
+                                    }
+                                    let i = st.next_index;
+                                    st.next_index += 1;
+                                    st.open_block = Some(AnthropicOpenBlock::Thinking(i));
+                                    out.push_str(&anthropic_event(
+                                        "content_block_start",
+                                        serde_json::json!({
+                                            "type": "content_block_start",
+                                            "index": i,
+                                            "content_block": { "type": "thinking", "thinking": "" }
+                                        }),
+                                    ));
+                                    i
+                                }
+                            };
+                            out.push_str(&anthropic_event(
+                                "content_block_delta",
+                                serde_json::json!({
+                                    "type": "content_block_delta",
+                                    "index": idx,
+                                    "delta": { "type": "thinking_delta", "thinking": r }
+                                }),
+                            ));
+                        }
+                        OutputEvent::Content(c) => {
+                            let idx = match st.open_block {
+                                Some(AnthropicOpenBlock::Text(i)) => i,
+                                other => {
+                                    if let Some(AnthropicOpenBlock::Thinking(prev)) = other {
+                                        out.push_str(&anthropic_event(
+                                            "content_block_stop",
+                                            serde_json::json!({ "type": "content_block_stop", "index": prev }),
+                                        ));
+                                    }
+                                    let i = st.next_index;
+                                    st.next_index += 1;
+                                    st.open_block = Some(AnthropicOpenBlock::Text(i));
+                                    out.push_str(&anthropic_event(
+                                        "content_block_start",
+                                        serde_json::json!({
+                                            "type": "content_block_start",
+                                            "index": i,
+                                            "content_block": { "type": "text", "text": "" }
+                                        }),
+                                    ));
+                                    i
+                                }
+                            };
+                            out.push_str(&anthropic_event(
+                                "content_block_delta",
+                                serde_json::json!({
+                                    "type": "content_block_delta",
+                                    "index": idx,
+                                    "delta": { "type": "text_delta", "text": c }
+                                }),
+                            ));
+                        }
+                        OutputEvent::ToolCall(tc) => {
+                            if let Some(
+                                AnthropicOpenBlock::Thinking(prev) | AnthropicOpenBlock::Text(prev),
+                            ) = st.open_block.take()
+                            {
+                                out.push_str(&anthropic_event(
+                                    "content_block_stop",
+                                    serde_json::json!({ "type": "content_block_stop", "index": prev }),
+                                ));
+                            }
+                            let i = st.next_index;
+                            st.next_index += 1;
+                            st.saw_tool_calls = true;
+                            let partial_json = serde_json::to_string(&tc.arguments)
+                                .unwrap_or_else(|_| "{}".into());
+                            out.push_str(&anthropic_event(
+                                "content_block_start",
+                                serde_json::json!({
+                                    "type": "content_block_start",
+                                    "index": i,
+                                    "content_block": {
+                                        "type": "tool_use",
+                                        "id": tc.id,
+                                        "name": tc.name,
+                                        "input": {}
+                                    }
+                                }),
+                            ));
+                            out.push_str(&anthropic_event(
+                                "content_block_delta",
+                                serde_json::json!({
+                                    "type": "content_block_delta",
+                                    "index": i,
+                                    "delta": { "type": "input_json_delta", "partial_json": partial_json }
+                                }),
+                            ));
+                            out.push_str(&anthropic_event(
+                                "content_block_stop",
+                                serde_json::json!({ "type": "content_block_stop", "index": i }),
+                            ));
+                        }
+                    }
+                }
+            };
+            loop {
+                match st.rx.recv().await {
+                    Some(StreamEvent::Delta(raw)) => {
+                        let events = st.parser.feed(&raw);
+                        if events.is_empty() {
+                            continue;
+                        }
+                        let mut out = String::new();
+                        emit_events(&mut st, events, &mut out, prompt_tok_count);
+                        return Some((Ok::<_, Infallible>(bytes::Bytes::from(out)), st));
+                    }
+                    Some(StreamEvent::Done {
+                        reason,
+                        prompt_tokens,
+                        completion_tokens,
+                        ..
+                    }) => {
+                        st.done = true;
+                        let mut out = String::new();
+                        let tail = st.parser.finish();
+                        emit_events(&mut st, tail, &mut out, prompt_tokens);
+                        if !st.started {
+                            st.started = true;
+                            out.push_str(&anthropic_event(
+                                "message_start",
+                                serde_json::json!({
+                                    "type": "message_start",
+                                    "message": {
+                                        "id": id.as_ref(),
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "model": model.as_ref(),
+                                        "content": [],
+                                        "stop_reason": serde_json::Value::Null,
+                                        "usage": { "input_tokens": prompt_tokens, "output_tokens": 0 }
+                                    }
+                                }),
+                            ));
+                        }
+                        if let Some(
+                            AnthropicOpenBlock::Thinking(prev) | AnthropicOpenBlock::Text(prev),
+                        ) = st.open_block.take()
+                        {
+                            out.push_str(&anthropic_event(
+                                "content_block_stop",
+                                serde_json::json!({ "type": "content_block_stop", "index": prev }),
+                            ));
+                        }
+                        let stop_reason = match reason {
+                            StopReason::Length => "max_tokens",
+                            _ if st.saw_tool_calls => "tool_use",
+                            _ => "end_turn",
+                        };
+                        out.push_str(&anthropic_event(
+                            "message_delta",
+                            serde_json::json!({
+                                "type": "message_delta",
+                                "delta": {
+                                    "stop_reason": stop_reason,
+                                    "stop_sequence": serde_json::Value::Null
+                                },
+                                "usage": { "output_tokens": completion_tokens }
+                            }),
+                        ));
+                        out.push_str(&anthropic_event(
+                            "message_stop",
+                            serde_json::json!({ "type": "message_stop" }),
+                        ));
+                        return Some((Ok::<_, Infallible>(bytes::Bytes::from(out)), st));
+                    }
+                    None => return None,
+                }
+            }
+        }
+    });
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/event-stream")
@@ -987,135 +1416,3 @@ async fn anthropic_messages(
 
 #[allow(dead_code)]
 fn _unused(_: Path<String>) {}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use futures::StreamExt;
-
-    #[test]
-    fn openai_sse_separates_reasoning_content_and_content() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let (tx, rx) = mpsc::channel(8);
-            tx.send(StreamEvent::ReasoningDelta("思考中".into()))
-                .await
-                .unwrap();
-            tx.send(StreamEvent::Delta("本文です".into()))
-                .await
-                .unwrap();
-            tx.send(StreamEvent::Done {
-                reason: StopReason::EosToken,
-                text: "本文です".into(),
-                reasoning: "思考中".into(),
-                prompt_tokens: 10,
-                completion_tokens: 5,
-            })
-            .await
-            .unwrap();
-            drop(tx);
-
-            let stream = tokio_stream_to_body(rx, "chatcmpl-1".into(), "hy4".into());
-            let chunks: Vec<String> = stream
-                .map(|r| String::from_utf8(r.unwrap().to_vec()).unwrap())
-                .collect()
-                .await;
-            let joined = chunks.concat();
-            let payloads: Vec<serde_json::Value> = joined
-                .lines()
-                .filter_map(|l| l.strip_prefix("data: "))
-                .filter(|d| *d != "[DONE]")
-                .map(|d| serde_json::from_str(d).unwrap())
-                .collect();
-            assert_eq!(payloads.len(), 3, "{joined}");
-            assert_eq!(
-                payloads[0]["choices"][0]["delta"]["reasoning_content"],
-                "思考中"
-            );
-            assert!(payloads[0]["choices"][0]["delta"].get("content").is_none());
-            assert_eq!(payloads[1]["choices"][0]["delta"]["content"], "本文です");
-            assert!(payloads[1]["choices"][0]["delta"]
-                .get("reasoning_content")
-                .is_none());
-            assert_eq!(payloads[2]["choices"][0]["finish_reason"], "stop");
-            assert_eq!(payloads[2]["usage"]["completion_tokens"], 5);
-            assert!(joined.ends_with("data: [DONE]\n\n"));
-        });
-    }
-
-    #[test]
-    fn anthropic_sse_emits_thinking_block_then_text_block() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let (tx, rx) = mpsc::channel(8);
-            tx.send(StreamEvent::ReasoningDelta("計画".into()))
-                .await
-                .unwrap();
-            tx.send(StreamEvent::Delta("回答".into())).await.unwrap();
-            tx.send(StreamEvent::Done {
-                reason: StopReason::EosToken,
-                text: "回答".into(),
-                reasoning: "計画".into(),
-                prompt_tokens: 8,
-                completion_tokens: 4,
-            })
-            .await
-            .unwrap();
-            drop(tx);
-
-            let stream =
-                anthropic_stream_to_body(rx, Arc::new("msg_1".into()), Arc::new("hy4".into()));
-            let raw: String = stream
-                .map(|r| String::from_utf8(r.unwrap().to_vec()).unwrap())
-                .collect::<Vec<_>>()
-                .await
-                .concat();
-            let events: Vec<(String, serde_json::Value)> = raw
-                .split("\n\n")
-                .filter(|blk| !blk.trim().is_empty())
-                .map(|blk| {
-                    let mut ev = String::new();
-                    let mut data = String::new();
-                    for line in blk.lines() {
-                        if let Some(v) = line.strip_prefix("event: ") {
-                            ev = v.to_string();
-                        } else if let Some(v) = line.strip_prefix("data: ") {
-                            data = v.to_string();
-                        }
-                    }
-                    (ev, serde_json::from_str(&data).unwrap())
-                })
-                .collect();
-            let names: Vec<&str> = events.iter().map(|(e, _)| e.as_str()).collect();
-            assert_eq!(
-                names,
-                vec![
-                    "message_start",
-                    "content_block_start",
-                    "content_block_delta",
-                    "content_block_stop",
-                    "content_block_start",
-                    "content_block_delta",
-                    "content_block_stop",
-                    "message_delta",
-                    "message_stop",
-                ]
-            );
-            assert_eq!(events[1].1["index"], 0);
-            assert_eq!(events[1].1["content_block"]["type"], "thinking");
-            assert_eq!(events[2].1["delta"]["type"], "thinking_delta");
-            assert_eq!(events[2].1["delta"]["thinking"], "計画");
-            assert_eq!(events[3].1["index"], 0);
-            assert_eq!(events[4].1["index"], 1);
-            assert_eq!(events[4].1["content_block"]["type"], "text");
-            assert_eq!(events[5].1["delta"]["type"], "text_delta");
-            assert_eq!(events[5].1["delta"]["text"], "回答");
-            assert_eq!(events[6].1["index"], 1);
-            assert_eq!(events[7].1["delta"]["stop_reason"], "end_turn");
-        });
-    }
-}

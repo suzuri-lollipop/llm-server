@@ -53,7 +53,6 @@ fn main() -> anyhow::Result<()> {
                 &[ChatMessage {
                     role: "user".into(),
                     content: serde_json::Value::String(user.clone()),
-                    reasoning_content: None,
                 }],
                 true,
             )?;

@@ -25,8 +25,8 @@ pub use backend::{
     KernelDispatchProfile, MatmulKernel,
 };
 pub use config::{
-    Dfly2Config, EngineConfig, EngramConfig, Hy4Config, ModelConfig, PleConfig, PreemptionMode,
-    QuantType, Qwen4Config, RopeType, SamplingParams, SchedulerConfig,
+    Dfly2Config, EngineConfig, EngramConfig, Hy4Config, KvDtype, ModelConfig, PleConfig,
+    PreemptionMode, QuantType, Qwen4Config, RopeType, SamplingParams, SchedulerConfig,
 };
 pub use error::EngineError;
 pub use model::{

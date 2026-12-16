@@ -12,6 +12,8 @@ backend-cpu.workspace = true
 backend-cuda = { workspace = true, optional = true }
 models.workspace = true
 engines.workspace = true
+scheduler.workspace = true
+llm-tokenizer.workspace = true
 verify.workspace = true
 clap.workspace = true
 anyhow.workspace = true

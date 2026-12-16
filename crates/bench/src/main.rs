@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
-use engine_core::{ComputeBackend, SequenceRequest};
-use engines::{LowLatencyEngine, SequenceState};
+use engine_core::{ComputeBackend, SamplingParams, SequenceRequest};
+use engines::{HighThroughputEngine, LowLatencyEngine, SequenceState};
+use scheduler::StepOutput;
 
 #[derive(Parser)]
 #[command(name = "bench", about = "Inference engine benchmarks")]
@@ -29,6 +30,21 @@ enum Cmd {
         host_experts: bool,
         #[arg(long)]
         threads: Option<usize>,
+        /// KV cache dtype (`auto`, `f32`, `f16`, `int8`).
+        #[arg(long, default_value = "auto")]
+        kv: String,
+        /// Context window length (also sizes the KV block pool).
+        #[arg(long)]
+        context_len: Option<usize>,
+        /// Checkpoint-native speculative decoding draft length (0 = disabled).
+        #[arg(long, default_value_t = 0)]
+        spec: usize,
+        /// Verify speculative greedy output matches non-speculative greedy bit-for-bit.
+        #[arg(long)]
+        verify_spec: bool,
+        /// Real prompt text to tokenize via the GGUF tokenizer (repeated/truncated to --prompt-tokens).
+        #[arg(long)]
+        prompt_text: Option<String>,
         #[arg(long, default_value_t = 512)]
         prompt_tokens: usize,
         #[arg(long, default_value_t = 64)]
@@ -66,10 +82,35 @@ struct Sample {
     decode: Duration,
     decode_tokens: usize,
     bytes_per_step: u64,
+    spec_rounds: u64,
+    spec_drafted: u64,
+    spec_accepted: u64,
+    spec_committed: u64,
+    spec_mismatches: Option<usize>,
 }
 
 /// `--host-experts` (CUDA): read by `make_backend` through the measurement helpers.
 static HOST_EXPERTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct BenchOpts {
+    kv: String,
+    context_len: Option<usize>,
+    spec: usize,
+    verify_spec: bool,
+    prompt_text: Option<String>,
+}
+
+impl Default for BenchOpts {
+    fn default() -> Self {
+        Self {
+            kv: "auto".into(),
+            context_len: None,
+            spec: 0,
+            verify_spec: false,
+            prompt_text: None,
+        }
+    }
+}
 
 fn make_backend(name: &str, threads: usize) -> anyhow::Result<Arc<dyn ComputeBackend>> {
     let _host_experts = HOST_EXPERTS.load(std::sync::atomic::Ordering::Relaxed);
@@ -99,39 +140,204 @@ fn make_backend(name: &str, threads: usize) -> anyhow::Result<Arc<dyn ComputeBac
     }
 }
 
-fn measure(
+#[allow(clippy::too_many_arguments)]
+fn measure_with(
     model: &str,
     backend: &str,
     threads: usize,
     n_prompt: usize,
     n_decode: usize,
     seed: u64,
+    opts: &BenchOpts,
+    warmup: bool,
 ) -> anyhow::Result<Sample> {
     let backend = make_backend(backend, threads)?;
     let loaded = verify::load_model(model, backend.clone())?;
     let mut config = loaded.info.config.clone();
-    config.scheduler.max_num_batched_tokens = n_prompt.max(1);
-    let mut engine = LowLatencyEngine::new(config, loaded.model.clone(), backend.clone())?;
-    // deterministic pseudo prompt inside the vocabulary
+    config.kv_cache_dtype = opts.kv.clone();
+    if let Some(c) = opts.context_len {
+        config.scheduler.context_len = c;
+        config.scheduler.num_kv_blocks = c.div_ceil(config.scheduler.block_size);
+    } else {
+        let need_toks = n_prompt + n_decode + 32;
+        if need_toks > config.scheduler.num_kv_blocks * config.scheduler.block_size {
+            config.scheduler.num_kv_blocks = need_toks.div_ceil(config.scheduler.block_size);
+        }
+        config.scheduler.context_len = config.scheduler.context_len.max(need_toks);
+    }
+    let chunk_max = if config.model.qwen4.is_some() && config.scheduler.context_len >= 65536 {
+        256
+    } else {
+        512
+    };
+    config.scheduler.max_num_batched_tokens = n_prompt.clamp(1, chunk_max);
+    config.scheduler.max_prefill_tokens = n_prompt.clamp(1, chunk_max);
+    config.scheduler.per_request_chunk_cap = n_prompt.clamp(1, chunk_max);
+    // deterministic pseudo prompt or tokenized real text prompt
     let vocab = loaded.info.config.model.vocab_size.max(1) as u32;
-    let prompt: Vec<u32> = (0..n_prompt)
-        .map(|i| (((i as u64 * 7919 + seed) % (vocab as u64 - 1)) + 1) as u32)
-        .collect();
-    let mut req = SequenceRequest::new(1, prompt);
-    let mut state = SequenceState::default();
-    engine.start_sequence(&mut req, &mut state)?;
-    backend.synchronize();
-    let t0 = Instant::now();
-    while !req.is_decoding() {
-        engine.step_single(&mut req, &mut state)?;
-    }
-    let ttft = t0.elapsed();
-    let t1 = Instant::now();
-    for _ in 0..n_decode {
-        engine.step_single(&mut req, &mut state)?;
-    }
-    let decode = t1.elapsed();
-    backend.synchronize();
+    let base_prompt: Option<Vec<u32>> = if let Some(ref text) = opts.prompt_text {
+        let tok = llm_tokenizer::Tokenizer::from_gguf(&loaded.info.tokenizer, model)?;
+        let ids = tok.encode(text, true)?;
+        if ids.is_empty() {
+            None
+        } else {
+            Some(ids)
+        }
+    } else {
+        None
+    };
+    let make_prompt = |len: usize, s: u64| -> Vec<u32> {
+        if let Some(ref ids) = base_prompt {
+            let mut out = Vec::with_capacity(len);
+            while out.len() < len {
+                let take = (len - out.len()).min(ids.len());
+                out.extend_from_slice(&ids[..take]);
+            }
+            out
+        } else {
+            (0..len)
+                .map(|i| (((i as u64 * 7919 + s) % (vocab as u64 - 1)) + 1) as u32)
+                .collect()
+        }
+    };
+    let (
+        ttft,
+        decode,
+        actual_decode,
+        spec_rounds,
+        spec_drafted,
+        spec_accepted,
+        spec_committed,
+        spec_mismatches,
+    ) = if opts.spec > 0 {
+        let mut engine =
+            HighThroughputEngine::new(config.clone(), loaded.model.clone(), backend.clone())?
+                .with_spec_k(opts.spec);
+        let run_one = |eng: &mut HighThroughputEngine,
+                       req_id: u64,
+                       prompt: Vec<u32>,
+                       max_toks: usize|
+         -> anyhow::Result<(Duration, Duration, Vec<u32>)> {
+            let mut req = SequenceRequest::new(req_id, prompt);
+            req.sampling = SamplingParams {
+                temperature: 0.0,
+                max_tokens: max_toks,
+                ignore_eos: true,
+                ..Default::default()
+            };
+            eng.enqueue(req)?;
+            backend.synchronize();
+            let t0 = Instant::now();
+            let mut ttft_d = Duration::ZERO;
+            let mut t1 = Instant::now();
+            let mut got_first = false;
+            let mut out_ids = Vec::with_capacity(max_toks);
+            while eng.has_work() {
+                let outs = eng.step_batched()?;
+                for o in outs {
+                    match o {
+                        StepOutput::Token { token, .. } => {
+                            if !got_first {
+                                backend.synchronize();
+                                ttft_d = t0.elapsed();
+                                t1 = Instant::now();
+                                got_first = true;
+                            }
+                            out_ids.push(token);
+                        }
+                        StepOutput::Finished { token: Some(t), .. } => {
+                            if !got_first {
+                                backend.synchronize();
+                                ttft_d = t0.elapsed();
+                                t1 = Instant::now();
+                                got_first = true;
+                            }
+                            out_ids.push(t);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            backend.synchronize();
+            Ok((ttft_d, t1.elapsed(), out_ids))
+        };
+        if warmup {
+            let _ = run_one(&mut engine, 1000, make_prompt(n_prompt.min(64), seed), 12)?;
+        }
+        let prompt = make_prompt(n_prompt, seed);
+        let m0 = engine.spec_metrics().clone();
+        let (ttft_d, dec_d, spec_ids) = run_one(&mut engine, 1, prompt.clone(), n_decode + 1)?;
+        let m1 = engine.spec_metrics().clone();
+        let mismatches = if opts.verify_spec {
+            // Compare greedy output against non-speculative greedy token-by-token
+            // using the same engine/KV pool (avoids double-allocating 262k KV!).
+            engine.set_spec_k(0);
+            let (_, _, ref_ids) = run_one(&mut engine, 2, prompt, n_decode + 1)?;
+            let mut mm = 0usize;
+            for (i, (a, b)) in spec_ids.iter().zip(ref_ids.iter()).enumerate() {
+                if a != b {
+                    if mm < 5 {
+                        eprintln!("SPEC MISMATCH at token {i}: spec={a} vs ref={b}");
+                    }
+                    mm += 1;
+                }
+            }
+            if spec_ids.len() != ref_ids.len() {
+                eprintln!(
+                    "SPEC LENGTH MISMATCH: spec={} vs ref={}",
+                    spec_ids.len(),
+                    ref_ids.len()
+                );
+                mm += spec_ids.len().abs_diff(ref_ids.len());
+            }
+            Some(mm)
+        } else {
+            None
+        };
+        (
+            ttft_d,
+            dec_d,
+            spec_ids.len().saturating_sub(1).max(1),
+            m1.rounds - m0.rounds,
+            m1.drafted - m0.drafted,
+            m1.accepted - m0.accepted,
+            m1.committed - m0.committed,
+            mismatches,
+        )
+    } else {
+        let mut engine = LowLatencyEngine::new(config, loaded.model.clone(), backend.clone())?;
+        if warmup {
+            let mut wreq = SequenceRequest::new(1000, make_prompt(n_prompt.min(64), seed));
+            let mut wstate = SequenceState::default();
+            engine.start_sequence(&mut wreq, &mut wstate)?;
+            while !wreq.is_decoding() {
+                engine.step_single(&mut wreq, &mut wstate)?;
+            }
+            for _ in 0..4 {
+                engine.step_single(&mut wreq, &mut wstate)?;
+            }
+            engine.finish_sequence(&wreq, &mut wstate);
+            backend.reset_recurrent_state(1000);
+            backend.synchronize();
+        }
+        let prompt = make_prompt(n_prompt, seed);
+        let mut req = SequenceRequest::new(1, prompt);
+        let mut state = SequenceState::default();
+        engine.start_sequence(&mut req, &mut state)?;
+        backend.synchronize();
+        let t0 = Instant::now();
+        while !req.is_decoding() {
+            engine.step_single(&mut req, &mut state)?;
+        }
+        backend.synchronize();
+        let ttft_d = t0.elapsed();
+        let t1 = Instant::now();
+        for _ in 0..n_decode {
+            engine.step_single(&mut req, &mut state)?;
+        }
+        backend.synchronize();
+        (ttft_d, t1.elapsed(), n_decode, 0, 0, 0, 0, None)
+    };
     // bytes touched per decode step: every linear weight (MoE: the selected share of experts)
     let c = &loaded.info.config.model;
     let bytes: u64 = loaded
@@ -154,9 +360,34 @@ fn measure(
         ttft,
         prefill_tokens: n_prompt,
         decode,
-        decode_tokens: n_decode,
+        decode_tokens: actual_decode,
         bytes_per_step: bytes,
+        spec_rounds,
+        spec_drafted,
+        spec_accepted,
+        spec_committed,
+        spec_mismatches,
     })
+}
+
+fn measure(
+    model: &str,
+    backend: &str,
+    threads: usize,
+    n_prompt: usize,
+    n_decode: usize,
+    seed: u64,
+) -> anyhow::Result<Sample> {
+    measure_with(
+        model,
+        backend,
+        threads,
+        n_prompt,
+        n_decode,
+        seed,
+        &BenchOpts::default(),
+        false,
+    )
 }
 
 fn weight_elems(loaded: &verify::LoadedModel, name: &str) -> usize {
@@ -187,6 +418,20 @@ fn print_sample(s: &Sample, label: &str, json: bool) -> serde_json::Value {
             prefill_tps
         );
         println!("[{label}] decode {} tokens: {:.1} ms/token, {:.1} tok/s, ~{:.1} MiB weights/step -> {:.1} GiB/s", s.decode_tokens, s.decode.as_secs_f64() * 1e3 / s.decode_tokens as f64, decode_tps, s.bytes_per_step as f64 / (1u64 << 20) as f64, gbps);
+        if s.spec_rounds > 0 {
+            let acc = 100.0 * s.spec_accepted as f64 / s.spec_drafted.max(1) as f64;
+            let mean = s.spec_committed as f64 / s.spec_rounds as f64;
+            println!(
+                "[{label}] spec: rounds={} drafted={} accepted={} ({:.1}%) mean_committed={:.2} tok/round",
+                s.spec_rounds, s.spec_drafted, s.spec_accepted, acc, mean
+            );
+        }
+        if let Some(mm) = s.spec_mismatches {
+            println!(
+                "[{label}] spec greedy equivalence: {mm} mismatches ({})",
+                if mm == 0 { "PASS" } else { "FAIL" }
+            );
+        }
     }
     v
 }
@@ -231,6 +476,11 @@ fn main() -> anyhow::Result<()> {
             backend,
             host_experts,
             threads,
+            kv,
+            context_len,
+            spec,
+            verify_spec,
+            prompt_text,
             prompt_tokens,
             decode_tokens,
             json,
@@ -238,22 +488,22 @@ fn main() -> anyhow::Result<()> {
         } => {
             let threads = threads.unwrap_or(0);
             HOST_EXPERTS.store(host_experts, std::sync::atomic::Ordering::Relaxed);
-            // warm-up
-            measure(
-                &model,
-                &backend,
-                threads,
-                prompt_tokens.min(64),
-                4,
-                seed.unwrap_or(1),
-            )?;
-            let s = measure(
+            let opts = BenchOpts {
+                kv,
+                context_len,
+                spec,
+                verify_spec,
+                prompt_text,
+            };
+            let s = measure_with(
                 &model,
                 &backend,
                 threads,
                 prompt_tokens,
                 decode_tokens,
                 seed.unwrap_or(1),
+                &opts,
+                true,
             )?;
             let v = print_sample(&s, &format!("{backend}/{threads}"), json);
             if !json {

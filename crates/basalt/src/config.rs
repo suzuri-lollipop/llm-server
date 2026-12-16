@@ -311,16 +311,16 @@ pub fn pack_config(p: &Pack) -> Result<EngineConfig> {
         // chunks so streamed MoE experts amortize across 2x more tokens while
         // keeping activation scratch comfortably under 1 GiB.
         context_len: model.max_position_embeddings,
-        max_num_batched_tokens: 4096,
-        max_prefill_tokens: 2048,
-        per_request_chunk_cap: 2048,
+        max_num_batched_tokens: 1024,
+        max_prefill_tokens: 512,
+        per_request_chunk_cap: 512,
         ..SchedulerConfig::local_default(model.max_position_embeddings)
     };
     Ok(EngineConfig {
         model,
         scheduler,
         layer_quant_policy: Default::default(),
-        kv_cache_dtype: "f32".to_string(),
+        kv_cache_dtype: "auto".to_string(),
     })
 }
 

@@ -13,7 +13,7 @@
 //!   asynchronous stream must serialize them there, which is the rule that
 //!   keeps hybrid recurrent models (Mamba / DeltaNet) race free.
 
-use crate::config::{RopeType, SamplingParams};
+use crate::config::{KvDtype, RopeType, SamplingParams};
 use crate::tensor::TensorHandle;
 use crate::weights::WeightData;
 use crate::Result;
@@ -325,12 +325,56 @@ pub trait ComputeBackend: Send + Sync {
     /// for `alpha` `[T, H]` and the per-head vectors `dt_bias`, `a_log`
     /// (`[H]` or `[1, H]`). Keeping this on the device avoids a host round
     /// trip per layer and token.
+    /// `g = -exp(A_log) * softplus(alpha + dt_bias)` per head, device-side.
     fn gdn_log_decay(
         &self,
         alpha: &TensorHandle,
         dt_bias: &TensorHandle,
         a_log: &TensorHandle,
     ) -> Result<TensorHandle>;
+
+    /// Weight-backed variant of `gdn_log_decay`: reads 1-D `dt_bias` and
+    /// `a_log` weights directly without a per-layer `embedding(&[0], ...)`
+    /// host upload + gather launch.
+    fn gdn_log_decay_weights(
+        &self,
+        alpha: &TensorHandle,
+        dt_bias_prefix: &str,
+        a_log_prefix: &str,
+    ) -> Result<TensorHandle> {
+        let dt_bias = self.embedding(&[0], dt_bias_prefix)?;
+        let a_log = self.embedding(&[0], a_log_prefix)?;
+        self.gdn_log_decay(alpha, &dt_bias, &a_log)
+    }
+
+    /// Fused per-head RMSNorm followed by RoPE.
+    #[allow(clippy::too_many_arguments)]
+    fn rmsnorm_rope(
+        &self,
+        input: &TensorHandle,
+        weight_prefix: &str,
+        positions: &[u32],
+        theta: f32,
+        rope_type: RopeType,
+        head_dim: usize,
+        rot_dim: usize,
+        eps: f32,
+    ) -> Result<TensorHandle> {
+        let normed = self.rmsnorm_per_head(input, weight_prefix, eps, head_dim)?;
+        self.rope(&normed, positions, theta, rope_type, head_dim, rot_dim)
+    }
+
+    /// Fused hyper-connection combine: `res[t, g, :] + block[t, :] * 2 * sigmoid(inject[t, g])`.
+    fn hc_combine(
+        &self,
+        res: &TensorHandle,
+        block: &TensorHandle,
+        inject: &TensorHandle,
+        groups: usize,
+    ) -> Result<TensorHandle> {
+        let w = self.scale(&self.sigmoid(inject)?, 2.0)?;
+        self.add_grouped_scale(res, block, &w, groups)
+    }
 
     /// `silu(gate) * up`, element-wise.
     fn silu_mul(&self, gate: &TensorHandle, up: &TensorHandle) -> Result<TensorHandle>;
@@ -356,6 +400,39 @@ pub trait ComputeBackend: Send + Sync {
         layer_prefix: &str,
         ctx: &ForwardContext,
     ) -> Result<TensorHandle>;
+
+    /// Paged causal QSA sparse attention of one layer (Qwen4 `qwen4exp`).
+    ///
+    /// Writes `k`/`v` into the layer's KV cache and `k_raw` into the layer's
+    /// paged pooled indexer cache (`kpool`-token mean -> `rmsnorm(idx_k_norm)`
+    /// -> `rope_neox(first_member_pos)`). For each query token at logical cell
+    /// `pos` (`n_vis = pos + 1`, `n_pools = n_vis / kpool`), attends densely
+    /// when `n_pools <= top_k / kpool`, otherwise scores all visible pooled
+    /// keys against `q_idx` (`sum_h relu(dot(q_idx[h], pooled[b]))`), keeps the
+    /// top `top_k / kpool` pools (ties broken by ascending pool index) plus the
+    /// incomplete tail (`n_vis % kpool`), and attends only those cells.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_qsa(
+        &self,
+        _q: &TensorHandle,
+        _k: &TensorHandle,
+        _v: &TensorHandle,
+        _q_idx: &TensorHandle,
+        _k_raw: &TensorHandle,
+        _layer_prefix: &str,
+        _idx_k_norm: &str,
+        _positions: &[u32],
+        _ctx: &ForwardContext,
+        _kpool: usize,
+        _top_k: usize,
+        _rope_theta: f32,
+        _rope_dim: usize,
+        _rms_norm_eps: f32,
+    ) -> Result<TensorHandle> {
+        Err(crate::EngineError::UnsupportedArchitecture(
+            "backend does not implement QSA sparse attention".into(),
+        ))
+    }
 
     /// Absorbed MLA attention of one layer (DeepSeek / Hy4 style, "MQA over
     /// a latent"): the cache holds one row of `kv_lora + rope_dim` values per
@@ -769,26 +846,6 @@ pub trait ComputeBackend: Send + Sync {
         params: &[SamplingParams],
     ) -> Result<Vec<u32>>;
 
-    /// Optional GPU-side exact stochastic sampling and Leviathan/Chen
-    /// speculative verification over `logits` `[rows, vocab]`.
-    ///
-    /// For each row `r`, returns `(p_draft, full_tok, res_tok)`:
-    /// * `p_draft`: exact target probability `p(draft_ids[r])` under `params[r]`
-    ///   (`0.0` when `draft_ids[r] < 0`).
-    /// * `full_tok`: exact draw from `p(·)` under `params[r]` and `seeds[r]`.
-    /// * `res_tok`: exact draw from residual `p(· | x != draft_ids[r])`.
-    ///
-    /// Backends returning `Ok(None)` fall back to host verification.
-    fn verify_stochastic_rows(
-        &self,
-        _logits: &TensorHandle,
-        _draft_ids: &[i32],
-        _params: &[SamplingParams],
-        _seeds: &[u64],
-    ) -> Result<Option<Vec<(f32, u32, u32)>>> {
-        Ok(None)
-    }
-
     // --------------------------------------------------------- grouped ops
     /// Reinterpret a tensor's elements as `[rows, cols]` (no data movement).
     fn reshape(&self, x: &TensorHandle, rows: usize, cols: usize) -> Result<TensorHandle>;
@@ -851,6 +908,26 @@ pub trait ComputeBackend: Send + Sync {
     /// Drop the recurrent state (DeltaNet state and conv histories) of a request.
     fn reset_recurrent_state(&self, request_id: u64);
 
+    /// Snapshot all recurrent state (DeltaNet state and conv histories) of
+    /// `request_id` before a multi-token speculative verify pass, and record
+    /// the pass's per-layer recurrent inputs so partial rejections can restore
+    /// the snapshot and replay the committed prefix (`n_keep < n_total`).
+    fn begin_recurrent_spec_verify(&self, _request_id: u64) -> Result<()> {
+        Ok(())
+    }
+
+    /// Commit a speculative verify pass of `n_total` tokens for `request_id`
+    /// where `n_keep` (`1 <= n_keep <= n_total`) tokens were accepted.
+    /// Restores the pre-verify snapshot and replays `0..n_keep` when `n_keep < n_total`.
+    fn commit_recurrent_spec_verify(
+        &self,
+        _request_id: u64,
+        _n_keep: usize,
+        _n_total: usize,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Depthwise causal convolution with per-sequence history stored in the
     /// backend: `out[c, t] = sum_k w[k, c] * x[c, t - (K-1-k) * dilation]`.
     /// `x` is `[T, C]` in batch order; tokens of a sequence are contiguous.
@@ -878,6 +955,56 @@ pub trait ComputeBackend: Send + Sync {
         beta: &TensorHandle,
         ctx: &ForwardContext,
     ) -> Result<TensorHandle>;
+
+    /// Fused Qwen4 GDN pre-step: causal conv1d + SiLU + split(q, k, v) +
+    /// per-head L2-norm(q, k) + sigmoid(beta_p) + log-decay(alpha, dt_bias, a_log).
+    /// Returns `(q, k, v, g, beta)`. Default composes the primitive ops.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn gdn_prep(
+        &self,
+        conv_prefix: &str,
+        qkv: &TensorHandle,
+        conv_w: &str,
+        beta_p: &TensorHandle,
+        alpha: &TensorHandle,
+        dt_bias: &str,
+        a_log: &str,
+        hk: usize,
+        _hv: usize,
+        d: usize,
+        eps: f32,
+        ctx: &ForwardContext,
+    ) -> Result<(
+        TensorHandle,
+        TensorHandle,
+        TensorHandle,
+        TensorHandle,
+        TensorHandle,
+    )> {
+        let conv = self.depthwise_conv1d(conv_prefix, qkv, conv_w, 1, ctx)?;
+        let conv = self.silu(&conv)?;
+        let (q, rest) = self.split_cols(&conv, hk * d)?;
+        let (k, v) = self.split_cols(&rest, hk * d)?;
+        let q = self.l2norm_groups(&q, hk, eps)?;
+        let k = self.l2norm_groups(&k, hk, eps)?;
+        let beta = self.sigmoid(beta_p)?;
+        let g = self.gdn_log_decay_weights(alpha, dt_bias, a_log)?;
+        Ok((q, k, v, g, beta))
+    }
+
+    /// Fused per-head RMSNorm + elementwise sigmoid gate:
+    /// `rmsnorm_per_head(x, weight_prefix, eps, head_dim) * sigmoid(gate)`.
+    fn rmsnorm_per_head_mul_sigmoid(
+        &self,
+        x: &TensorHandle,
+        gate: &TensorHandle,
+        weight_prefix: &str,
+        eps: f32,
+        head_dim: usize,
+    ) -> Result<TensorHandle> {
+        let normed = self.rmsnorm_per_head(x, weight_prefix, eps, head_dim)?;
+        self.mul_sigmoid(&normed, gate)
+    }
 
     /// Optional GPU-side Hy4 sparse indexer key pooling over `cache_prefix`
     /// (`pool_slots` length `n_pool * kpool`, `ape_prefix` `[kpool, idx_dim]`).
@@ -955,6 +1082,26 @@ pub trait ComputeBackend: Send + Sync {
         self.argmax(&logits)
     }
 
+    /// Device-only (CUDA-graph-capturable) counterpart to `argmax_linear`:
+    /// returns an opaque device key tensor readable via `read_argmax_keys`, or
+    /// `Ok(None)` when the backend has no fast screening path and callers
+    /// should fall back to `linear` + `argmax`.
+    fn argmax_linear_device(
+        &self,
+        _input: &TensorHandle,
+        _prefix: &str,
+        _profile: KernelDispatchProfile,
+    ) -> Result<Option<TensorHandle>> {
+        Ok(None)
+    }
+
+    /// Read the token IDs produced by `argmax_linear_device`.
+    fn read_argmax_keys(&self, _keys: &TensorHandle) -> Result<Vec<u32>> {
+        Err(crate::EngineError::Backend(
+            "read_argmax_keys not supported by this backend".into(),
+        ))
+    }
+
     /// Assemble a DFly2 input block `[bsz * width, hidden]` where row `b * width`
     /// comes from `slot0[b]` and rows `b * width + 1 .. (b + 1) * width` come from
     /// `mask_emb[0]`.
@@ -1029,7 +1176,75 @@ pub trait ComputeBackend: Send + Sync {
         )
     }
 
+    /// Fused Hy4/DFly2 MLA KV preparation: splits `kv_pe [T, kv_lora + rope]`
+    /// into `(c_kv, k_pe)`, RMSNorms `c_kv` with `norm_prefix`, applies
+    /// `RopeType::Norm` to `k_pe`, and concatenates `[c_kv_norm | k_pe_rot]`.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_kv_norm_rope(
+        &self,
+        kv_pe: &TensorHandle,
+        norm_prefix: &str,
+        positions: &[u32],
+        kv_lora: usize,
+        rope_dim: usize,
+        theta: f32,
+        eps: f32,
+    ) -> Result<TensorHandle> {
+        let (c_kv, k_pe) = self.split_cols(kv_pe, kv_lora)?;
+        let c_kv = self.rmsnorm(&c_kv, norm_prefix, eps)?;
+        let k_pe = self.rope(&k_pe, positions, theta, RopeType::Norm, rope_dim, rope_dim)?;
+        self.concat_cols(&c_kv, &k_pe)
+    }
+
+    /// Incremental pooled-key update for a Hy4 sparse indexer layer (`layer_prefix`,
+    /// e.g. `"blk.3.attn"`): `vg` is `[T, 2 * idx_dim]` (`[value | gate]`).
+    /// Maintains a compact paged FP16 pooled-key cache (`block_size / kpool` entries
+    /// per KV block) plus a 16-row per-sequence partial staging ring, computing
+    /// `rope_tail(rmsnorm(pool(val, gate + ape), norm_prefix), 4g)` only for newly
+    /// completed `kpool`-token groups. Returns `Ok(true)` if handled by the backend.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_indexer_update_pools(
+        &self,
+        _layer_prefix: &str,
+        _vg: &TensorHandle,
+        _positions: &[u32],
+        _ctx: &ForwardContext,
+        _ape_prefix: &str,
+        _norm_prefix: &str,
+        _kpool: usize,
+        _idx_dim: usize,
+        _rope_dim: usize,
+        _rope_theta: f32,
+        _eps: f32,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Score all visible cached pooled keys of `layer_prefix` (paged via
+    /// `ctx.block_tables`) against `iq [T, heads * idx_dim]` and `w [T, heads]`,
+    /// returning the top `keep_pools` logical pool indices (`0..vis`) per query token.
+    /// Returns `Ok(None)` when the backend has no paged pooled indexer cache.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_indexer_paged_topk(
+        &self,
+        _layer_prefix: &str,
+        _iq: &TensorHandle,
+        _w: &TensorHandle,
+        _ctx: &ForwardContext,
+        _kpool: usize,
+        _heads: usize,
+        _idx_dim: usize,
+        _keep_pools: usize,
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        Ok(None)
+    }
+
     // --------------------------------------------------------------- KV cache
+    /// Set the numeric storage format for subsequently allocated KV cache layers.
+    fn set_kv_cache_dtype(&self, _dtype: KvDtype) -> Result<()> {
+        Ok(())
+    }
+
     /// Create (or resize) the paged KV cache of one layer.
     fn allocate_kv_cache(
         &self,
@@ -1040,23 +1255,41 @@ pub trait ComputeBackend: Send + Sync {
         head_dim: usize,
     ) -> Result<()>;
 
-    /// Create (or resize) a compact per-sequence sliding-window ring KV cache
-    /// (`max_seqs * ring_cap` rows instead of `num_blocks * block_size`),
-    /// falling back to a full paged KV cache on backends that do not support it.
+    /// Create (or resize) a sliding-window KV cache of `window` tokens for one
+    /// layer (`ring_cap >= window` rows per active sequence). Backends without
+    /// ring-buffer support fall back to standard paged allocation.
     #[allow(clippy::too_many_arguments)]
-    fn allocate_swa_kv_cache(
+    fn allocate_kv_cache_window(
         &self,
         layer_prefix: &str,
         num_blocks: usize,
         block_size: usize,
-        _max_seqs: usize,
-        _ring_cap: usize,
-        _window: usize,
         num_kv_heads: usize,
         head_dim: usize,
-    ) -> Result<bool> {
-        self.allocate_kv_cache(layer_prefix, num_blocks, block_size, num_kv_heads, head_dim)?;
-        Ok(false)
+        _window: usize,
+        _ring_cap: usize,
+    ) -> Result<()> {
+        self.allocate_kv_cache(layer_prefix, num_blocks, block_size, num_kv_heads, head_dim)
+    }
+
+    /// Pre-allocate a Hy4 sparse indexer cache for `layer_prefix` (`blk.L.attn.indexer`).
+    /// Backends supporting incremental FP16 pooled indexers allocate only the compact
+    /// pooled storage (`num_blocks * (block_size / kpool) * idx_dim * 2` bytes);
+    /// fallback backends allocate the raw `[val|gate]` shadow cache.
+    fn allocate_hy4_indexer_pool(
+        &self,
+        layer_prefix: &str,
+        num_blocks: usize,
+        block_size: usize,
+        _kpool: usize,
+        idx_dim: usize,
+    ) -> Result<()> {
+        self.allocate_kv_cache(layer_prefix, num_blocks, block_size, 1, 2 * idx_dim)
+    }
+
+    /// True when this backend has at least one sliding-window ring KV layer active.
+    fn has_swa_ring(&self) -> bool {
+        false
     }
 
     /// Save a compact tail-window snapshot of all SWA ring layers for `request_id`
@@ -1113,6 +1346,13 @@ pub trait ComputeBackend: Send + Sync {
     /// a recorded decode step use this to pick the record; the default does
     /// nothing. `end_step` follows after the forward's last op.
     fn begin_step(&self, _request_id: u64, _input_ids: &[u32]) {}
+
+    /// Variant of [`Self::begin_step`] with an explicit graph `tag` so
+    /// different fixed shapes for the same request (e.g., `m = 1` decode vs
+    /// `m = 4` speculative verify vs MTP draft) keep separate captured graphs.
+    fn begin_step_tagged(&self, request_id: u64, _tag: u32, input_ids: &[u32]) {
+        self.begin_step(request_id, input_ids);
+    }
 
     /// The forward's logits are about to be read: finish or replay the
     /// recorded step.

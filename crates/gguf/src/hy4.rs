@@ -181,7 +181,7 @@ pub fn read_config(file: &GgufFile) -> Result<EngineConfig> {
         model,
         scheduler,
         layer_quant_policy: HashMap::new(),
-        kv_cache_dtype: "f32".to_string(),
+        kv_cache_dtype: "auto".to_string(),
     })
 }
 

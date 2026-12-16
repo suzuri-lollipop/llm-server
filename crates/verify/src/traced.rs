@@ -167,6 +167,60 @@ impl ComputeBackend for Traced {
     ) -> Result<TensorHandle> {
         tr!(self, "attention", q, k, v, p => self.inner.attention(q, k, v, p, ctx))
     }
+    fn mul_sigmoid(&self, x: &TensorHandle, gate: &TensorHandle) -> Result<TensorHandle> {
+        tr!(self, "mul_sigmoid", x, gate => self.inner.mul_sigmoid(x, gate))
+    }
+    fn hc_combine(
+        &self,
+        res: &TensorHandle,
+        block: &TensorHandle,
+        inject: &TensorHandle,
+        groups: usize,
+    ) -> Result<TensorHandle> {
+        tr!(self, "hc_combine", res, block, inject => self.inner.hc_combine(res, block, inject, groups))
+    }
+    fn gdn_log_decay_weights(
+        &self,
+        alpha: &TensorHandle,
+        dt_bias_prefix: &str,
+        a_log_prefix: &str,
+    ) -> Result<TensorHandle> {
+        tr!(self, "gdn_log_decay_weights", alpha, dt_bias_prefix => self.inner.gdn_log_decay_weights(alpha, dt_bias_prefix, a_log_prefix))
+    }
+    fn rmsnorm_rope(
+        &self,
+        input: &TensorHandle,
+        weight_prefix: &str,
+        positions: &[u32],
+        theta: f32,
+        rope_type: RopeType,
+        head_dim: usize,
+        rot_dim: usize,
+        eps: f32,
+    ) -> Result<TensorHandle> {
+        tr!(self, "rmsnorm_rope", input, weight_prefix => self.inner.rmsnorm_rope(input, weight_prefix, positions, theta, rope_type, head_dim, rot_dim, eps))
+    }
+    fn attention_qsa(
+        &self,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        v: &TensorHandle,
+        q_idx: &TensorHandle,
+        k_raw: &TensorHandle,
+        p: &str,
+        idx_k_norm: &str,
+        positions: &[u32],
+        ctx: &ForwardContext,
+        kpool: usize,
+        top_k: usize,
+        rope_theta: f32,
+        rope_dim: usize,
+        rms_norm_eps: f32,
+    ) -> Result<TensorHandle> {
+        tr!(self, "attention_qsa", q, k, v, q_idx, k_raw, p => self.inner.attention_qsa(
+            q, k, v, q_idx, k_raw, p, idx_k_norm, positions, ctx, kpool, top_k, rope_theta, rope_dim, rms_norm_eps
+        ))
+    }
     fn topk_softmax(&self, r: &TensorHandle, k: usize, n: bool) -> Result<(Vec<u32>, Vec<f32>)> {
         let out = self.inner.topk_softmax(r, k, n)?;
         let mut v: Vec<f32> = out.1.clone();
@@ -224,15 +278,6 @@ impl ComputeBackend for Traced {
     ) -> Result<Vec<u32>> {
         self.inner.sample_next_tokens(l, n, p)
     }
-    fn verify_stochastic_rows(
-        &self,
-        l: &TensorHandle,
-        draft_ids: &[i32],
-        p: &[SamplingParams],
-        seeds: &[u64],
-    ) -> Result<Option<Vec<(f32, u32, u32)>>> {
-        self.inner.verify_stochastic_rows(l, draft_ids, p, seeds)
-    }
     fn reshape(&self, x: &TensorHandle, r: usize, c: usize) -> Result<TensorHandle> {
         self.inner.reshape(x, r, c)
     }
@@ -284,6 +329,12 @@ impl ComputeBackend for Traced {
     fn reset_recurrent_state(&self, id: u64) {
         self.inner.reset_recurrent_state(id)
     }
+    fn begin_recurrent_spec_verify(&self, id: u64) -> Result<()> {
+        self.inner.begin_recurrent_spec_verify(id)
+    }
+    fn commit_recurrent_spec_verify(&self, id: u64, n_keep: usize, n_total: usize) -> Result<()> {
+        self.inner.commit_recurrent_spec_verify(id, n_keep, n_total)
+    }
     fn depthwise_conv1d(
         &self,
         lp: &str,
@@ -306,6 +357,51 @@ impl ComputeBackend for Traced {
     ) -> Result<TensorHandle> {
         tr!(self, "gated_delta_net", q, k, v, lp => self.inner.gated_delta_net(lp, q, k, v, g, b, ctx))
     }
+    fn gdn_prep(
+        &self,
+        cp: &str,
+        qkv: &TensorHandle,
+        cw: &str,
+        bp: &TensorHandle,
+        alpha: &TensorHandle,
+        dt: &str,
+        al: &str,
+        hk: usize,
+        hv: usize,
+        d: usize,
+        eps: f32,
+        ctx: &ForwardContext,
+    ) -> Result<(
+        TensorHandle,
+        TensorHandle,
+        TensorHandle,
+        TensorHandle,
+        TensorHandle,
+    )> {
+        let (q, k, v, g, beta) = self
+            .inner
+            .gdn_prep(cp, qkv, cw, bp, alpha, dt, al, hk, hv, d, eps, ctx)?;
+        let mut calls = self.rec.calls.lock().unwrap();
+        calls.push(("gdn_prep.q".into(), self.inner.get_floats(&q)?));
+        calls.push(("gdn_prep.k".into(), self.inner.get_floats(&k)?));
+        calls.push(("gdn_prep.v".into(), self.inner.get_floats(&v)?));
+        calls.push(("gdn_prep.g".into(), self.inner.get_floats(&g)?));
+        calls.push(("gdn_prep.beta".into(), self.inner.get_floats(&beta)?));
+        Ok((q, k, v, g, beta))
+    }
+    fn rmsnorm_per_head_mul_sigmoid(
+        &self,
+        x: &TensorHandle,
+        gate: &TensorHandle,
+        wp: &str,
+        eps: f32,
+        hd: usize,
+    ) -> Result<TensorHandle> {
+        tr!(self, "rmsnorm_per_head_mul_sigmoid", x, gate, wp => self.inner.rmsnorm_per_head_mul_sigmoid(x, gate, wp, eps, hd))
+    }
+    fn set_kv_cache_dtype(&self, dtype: engine_core::KvDtype) -> Result<()> {
+        self.inner.set_kv_cache_dtype(dtype)
+    }
     fn allocate_kv_cache(
         &self,
         p: &str,
@@ -316,19 +412,32 @@ impl ComputeBackend for Traced {
     ) -> Result<()> {
         self.inner.allocate_kv_cache(p, nb, bs, kvh, hd)
     }
-    fn allocate_swa_kv_cache(
+    fn allocate_kv_cache_window(
         &self,
         p: &str,
         nb: usize,
         bs: usize,
-        ms: usize,
-        rc: usize,
-        win: usize,
         kvh: usize,
         hd: usize,
-    ) -> Result<bool> {
+        w: usize,
+        rc: usize,
+    ) -> Result<()> {
         self.inner
-            .allocate_swa_kv_cache(p, nb, bs, ms, rc, win, kvh, hd)
+            .allocate_kv_cache_window(p, nb, bs, kvh, hd, w, rc)
+    }
+    fn allocate_hy4_indexer_pool(
+        &self,
+        p: &str,
+        nb: usize,
+        bs: usize,
+        kpool: usize,
+        idx_dim: usize,
+    ) -> Result<()> {
+        self.inner
+            .allocate_hy4_indexer_pool(p, nb, bs, kpool, idx_dim)
+    }
+    fn has_swa_ring(&self) -> bool {
+        self.inner.has_swa_ring()
     }
     fn save_swa_snapshot(&self, id: u64, key: u128, pt: usize) -> Result<()> {
         self.inner.save_swa_snapshot(id, key, pt)

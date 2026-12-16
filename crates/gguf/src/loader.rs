@@ -12,13 +12,6 @@ use engine_core::{
 use crate::file::{GgufFile, GgufValue};
 
 /// Read the `qwen4exp` hyper-parameters.
-///
-/// QSA sparse attention (`attention.compress_ratios` with a nonzero entry)
-/// is accepted and recorded as `qsa_top_k`: the engine runs those layers
-/// densely, which the reference also does while every sequence has at most
-/// `top_k` attention cells (every pool is then selected). Longer sequences
-/// are refused at forward time. A nonzero ratio without a budget is a format
-/// error.
 fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> {
     let ak = |name: &str| file.arch_key(name);
     let u = |name: &str| -> Result<usize> {
@@ -34,7 +27,14 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
             .unwrap_or_default()
     };
     let compress: Vec<u64> = u64s("attention.compress_ratios");
-    let qsa_top_k = if compress.iter().any(|&c| c > 0) {
+    let qsa_compress_ratios: Vec<usize> = compress.iter().map(|&c| c as usize).collect();
+    let qsa_idx_heads = ak("attention.indexer.head_count")
+        .and_then(GgufValue::as_u64)
+        .unwrap_or(0) as usize;
+    let qsa_idx_dim = ak("attention.indexer.key_length")
+        .and_then(GgufValue::as_u64)
+        .unwrap_or(0) as usize;
+    let qsa_top_k = if qsa_compress_ratios.iter().any(|&c| c > 0) {
         let top_k = ak("attention.indexer.top_k")
             .and_then(GgufValue::as_u64)
             .ok_or_else(|| {
@@ -46,6 +46,18 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
             return Err(EngineError::Format(
                 "qwen4exp: attention.indexer.top_k must be nonzero for sparse attention".into(),
             ));
+        }
+        if qsa_idx_heads == 0 || qsa_idx_dim == 0 {
+            return Err(EngineError::Format(
+                "qwen4exp: sparse attention requires nonzero attention.indexer.head_count and key_length".into(),
+            ));
+        }
+        for &r in &qsa_compress_ratios {
+            if r == 1 || (r > 1 && !top_k.is_multiple_of(r)) {
+                return Err(EngineError::Format(format!(
+                    "qwen4exp: invalid QSA compress_ratio {r} for top_k {top_k}"
+                )));
+            }
         }
         Some(top_k)
     } else {
@@ -125,19 +137,35 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
         ple,
         mtp_block,
         qsa_top_k,
+        qsa_compress_ratios,
+        qsa_idx_heads,
+        qsa_idx_dim,
     })
 }
 
-/// Tensors of blocks beyond the trunk (the qwen4exp MTP block): the trunk
-/// never reads them, so they are not uploaded.
+/// Tensors of blocks beyond the trunk (the qwen4exp MTP block): loaded when
+/// `qwen4.mtp_block` is set (unless `LK_NO_MTP=1`); any blocks beyond the
+/// single MTP layer are skipped, as are unused indexer weights on the MTP block
+/// (which runs dense attention over a compact local ring).
 fn is_trunk_excluded(name: &str, cfg: &EngineConfig) -> bool {
-    if cfg.model.qwen4.is_none() {
+    let Some(q4) = cfg.model.qwen4.as_ref() else {
         return false;
+    };
+    let load_mtp = q4.mtp_block && std::env::var_os("LK_NO_MTP").is_none();
+    let limit = cfg.model.num_layers + usize::from(load_mtp);
+    let Some(rest) = name.strip_prefix("blk.") else {
+        return false;
+    };
+    let Some((layer_s, tail)) = rest.split_once('.') else {
+        return false;
+    };
+    let Ok(l) = layer_s.parse::<usize>() else {
+        return false;
+    };
+    if l >= limit {
+        return true;
     }
-    name.strip_prefix("blk.")
-        .and_then(|r| r.split('.').next())
-        .and_then(|l| l.parse::<usize>().ok())
-        .is_some_and(|l| l >= cfg.model.num_layers)
+    load_mtp && l == cfg.model.num_layers && tail.starts_with("indexer.")
 }
 
 /// Trunk layer count of a `qwen4exp` file: `block_count` counts the in-file
@@ -185,8 +213,9 @@ fn split_qwen4_tensor(
     let Ok(layer) = layer_s.parse::<usize>() else {
         return Ok(None);
     };
-    if layer >= cfg.model.num_layers {
-        return Ok(None); // handled by the caller: MTP block tensors are not loaded
+    let max_layer = cfg.model.num_layers + usize::from(q4.mtp_block);
+    if layer >= max_layer {
+        return Ok(None);
     }
     let lp = format!("model.layers.{layer}");
     // Some converters write `ple_conv1d` as 3-D `[kernel, 1, hc_dim]` in
@@ -597,6 +626,16 @@ pub fn map_tensor_name(arch: &str, gguf_name: &str, num_experts: usize) -> Optio
             "ple_norm_query" => Some(MappedTensor::Simple(format!("{p}.ple.norm_query"))),
             "ple_norm_conv" => Some(MappedTensor::Simple(format!("{p}.ple.norm_conv"))),
             "ple_conv1d" => Some(MappedTensor::Simple(format!("{p}.ple.conv1d"))),
+            "indexer.q_proj" => name("self_attn.indexer.q_proj"),
+            "indexer.k_proj" => name("self_attn.indexer.k_proj"),
+            "indexer.q_norm" => name("self_attn.indexer.q_norm"),
+            "indexer.k_norm" => name("self_attn.indexer.k_norm"),
+            "nextn.eh_proj" => name("nextn.eh_proj"),
+            "nextn.enorm" => name("nextn.enorm"),
+            "nextn.hnorm" => name("nextn.hnorm"),
+            "nextn.hc_head_norm" => name("nextn.hc_head.norm"),
+            "nextn.hc_head_down" => name("nextn.hc_head.down"),
+            "nextn.hc_head_up" => name("nextn.hc_head.up"),
             _ => None,
         };
     }
@@ -646,7 +685,7 @@ impl GgufLoader {
         }
         let scheduler = default_scheduler_config(&model);
         let mut config = EngineConfig::new(model, scheduler);
-        config.kv_cache_dtype = "f32".into();
+        config.kv_cache_dtype = "auto".into();
         let tokenizer = read_tokenizer_meta(file);
         let mut weights = HashMap::new();
         let mut split = 0usize;

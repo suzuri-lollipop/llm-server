@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use engine_core::{EngineConfig, SamplingParams, SequenceRequest, StopReason};
-use engines::{ForwardStream, HighThroughputEngine};
+use engines::HighThroughputEngine;
 use scheduler::StepOutput;
 use tokio::sync::mpsc;
 
@@ -19,44 +19,40 @@ use tokio::sync::mpsc;
 pub struct GenerationRequest {
     pub prompt_tokens: Vec<u32>,
     pub params: SamplingParams,
-    /// When true, special think open/close tokens separate generated output
-    /// into [`StreamEvent::ReasoningDelta`] vs [`StreamEvent::Delta`].
-    pub parse_thinking: bool,
-    /// True when the prompt itself ended with an unclosed think open token.
-    pub starts_in_thinking: bool,
+    /// Preserve non-EOS special tokens (e.g. `</think:opensource>`,
+    /// `<tool_calls:opensource>`) in decoded text so chat output parsers can
+    /// separate reasoning, answer content, and tool calls.
+    pub preserve_special: bool,
     pub reply: mpsc::Sender<StreamEvent>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum StreamEvent {
-    ReasoningDelta(String),
     Delta(String),
     Done {
         reason: StopReason,
         text: String,
-        reasoning: String,
         prompt_tokens: usize,
         completion_tokens: usize,
     },
 }
 
-#[derive(Default)]
-struct DecStream {
+struct Active {
     ids: Vec<u32>,
+    generated_tokens: usize,
     text: String,
     /// Rolling window cursors for O(1) incremental detokenization (avoids O(L^2)
     /// full-sequence re-decode on every step while preserving BPE/UTF-8 context).
     prefix_offset: usize,
     read_offset: usize,
     dirty: bool,
+    prompt_len: usize,
+    preserve_special: bool,
+    params: SamplingParams,
+    reply: mpsc::Sender<StreamEvent>,
 }
 
-impl DecStream {
-    fn push(&mut self, token: u32) {
-        self.ids.push(token);
-        self.dirty = true;
-    }
-
+impl Active {
     /// Decode only the newly appended tokens using a small rolling context window.
     /// Returns the newly produced UTF-8 delta (empty if incomplete multi-byte char).
     fn decode_incremental(
@@ -64,22 +60,22 @@ impl DecStream {
         tokenizer: &llm_tokenizer::Tokenizer,
         flush: bool,
     ) -> Option<String> {
-        self.dirty = false;
         if self.read_offset >= self.ids.len() {
-            if flush {
-                self.prefix_offset = self.ids.len();
-            }
             return None;
         }
+        let skip_special = !self.preserve_special;
         let prefix_text = if self.read_offset > self.prefix_offset {
             tokenizer
-                .decode(&self.ids[self.prefix_offset..self.read_offset], true)
+                .decode(
+                    &self.ids[self.prefix_offset..self.read_offset],
+                    skip_special,
+                )
                 .unwrap_or_default()
         } else {
             String::new()
         };
         let new_text = tokenizer
-            .decode(&self.ids[self.prefix_offset..], true)
+            .decode(&self.ids[self.prefix_offset..], skip_special)
             .unwrap_or_default();
         if !flush && new_text.ends_with('\u{FFFD}') {
             return None;
@@ -87,110 +83,17 @@ impl DecStream {
         if new_text.len() > prefix_text.len() && new_text.is_char_boundary(prefix_text.len()) {
             let delta = new_text[prefix_text.len()..].to_string();
             self.text.push_str(&delta);
-            // Keep up to 6 prior tokens as prefix context for BPE spacing rules;
-            // reset context on a hard boundary flush (think switch or completion).
-            self.prefix_offset = if flush {
-                self.ids.len()
-            } else {
-                self.read_offset.saturating_sub(5)
-            };
+            // Keep up to 6 prior tokens as prefix context for BPE spacing rules.
+            self.prefix_offset = self.read_offset.saturating_sub(5);
             self.read_offset = self.ids.len();
             Some(delta)
         } else if flush {
             self.read_offset = self.ids.len();
-            self.prefix_offset = self.ids.len();
             None
         } else {
             None
         }
     }
-}
-
-/// Token-ID-driven two-channel incremental decoder that separates reasoning
-/// tokens (inside `<think...>` .. `</think...>`) from visible answer content
-/// before `skip_special_tokens` strips special control tokens.
-struct ThinkDecoder {
-    content: DecStream,
-    reasoning: DecStream,
-    in_thinking: bool,
-    think_open: Option<u32>,
-    think_close: Option<u32>,
-    total_tokens: usize,
-}
-
-impl ThinkDecoder {
-    fn new(think_tags: Option<(u32, u32)>, starts_in_thinking: bool) -> Self {
-        let (think_open, think_close) = match think_tags {
-            Some((o, c)) => (Some(o), Some(c)),
-            None => (None, None),
-        };
-        Self {
-            content: DecStream::default(),
-            reasoning: DecStream::default(),
-            in_thinking: think_open.is_some() && starts_in_thinking,
-            think_open,
-            think_close,
-            total_tokens: 0,
-        }
-    }
-
-    fn push_token(
-        &mut self,
-        token: u32,
-        tokenizer: &llm_tokenizer::Tokenizer,
-        out: &mut Vec<StreamEvent>,
-    ) {
-        self.total_tokens += 1;
-        if Some(token) == self.think_open {
-            if !self.in_thinking {
-                if let Some(delta) = self.content.decode_incremental(tokenizer, true) {
-                    out.push(StreamEvent::Delta(delta));
-                }
-                self.in_thinking = true;
-            }
-            return;
-        }
-        if Some(token) == self.think_close {
-            if self.in_thinking {
-                if let Some(delta) = self.reasoning.decode_incremental(tokenizer, true) {
-                    out.push(StreamEvent::ReasoningDelta(delta));
-                }
-                self.in_thinking = false;
-            }
-            return;
-        }
-        if self.in_thinking {
-            self.reasoning.push(token);
-        } else {
-            self.content.push(token);
-        }
-    }
-
-    fn flush(
-        &mut self,
-        tokenizer: &llm_tokenizer::Tokenizer,
-        final_flush: bool,
-        out: &mut Vec<StreamEvent>,
-    ) {
-        if self.reasoning.dirty || final_flush {
-            if let Some(delta) = self.reasoning.decode_incremental(tokenizer, final_flush) {
-                out.push(StreamEvent::ReasoningDelta(delta));
-            }
-        }
-        if self.content.dirty || final_flush {
-            if let Some(delta) = self.content.decode_incremental(tokenizer, final_flush) {
-                out.push(StreamEvent::Delta(delta));
-            }
-        }
-    }
-}
-
-struct Active {
-    dec: ThinkDecoder,
-    pending_events: Vec<StreamEvent>,
-    prompt_len: usize,
-    params: SamplingParams,
-    reply: mpsc::Sender<StreamEvent>,
 }
 
 struct AliveGuard(Arc<AtomicBool>);
@@ -211,35 +114,18 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     pub fn spawn(
-        mut engine: HighThroughputEngine,
-        eos_token_id: Option<u32>,
-        use_stream: bool,
-        spec_k: usize,
+        engine: HighThroughputEngine,
         tokenizer: Arc<llm_tokenizer::Tokenizer>,
     ) -> anyhow::Result<Self> {
-        if use_stream {
-            let stream = Arc::new(ForwardStream::new(Arc::clone(engine.backend())));
-            engine = engine.with_stream(stream);
-        }
-        if spec_k > 0 {
-            engine = engine.with_spec_k(spec_k);
-            if engine.spec_k() > 0 {
-                tracing::info!(
-                    spec_k = engine.spec_k(),
-                    "DFly2 speculative decoding enabled"
-                );
-            }
-        }
-        engine.scheduler_mut().eos_token_id = eos_token_id;
         let (tx, rx) = std::sync::mpsc::channel::<GenerationRequest>();
         let cfg = engine.config().clone();
         let alive = Arc::new(AtomicBool::new(true));
-        let alive_thread = Arc::clone(&alive);
+        let alive_bg = Arc::clone(&alive);
         let thread = std::thread::Builder::new()
             .name("engine-core".into())
             .spawn(move || {
                 set_thread_tokenizer(tokenizer);
-                run(engine, rx, alive_thread)
+                run(engine, rx, alive_bg)
             })?;
         Ok(Self {
             tx,
@@ -261,9 +147,11 @@ impl EngineHandle {
 }
 
 fn run(mut engine: HighThroughputEngine, rx: Receiver<GenerationRequest>, alive: Arc<AtomicBool>) {
-    let _guard = AliveGuard(alive);
+    let _alive_guard = AliveGuard(alive);
+    if engine.spec_k() > 0 {
+        tracing::info!(spec_k = engine.spec_k(), "speculative decoding enabled");
+    }
     let tokenizer = tokio_tokenizer();
-    let think_tags = tokenizer.think_token_ids();
     let mut active: HashMap<u64, Active> = HashMap::new();
     let mut pending: VecDeque<GenerationRequest> = VecDeque::new();
     let mut next_id = 1u64;
@@ -281,13 +169,17 @@ fn run(mut engine: HighThroughputEngine, rx: Receiver<GenerationRequest>, alive:
                 .with_sampling(req.params.clone());
             match engine.enqueue(seq) {
                 Ok(()) => {
-                    let tags = if req.parse_thinking { think_tags } else { None };
                     active.insert(
                         id,
                         Active {
-                            dec: ThinkDecoder::new(tags, req.starts_in_thinking),
-                            pending_events: Vec::new(),
+                            ids: Vec::new(),
+                            generated_tokens: 0,
+                            text: String::new(),
+                            prefix_offset: 0,
+                            read_offset: 0,
+                            dirty: false,
                             prompt_len,
+                            preserve_special: req.preserve_special,
                             params: req.params.clone(),
                             reply: req.reply,
                         },
@@ -297,7 +189,6 @@ fn run(mut engine: HighThroughputEngine, rx: Receiver<GenerationRequest>, alive:
                     let _ = req.reply.blocking_send(StreamEvent::Done {
                         reason: StopReason::Cancelled,
                         text: format!("error: {err}"),
-                        reasoning: String::new(),
                         prompt_tokens: prompt_len,
                         completion_tokens: 0,
                     });
@@ -332,9 +223,8 @@ fn run(mut engine: HighThroughputEngine, rx: Receiver<GenerationRequest>, alive:
                             let _ = a.reply.blocking_send(StreamEvent::Done {
                                 reason: StopReason::Cancelled,
                                 text: format!("error: {err}"),
-                                reasoning: a.dec.reasoning.text,
                                 prompt_tokens: a.prompt_len,
-                                completion_tokens: a.dec.total_tokens,
+                                completion_tokens: a.generated_tokens,
                             });
                         }
                     }
@@ -388,14 +278,26 @@ fn run(mut engine: HighThroughputEngine, rx: Receiver<GenerationRequest>, alive:
         let mut finished: Vec<u64> = Vec::new();
         for o in &outputs {
             match o {
-                StepOutput::Token { request_id, token }
-                | StepOutput::Finished {
+                StepOutput::Token { request_id, token } => {
+                    if let Some(a) = active.get_mut(request_id) {
+                        a.ids.push(*token);
+                        a.generated_tokens += 1;
+                        a.dirty = true;
+                    }
+                }
+                StepOutput::Finished {
                     request_id,
+                    reason,
                     token: Some(token),
-                    ..
                 } => {
                     if let Some(a) = active.get_mut(request_id) {
-                        a.dec.push_token(*token, &tokenizer, &mut a.pending_events);
+                        a.generated_tokens += 1;
+                        // Never emit the EOS control token itself into decoded text
+                        // (important when preserve_special = true).
+                        if *reason != StopReason::EosToken {
+                            a.ids.push(*token);
+                            a.dirty = true;
+                        }
                     }
                 }
                 StepOutput::Finished {
@@ -409,47 +311,38 @@ fn run(mut engine: HighThroughputEngine, rx: Receiver<GenerationRequest>, alive:
         }
         let mut stopped_early: Vec<u64> = Vec::new();
         for (id, a) in active.iter_mut() {
-            a.dec.flush(&tokenizer, false, &mut a.pending_events);
-            if a.pending_events.is_empty() {
+            if !a.dirty {
                 continue;
             }
-            let mut content_delta_bytes = 0usize;
-            for ev in a.pending_events.drain(..) {
-                if let StreamEvent::Delta(ref d) = ev {
-                    content_delta_bytes += d.len();
-                }
-                let _ = a.reply.blocking_send(ev);
-            }
-            // Check stop strings only over the newly touched visible content tail.
-            if content_delta_bytes > 0 && !a.params.stop.is_empty() {
-                let max_stop = a.params.stop.iter().map(|s| s.len()).max().unwrap_or(0);
-                let mut scan_from = a
-                    .dec
-                    .content
-                    .text
-                    .len()
-                    .saturating_sub(content_delta_bytes + max_stop);
-                while scan_from > 0 && !a.dec.content.text.is_char_boundary(scan_from) {
-                    scan_from -= 1;
-                }
-                let tail = &a.dec.content.text[scan_from..];
-                if let Some(rel) = a
-                    .params
-                    .stop
-                    .iter()
-                    .filter_map(|s| tail.find(s.as_str()))
-                    .min()
-                {
-                    a.dec.content.text.truncate(scan_from + rel);
-                    let _ = a.reply.blocking_send(StreamEvent::Done {
-                        reason: StopReason::StopString,
-                        text: a.dec.content.text.clone(),
-                        reasoning: a.dec.reasoning.text.clone(),
-                        prompt_tokens: a.prompt_len,
-                        completion_tokens: a.dec.total_tokens,
-                    });
-                    stopped_early.push(*id);
-                    finished.push(*id);
+            a.dirty = false;
+            if let Some(delta) = a.decode_incremental(&tokenizer, false) {
+                let delta_len = delta.len();
+                let _ = a.reply.blocking_send(StreamEvent::Delta(delta));
+                // Check stop strings only over the newly touched tail.
+                if !a.params.stop.is_empty() {
+                    let max_stop = a.params.stop.iter().map(|s| s.len()).max().unwrap_or(0);
+                    let mut scan_from = a.text.len().saturating_sub(delta_len + max_stop);
+                    while scan_from > 0 && !a.text.is_char_boundary(scan_from) {
+                        scan_from -= 1;
+                    }
+                    let tail = &a.text[scan_from..];
+                    if let Some(rel) = a
+                        .params
+                        .stop
+                        .iter()
+                        .filter_map(|s| tail.find(s.as_str()))
+                        .min()
+                    {
+                        a.text.truncate(scan_from + rel);
+                        let _ = a.reply.blocking_send(StreamEvent::Done {
+                            reason: StopReason::StopString,
+                            text: a.text.clone(),
+                            prompt_tokens: a.prompt_len,
+                            completion_tokens: a.generated_tokens,
+                        });
+                        stopped_early.push(*id);
+                        finished.push(*id);
+                    }
                 }
             }
         }
@@ -462,16 +355,14 @@ fn run(mut engine: HighThroughputEngine, rx: Receiver<GenerationRequest>, alive:
                     continue;
                 }
                 if let Some(a) = active.get_mut(request_id) {
-                    a.dec.flush(&tokenizer, true, &mut a.pending_events);
-                    for ev in a.pending_events.drain(..) {
-                        let _ = a.reply.blocking_send(ev);
+                    if let Some(delta) = a.decode_incremental(&tokenizer, true) {
+                        let _ = a.reply.blocking_send(StreamEvent::Delta(delta));
                     }
                     let _ = a.reply.blocking_send(StreamEvent::Done {
                         reason: *reason,
-                        text: a.dec.content.text.clone(),
-                        reasoning: a.dec.reasoning.text.clone(),
+                        text: a.text.clone(),
                         prompt_tokens: a.prompt_len,
-                        completion_tokens: a.dec.total_tokens,
+                        completion_tokens: a.generated_tokens,
                     });
                     finished.push(*request_id);
                 }
@@ -523,262 +414,4 @@ fn tokio_tokenizer() -> Arc<llm_tokenizer::Tokenizer> {
     TOKENIZER
         .with(|c| c.borrow().clone())
         .expect("tokenizer installed on the engine thread")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Build a small byte-level GPT-2 BPE tokenizer that handles arbitrary
-    /// UTF-8 (including multi-byte Japanese characters split across byte tokens)
-    /// plus Hy4 `<think:opensource>` / `</think:opensource>` special tokens.
-    fn hy4_byte_tokenizer() -> llm_tokenizer::Tokenizer {
-        // GPT-2 byte-to-unicode mapping (256 single-byte tokens)
-        let mut bs: Vec<u8> = (b'!'..=b'~')
-            .chain(0xA1u8..=0xACu8)
-            .chain(0xAEu8..=0xFFu8)
-            .collect();
-        let mut cs: Vec<u32> = bs.iter().map(|&b| b as u32).collect();
-        let mut n = 0u32;
-        for b in 0u8..=255u8 {
-            if !bs.contains(&b) {
-                bs.push(b);
-                cs.push(256 + n);
-                n += 1;
-            }
-        }
-        let mut byte_tokens = vec![String::new(); 256];
-        for (b, c) in bs.into_iter().zip(cs) {
-            byte_tokens[b as usize] = char::from_u32(c).unwrap().to_string();
-        }
-        let mut tokens = vec!["<unk>".to_string(), "<s>".to_string(), "</s>".to_string()];
-        let mut token_types = vec![2, 3, 3];
-        for t in byte_tokens {
-            tokens.push(t);
-            token_types.push(1);
-        }
-        tokens.push("<think:opensource>".into());
-        token_types.push(4);
-        tokens.push("</think:opensource>".into());
-        token_types.push(4);
-
-        let meta = gguf::TokenizerMeta {
-            model: "gpt2".into(),
-            tokens,
-            scores: Vec::new(),
-            token_types,
-            merges: Vec::new(),
-            pre: Some("hy_v4".into()),
-            bos_token_id: Some(1),
-            eos_token_id: Some(2),
-            pad_token_id: None,
-            add_bos: false,
-            add_eos: false,
-            chat_template: None,
-        };
-        llm_tokenizer::Tokenizer::from_gguf(&meta, "test-hy4").unwrap()
-    }
-
-    #[test]
-    fn splits_hy4_thinking_and_utf8_content_across_speculative_batch() {
-        let tok = hy4_byte_tokenizer();
-        let tags = tok.think_token_ids().expect("Hy4 think tags");
-        let (open_id, close_id) = tags;
-
-        let reason_ids = tok.encode("思考中：朝の描写。", false).unwrap();
-        let content_ids = tok.encode("朝の光は、いつも少し遅れて。", false).unwrap();
-
-        // Simulate Hy4 default prompt: starts inside `<think:opensource>`,
-        // emits reasoning tokens, then `</think:opensource>`, then Japanese content.
-        // Feed in chunks of 3 tokens (like speculative decoding batches).
-        let mut all_ids = Vec::new();
-        all_ids.extend_from_slice(&reason_ids);
-        all_ids.push(close_id);
-        all_ids.extend_from_slice(&content_ids);
-
-        let mut dec = ThinkDecoder::new(Some(tags), true);
-        let mut events = Vec::new();
-        for chunk in all_ids.chunks(3) {
-            for &id in chunk {
-                dec.push_token(id, &tok, &mut events);
-            }
-            dec.flush(&tok, false, &mut events);
-        }
-        dec.flush(&tok, true, &mut events);
-
-        let mut got_reason = String::new();
-        let mut got_content = String::new();
-        let mut saw_content = false;
-        for ev in &events {
-            match ev {
-                StreamEvent::ReasoningDelta(s) => {
-                    assert!(
-                        !saw_content,
-                        "reasoning delta arrived after content delta: {events:?}"
-                    );
-                    got_reason.push_str(s);
-                }
-                StreamEvent::Delta(s) => {
-                    saw_content = true;
-                    got_content.push_str(s);
-                }
-                StreamEvent::Done { .. } => unreachable!(),
-            }
-        }
-        assert_eq!(got_reason, "思考中：朝の描写。");
-        assert_eq!(got_content, "朝の光は、いつも少し遅れて。");
-        assert_eq!(dec.reasoning.text, "思考中：朝の描写。");
-        assert_eq!(dec.content.text, "朝の光は、いつも少し遅れて。");
-        assert_eq!(dec.total_tokens, all_ids.len());
-        assert_ne!(open_id, close_id);
-    }
-
-    #[test]
-    fn handles_explicit_open_tag_and_empty_or_truncated_thinking() {
-        let tok = hy4_byte_tokenizer();
-        let tags = tok.think_token_ids().unwrap();
-        let (open_id, close_id) = tags;
-
-        // 1) Starts outside thinking, model emits `<think:opensource>計画</think:opensource>本文`
-        let mut seq = vec![open_id];
-        seq.extend(tok.encode("計画", false).unwrap());
-        seq.push(close_id);
-        seq.extend(tok.encode("本文", false).unwrap());
-
-        let mut dec = ThinkDecoder::new(Some(tags), false);
-        let mut events = Vec::new();
-        for &id in &seq {
-            dec.push_token(id, &tok, &mut events);
-            dec.flush(&tok, false, &mut events);
-        }
-        dec.flush(&tok, true, &mut events);
-        assert_eq!(dec.reasoning.text, "計画");
-        assert_eq!(dec.content.text, "本文");
-
-        // 2) Starts inside thinking, immediately closes -> empty reasoning, only content
-        let mut dec2 = ThinkDecoder::new(Some(tags), true);
-        let mut ev2 = Vec::new();
-        dec2.push_token(close_id, &tok, &mut ev2);
-        for id in tok.encode("回答", false).unwrap() {
-            dec2.push_token(id, &tok, &mut ev2);
-        }
-        dec2.flush(&tok, true, &mut ev2);
-        assert!(dec2.reasoning.text.is_empty());
-        assert_eq!(dec2.content.text, "回答");
-        assert!(ev2.iter().all(|e| matches!(e, StreamEvent::Delta(_))));
-
-        // 3) Truncated mid-thinking (e.g. max_tokens reached before close tag)
-        let mut dec3 = ThinkDecoder::new(Some(tags), true);
-        let mut ev3 = Vec::new();
-        for id in tok.encode("途中まで思考", false).unwrap() {
-            dec3.push_token(id, &tok, &mut ev3);
-            dec3.flush(&tok, false, &mut ev3);
-        }
-        dec3.flush(&tok, true, &mut ev3);
-        assert_eq!(dec3.reasoning.text, "途中まで思考");
-        assert!(dec3.content.text.is_empty());
-        assert!(ev3
-            .iter()
-            .all(|e| matches!(e, StreamEvent::ReasoningDelta(_))));
-    }
-
-    /// Smoke-test against the real `Hy4-flash-NVFP4.basalt` tokenizer metadata
-    /// when present locally (header/meta mmap only; does not load weights).
-    #[test]
-    fn real_hy4_basalt_pack_think_separation_and_template() {
-        let candidates = [
-            std::env::var("HY4_BASALT_PACK").ok(),
-            Some("models/Hy4-flash-NVFP4.basalt".to_string()),
-            Some("/home/suzuri/projects/llm-launcher/data/hf/hub/models--jesdga--Hy4-flash-Basalt/snapshots/598f2ceedba9e1e5821dcb1c83e8530707069928/Hy4-flash-NVFP4.basalt".to_string()),
-        ];
-        let Some(path) = candidates
-            .into_iter()
-            .flatten()
-            .find(|p| std::path::Path::new(p).exists())
-        else {
-            return;
-        };
-        let pack = basalt::Pack::open(&path).expect("open basalt header");
-        let meta = pack.tokenizer_meta().expect("read tokenizer meta");
-        let tok = llm_tokenizer::Tokenizer::from_gguf(&meta, "Hy4-flash").expect("build tokenizer");
-
-        let tags = tok.think_token_ids().expect("Hy4 think tags present");
-        assert_eq!(tags, (120029, 120030));
-        assert_eq!(
-            tok.supported_reasoning_efforts(),
-            Some(&["none", "high", "max"][..])
-        );
-
-        let msgs = [llm_tokenizer::ChatMessage {
-            role: "user".into(),
-            content: serde_json::Value::String("長い文章を作成して".into()),
-            reasoning_content: None,
-        }];
-        let p_def = tok.apply_chat_template(&msgs, true).expect("default tpl");
-        assert!(p_def.contains("reasoning_effort:high"), "{p_def}");
-        assert!(p_def.ends_with("<think:opensource>"), "{p_def}");
-        let ids_def = tok.encode(&p_def, tok.add_bos).unwrap();
-        assert!(tok.prompt_starts_in_thinking(&ids_def));
-
-        let p_off = tok
-            .apply_chat_template_with_options(
-                &msgs,
-                true,
-                &llm_tokenizer::ChatTemplateOptions {
-                    enable_thinking: Some(false),
-                    reasoning_effort: Some("none".into()),
-                },
-            )
-            .expect("no_think tpl");
-        assert!(p_off.contains("reasoning_effort:no_think"), "{p_off}");
-        assert!(
-            p_off.ends_with("<think:opensource></think:opensource>"),
-            "{p_off}"
-        );
-        let ids_off = tok.encode(&p_off, tok.add_bos).unwrap();
-        assert!(!tok.prompt_starts_in_thinking(&ids_off));
-
-        let p_max = tok
-            .apply_chat_template_with_options(
-                &msgs,
-                true,
-                &llm_tokenizer::ChatTemplateOptions {
-                    enable_thinking: Some(true),
-                    reasoning_effort: Some("max".into()),
-                },
-            )
-            .expect("max tpl");
-        assert!(p_max.contains("reasoning_effort:max"), "{p_max}");
-        assert!(tok.prompt_starts_in_thinking(&tok.encode(&p_max, tok.add_bos).unwrap()));
-
-        // Verify ThinkDecoder splits the exact failure pattern reported by the user.
-        let mut gen_ids = tok
-            .encode(
-                "ユーザーは「長い文章を作成して」とだけ言っている。では出力作成へ。",
-                false,
-            )
-            .unwrap();
-        gen_ids.push(tags.1); // </think:opensource>
-        gen_ids.extend(
-            tok.encode("朝の光は、いつも少し遅れてこの部屋に入ってくる。", false)
-                .unwrap(),
-        );
-        let mut dec = ThinkDecoder::new(Some(tags), true);
-        let mut events = Vec::new();
-        for chunk in gen_ids.chunks(4) {
-            for &id in chunk {
-                dec.push_token(id, &tok, &mut events);
-            }
-            dec.flush(&tok, false, &mut events);
-        }
-        dec.flush(&tok, true, &mut events);
-        assert_eq!(
-            dec.reasoning.text,
-            "ユーザーは「長い文章を作成して」とだけ言っている。では出力作成へ。"
-        );
-        assert_eq!(
-            dec.content.text,
-            "朝の光は、いつも少し遅れてこの部屋に入ってくる。"
-        );
-    }
 }

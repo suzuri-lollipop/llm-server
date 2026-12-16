@@ -1,6 +1,6 @@
 # 実モデル対応計画 — Qwen4-35B-A3B
 
-`docs/plan.md` の設計に基づく実装が最終的に動かす**実モデル (real checkpoints)** と、その対応順・検証基準を定めます。2026-12-13 時点で **Unsloth GGUF (Q8_0, 2 シャード) の実 Qwen4-35B-A3B が CPU でロード・生成し、llama.cpp オラクルとの等価性 (`verify check`) とスケジューラ不変性 (`verify sched`) を通過**しています (§7)。まだ残るギャップは §3 に状態つきで示します。
+`docs/plan.md` の設計に基づく実装が最終的に動かす**実モデル (real checkpoints)** と、その対応順・検証基準を定めます。2026-12-15 時点で **Unsloth GGUF の実 Qwen4-35B-A3B が CPU および CUDA (262,144 コンテキスト + grouped-64 int8 KV + QSA sparse indexer + in-file `blk.40` MTP 投機デコード) で動作し、llama.cpp オラクル等価性 (`verify check`)・スケジューラ不変性 (`verify sched`)・CUDA⇄CPU (`verify cross`)・投機一致 (`--verify-spec`) を通過**しています (§7)。まだ残るギャップは §3 に状態つきで示します。
 
 ---
 
@@ -14,7 +14,7 @@
 | 1 | **公式 FP8** | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) | Safetensors (block FP8 experts) | ① を FP8 にした公式版。FP8 パスの検証対象 | 未対応 (同上) |
 | 2 | **NVFP4** | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | Safetensors (NVFP4 experts, キャリブレーション済み scale) | 32 GB 級 GPU 1 枚に収まる配布。FP4 パスの検証対象 | 未対応 (量子化形式未実装) |
 | 2 | DFlash2 ドラフト | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | Safetensors (ドラフトヘッド) | 投機的デコード用の補助モデル。単体では動かさず NVFP4 / BF16 に併用 | 未対応 (`SupportsMTP` フックのみ) |
-| 3 | **Unsloth GGUF** | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | GGUF (`qwen4exp`) | **GGUF の基準**。llama.cpp オラクル比較・量子化検証はこのリポジトリで行う | **対応済み** — Q8_0 (2 シャード) で CPU ロード・生成、オラクル等価・スケジューラ不変性を確認 (§7) |
+| 3 | **Unsloth GGUF** | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | GGUF (`qwen4exp`) | **GGUF の基準**。llama.cpp オラクル比較・量子化検証はこのリポジトリで行う | **対応済み** — Q8_0 (CPU) および Q8_0+Q4_K experts (CUDA 262k + int8 KV + QSA + in-file `blk.40` MTP 最大 282.8 tok/s) で検証済み (§7) |
 | 4 | 無検閲 GGUF | [orcarouter/Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/orcarouter/Qwen4-35B-A3B-abliterated-GGUF) | GGUF | 派生 (abliterated)。ロード・生成の互換性のみ検証 | 未検証 (③ と同じ形式なので動作するはず) |
 | 4 | 無検閲 GGUF | [huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF) | GGUF | 同上 | 未検証 (同上) |
 
@@ -76,17 +76,17 @@
 
 | # | ギャップ | 現状 | 影響するティア |
 | :-: | :-- | :-- | :-- |
-| 3.1 | **QSA indexer** (sparse attention, 実モデルは `compress_ratio = 4`) | **dense フォールバックで対応**。選択予算 (`indexer.top_k = 2048`) 以下の系列では参照実装も全プールを残すため dense と厳密に一致 (オラクルで一致を確認)。2048 セルを超える系列は現状拒否 (フェイルクローズ)。**top-k 選択本体は未実装** | 全ティア (2048 トークン超) |
+| 3.1 | **QSA indexer** (sparse attention, 実モデルは `compress_ratio = 4`, `top_k = 2048`) | **対応済み**: 262,144 コンテキスト対応の top-k 選択本体を CPU / CUDA 両方に実装。CUDA 側は INT8+FP16 プール圧縮 (82.5 MiB) で `qwen4_qsa_262k_matches_cpu` が **2048/2048 完全一致**、実モデル 4K prompt live QSA で **257.6 tok/s** (`0 mismatches`) | — |
 | 3.2 | **PLE conv1d の 3D 重み** `[kernel, 1, hc_dim]` | **対応済み**: ローダーが `[channels, taps]` に正規化 (Unsloth のファイルは 2D) | — |
 | 3.3 | **DeltaNet の tiled V 順序** (`H_k < H_v`) | **対応済み**: 実モデルは `H_k = 16, H_v = 32`。V ヘッド `j` に キー ヘッド `j % H_k` を対応させ、合成モデル (Hk 1/2, Hv 4) と実モデルの両方でオラクルと一致 | — |
-| 3.4 | **CUDA attention の `head_dim > 32`** (実モデルは 256) | head_dim ≤ 32 前提のカーネル。ガードで明示エラー → CPU 誘導。タイル化カーネルが必要 | 全ティア (CUDA) |
+| 3.4 | **CUDA attention の `head_dim > 32`** (実モデルは 256) | **対応済み**: head_dim 256 専用タイルカーネル + grouped-64 int8 KV + QSA sparse attention 実装済み | — |
 | 3.5 | **分割 GGUF** (`-00001-of-NNNNN.gguf`) のロード | **対応済み** (`gguf::file::open_shards`): ファイル番号は 1 始まり、`split.no` は 0 始まり | — |
 | 3.6 | **Safetensors ローダー** | 未実装 (plan.md §3 の Base 層にのみ記載) | ① ② |
-| 3.7 | **FP8 / NVFP4 の逆量子化とカーネル** | `QuantType::Fp8` は列挙子のみ。NVFP4 は列挙子なし | ① FP8, ② |
+| 3.7 | **FP8 / NVFP4 の逆量子化とカーネル** | `QuantType::Nvfp4` / `E4M3` は Hy4-flash 向けに bit-exact 逆量子化・CUDA/AVX2 カーネル実装済み。Safetensors 向け block-FP8 ローダーは未対応 | ① FP8, ② |
 | 3.8 | **IQ 系 i-quant** の逆量子化 | `crates/gguf` に無い | ③ の低ビット版 |
-| 3.9 | **DFlash2 / MTP ドラフター** | `SupportsMTP::draft` はフック (DeltaNet 状態スナップショット未実装)。n-gram ドラフトのみ動作 | ② の DFlash2, ③ の `MTP/` |
-| 3.10 | **MoE オフロード** (VRAM / RAM / SSD) | 重みは全デバイス常駐 (CPU は mmap なので実使用分のみページイン)。`SupportsMoE::last_expert_usage` のフックのみ | 全ティア (35B を 1 GPU で動かす場合) |
-| 3.12 | **CUDA バックエンドの Qwen4 層** | **対応済み**: attention (head_dim 256, タイルカーネル), DeltaNet, hyper-connection, PLE, MoE (top-k を含む融合カーネル)。24 GB に載せるためエキスパートは Q4_K に再量子化 (`llama-quantize --tensor-type ffn_*_exps=Q4_K`)、PLE テーブルはホスト常駐。RTX PRO 4000 Blackwell で 31 tok/s、CPU との logit 差 1.8e-5 (`docs/perf.md`) | 全ティア (GPU) |
+| 3.9 | **DFlash2 / MTP ドラフター** | **in-file `blk.40` MTP 対応済み**: DeltaNet/conv リカレント状態のスナップショット・ロールバック付きで実装 (`--spec 4` 既定 / 最大 5、CPU `0.000e0` / CUDA `1.11e-6`〜`2.31e-3`)。外部 Safetensors DFlash2 は未対応 | ② の DFlash2 |
+| 3.10 | **MoE オフロード** (VRAM / RAM / SSD) | Hy4-flash 向け GPU ティア + NUMA CPU ティアは実装済み。Qwen4 35B は Q4_K experts で 24 GB VRAM 常駐、SSD オフロードは未着手 | 大容量 MoE |
+| 3.12 | **CUDA バックエンドの Qwen4 層** | **対応済み**: attention (head_dim 256, タイルカーネル, grouped-64 int8 KV, QSA top-k), DeltaNet (インラインスナップショット付き), hyper-connection (exact-FP32 sub-warp), PLE, MoE (IEEE-754 `__half2` Q4_K + 共有エキスパート内蔵), in-file `blk.40` MTP。RTX PRO 4000 Blackwell で 262k + int8 KV 非投機 **119.1 tok/s** / MTP **261.4〜282.8 tok/s** (`docs/perf.md`) | — |
 | 3.11 | **F16 / BF16 のメモリ** | 16 bit 浮動小数点テンソルは 1 MiB 以上なら packed のまま保持し GEMV で行変換 (36B パラメータの F16 展開を避ける)。小さいテンソルは F32 に展開 | ① BF16 (GGUF 化時) |
 
 ---
@@ -165,5 +165,19 @@ python3 refs/llama.cpp/convert_hf_to_gguf.py models/Qwen4-35B-A3B --outfile mode
 * **特殊トークン**: `token_type` が CONTROL / USER_DEFINED の語を特殊トークンとして登録していないと `<|im_start|>` が分割され、モデルが `<|im_end|>` を特殊トークンとして出力しない (生成が止まらない)。
 * **SSE のチャンク**: OpenAI 互換の `delta` ではなく `message` を送っていた。
 * **リカレント状態の残留**: 終了した要求の DeltaNet 状態・conv 履歴を破棄していなかった (メモリリーク)。`verify sched` は要求 ID を再利用するため、残留状態が偽の不一致 (|Δ| ≈ 1〜6) を出していた。両エンジンで終了時に `reset_recurrent_state` を呼ぶように修正。
+
+### 7.1 CUDA 262k + int8 KV + QSA + in-file MTP 検証結果 (2026-12-15, RTX PRO 4000 Blackwell 1 枚)
+
+対象は `models/qwen4-35b-a3b-gguf/Q8_0-q4k-experts/Qwen4-35B-A3B-Q8_0Q4K-00001-of-00002.gguf` (`--context-len 262144 --kv int8`)。
+
+| ゲート / 計測 | 結果 |
+| :-- | :-- |
+| `verify cross` (合成実次元 `q4-realdims-q8`, `LK_KV_DTYPE=int8`, 8 ステップ) | max \|Δlogit\| **4.654e-3**、argmax 不一致 **0** (許容 `1e-2` PASS) |
+| `verify cross` (`synthetic-moe-shared-Q4_K_M` / `Q8_0`) | **2.102e-3** / **1.669e-6**、argmax 不一致 **0** (PASS) |
+| `qwen4_qsa_262k_matches_cpu` (INT8+FP16 QSA プール, 262k 構成) | **2048/2048** 選択インデックス完全一致 (`0.231 ms/層`) |
+| `speculative.rs` リカレント状態ロールバック (`qwen4_recurrent_spec_rollback_{cpu,cuda}`) | CPU **0.000e0** / CUDA FP32 KV **1.110e-6** / CUDA int8 KV **2.312e-3** (5/5 PASS) |
+| `bench run` 非投機ベース (`prompt 512` / `4096 live QSA`) | **119.1 tok/s** / **108.7 tok/s** |
+| `bench run` in-file `blk.40` MTP (`--spec 5` / `--spec 4`, `--verify-spec`) | Rust コード 512p: **282.8 / 261.4 tok/s**、QA 512p: **274.1 / 263.6 tok/s**、文章 512p: **246.9 / 244.3 tok/s**、4K live QSA: **257.6 / 242.4 tok/s** (すべて **0 mismatches**)。コールド 32p 自然プロンプト (`--spec 4`): **138〜152 tok/s** (accept 38〜43%) |
+| HTTP サーバ (`/health`, `/v1/chat/completions`, `/v1/messages`, stream true/false) | 全経路 PASS (既定 `spec_k=4`、Rust コードストリーミング 128 tok で **~191 tok/s**, accept 60.3%) |
 
 開発用ツール: `cargo run -p gguf --example dump -- <file.gguf> [--tensors|--shards]` (メタデータ・テンソル一覧)、`cargo run -p llm-tokenizer --example tokenize -- <file.gguf>` (トークン ID、`--template` でチャットテンプレートを書き出し)、`refs/oracle/llama_tokenize` (llama.cpp 側のトークナイザ、`LLAMA_ORACLE_SPECIAL=1` で特殊トークンを解析)。
