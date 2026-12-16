@@ -1,12 +1,13 @@
-# llm-server — 次世代 LLM 推論エンジン (Rust Core + C/CUDA Kernels)
+# llm-server — 次世代 LLM 推論エンジン (Rust Core + C/C++・CUDA・ASM Kernels)
 
-`docs/plan.md` の計画に基づく実装です。**共通 Base 層 (設定・モデル・KV・デバイス抽象) を単一系統に統一し、実行エンジンだけを単体向け (Low-Latency) と並列サービング向け (High-Throughput) の 2 系統に分離**した、外部 ML フレームワーク非依存の LLM 推論エンジンです。
+`docs/plan.md` の計画に基づく実装です。**Rust の安全なオーケストレーション層・C/C++/CUDA の計算カーネル層・AVX2 intrinsics / x86_64 インラインアセンブリ / Blackwell インライン PTX のホットスポット最適化層**の **3 層ハイブリッド構成** を採り、**共通 Base 層 (設定・モデル・KV・デバイス抽象) を単一系統に統一し、実行エンジンだけを単体向け (Low-Latency) と並列サービング向け (High-Throughput) の 2 系統に分離**した、外部 ML フレームワーク非依存の LLM 推論エンジンです。
 
-支えになっている 3 本の柱:
+支えになっている 4 本の柱:
 
-1. **純 Rust の CPU FP32 参照バックエンドを「物差し」にする** — 量子化・CUDA カーネル・スケジューラ変更は、すべて CPU 参照 (および llama.cpp オラクル) に対する **Logit 等価性テスト**を通過しなければマージできません。
-2. **Base 統一 / Engine 分離** — ボトルネックが逆 (単体 = メモリ帯域・起動律速 / 並列 = 演算器・スケジューリング律速) なので、下位基盤は共有し、スケジューリング方針だけを分けます。
-3. **モデルを後付けしても壊れない設計** — 統一コンストラクタ `(config, prefix)`、実行形態を知らない `forward()`、capability トレイト、プラグイン型 `ModelRegistry`。
+1. **3 層ハイブリッド構成 (Rust + C/C++・CUDA + アセンブリ)** — 制御・スケジューリング・KV 管理は **Rust**、計算カーネルは薄い C ABI 経由の **C / C++ / CUDA**、プロファイラで特定した最内ホットスポットは **AVX2+FMA intrinsics / x86_64 インラインアセンブリ / Blackwell インライン PTX** で高速化します (`--no-c-kernels` で純 Rust 参照パスへ切り替えて A/B 比較可能)。
+2. **純 Rust の CPU FP32 参照バックエンドを「物差し」にする** — 量子化・C/ASM・CUDA カーネル・スケジューラ変更は、すべて CPU 参照 (および llama.cpp オラクル) に対する **Logit 等価性テスト**を通過しなければマージできません。
+3. **Base 統一 / Engine 分離** — ボトルネックが逆 (単体 = メモリ帯域・起動律速 / 並列 = 演算器・スケジューリング律速) なので、下位基盤は共有し、スケジューリング方針だけを分けます。
+4. **モデルを後付けしても壊れない設計** — 統一コンストラクタ `(config, prefix)`、実行形態を知らない `forward()`、capability トレイト、プラグイン型 `ModelRegistry`。
 
 ## 現状 (この環境で実測)
 
@@ -68,11 +69,11 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/jso
 
 ### 3 層ハイブリッド構成 (言語の使い分け)
 
-Rust / C++ / アセンブリの単一選択ではなく、責務ごとに 3 層で使い分けています。
+Rust / C・C++ / アセンブリの単一選択ではなく、責務ごとに 3 層で使い分けています。
 
 1. **オーケストレーション・ランタイム層 (Rust)** — API サーバ、トークナイザ、スケジューラ、KV ページ管理、重みローダ、MoE オフロード制御。データ競合をコンパイル時に排除し、単一バイナリで配布できるため。
-2. **計算カーネル層 (C / CUDA)** — 推論速度の大半は行列演算とメモリアクセスの品質で決まるため、カーネルは C/C++/CUDA で書き、Rust からは**薄い C ABI** (FFI) 経由で呼ぶ。境界は `crates/kernels-c` と `crates/backend-cuda/build.rs`。
-3. **ホットスポット最適化層 (AVX2 intrinsics / インライン PTX)** — プロファイラでボトルネックと判明した最内ループのみ。エンジン全体をアセンブリで書くと新モデル追従で破綻するため、適用範囲を意図的に絞っています。
+2. **計算カーネル層 (C / C++ / CUDA)** — 推論速度の大半は行列演算とメモリアクセスの品質で決まるため、カーネルは C/C++/CUDA で書き、Rust からは**薄い C ABI** (FFI) 経由で呼ぶ。境界は `crates/kernels-c` と `crates/backend-cuda/build.rs`。
+3. **ホットスポット最適化層 (AVX2+FMA intrinsics / x86_64 インラインアセンブリ / インライン PTX)** — プロファイラでボトルネックと判明した最内ループのみ (`lk_dot_f32` の 4-acc AVX2+FMA インラインアセンブリ、NVFP4 Q8_0 活性量子化 MoE、Engram E4M3 先読み LUT ギャザー、Phase-2 リダクション、CUDA 側 `cvt.rn.f16x2.e2m1x2` / `cp.async.bulk.prefetch.L2.global` インライン PTX)。エンジン全体をアセンブリで書くと新モデル追従で破綻するため、適用範囲を意図的に絞っています。
 
 ### 1 リクエストの一生
 
@@ -103,7 +104,7 @@ HTTP (crates/server/src/http.rs)
 
 * **課題① 推論中の新規プロンプトで Tail ITL が悪化する**
   * **デコード最優先のトークン予算スケジューラ** — 1 ステップの総予算 `max_num_batched_tokens` を decode で埋め、**残余だけで** prefill を自動分割して同じステップに混在させる。
-  * **予算の二重分離** — `max_prefill_tokens` (バッチ全体) と `per_request_chunk_cap` (1 リクエスト) を別パラメータにして、バッチが 1 に潰れるのを防ぐ。既定値は `SchedulerConfig::local_default` (4096 / 3072 / 1024 / max_num_seqs 32 / block_size 16)。
+  * **予算の分離 + decode 共存時 prefill 制御** — `max_prefill_tokens` (バッチ全体) と `per_request_chunk_cap` (1 リクエスト) を別パラメータにしてバッチが 1 に潰れるのを防ぎ、さらに decode 共存ステップ専用の `decode_prefill_tokens` (`--decode-prefill-tokens`) と挿入間隔 `decode_prefill_interval` (`--decode-prefill-interval`) で、大型 MoE (`--host-experts`) へのプロンプト投入時に既存デコードが 1〜2 秒停止するスパイクを除去しつつ、単独 prefill はフルチャンクで高速に保つ。既定値は `SchedulerConfig::local_default` (4096 / 3072 / 1024 / decode 共存 256・`--host-experts` 既定 16 / 間隔 1 / max_num_seqs 32 / block_size 16)。
   * **Overlap Scheduler** — ステップ $N$ の GPU 実行中に $N+1$ のバッチ編成と $N-1$ の後処理を CPU で先行実行。
   * **競合防止の設計制約 (不変条件)** — KV キャッシュとリカレント状態のデータ操作・スナップショットは**すべて Forward ストリーム上に直列化**する。overlap してよいのは *enqueue* まで (`engines/src/stream.rs`)。
   * **PD 分離の拡張口** — `KVConnector` trait + `NoopKVConnector` をスケジューラ境界に予約 (単一ノードでは no-op)。
@@ -126,7 +127,7 @@ HTTP (crates/server/src/http.rs)
 | `gguf` | GGUF v3 パーサ / ライタ / 逆量子化 (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K〜Q6_K) / 分割ファイル / `hy4` 設定 |
 | `basalt` | `.basalt` v2 コンテナ (Hy4-flash パック) のリーダ: セクション / meta / dense.index / experts.layout、ゼロコピー重み、エキスパートと Engram の RAM staging |
 | `backend-cpu` | 純 Rust CPU FP32 参照バックエンド (paged attention、packed GEMV、AVX2 カーネル呼出、argmax / temperature / top-p / top-k サンプリング) |
-| `kernels-c` | C/AVX2 量子化 GEMV (Q8_0 / Q4_0 / Q4_K / NVFP4 行) — Rust⇄C の FFI 境界 |
+| `kernels-c` | C/AVX2+FMA・x86_64 インライン ASM カーネル (Q8_0 / Q4_0 / Q4_K / NVFP4 GEMV・MoE、FP32 4-acc dot、Engram E4M3 先読み LUT ギャザー、Phase-2 リダクション) — Rust⇄C/ASM の FFI 境界 |
 | `backend-cuda` | nvcc でビルドする CUDA カーネル (decode GEMV、タイル GEMM、paged/MLA attention、Qwen4 & Hy4 の層、MoE 融合、エキスパートティア、P2P ピア計算) を C ABI で呼ぶ |
 | `kv-cache` | 参照カウントのブロックプール、ブロックテーブル、Radix プレフィックスキャッシュ |
 | `scheduler` | Chunked Prefill (decode 優先・予算分離)、RECOMPUTE プリエンプション、`KVConnector` |
@@ -156,8 +157,8 @@ HTTP (crates/server/src/http.rs)
 | 分類 | フラグ |
 | :-- | :-- |
 | モデル | `--model <gguf\|.basalt>`、`--tokenizer <HF dir>`、`--chat-template <jinja>` |
-| バックエンド | `--backend cpu\|cuda`、`--device N`、`--threads N` (rayon)、`--no-c-kernels`、`--f32-weights` |
-| KV / スケジューラ | `--kv-blocks`、`--block-size`、`--context-len`、`--max-seqs`、`--max-batched-tokens`、`--max-prefill-tokens`、`--chunk-cap`、`--overlap`(既定 on) |
+| バックエンド | `--backend cpu\|cuda`、`--device N`、`--threads N` (rayon)、`--no-c-kernels` (CPU/ホスト側 C・AVX2・ASM カーネル無効)、`--f32-weights` |
+| KV / スケジューラ | `--kv-blocks`、`--block-size`、`--context-len`、`--max-seqs`、`--max-batched-tokens`、`--max-prefill-tokens`、`--chunk-cap`、`--decode-prefill-tokens` (decode 共存時 prefill 上限、0=無制限)、`--decode-prefill-interval` (prefill 挿入間隔、既定 1)、`--overlap`(既定 on) |
 | 投機的デコード | `--spec N` (`.basalt` の DFly2 は既定 5、0 で無効。n-gram は Engine A で常時) |
 | MoE / Hy4 (CUDA) | `--host-experts`、`--cpu-experts` / `--no-cpu-experts`、`--expert-slots`、`--vram-reserve-mib` (既定 1536)、`--expert-profile <file.prof>`、`--no-stage-experts`、`--pin-experts`、`--stage-engram` / `--no-warm-engram` |
 | 損失的ルーティング | `--route-tail-skip R` (既定 0)、`--route-prior L` (既定 0) — 既定は品質優先。速度優先の構成例は [docs/hy4-flash.md](docs/hy4-flash.md) §6 |
@@ -165,10 +166,10 @@ HTTP (crates/server/src/http.rs)
 
 ### API
 
-* `POST /v1/chat/completions` — `messages`、`temperature`、`top_p`、`max_tokens` / `max_completion_tokens`、`stop` (文字列 / 配列)、`seed`、`stream`
+* `POST /v1/chat/completions` — `messages` (`reasoning_content` / `reasoning` 履歴対応)、`temperature`、`top_p`、`max_tokens` / `max_completion_tokens`、`stop` (文字列 / 配列)、`seed`、`stream`、`enable_thinking` / `reasoning_effort` / `chat_template_kwargs`。思考タグ (`<think:opensource>` / `<think>` 等) はトークン ID 単位で分離し、`reasoning_content` (SSE / JSON) として返す
 * `POST /v1/completions` — `prompt` (文字列 / 配列)、同上のサンプリング指定
-* `POST /v1/messages` — Anthropic 形式 (`system`、`messages`、`max_tokens` 必須、`stop_sequences`、`stream`)
-* `GET /v1/models`、`GET /health`、`GET /metrics` (スケジューラ設定と KV ブロック数などの実行時値)
+* `POST /v1/messages` — Anthropic 形式 (`system`、`messages`、`max_tokens` 必須、`stop_sequences`、`stream`、`thinking` / `reasoning_effort`、`thinking` / `thinking_delta` ブロック分離対応)
+* `GET /v1/models` (`context_length`・対応モデルでは `supported_reasoning_efforts` を公開)、`GET /health`、`GET /metrics` (スケジューラ設定と KV ブロック数などの実行時値)
 
 SSE ストリーミングは両方の形式で動作します。既定で `127.0.0.1` にバインドし、**認証はありません** (ローカル / 信頼できるネットワーク専用。`--host 0.0.0.0` を張るなら自分の方で守ってください)。エンジン側の `SamplingParams` は `top_k` にも対応していますが、HTTP から露出しているのは上記のパラメータだけです。
 

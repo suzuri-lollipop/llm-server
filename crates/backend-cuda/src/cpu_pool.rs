@@ -12,7 +12,7 @@
 //! * Dispatch is non-blocking so GPU0 (local experts + shared expert) and GPU1
 //!   (peer experts) execute completely concurrently with the CPU pool.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -54,6 +54,12 @@ struct SharedBatch {
     p2_chunks: usize,
     p2_dynamic: bool,
     p2_stride: usize,
+    /// Optional external pinned output destination (`0` = use `out_acc`).
+    out_override: usize,
+    /// Optional GPU-visible mapped pinned doorbell word (`0` = synchronous join).
+    doorbell_ptr: usize,
+    doorbell_seq: u32,
+    dispatch_start: Option<Instant>,
 }
 
 struct PoolInner {
@@ -66,6 +72,10 @@ struct PoolInner {
     generation: AtomicU64,
     phase1_done: AtomicUsize,
     phase2_done: AtomicUsize,
+    /// True while an async doorbell-signaled batch is in flight across workers.
+    async_in_flight: AtomicBool,
+    /// Pure CPU elapsed microseconds of the most recently completed async batch.
+    last_async_us: AtomicU64,
     /// Per-NUMA-node dynamic task counters for Phase 1 and Phase 2 work-stealing.
     node_p1_next: [AtomicUsize; 2],
     node_p2_next: [AtomicUsize; 2],
@@ -247,6 +257,8 @@ impl NumaExpertPool {
             generation: AtomicU64::new(0),
             phase1_done: AtomicUsize::new(0),
             phase2_done: AtomicUsize::new(0),
+            async_in_flight: AtomicBool::new(false),
+            last_async_us: AtomicU64::new(0),
             node_p1_next: [AtomicUsize::new(0), AtomicUsize::new(0)],
             node_p2_next: [AtomicUsize::new(0), AtomicUsize::new(0)],
             node_p2_compute_done: [AtomicUsize::new(0), AtomicUsize::new(0)],
@@ -300,12 +312,30 @@ impl NumaExpertPool {
                 p2_chunks: 1,
                 p2_dynamic: false,
                 p2_stride: 0,
+                out_override: 0,
+                doorbell_ptr: 0,
+                doorbell_seq: 0,
+                dispatch_start: None,
             })),
             _threads: threads,
         }
     }
 
-    /// Non-blocking dispatch of missed experts for one layer.
+    /// Wait until any in-flight async doorbell batch has released the batch scratch.
+    #[inline]
+    pub fn wait_async_idle(&self) {
+        while self.inner.async_in_flight.load(Ordering::Acquire) {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Consume the pure CPU duration (us) of the most recently finished async batch.
+    #[inline]
+    pub fn take_last_async_us(&self) -> u64 {
+        self.inner.last_async_us.swap(0, Ordering::Relaxed)
+    }
+
+    /// Non-blocking dispatch of missed experts for one layer (caller joins via `CpuJobHandle`).
     /// `by_expert`: `(blob_ptr, scales, [(token_idx, weight)])` for each missed expert.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::type_complexity)]
@@ -318,6 +348,66 @@ impl NumaExpertPool {
         ffn: usize,
         limit: f32,
     ) -> CpuJobHandle<'a> {
+        self.wait_async_idle();
+        let guard = self.active.lock().expect("cpu pool active");
+        let total_elems =
+            self.prepare_and_launch(x_host, experts, total_m, hidden, ffn, limit, 0, 0, 0, false);
+        CpuJobHandle {
+            pool: self,
+            _guard: guard,
+            total_elems,
+        }
+    }
+
+    /// Fire-and-forget dispatch whose last finishing worker writes directly into
+    /// pinned host memory `dst_pinned` and rings the GPU-visible mapped doorbell
+    /// `*doorbell_flag = doorbell_seq`, enabling zero-bubble inter-layer GPU overlap.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    pub fn dispatch_to_doorbell(
+        &self,
+        x_host: &[f32],
+        experts: &[(usize, [f32; 4], &[(usize, f32)])],
+        total_m: usize,
+        hidden: usize,
+        ffn: usize,
+        limit: f32,
+        dst_pinned: *mut f32,
+        doorbell_flag: *mut u32,
+        doorbell_seq: u32,
+    ) {
+        self.wait_async_idle();
+        let _guard = self.active.lock().expect("cpu pool active");
+        self.inner.async_in_flight.store(true, Ordering::Release);
+        let _ = self.prepare_and_launch(
+            x_host,
+            experts,
+            total_m,
+            hidden,
+            ffn,
+            limit,
+            dst_pinned as usize,
+            doorbell_flag as usize,
+            doorbell_seq,
+            true,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    fn prepare_and_launch(
+        &self,
+        x_host: &[f32],
+        experts: &[(usize, [f32; 4], &[(usize, f32)])],
+        total_m: usize,
+        hidden: usize,
+        ffn: usize,
+        limit: f32,
+        out_override: usize,
+        doorbell_ptr: usize,
+        doorbell_seq: u32,
+        record_timing: bool,
+    ) -> usize {
         #[cfg(target_os = "linux")]
         if let Some(cpu) = self.inner.host_cpu {
             thread_local! {
@@ -330,7 +420,6 @@ impl NumaExpertPool {
                 }
             });
         }
-        let guard = self.active.lock().expect("cpu pool active");
         let total_elems = total_m * hidden;
         let mut total_pairs = 0usize;
         static FORCE_FP32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -431,10 +520,20 @@ impl NumaExpertPool {
             if batch.act_buf.len() < need_act {
                 batch.act_buf.resize(need_act, 0.0);
             }
-            if batch.out_acc.len() < total_elems {
-                batch.out_acc.resize(total_elems, 0.0);
+            if out_override == 0 {
+                if batch.out_acc.len() < total_elems {
+                    batch.out_acc.resize(total_elems, 0.0);
+                }
+                batch.out_acc[..total_elems].fill(0.0);
             }
-            batch.out_acc[..total_elems].fill(0.0);
+            batch.out_override = out_override;
+            batch.doorbell_ptr = doorbell_ptr;
+            batch.doorbell_seq = doorbell_seq;
+            batch.dispatch_start = if record_timing {
+                Some(Instant::now())
+            } else {
+                None
+            };
             batch.total_m = total_m;
             batch.hidden = hidden;
             batch.ffn = ffn;
@@ -516,11 +615,7 @@ impl NumaExpertPool {
             *g = next_gen;
             self.inner.wake_cv.notify_all();
         }
-        CpuJobHandle {
-            pool: self,
-            _guard: guard,
-            total_elems,
-        }
+        total_elems
     }
 }
 
@@ -661,7 +756,11 @@ fn worker_loop(
         let gu_bytes = ffn * batch.gu_row_bytes;
         let act_base = batch.act_buf.as_ptr() as *mut f32;
         let act_q8_base = batch.act_q8_buf.as_ptr() as *mut u8;
-        let out_base = batch.out_acc.as_ptr() as *mut f32;
+        let out_base = if batch.out_override != 0 {
+            batch.out_override as *mut f32
+        } else {
+            batch.out_acc.as_ptr() as *mut f32
+        };
         let all_x = batch.all_x_packed.as_ptr();
         let all_xq_ptrs = batch.all_x_q8_ptrs.as_ptr() as *const *const u8;
         let all_toks = batch.all_tokens.as_ptr();
@@ -807,11 +906,24 @@ fn worker_loop(
             if r0 < r1 {
                 let w_start = inner.side_base[side];
                 let scratch_base = batch.p2_scratch.as_ptr();
+                let len = r1 - r0;
+                #[cfg(target_arch = "x86_64")]
+                let use_c_reduce = kernels_c::c_kernels_enabled();
+                #[cfg(not(target_arch = "x86_64"))]
+                let use_c_reduce = false;
                 for t in 0..total_m {
                     let dst = unsafe { out_base.add(t * hidden + p2_base + r0) };
                     let row_off = t * p2_span + r0;
-                    let len = r1 - r0;
                     let first_src = unsafe { scratch_base.add(w_start * stride + row_off) };
+                    #[cfg(target_arch = "x86_64")]
+                    if use_c_reduce {
+                        unsafe {
+                            kernels_c::f32_reduce_add_strided(
+                                dst, first_src, stride, side_total, len,
+                            );
+                        }
+                        continue;
+                    }
                     unsafe {
                         std::ptr::copy_nonoverlapping(first_src, dst, len);
                     }
@@ -888,6 +1000,23 @@ fn worker_loop(
             }
         }
 
-        inner.phase2_done.fetch_add(1, Ordering::Release);
+        let prev = inner.phase2_done.fetch_add(1, Ordering::AcqRel);
+        if prev + 1 == inner.n_workers {
+            if let Some(t0) = batch.dispatch_start {
+                inner
+                    .last_async_us
+                    .store(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            let db_ptr = batch.doorbell_ptr;
+            if db_ptr != 0 {
+                let db_seq = batch.doorbell_seq;
+                // Release scratch BEFORE signaling GPU doorbell so the next layer's
+                // dispatch finds `async_in_flight == false` immediately.
+                inner.async_in_flight.store(false, Ordering::Release);
+                unsafe {
+                    (*(db_ptr as *const AtomicU32)).store(db_seq, Ordering::Release);
+                }
+            }
+        }
     }
 }

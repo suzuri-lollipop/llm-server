@@ -265,6 +265,9 @@ pub struct DraftPolicy {
     bin_ok: [f64; 9],
     /// Decayed total counts per confidence bin (`0..9`).
     bin_n: [f64; 9],
+    /// Decayed accepted/total counts for n-gram suffix lookup buckets (`[3..=4, 5..=7, >=8]`).
+    lookup_ok: [f64; 3],
+    lookup_n: [f64; 3],
     /// EMA round time (ms) per window size `1..=8` (window = `1 + n_drafts`).
     cost_ms: [f64; 9],
     cost_seen: [u32; 9],
@@ -303,6 +306,8 @@ impl DraftPolicy {
         Self {
             bin_ok,
             bin_n,
+            lookup_ok: [2.6, 3.4, 3.76],
+            lookup_n: [4.0, 4.0, 4.0],
             cost_ms,
             cost_seen: [0; 9],
             last_seen_round: [0; 9],
@@ -322,6 +327,63 @@ impl DraftPolicy {
     pub fn empirical_rate(&self, conf: f32) -> f64 {
         let b = Self::bin(conf);
         (self.bin_ok[b] / self.bin_n[b].max(1e-6)).clamp(0.02, 0.996)
+    }
+
+    fn lookup_bin(match_len: usize) -> usize {
+        if match_len >= 8 {
+            2
+        } else if match_len >= 5 {
+            1
+        } else {
+            0
+        }
+    }
+
+    pub fn lookup_rate(&self, match_len: usize) -> f64 {
+        let b = Self::lookup_bin(match_len);
+        (self.lookup_ok[b] / self.lookup_n[b].max(1e-6)).clamp(0.05, 0.995)
+    }
+
+    /// Choose total prefix length `k in 0..=(dfly_confs.len() + lookup_len).min(7)`
+    /// for a pure-lookup or hybrid DFly2 + suffix continuation proposal.
+    pub fn choose_k_with_lookup(
+        &self,
+        dfly_confs: &[f32],
+        lookup_match_len: usize,
+        lookup_len: usize,
+    ) -> usize {
+        let total = (dfly_confs.len() + lookup_len).min(7);
+        let lrate = self.lookup_rate(lookup_match_len);
+        let mut best_k = 0usize;
+        let mut best_tps = 1.0 / self.cost_ms[1].max(1.0);
+        let mut exp_tok = 1.0;
+        let mut prod = 1.0;
+        for i in 0..total {
+            let p = if i < dfly_confs.len() {
+                self.empirical_rate(dfly_confs[i])
+            } else {
+                lrate
+            };
+            prod *= p;
+            exp_tok += prod;
+            let w = i + 2;
+            let tps = exp_tok / self.cost_ms[w].max(1.0);
+            if tps > best_tps {
+                best_tps = tps;
+                best_k = i + 1;
+            }
+        }
+        best_k
+    }
+
+    /// Update suffix lookup acceptance bucket after verifying a lookup or hybrid round.
+    pub fn observe_lookup(&mut self, match_len: usize, drafted: usize, accepted: usize) {
+        let b = Self::lookup_bin(match_len);
+        let tested = (accepted + 1).min(drafted);
+        for i in 0..tested {
+            self.lookup_ok[b] = self.lookup_ok[b] * 0.98 + if i < accepted { 1.0 } else { 0.0 };
+            self.lookup_n[b] = self.lookup_n[b] * 0.98 + 1.0;
+        }
     }
 
     /// Estimate the effective upper bound `k in 1..=hard_cap` worth drafting

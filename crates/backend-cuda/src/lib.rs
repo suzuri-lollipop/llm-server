@@ -261,6 +261,8 @@ mod ffi {
             selected: *const i32,
             n_sel: *const i32,
             max_sel: i32,
+            ring_bases: *const i32,
+            ring_cap: i32,
             n_tokens: i32,
             out: *mut f32,
         ) -> i32;
@@ -517,6 +519,19 @@ mod ffi {
             seed: u64,
             keys: *mut u64,
         ) -> i32;
+        pub fn lk_cuda_verify_rows(
+            logits: *const f32,
+            rows: i32,
+            vocab: i32,
+            draft_ids: *const i32,
+            temps: *const f32,
+            top_ks: *const i32,
+            top_ps: *const f32,
+            seeds: *const u64,
+            out_p_draft: *mut f32,
+            out_full_tok: *mut i32,
+            out_res_tok: *mut i32,
+        ) -> i32;
         pub fn lk_hc_down(
             res: *const f32,
             gamma: *const f32,
@@ -770,6 +785,21 @@ mod ffi {
         ) -> i32;
         pub fn lk_cuda_route_event_record() -> i32;
         pub fn lk_cuda_route_event_sync() -> i32;
+        pub fn lk_cuda_route_doorbell_record(out_seq: *mut u32) -> i32;
+        pub fn lk_cuda_route_doorbell_wait(target_seq: u32) -> i32;
+        pub fn lk_cuda_cpu_async_begin(
+            n_elems: usize,
+            out_h_buf: *mut *mut f32,
+            out_h_flag: *mut *mut u32,
+            out_seq: *mut u32,
+            out_slot: *mut i32,
+        ) -> i32;
+        pub fn lk_cuda_cpu_async_join(
+            d_out: *mut f32,
+            slot: i32,
+            target_seq: u32,
+            n_elems: i32,
+        ) -> i32;
         pub fn lk_local_moe_nvfp4(
             d_x: *const f32,
             d_out: *mut f32,
@@ -887,6 +917,56 @@ mod ffi {
             pair_weights: *const f32,
             n_pairs: i32,
         ) -> i32;
+        pub fn lk_prefill_tc_warmup(
+            main_dev: i32,
+            peer_dev: i32,
+            slot_bytes: usize,
+            hidden: i32,
+            ffn: i32,
+        ) -> i32;
+        pub fn lk_local_moe_nvfp4_stream(
+            d_x: *const f32,
+            d_out: *mut f32,
+            m: i32,
+            hidden: i32,
+            ffn: i32,
+            limit: f32,
+            host_pinned: i32,
+            host_blob_ptrs: *const *const c_void,
+            host_scales: *const f32,
+            host_exp_first: *const i32,
+            host_exp_len: *const i32,
+            n_experts: i32,
+            host_pair_tokens: *const i32,
+            host_pair_weights: *const f32,
+            n_pairs: i32,
+        ) -> i32;
+        pub fn lk_peer_moe_decode_prep(
+            main_dev: i32,
+            peer_dev: i32,
+            d0_x: *const f32,
+            h_x_pinned: *const f32,
+            m: i32,
+            hidden: i32,
+            zero_peer_out: i32,
+        ) -> i32;
+        pub fn lk_peer_moe_nvfp4_stream(
+            main_dev: i32,
+            peer_dev: i32,
+            m: i32,
+            hidden: i32,
+            ffn: i32,
+            limit: f32,
+            host_pinned: i32,
+            host_blob_ptrs: *const *const c_void,
+            host_scales: *const f32,
+            host_exp_first: *const i32,
+            host_exp_len: *const i32,
+            n_experts: i32,
+            host_pair_tokens: *const i32,
+            host_pair_weights: *const f32,
+            n_pairs: i32,
+        ) -> i32;
         pub fn lk_kv_write_single_f16(
             k: *const f32,
             kc_f16: *mut c_void,
@@ -911,10 +991,77 @@ mod ffi {
             selected: *const i32,
             n_sel: *const i32,
             max_sel: i32,
+            ring_bases: *const i32,
+            ring_cap: i32,
             max_kv: i32,
             n_tokens: i32,
             out: *mut f32,
         ) -> i32;
+        pub fn lk_kv_write_single_fp8(
+            k: *const f32,
+            kc_fp8: *mut c_void,
+            slots: *const i32,
+            n_tokens: i32,
+            kv_lora: i32,
+            rope: i32,
+        ) -> i32;
+        pub fn lk_mla_attention_fp8(
+            q: *const f32,
+            kc_fp8: *const c_void,
+            sinks: *const f32,
+            cu_seqlens: *const i32,
+            seq_lens: *const i32,
+            tables: *const i32,
+            max_blocks: i32,
+            block_size: i32,
+            n_heads: i32,
+            kv_lora: i32,
+            rope: i32,
+            scale: f32,
+            window: i32,
+            selected: *const i32,
+            n_sel: *const i32,
+            max_sel: i32,
+            ring_bases: *const i32,
+            ring_cap: i32,
+            max_kv: i32,
+            n_tokens: i32,
+            out: *mut f32,
+        ) -> i32;
+        pub fn lk_gather_rows_f16(
+            src_f16: *const c_void,
+            rows: *const i32,
+            out: *mut f32,
+            n_rows: i32,
+            cols: i32,
+        ) -> i32;
+        pub fn lk_gather_rows_fp8(
+            src_fp8: *const c_void,
+            rows: *const i32,
+            out: *mut f32,
+            n_rows: i32,
+            kv_lora: i32,
+            rope: i32,
+        ) -> i32;
+        pub fn lk_hy4_indexer_pool_f16(
+            kc_f16: *const c_void,
+            pool_slots: *const i32,
+            ape: *const f32,
+            n_pool: i32,
+            kpool: i32,
+            idx_dim: i32,
+            pooled_out: *mut f32,
+        ) -> i32;
+        pub fn lk_cuda_linear_bf16(
+            x: *const f32,
+            w_bf16: *const u16,
+            out: *mut f32,
+            m: i32,
+            k: i32,
+            n: i32,
+        ) -> i32;
+        pub fn lk_cuda_memcpy_d2d_stream(dst: *mut c_void, src: *const c_void, bytes: usize)
+            -> i32;
         pub fn lk_hy4_indexer_pool(
             kc: *const f32,
             pool_slots: *const i32,
@@ -1251,6 +1398,7 @@ mod ffi {
     ) -> i32 {
         -1
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn lk_mla_attention(
         _: *const f32,
         _: *const f32,
@@ -1266,6 +1414,8 @@ mod ffi {
         _: f32,
         _: i32,
         _: *const i32,
+        _: *const i32,
+        _: i32,
         _: *const i32,
         _: i32,
         _: i32,
@@ -1534,6 +1684,22 @@ mod ffi {
         _: f32,
         _: u64,
         _: *mut u64,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn lk_cuda_verify_rows(
+        _: *const f32,
+        _: i32,
+        _: i32,
+        _: *const i32,
+        _: *const f32,
+        _: *const i32,
+        _: *const f32,
+        _: *const u64,
+        _: *mut f32,
+        _: *mut i32,
+        _: *mut i32,
     ) -> i32 {
         -1
     }
@@ -1829,6 +1995,24 @@ mod ffi {
     pub fn lk_cuda_route_event_sync() -> i32 {
         -1
     }
+    pub fn lk_cuda_route_doorbell_record(_: *mut u32) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_route_doorbell_wait(_: u32) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_cpu_async_begin(
+        _: usize,
+        _: *mut *mut f32,
+        _: *mut *mut u32,
+        _: *mut u32,
+        _: *mut i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_cpu_async_join(_: *mut f32, _: i32, _: u32, _: i32) -> i32 {
+        -1
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn lk_local_moe_nvfp4(
         _: *const f32,
@@ -1969,6 +2153,60 @@ mod ffi {
     ) -> i32 {
         -1
     }
+    pub fn lk_prefill_tc_warmup(_: i32, _: i32, _: usize, _: i32, _: i32) -> i32 {
+        0
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn lk_local_moe_nvfp4_stream(
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: i32,
+        _: *const *const c_void,
+        _: *const f32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: *const i32,
+        _: *const f32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_peer_moe_decode_prep(
+        _: i32,
+        _: i32,
+        _: *const f32,
+        _: *const f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn lk_peer_moe_nvfp4_stream(
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: i32,
+        _: *const *const c_void,
+        _: *const f32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: *const i32,
+        _: *const f32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
     pub fn lk_kv_write_single_f16(
         _: *const f32,
         _: *mut c_void,
@@ -1996,10 +2234,85 @@ mod ffi {
         _: *const i32,
         _: *const i32,
         _: i32,
+        _: *const i32,
+        _: i32,
         _: i32,
         _: i32,
         _: *mut f32,
     ) -> i32 {
+        -1
+    }
+    pub fn lk_kv_write_single_fp8(
+        _: *const f32,
+        _: *mut c_void,
+        _: *const i32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn lk_mla_attention_fp8(
+        _: *const f32,
+        _: *const c_void,
+        _: *const f32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: i32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: *const i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: *mut f32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_gather_rows_f16(_: *const c_void, _: *const i32, _: *mut f32, _: i32, _: i32) -> i32 {
+        -1
+    }
+    pub fn lk_hy4_indexer_pool_f16(
+        _: *const c_void,
+        _: *const i32,
+        _: *const f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: *mut f32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_linear_bf16(
+        _: *const f32,
+        _: *const u16,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_gather_rows_fp8(
+        _: *const c_void,
+        _: *const i32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub fn lk_cuda_memcpy_d2d_stream(_: *mut c_void, _: *const c_void, _: usize) -> i32 {
         -1
     }
     pub fn lk_hy4_indexer_pool(
@@ -2533,13 +2846,19 @@ enum CudaWeight {
         cols: usize,
         data: DeviceBuffer,
     },
-    /// Packed rows kept in host memory (experts, the PLE / Engram table);
-    /// every use uploads just the rows it needs.
+    /// Packed rows kept in host memory (experts, the PLE / Engram table,
+    /// and token embeddings under `--host-experts`); every use uploads just the rows it needs.
     HostPacked {
         dtype: QuantType,
         rows: usize,
         cols: usize,
         data: bytes::Bytes,
+    },
+    /// BF16 weights packed as raw `u16` pairs in a DeviceBuffer (e.g. exact-BF16 MoE routers).
+    Bf16 {
+        rows: usize,
+        cols: usize,
+        data: DeviceBuffer,
     },
 }
 
@@ -2609,8 +2928,12 @@ fn e4m3_lut() -> &'static [f32; 256] {
 }
 
 /// Dequantize table rows on the host (small gathers from packed or
-/// host-resident tables). Runs single-threaded up to 512 rows so decode-time
-/// Engram/PLE gathers never wake Rayon onto cores pinned by `NumaExpertPool`.
+/// host-resident tables).
+///
+/// For `QuantType::E4M3` (the 59 GiB Hy4 Engram table), ALWAYS runs single-
+/// threaded via the prefetching C/AVX2 LUT kernel (or Rust LUT fallback) even
+/// for large prefill chunks: waking Rayon's 44 threads onto cores held by
+/// `NumaExpertPool`'s 100 ms spin-wait causes severe CFS preemption stalls.
 fn gather_rows_host(
     src: &[u8],
     dtype: QuantType,
@@ -2622,7 +2945,22 @@ fn gather_rows_host(
     let mut rows = vec![0f32; ids.len() * hidden];
     let (bs, bpb) = (dtype.block_size(), dtype.bytes_per_block().unwrap());
     let row_bytes = (hidden / bs) * bpb;
-    if dtype == QuantType::E4M3 && ids.len() <= 512 {
+    if dtype == QuantType::E4M3 {
+        let max_id = ids.iter().copied().max().unwrap_or(0) as usize;
+        if !ids.is_empty() && (max_id + 1) * row_bytes > src.len() {
+            return Err(EngineError::Backend(format!(
+                "{prefix} row {max_id} out of bounds (table {} bytes)",
+                src.len()
+            )));
+        }
+        #[cfg(target_arch = "x86_64")]
+        if kernels_c::c_kernels_enabled() {
+            // SAFETY: bounds checked above and `c_kernels_enabled()` checks AVX2+FMA.
+            unsafe {
+                kernels_c::gather_e4m3_rows(src, ids, hidden, &mut rows);
+            }
+            return Ok(rows);
+        }
         let lut = e4m3_lut();
         for (i, &id) in ids.iter().enumerate() {
             let start = id as usize * row_bytes;
@@ -2655,11 +2993,18 @@ fn gather_rows_host(
 }
 
 /// The PLE n-gram table (20 GB, 16 rows read per token) always stays on the
-/// host; experts stay only when `host_experts` is set.
+/// host; experts and `token_embd` (376 MiB Q8_0, only a few rows gathered per
+/// step) stay on host when `host_experts` is set (`LK_GPU_EMBD=1` keeps
+/// `token_embd` on GPU).
 fn is_host_weight(prefix: &str, host_experts: bool) -> bool {
+    static GPU_EMBD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let gpu_embd = *GPU_EMBD.get_or_init(|| std::env::var_os("LK_GPU_EMBD").is_some());
     prefix.ends_with("ple_table")
         || prefix == "per_layer_token_embd"
-        || (host_experts && (prefix.contains(".mlp.experts.") || prefix.contains(".experts.")))
+        || (host_experts
+            && (prefix.contains(".mlp.experts.")
+                || prefix.contains(".experts.")
+                || (!gpu_embd && prefix == "token_embd")))
 }
 
 impl CudaWeight {
@@ -2669,7 +3014,8 @@ impl CudaWeight {
             | CudaWeight::HostF32 { rows, .. }
             | CudaWeight::Packed { rows, .. }
             | CudaWeight::PackedQ8R { rows, .. }
-            | CudaWeight::HostPacked { rows, .. } => *rows,
+            | CudaWeight::HostPacked { rows, .. }
+            | CudaWeight::Bf16 { rows, .. } => *rows,
         }
     }
     fn cols(&self) -> usize {
@@ -2678,9 +3024,21 @@ impl CudaWeight {
             | CudaWeight::HostF32 { cols, .. }
             | CudaWeight::Packed { cols, .. }
             | CudaWeight::PackedQ8R { cols, .. }
-            | CudaWeight::HostPacked { cols, .. } => *cols,
+            | CudaWeight::HostPacked { cols, .. }
+            | CudaWeight::Bf16 { cols, .. } => *cols,
         }
     }
+}
+
+/// 16-byte aligned FP8 MLA KV row: 512 B E4M3 `c_kv` + 128 B FP16 `k_pe` + 4 B scale + 12 B pad.
+const KV_FP8_ROW_BYTES: usize = 656;
+const KV_FP8_ROW_FLOATS: usize = KV_FP8_ROW_BYTES / 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KvStorage {
+    F32,
+    F16,
+    Fp8,
 }
 
 struct CudaKvLayer {
@@ -2688,8 +3046,11 @@ struct CudaKvLayer {
     num_blocks: usize,
     num_kv_heads: usize,
     head_dim: usize,
-    /// When true, `k` stores FP16 (`__half`) rows (2x smaller VRAM & 2x MLA attention BW).
-    fp16: bool,
+    storage: KvStorage,
+    /// When `> 0`, this layer stores a compact per-sequence sliding-window ring
+    /// (`max_seqs * swa_ring_cap` rows) instead of `num_blocks * block_size` rows.
+    swa_ring_cap: usize,
+    swa_window: usize,
     k: DeviceBuffer,
     /// Allocated lazily on first standard (non-MLA) attention use so MLA and
     /// indexer caches do not waste 50% of KV VRAM on an unused V buffer.
@@ -2697,6 +3058,18 @@ struct CudaKvLayer {
 }
 
 impl CudaKvLayer {
+    fn row_floats(&self) -> usize {
+        match self.storage {
+            KvStorage::F32 => self.num_kv_heads * self.head_dim,
+            KvStorage::F16 => (self.num_kv_heads * self.head_dim).div_ceil(2),
+            KvStorage::Fp8 => KV_FP8_ROW_FLOATS,
+        }
+    }
+
+    fn row_bytes(&self) -> usize {
+        self.row_floats() * 4
+    }
+
     fn ensure_v(&self) -> Result<*mut f32> {
         let mut guard = self.v.lock().expect("kv v");
         if guard.is_none() {
@@ -2737,6 +3110,10 @@ pub struct CudaOptions {
     /// over PCIe. Wins when the CPU runs at full clock and many streams
     /// share the step; loses on a power-limited CPU.
     pub cpu_experts: bool,
+    /// KV cache storage precision (`"auto"`, `"fp8"`, `"fp16"`, `"f32"`).
+    /// `"auto"` selects FP8 (E4M3 c_kv + FP16 k_pe) for 576-wide MLA caches and
+    /// FP16 for indexer caches unless `LK_KV_F32` is set.
+    pub kv_cache_dtype: String,
 }
 
 impl Default for CudaOptions {
@@ -2748,6 +3125,7 @@ impl Default for CudaOptions {
             host_experts: false,
             disable_graphs: std::env::var_os("LK_CUDA_NO_GRAPHS").is_some(),
             cpu_experts: false,
+            kv_cache_dtype: std::env::var("LK_KV_DTYPE").unwrap_or_else(|_| "auto".to_string()),
         }
     }
 }
@@ -3526,9 +3904,10 @@ impl ExpertTier {
             resident.insert((l, e), slot);
             self.set_grid(l, e, slot as i32);
             slot_owner[slot] = Some((l, e));
-            // Give top-ranked profile experts higher initial heat (4 down to 1)
-            // so actively hit experts climb past unused warmed slots quickly.
-            let init_heat = if n < pairs.len() / 4 {
+            // Give top-ranked profile experts higher initial heat (4 down to 1),
+            // plus a layer-aware boost for early MoE layers (1..=15) whose wider
+            // routing distribution suffers more misses when evicted.
+            let base_heat = if n < pairs.len() / 4 {
                 4
             } else if n < pairs.len() / 2 {
                 3
@@ -3537,7 +3916,14 @@ impl ExpertTier {
             } else {
                 1
             };
-            lru[slot] = (n as u64, init_heat);
+            let layer_boost = if (1..=10).contains(&l) {
+                2
+            } else if (11..=15).contains(&l) {
+                1
+            } else {
+                0
+            };
+            lru[slot] = (n as u64, (base_heat + layer_boost).min(15));
             n += 1;
         }
         // Return any unused slots back to free
@@ -3565,11 +3951,60 @@ impl ExpertTier {
     }
 }
 
+struct SwaSnapshot {
+    prefix_key: u128,
+    prefix_tokens: usize,
+    /// Per SWA layer: `(layer_prefix, saved_rows, row_bytes, DeviceBuffer)` storing the tail
+    /// `[prefix_tokens - saved_rows .. prefix_tokens)` rows in logical order.
+    layers: Vec<(String, usize, usize, DeviceBuffer)>,
+}
+
+#[derive(Default)]
+struct SwaRingState {
+    max_seqs: usize,
+    req_to_slot: HashMap<u64, usize>,
+    free_slots: VecDeque<usize>,
+    snapshots: VecDeque<SwaSnapshot>,
+}
+
+impl SwaRingState {
+    fn ensure_capacity(&mut self, max_seqs: usize) {
+        if max_seqs > self.max_seqs {
+            for s in self.max_seqs..max_seqs {
+                self.free_slots.push_back(s);
+            }
+            self.max_seqs = max_seqs;
+        }
+    }
+
+    fn slot_for(&mut self, req_id: u64) -> Result<usize> {
+        if let Some(&s) = self.req_to_slot.get(&req_id) {
+            return Ok(s);
+        }
+        let s = self.free_slots.pop_front().ok_or_else(|| {
+            EngineError::Backend(format!(
+                "SWA ring slots exhausted (max_seqs={}) for request {req_id}",
+                self.max_seqs
+            ))
+        })?;
+        self.req_to_slot.insert(req_id, s);
+        Ok(s)
+    }
+
+    fn release(&mut self, req_id: u64) {
+        if let Some(s) = self.req_to_slot.remove(&req_id) {
+            self.free_slots.push_back(s);
+        }
+    }
+}
+
 pub struct CudaBackend {
     options: CudaOptions,
     expert_tier: Mutex<Option<Arc<ExpertTier>>>,
     weights: RwLock<HashMap<String, Arc<CudaWeight>>>,
     kv: RwLock<HashMap<String, Arc<CudaKvLayer>>>,
+    /// Per-sequence SWA ring slot allocator and tail-window prefix snapshots.
+    swa_rings: Mutex<SwaRingState>,
     /// Per (layer, request) recurrent state of the linear-attention layers.
     recurrent: Mutex<HashMap<(String, u64), RecurrentCuda>>,
     /// Device-resident expert pointer tables per MoE layer prefix.
@@ -3602,15 +4037,125 @@ pub struct CudaBackend {
     cpu_expert_pairs: std::sync::atomic::AtomicU64,
     cpu_expert_us: std::sync::atomic::AtomicU64,
     cpu_expert_layers: std::sync::atomic::AtomicU64,
+    /// Decode-time PCIe-streamed missed experts and pairs (hybrid CPU + dual-GPU PCIe split).
+    pcie_decode_experts: std::sync::atomic::AtomicU64,
+    pcie_decode_pairs: std::sync::atomic::AtomicU64,
+    /// Online EMA latency tracker for balancing CPU pool vs dual-GPU PCIe decode streaming.
+    decode_split: Mutex<DecodeSplitTracker>,
+    /// `(n_exp, n_pairs)` of the previous async CPU layer for deferred EMA calibration.
+    last_async_cpu_meta: Mutex<Option<(usize, usize)>>,
     /// Cached hot-path environment flags (read once in `CudaBackend::new`).
     no_tc_prefill: bool,
     no_tc_gemm: bool,
     no_m1: bool,
     no_multi: bool,
+    no_decode_pcie_split: bool,
+    no_hy4_doorbell: bool,
+    no_hy4_async_join: bool,
+    decode_pcie_share_override: Option<f32>,
     hy4_profile: bool,
     route_prior: f32,
     route_tail_skip: usize,
     device_name: String,
+}
+
+struct DecodeSplitTracker {
+    cpu_us_per_exp: f32,
+    cpu_us_per_pair: f32,
+    pcie_us_pinned: f32,
+}
+
+impl Default for DecodeSplitTracker {
+    fn default() -> Self {
+        Self {
+            cpu_us_per_exp: 32.0,
+            cpu_us_per_pair: 14.0,
+            // Direct zero-copy Gen3 x16 DMA (~3.8 MiB / 11 GB/s) when `--pin-experts` is set.
+            pcie_us_pinned: 360.0,
+        }
+    }
+}
+
+impl DecodeSplitTracker {
+    /// Choose how many of the largest-`m_e` missed experts (sorted descending by
+    /// member count) should stream over PCIe across `n_links` GPUs to minimize
+    /// `max(cpu_us, pcie_us)`.
+    fn choose_k_pcie(
+        &self,
+        m: usize,
+        miss_lens_desc: &[usize],
+        n_links: usize,
+        host_pinned: bool,
+    ) -> usize {
+        let n_miss = miss_lens_desc.len();
+        if n_miss < 2 || n_links == 0 {
+            return 0;
+        }
+        // Unpinned RAM requires CPU memcpy into pinned staging buffers, which
+        // competes with the 40-core AVX2 NUMA pool for DDR4 bandwidth and stalls
+        // async Layer L+1 launch (measured: -8.7 to -22.4 agg tok/s on 4-stream).
+        // Only activate decode PCIe hybrid splitting when host experts are
+        // page-locked (`--pin-experts`, zero-copy hardware DMA); callers can
+        // still force unpinned splitting via `LK_DECODE_PCIE_SHARE`.
+        let _ = m;
+        if !host_pinned {
+            return 0;
+        }
+        let pcie_unit = self.pcie_us_pinned;
+        let total_pairs: usize = miss_lens_desc.iter().sum();
+        let est_cpu = |e: usize, p: usize| -> f32 {
+            if e == 0 {
+                0.0
+            } else {
+                self.cpu_us_per_exp * (e as f32) + self.cpu_us_per_pair * (p as f32)
+            }
+        };
+        // Never stream over PCIe unless CPU alone exceeds one PCIe link transfer by a clear margin.
+        if est_cpu(n_miss, total_pairs) <= pcie_unit * 1.20 {
+            return 0;
+        }
+        let mut k_pcie = 0usize;
+        let mut cpu_exp = n_miss;
+        let mut cpu_pairs = total_pairs;
+        let max_pcie = (n_links * 4).min(n_miss);
+        let est_pcie = |k: usize| -> f32 {
+            if k == 0 {
+                0.0
+            } else {
+                (k.div_ceil(n_links) as f32) * pcie_unit
+            }
+        };
+        while k_pcie < max_pcie {
+            let cur = est_cpu(cpu_exp, cpu_pairs).max(est_pcie(k_pcie));
+            let step = n_links.min(max_pcie - k_pcie);
+            let removed_pairs: usize = miss_lens_desc[k_pcie..k_pcie + step].iter().sum();
+            let next_cpu = est_cpu(cpu_exp - step, cpu_pairs - removed_pairs);
+            let next_pcie = est_pcie(k_pcie + step);
+            let next = next_cpu.max(next_pcie);
+            if next + 25.0 < cur {
+                k_pcie += step;
+                cpu_exp -= step;
+                cpu_pairs -= removed_pairs;
+            } else {
+                break;
+            }
+        }
+        k_pcie
+    }
+
+    fn observe_cpu(&mut self, n_exp: usize, n_pairs: usize, actual_us: u64) {
+        if n_exp == 0 || n_pairs == 0 || actual_us == 0 || actual_us > 10_000 {
+            return;
+        }
+        let pred = (self.cpu_us_per_exp * (n_exp as f32) + self.cpu_us_per_pair * (n_pairs as f32))
+            .max(1.0);
+        let ratio = ((actual_us as f32) / pred).clamp(0.7, 1.4);
+        let alpha = 0.04f32;
+        self.cpu_us_per_exp =
+            (self.cpu_us_per_exp * (1.0 - alpha + alpha * ratio)).clamp(15.0, 80.0);
+        self.cpu_us_per_pair =
+            (self.cpu_us_per_pair * (1.0 - alpha + alpha * ratio)).clamp(6.0, 35.0);
+    }
 }
 
 #[derive(Default)]
@@ -3643,6 +4188,7 @@ impl CudaBackend {
             options,
             weights: RwLock::new(HashMap::new()),
             kv: RwLock::new(HashMap::new()),
+            swa_rings: Mutex::new(SwaRingState::default()),
             recurrent: Mutex::new(HashMap::new()),
             expert_tables: Mutex::new(HashMap::new()),
             expert_meta: Mutex::new(HashMap::new()),
@@ -3659,10 +4205,21 @@ impl CudaBackend {
             cpu_expert_pairs: std::sync::atomic::AtomicU64::new(0),
             cpu_expert_us: std::sync::atomic::AtomicU64::new(0),
             cpu_expert_layers: std::sync::atomic::AtomicU64::new(0),
+            pcie_decode_experts: std::sync::atomic::AtomicU64::new(0),
+            pcie_decode_pairs: std::sync::atomic::AtomicU64::new(0),
+            decode_split: Mutex::new(DecodeSplitTracker::default()),
+            last_async_cpu_meta: Mutex::new(None),
             no_tc_prefill: std::env::var_os("LK_NO_TC_PREFILL").is_some(),
             no_tc_gemm: std::env::var_os("LK_NO_TC_GEMM").is_some(),
             no_m1: std::env::var_os("LK_CUDA_NO_M1").is_some(),
             no_multi: std::env::var_os("LK_CUDA_NO_MULTI").is_some(),
+            no_decode_pcie_split: std::env::var_os("LK_NO_DECODE_PCIE_SPLIT").is_some(),
+            no_hy4_doorbell: std::env::var_os("LK_HY4_NO_DOORBELL").is_some(),
+            no_hy4_async_join: std::env::var_os("LK_HY4_NO_ASYNC_JOIN").is_some(),
+            decode_pcie_share_override: std::env::var("LK_DECODE_PCIE_SHARE")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .map(|v| v.clamp(0.0, 1.0)),
             hy4_profile: std::env::var_os("LK_HY4_PROFILE").is_some(),
             route_prior: std::env::var("LK_ROUTE_PRIOR")
                 .ok()
@@ -3679,6 +4236,38 @@ impl CudaBackend {
     /// True when the kernels were compiled in.
     pub fn kernels_available() -> bool {
         cfg!(cuda_kernels)
+    }
+
+    fn resolve_kv_storage(
+        &self,
+        layer_prefix: &str,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<KvStorage> {
+        let mode = self.options.kv_cache_dtype.trim().to_ascii_lowercase();
+        if !matches!(mode.as_str(), "" | "auto" | "fp8" | "fp16" | "f32") {
+            return Err(EngineError::InvalidArgument(format!(
+                "unsupported kv_cache_dtype '{mode}' (expected auto, fp8, fp16, or f32)"
+            )));
+        }
+        if mode == "f32" || std::env::var_os("LK_KV_F32").is_some() {
+            return Ok(KvStorage::F32);
+        }
+        if layer_prefix.ends_with(".attn") && num_kv_heads == 1 {
+            if (mode.is_empty() || mode == "auto" || mode == "fp8") && head_dim == 576 {
+                return Ok(KvStorage::Fp8);
+            }
+            if head_dim.is_multiple_of(2) {
+                return Ok(KvStorage::F16);
+            }
+        } else if layer_prefix.ends_with(".attn.indexer")
+            && num_kv_heads == 1
+            && head_dim.is_multiple_of(2)
+            && std::env::var_os("LK_INDEXER_F32").is_none()
+        {
+            return Ok(KvStorage::F16);
+        }
+        Ok(KvStorage::F32)
     }
 
     /// Device-side timer for a stretch of queued work (profiling).
@@ -3846,6 +4435,24 @@ impl CudaBackend {
         // Grouped missed experts for the NUMA-pinned CPU pool: (blob_ptr, scales, members_slice)
         let mut cpu_jobs: Vec<(usize, [f32; 4], &[(usize, f32)])> = Vec::new();
         let mut cpu_pairs = 0usize;
+        // Decode-time PCIe-streamed missed experts (GPU0 + optional GPU1 concurrent with CPU)
+        let mut dec_pcie0_blobs: Vec<usize> = Vec::new();
+        let mut dec_pcie0_scales: Vec<f32> = Vec::new();
+        let mut dec_pcie0_first: Vec<i32> = Vec::new();
+        let mut dec_pcie0_len: Vec<i32> = Vec::new();
+        let mut dec_pcie0_tokens: Vec<i32> = Vec::new();
+        let mut dec_pcie0_weights: Vec<f32> = Vec::new();
+        let mut dec_pcie1_blobs: Vec<usize> = Vec::new();
+        let mut dec_pcie1_scales: Vec<f32> = Vec::new();
+        let mut dec_pcie1_first: Vec<i32> = Vec::new();
+        let mut dec_pcie1_len: Vec<i32> = Vec::new();
+        let mut dec_pcie1_tokens: Vec<i32> = Vec::new();
+        let mut dec_pcie1_weights: Vec<f32> = Vec::new();
+        let mut dec_pcie_pairs = 0usize;
+        // Raw decode misses before partitioning between CPU pool and dual-GPU PCIe links:
+        // (expert_id, blob_ptr, blob_len, scales, members)
+        let mut decode_misses: Vec<(usize, *const u8, usize, [f32; 4], &[(usize, f32)])> =
+            Vec::new();
         // Large-M prefill Tensor Core batches:
         // GPU0 takes GPU0 large resident (m_e >= 16) + half of streamed host RAM (m_e >= 9);
         // GPU1 takes GPU1 large resident (m_e >= 16) + other half of streamed host RAM (m_e >= 9)
@@ -3958,6 +4565,20 @@ impl CudaBackend {
                             }
                         }
                         let _ = tier.miss(layer, e, meta.blob_ptr, meta.blob_len, false, false)?;
+                    } else if !use_tc_prefill && m <= 16 && !self.no_decode_pcie_split {
+                        decode_misses.push((
+                            e,
+                            meta.blob_ptr,
+                            meta.blob_len,
+                            sc,
+                            members.as_slice(),
+                        ));
+                        if deferred_fills.len() < max_fills_this_layer {
+                            deferred_fills.push((e, meta.blob_ptr, meta.blob_len));
+                        } else {
+                            let _ =
+                                tier.miss(layer, e, meta.blob_ptr, meta.blob_len, false, false)?;
+                        }
                     } else {
                         cpu_jobs.push((meta.blob_ptr as usize, sc, members.as_slice()));
                         cpu_pairs += members.len();
@@ -3972,18 +4593,132 @@ impl CudaBackend {
                 }
             }
         }
+        // Partition decode/verify misses across NUMA CPU pool and dual-GPU PCIe DMA links,
+        // prioritizing multi-token shared misses for PCIe (fixed blob DMA cost, amortised over m_e).
+        let host_pinned = self.host_locked.load(std::sync::atomic::Ordering::Relaxed);
+        if !decode_misses.is_empty() {
+            decode_misses.sort_unstable_by_key(|a| std::cmp::Reverse(a.4.len()));
+            let n_links = if peer_dev_opt.is_some() {
+                2usize
+            } else {
+                1usize
+            };
+            let k_pcie = if let Some(share) = self.decode_pcie_share_override {
+                ((decode_misses.len() as f32) * share).round() as usize
+            } else {
+                let lens: Vec<usize> = decode_misses.iter().map(|x| x.4.len()).collect();
+                self.decode_split
+                    .lock()
+                    .expect("decode_split")
+                    .choose_k_pcie(m, &lens, n_links, host_pinned)
+            }
+            .min(decode_misses.len());
+            for (idx, &(_, blob_ptr, _blob_len, sc, members)) in decode_misses.iter().enumerate() {
+                if idx < k_pcie {
+                    dec_pcie_pairs += members.len();
+                    let to_peer = peer_dev_opt.is_some() && (idx & 1) == 1;
+                    if to_peer {
+                        dec_pcie1_blobs.push(blob_ptr as usize);
+                        dec_pcie1_scales.extend_from_slice(&sc);
+                        dec_pcie1_first.push(dec_pcie1_tokens.len() as i32);
+                        dec_pcie1_len.push(members.len() as i32);
+                        for &(t, w) in members {
+                            dec_pcie1_tokens.push(t as i32);
+                            dec_pcie1_weights.push(w);
+                        }
+                    } else {
+                        dec_pcie0_blobs.push(blob_ptr as usize);
+                        dec_pcie0_scales.extend_from_slice(&sc);
+                        dec_pcie0_first.push(dec_pcie0_tokens.len() as i32);
+                        dec_pcie0_len.push(members.len() as i32);
+                        for &(t, w) in members {
+                            dec_pcie0_tokens.push(t as i32);
+                            dec_pcie0_weights.push(w);
+                        }
+                    }
+                } else {
+                    cpu_jobs.push((blob_ptr as usize, sc, members));
+                    cpu_pairs += members.len();
+                }
+            }
+            if k_pcie > 0 {
+                self.pcie_decode_experts
+                    .fetch_add(k_pcie as u64, std::sync::atomic::Ordering::Relaxed);
+                self.pcie_decode_pairs
+                    .fetch_add(dec_pcie_pairs as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let t_after_part = std::time::Instant::now();
         let ffn_n = self
             .weight(&format!("{prefix}.0.gate"))
             .map(|w| w.rows())
             .unwrap_or(1536);
 
+        // Harvest pure CPU timing from the previous async-doorbell layer (if any)
+        // for accurate stats and adaptive CPU/PCIe split EMA.
+        let prev_async_us = cpu_pool::NumaExpertPool::global().take_last_async_us();
+        if prev_async_us > 0 {
+            self.cpu_expert_us
+                .fetch_add(prev_async_us, std::sync::atomic::Ordering::Relaxed);
+            if let Some((prev_e, prev_p)) = self
+                .last_async_cpu_meta
+                .lock()
+                .expect("last_async_cpu_meta")
+                .take()
+            {
+                self.decode_split.lock().expect("decode_split").observe_cpu(
+                    prev_e,
+                    prev_p,
+                    prev_async_us,
+                );
+            }
+        }
+
         // 1. Dispatch the 40-core NUMA CPU pool NON-BLOCKING immediately!
-        //    When `pre_copied_x_pinned` is provided (from single-sync `hy4_ffn_fused`),
-        //    `x` is ALREADY in pinned host RAM -> ZERO D2H sync!
+        //    In Hy4 decode/verify (`m <= 16`, `pre_copied_x_pinned` present), use
+        //    fire-and-forget doorbell completion (`dispatch_to_doorbell`) so the
+        //    host thread never blocks in `join_into` and immediately queues Layer L
+        //    post-ops + Layer L+1 attention/router onto GPU0!
         let t_d2h0 = std::time::Instant::now();
+        let use_async_cpu_join = !self.no_hy4_async_join
+            && !use_tc_prefill
+            && m <= 16
+            && pre_copied_x_pinned.is_some()
+            && !cpu_jobs.is_empty();
+        let mut async_cpu_join_info: Option<(i32, u32)> = None;
         let cpu_handle = if !cpu_jobs.is_empty() {
-            if let Some(xh) = pre_copied_x_pinned {
+            if use_async_cpu_join {
+                let xh = pre_copied_x_pinned.unwrap();
+                let mut h_buf: *mut f32 = std::ptr::null_mut();
+                let mut h_flag: *mut u32 = std::ptr::null_mut();
+                let mut seq: u32 = 0;
+                let mut slot: i32 = 0;
+                check(
+                    unsafe {
+                        ffi::lk_cuda_cpu_async_begin(
+                            m * hidden,
+                            &mut h_buf,
+                            &mut h_flag,
+                            &mut seq,
+                            &mut slot,
+                        )
+                    },
+                    "moe cpu async begin",
+                )?;
+                cpu_pool::NumaExpertPool::global().dispatch_to_doorbell(
+                    xh, &cpu_jobs, m, hidden, ffn_n, limit, h_buf, h_flag, seq,
+                );
+                self.cpu_expert_pairs
+                    .fetch_add(cpu_pairs as u64, std::sync::atomic::Ordering::Relaxed);
+                self.cpu_expert_layers
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                *self
+                    .last_async_cpu_meta
+                    .lock()
+                    .expect("last_async_cpu_meta") = Some((cpu_jobs.len(), cpu_pairs));
+                async_cpu_join_info = Some((slot, seq));
+                None
+            } else if let Some(xh) = pre_copied_x_pinned {
                 let handle = cpu_pool::NumaExpertPool::global()
                     .dispatch(xh, &cpu_jobs, m, hidden, ffn_n, limit);
                 Some((std::time::Instant::now(), handle))
@@ -4164,13 +4899,154 @@ impl CudaBackend {
             check(rc0, "moe tc prefill gpu0")?;
             check(rc1, "moe tc prefill gpu1")?;
         }
+        // 4b-decode. Dual-GPU Concurrent Decode PCIe Hybrid Streaming!
+        //     Runs concurrently with the 40-core NUMA CPU pool AND overlaps DMA on
+        //     dedicated dec_dma_stream with resident + shared compute on GPU0 & GPU1.
+        if !dec_pcie0_blobs.is_empty() || !dec_pcie1_blobs.is_empty() {
+            if !dec_pcie1_blobs.is_empty() {
+                let pdev = peer_dev_opt.expect("peer device");
+                let zero_out = if peer_launched.is_none() { 1 } else { 0 };
+                let h_x_ptr = pre_copied_x_pinned
+                    .map(|s| s.as_ptr())
+                    .unwrap_or(std::ptr::null());
+                check(
+                    unsafe {
+                        ffi::lk_peer_moe_decode_prep(
+                            self.options.device,
+                            pdev,
+                            x.as_ptr(),
+                            h_x_ptr,
+                            m as i32,
+                            hidden as i32,
+                            zero_out,
+                        )
+                    },
+                    "peer moe decode prep",
+                )?;
+                peer_launched = Some(pdev);
+            }
+            let main_dev = self.options.device;
+            let pinned_flag = i32::from(host_pinned);
+            let (rc0, rc1) = if !host_pinned && !dec_pcie1_blobs.is_empty() {
+                // Overlap host->pinned staging memcpy across GPU0 and GPU1 links.
+                std::thread::scope(|s| {
+                    let pdev = peer_dev_opt.expect("peer device");
+                    let b1 = &dec_pcie1_blobs;
+                    let s1 = &dec_pcie1_scales;
+                    let f1 = &dec_pcie1_first;
+                    let l1 = &dec_pcie1_len;
+                    let t1 = &dec_pcie1_tokens;
+                    let w1 = &dec_pcie1_weights;
+                    let h1 = s.spawn(move || unsafe {
+                        ffi::lk_peer_moe_nvfp4_stream(
+                            main_dev,
+                            pdev,
+                            m as i32,
+                            hidden as i32,
+                            ffn_n as i32,
+                            limit,
+                            pinned_flag,
+                            b1.as_ptr() as *const *const c_void,
+                            s1.as_ptr(),
+                            f1.as_ptr(),
+                            l1.as_ptr(),
+                            b1.len() as i32,
+                            t1.as_ptr(),
+                            w1.as_ptr(),
+                            t1.len() as i32,
+                        )
+                    });
+                    let r0 = if !dec_pcie0_blobs.is_empty() {
+                        unsafe {
+                            ffi::lk_local_moe_nvfp4_stream(
+                                x.as_ptr(),
+                                out.as_mut_ptr(),
+                                m as i32,
+                                hidden as i32,
+                                ffn_n as i32,
+                                limit,
+                                pinned_flag,
+                                dec_pcie0_blobs.as_ptr() as *const *const c_void,
+                                dec_pcie0_scales.as_ptr(),
+                                dec_pcie0_first.as_ptr(),
+                                dec_pcie0_len.as_ptr(),
+                                dec_pcie0_blobs.len() as i32,
+                                dec_pcie0_tokens.as_ptr(),
+                                dec_pcie0_weights.as_ptr(),
+                                dec_pcie0_tokens.len() as i32,
+                            )
+                        }
+                    } else {
+                        0
+                    };
+                    let r1 = h1.join().unwrap_or(1);
+                    (r0, r1)
+                })
+            } else {
+                let r1 = if !dec_pcie1_blobs.is_empty() {
+                    let pdev = peer_dev_opt.expect("peer device");
+                    unsafe {
+                        ffi::lk_peer_moe_nvfp4_stream(
+                            main_dev,
+                            pdev,
+                            m as i32,
+                            hidden as i32,
+                            ffn_n as i32,
+                            limit,
+                            pinned_flag,
+                            dec_pcie1_blobs.as_ptr() as *const *const c_void,
+                            dec_pcie1_scales.as_ptr(),
+                            dec_pcie1_first.as_ptr(),
+                            dec_pcie1_len.as_ptr(),
+                            dec_pcie1_blobs.len() as i32,
+                            dec_pcie1_tokens.as_ptr(),
+                            dec_pcie1_weights.as_ptr(),
+                            dec_pcie1_tokens.len() as i32,
+                        )
+                    }
+                } else {
+                    0
+                };
+                let r0 = if !dec_pcie0_blobs.is_empty() {
+                    unsafe {
+                        ffi::lk_local_moe_nvfp4_stream(
+                            x.as_ptr(),
+                            out.as_mut_ptr(),
+                            m as i32,
+                            hidden as i32,
+                            ffn_n as i32,
+                            limit,
+                            pinned_flag,
+                            dec_pcie0_blobs.as_ptr() as *const *const c_void,
+                            dec_pcie0_scales.as_ptr(),
+                            dec_pcie0_first.as_ptr(),
+                            dec_pcie0_len.as_ptr(),
+                            dec_pcie0_blobs.len() as i32,
+                            dec_pcie0_tokens.as_ptr(),
+                            dec_pcie0_weights.as_ptr(),
+                            dec_pcie0_tokens.len() as i32,
+                        )
+                    }
+                } else {
+                    0
+                };
+                (r0, r1)
+            };
+            check(rc0, "moe decode pcie stream gpu0")?;
+            check(rc1, "moe decode pcie stream gpu1")?;
+        }
         let t_after_gpu_launch = std::time::Instant::now();
 
         // 4c. GPU0 L2 Cache Read-Ahead: during GPU0's idle wait behind CPU MoE,
         //     prefetch up to 28 MiB of the next layer's first attention projections
         //     (or `output` lm_head after the final layer) into GPU0's 48 MiB L2.
         let mut l2_prefetch_active = false;
-        if cpu_handle.is_some() && m <= 16 && tc_blobs.is_empty() && ptc_blobs.is_empty() {
+        if cpu_handle.is_some()
+            && m <= 16
+            && tc_blobs.is_empty()
+            && ptc_blobs.is_empty()
+            && dec_pcie0_blobs.is_empty()
+        {
             let next_layer = layer + 1;
             let cand_names = [
                 format!("blk.{next_layer}.attn_q_a"),
@@ -4213,9 +5089,19 @@ impl CudaBackend {
             }
         }
 
-        // 5. Join CPU NUMA pool into reusable pinned H2D buffer and accumulate into out!
+        // 5. Join CPU NUMA pool into `out`!
+        //    Async path: queue GPU-side `k_wait_doorbell` + H2D + add on `g_stream`
+        //    with ZERO host block so the main thread immediately submits Layer L
+        //    post-ops and Layer L+1 attention/router while CPU finishes Layer L!
         let mut cpu_pure_us = 0u64;
-        if let Some((t_cpu_only, handle)) = cpu_handle {
+        if let Some((slot, seq)) = async_cpu_join_info {
+            check(
+                unsafe {
+                    ffi::lk_cuda_cpu_async_join(out.as_mut_ptr(), slot, seq, (m * hidden) as i32)
+                },
+                "moe cpu async join",
+            )?;
+        } else if let Some((t_cpu_only, handle)) = cpu_handle {
             let mut h2d_buf = self.cpu_h2d_pinned.lock().expect("h2d pinned");
             let dst = h2d_buf.as_f32_slice_mut(m * hidden)?;
             handle.join_into(dst);
@@ -4247,6 +5133,13 @@ impl CudaBackend {
                 .fetch_add(cpu_pairs as u64, std::sync::atomic::Ordering::Relaxed);
             self.cpu_expert_layers
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if m <= 16 && !use_tc_prefill {
+                self.decode_split.lock().expect("decode_split").observe_cpu(
+                    cpu_jobs.len(),
+                    cpu_pairs,
+                    cpu_pure_us,
+                );
+            }
         }
         let t_after_cpu_join = std::time::Instant::now();
 
@@ -4278,9 +5171,12 @@ impl CudaBackend {
         drop(meta_table);
         if self.hy4_profile && layer == 1 {
             eprintln!(
-                "[hy4 moe L1 m={m}] gpu0={} gpu1={} cpu={} ({}p) | part={}us d2h={}us gpu_q={}us cpu_join={}us (pure_cpu={}us) fill={}us tot={}us",
+                "[hy4 moe L1 m={m}] gpu0={} gpu1={} pcie0={} pcie1={} ({}p) cpu={} ({}p) | part={}us d2h={}us gpu_q={}us cpu_join={}us (pure_cpu={}us) fill={}us tot={}us",
                 gpu.exp_ptrs.len(),
                 peer_ptrs.len(),
+                dec_pcie0_blobs.len(),
+                dec_pcie1_blobs.len(),
+                dec_pcie_pairs,
                 cpu_jobs.len(),
                 cpu_pairs,
                 (t_after_part - t_moe_start).as_micros(),
@@ -4455,9 +5351,31 @@ impl CudaBackend {
         // is ~10x faster than reading pinned host memory from a kernel
         let peer = self.alloc_peer_tier(slot_bytes, reserve_bytes.min(384 << 20));
         let peer_slots = peer.as_ref().map(|p| p.slots).unwrap_or(0);
+        if slots == 0 && peer_slots == 0 {
+            eprintln!("expert tier: local 0 slots + peer 0 slots (disabled)");
+            return Ok(0);
+        }
         let tier = Arc::new(ExpertTier::new(slot_bytes, slots, peer)?);
         let n = tier.capacity();
         eprintln!("expert tier: local {slots} slots + peer {peer_slots} slots");
+        // Pre-warm GPU0/GPU1 cuBLAS handles and TC prefill ring buffers while
+        // still in startup so the first multi-token prompt avoids a one-shot stall.
+        if !self.no_tc_prefill {
+            let peer_dev = tier.peer_device().unwrap_or(-1);
+            let (exp_ffn, exp_hidden) = self
+                .weight("blk.1.experts.0.gate")
+                .map(|w| (w.rows() as i32, w.cols() as i32))
+                .unwrap_or((1536, 1536));
+            let _ = unsafe {
+                ffi::lk_prefill_tc_warmup(
+                    self.options.device,
+                    peer_dev,
+                    slot_bytes,
+                    exp_hidden,
+                    exp_ffn,
+                )
+            };
+        }
         *guard = Some(tier);
         Ok(n)
     }
@@ -4778,6 +5696,9 @@ impl CudaBackend {
                     "gemm_q8r_fp16_tc",
                 )?;
             }
+            CudaWeight::Bf16 { .. } => {
+                self.matmul_launch(x_ptr, m, k, w, n, out_ptr)?;
+            }
             CudaWeight::F32 { .. } if !gemv => {
                 self.matmul_launch(x_ptr, m, k, w, n, out_ptr)?;
             }
@@ -4879,6 +5800,16 @@ impl CudaBackend {
                     }
                 }
             }
+            CudaWeight::Bf16 { data, .. } => unsafe {
+                ffi::lk_cuda_linear_bf16(
+                    x,
+                    data.as_ptr() as *const u16,
+                    out,
+                    m as i32,
+                    k as i32,
+                    n as i32,
+                )
+            },
             CudaWeight::F32 { data, .. } if m == 1 && k.is_multiple_of(4) => unsafe {
                 ffi::lk_cuda_gemv_f32_m1(x, data.as_ptr(), out, k as i32, n as i32)
             },
@@ -5509,6 +6440,31 @@ impl ComputeBackend for CudaBackend {
                 cols,
                 data: Arc::new(DeviceBuffer::from_bytes(&weight.data)?),
             }
+        } else if prefix.ends_with("ffn_gate_inp")
+            && weight.dtype == QuantType::F32
+            && self.options.packed
+            && cols.is_multiple_of(2)
+            && std::env::var_os("LK_NO_BF16_ROUTER").is_none()
+            && weight.data.len() == rows * cols * 4
+            && weight
+                .data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|c| c[0] == 0 && c[1] == 0)
+        {
+            // Exact BF16 routers stored in F32 (low 16 bits all zero): pack as BF16
+            // for bit-identical logits, halving router VRAM (-123 MiB) and read BW.
+            let mut bf16_bytes = Vec::with_capacity(rows * cols * 2);
+            for c in weight.data.as_chunks::<4>().0 {
+                bf16_bytes.push(c[2]);
+                bf16_bytes.push(c[3]);
+            }
+            CudaWeight::Bf16 {
+                rows,
+                cols,
+                data: DeviceBuffer::from_bytes(&bf16_bytes)?,
+            }
         } else {
             if std::env::var_os("LK_CUDA_TRACE").is_some() {
                 eprintln!("f32 weight {prefix} {:?} {:?}", weight.shape, weight.dtype);
@@ -5529,6 +6485,9 @@ impl ComputeBackend for CudaBackend {
                     format!("packed Q8_0R {:.0} MB", mb(rows * cols))
                 }
                 CudaWeight::F32 { rows, cols, .. } => format!("f32 {:.0} MB", mb(rows * cols * 4)),
+                CudaWeight::Bf16 { rows, cols, .. } => {
+                    format!("bf16 {:.0} MB", mb(rows * cols * 2))
+                }
                 CudaWeight::HostF32 { rows, cols, .. } => {
                     format!("HOST f32 {:.0} MB", mb(rows * cols * 4))
                 }
@@ -6416,23 +7375,38 @@ impl ComputeBackend for CudaBackend {
             },
             "hy4_ffn_fused latent d2h async",
         )?;
-        check(
-            unsafe { ffi::lk_cuda_route_event_record() },
-            "hy4_ffn_fused route event record",
-        )?;
+        let mut route_db_seq: u32 = 0;
+        if self.no_hy4_doorbell {
+            check(
+                unsafe { ffi::lk_cuda_route_event_record() },
+                "hy4_ffn_fused route event record",
+            )?;
+        } else {
+            check(
+                unsafe { ffi::lk_cuda_route_doorbell_record(&mut route_db_seq) },
+                "hy4_ffn_fused route doorbell record",
+            )?;
+        }
 
-        // 3. BEFORE awaiting the event, enqueue the ENTIRE shared expert on GPU0!
+        // 3. BEFORE awaiting the doorbell/event, enqueue the ENTIRE shared expert on GPU0!
         //    GPU0 executes g_sh + u_sh + silu_mul + shared_down while host awaits
-        //    g_route_ev and dispatches CPU + GPU1!
+        //    route + latent D2H and dispatches CPU + GPU1!
         let sh_gu = self.linears(cur, &[shared_gate_prefix, shared_up_prefix], profile)?;
         let act_sh = self.silu_mul(&sh_gu[0], &sh_gu[1])?;
         let shared_out = self.linear(&act_sh, shared_down_prefix, profile)?;
 
-        // 4. Single sync per layer: wait ONLY for route + latent D2H event!
-        check(
-            unsafe { ffi::lk_cuda_route_event_sync() },
-            "hy4_ffn_fused route event sync",
-        )?;
+        // 4. Single sync per layer: wait ONLY for route + latent D2H!
+        if self.no_hy4_doorbell {
+            check(
+                unsafe { ffi::lk_cuda_route_event_sync() },
+                "hy4_ffn_fused route event sync",
+            )?;
+        } else {
+            check(
+                unsafe { ffi::lk_cuda_route_doorbell_wait(route_db_seq) },
+                "hy4_ffn_fused route doorbell wait",
+            )?;
+        }
         drop(d_both);
 
         let mut ids: Vec<u32> = rh[..n_out].to_vec();
@@ -7118,6 +8092,10 @@ impl ComputeBackend for CudaBackend {
             .lock()
             .expect("recurrent")
             .retain(|(_, id), _| *id != request_id);
+        self.swa_rings
+            .lock()
+            .expect("swa_rings")
+            .release(request_id);
     }
     fn depthwise_conv1d(
         &self,
@@ -7642,36 +8620,106 @@ impl ComputeBackend for CudaBackend {
                 got: vec![sinks.len],
             });
         }
-        let d_slots = self.host_input_i32(ctx.slot_mapping)?;
+        let n_seqs = ctx.seq_lens.len();
+        let (d_slots, d_ring_bases) = if layer.swa_ring_cap > 0 {
+            if ctx.seq_ids.len() != n_seqs {
+                return Err(EngineError::Backend(format!(
+                    "mla_attention: SWA ring layer {layer_prefix} requires seq_ids (got {}, expected {n_seqs})",
+                    ctx.seq_ids.len()
+                )));
+            }
+            if selected.is_some() {
+                return Err(EngineError::Backend(format!(
+                    "mla_attention: SWA ring layer {layer_prefix} does not support sparse selection"
+                )));
+            }
+            let eff_window = window.max(layer.swa_window);
+            let mut ring_bases = Vec::with_capacity(n_seqs);
+            {
+                let mut st = self.swa_rings.lock().expect("swa_rings");
+                for &req_id in ctx.seq_ids {
+                    let slot = st.slot_for(req_id)?;
+                    ring_bases.push((slot * layer.swa_ring_cap) as i32);
+                }
+            }
+            let mut ring_slots = vec![0i32; n_tokens];
+            for seq in 0..n_seqs {
+                let q0 = ctx.cu_seqlens_q[seq] as usize;
+                let q1 = ctx.cu_seqlens_q[seq + 1] as usize;
+                let n_new = q1.saturating_sub(q0);
+                let kv_len = ctx.seq_lens[seq] as usize;
+                if n_new > kv_len || n_new + eff_window > layer.swa_ring_cap {
+                    return Err(EngineError::Backend(format!(
+                        "mla_attention: SWA ring overflow on {layer_prefix} (n_new={n_new}, window={eff_window}, ring_cap={}, kv_len={kv_len})",
+                        layer.swa_ring_cap
+                    )));
+                }
+                let start_pos = kv_len - n_new;
+                let base = ring_bases[seq];
+                for i in 0..n_new {
+                    ring_slots[q0 + i] = base + ((start_pos + i) % layer.swa_ring_cap) as i32;
+                }
+            }
+            (
+                self.host_input_i32(&ring_slots)?,
+                Some(self.host_input_i32(&ring_bases)?),
+            )
+        } else {
+            (self.host_input_i32(ctx.slot_mapping)?, None)
+        };
         let d_cu = self.host_input_i32(ctx.cu_seqlens_q)?;
         let d_lens = self.host_input_i32(ctx.seq_lens)?;
         let d_tables = self.graph.host_input_padded_i32(ctx.block_tables, 1024)?;
-        if layer.fp16 {
-            check(
-                unsafe {
-                    ffi::lk_kv_write_single_f16(
-                        kb.as_ptr(),
-                        layer.k.as_mut_ptr() as *mut c_void,
-                        d_slots.as_ptr() as *const i32,
-                        n_tokens as i32,
-                        row_len as i32,
-                    )
-                },
-                "mla kv_write f16",
-            )?;
-        } else {
-            check(
-                unsafe {
-                    ffi::lk_kv_write_single(
-                        kb.as_ptr(),
-                        layer.k.as_mut_ptr(),
-                        d_slots.as_ptr() as *const i32,
-                        n_tokens as i32,
-                        row_len as i32,
-                    )
-                },
-                "mla kv_write",
-            )?;
+        let rope = row_len - kv_lora;
+        match layer.storage {
+            KvStorage::Fp8 => {
+                if kv_lora != 512 || rope != 64 || !n_heads.is_multiple_of(16) {
+                    return Err(EngineError::Backend(format!(
+                        "mla_attention: FP8 KV on {layer_prefix} requires kv_lora=512, rope=64, n_heads%16==0 (got {kv_lora}, {rope}, {n_heads})"
+                    )));
+                }
+                check(
+                    unsafe {
+                        ffi::lk_kv_write_single_fp8(
+                            kb.as_ptr(),
+                            layer.k.as_mut_ptr() as *mut c_void,
+                            d_slots.as_ptr() as *const i32,
+                            n_tokens as i32,
+                            kv_lora as i32,
+                            rope as i32,
+                        )
+                    },
+                    "mla kv_write fp8",
+                )?;
+            }
+            KvStorage::F16 => {
+                check(
+                    unsafe {
+                        ffi::lk_kv_write_single_f16(
+                            kb.as_ptr(),
+                            layer.k.as_mut_ptr() as *mut c_void,
+                            d_slots.as_ptr() as *const i32,
+                            n_tokens as i32,
+                            row_len as i32,
+                        )
+                    },
+                    "mla kv_write f16",
+                )?;
+            }
+            KvStorage::F32 => {
+                check(
+                    unsafe {
+                        ffi::lk_kv_write_single(
+                            kb.as_ptr(),
+                            layer.k.as_mut_ptr(),
+                            d_slots.as_ptr() as *const i32,
+                            n_tokens as i32,
+                            row_len as i32,
+                        )
+                    },
+                    "mla kv_write",
+                )?;
+            }
         }
         // sparse selection: the cells of every query token, padded to the widest list
         let (d_sel, d_nsel, max_sel) = match selected {
@@ -7698,6 +8746,10 @@ impl ComputeBackend for CudaBackend {
         let nsel_ptr = d_nsel
             .as_ref()
             .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32);
+        let ring_bases_ptr = d_ring_bases
+            .as_ref()
+            .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32);
+        let ring_cap = layer.swa_ring_cap as i32;
         let max_kv = if max_sel > 0 {
             max_sel
         } else {
@@ -7707,8 +8759,33 @@ impl ComputeBackend for CudaBackend {
             }
             m
         };
-        let rc = if layer.fp16 {
-            unsafe {
+        let rc = match layer.storage {
+            KvStorage::Fp8 => unsafe {
+                ffi::lk_mla_attention_fp8(
+                    qb.as_ptr(),
+                    layer.k.as_ptr() as *const c_void,
+                    sinks.as_ptr(),
+                    d_cu.as_ptr() as *const i32,
+                    d_lens.as_ptr() as *const i32,
+                    d_tables.as_ptr() as *const i32,
+                    ctx.max_blocks_per_seq as i32,
+                    layer.block_size as i32,
+                    n_heads as i32,
+                    kv_lora as i32,
+                    rope as i32,
+                    1.0 / (scale_dim as f32).sqrt(),
+                    window as i32,
+                    sel_ptr,
+                    nsel_ptr,
+                    max_sel,
+                    ring_bases_ptr,
+                    ring_cap,
+                    max_kv,
+                    n_tokens as i32,
+                    out.as_mut_ptr(),
+                )
+            },
+            KvStorage::F16 => unsafe {
                 ffi::lk_mla_attention_f16(
                     qb.as_ptr(),
                     layer.k.as_ptr() as *const c_void,
@@ -7720,19 +8797,20 @@ impl ComputeBackend for CudaBackend {
                     layer.block_size as i32,
                     n_heads as i32,
                     kv_lora as i32,
-                    (row_len - kv_lora) as i32,
+                    rope as i32,
                     1.0 / (scale_dim as f32).sqrt(),
                     window as i32,
                     sel_ptr,
                     nsel_ptr,
                     max_sel,
+                    ring_bases_ptr,
+                    ring_cap,
                     max_kv,
                     n_tokens as i32,
                     out.as_mut_ptr(),
                 )
-            }
-        } else {
-            unsafe {
+            },
+            KvStorage::F32 => unsafe {
                 ffi::lk_mla_attention(
                     qb.as_ptr(),
                     layer.k.as_ptr(),
@@ -7744,16 +8822,18 @@ impl ComputeBackend for CudaBackend {
                     layer.block_size as i32,
                     n_heads as i32,
                     kv_lora as i32,
-                    (row_len - kv_lora) as i32,
+                    rope as i32,
                     1.0 / (scale_dim as f32).sqrt(),
                     window as i32,
                     sel_ptr,
                     nsel_ptr,
                     max_sel,
+                    ring_bases_ptr,
+                    ring_cap,
                     n_tokens as i32,
                     out.as_mut_ptr(),
                 )
-            }
+            },
         };
         check(rc, "mla_attention")?;
         Ok(self.tensor(vec![n_tokens, n_heads * kv_lora], out))
@@ -7769,6 +8849,11 @@ impl ComputeBackend for CudaBackend {
             .ok_or_else(|| {
                 EngineError::Backend(format!("kv_write_rows: no KV cache for {layer_prefix}"))
             })?;
+        if layer.swa_ring_cap > 0 {
+            return Err(EngineError::Backend(format!(
+                "kv_write_rows: SWA ring layer {layer_prefix} does not support raw slot writes"
+            )));
+        }
         let (n, cols) = rows.try_dims2("kv_write_rows")?;
         if cols != layer.head_dim * layer.num_kv_heads || n != slots.len() {
             return Err(EngineError::TensorShape(format!(
@@ -7779,18 +8864,52 @@ impl ComputeBackend for CudaBackend {
         }
         let rb = self.buf(rows)?;
         let d_slots = self.host_input_i32(slots)?;
-        check(
-            unsafe {
-                ffi::lk_kv_write_single(
-                    rb.as_ptr(),
-                    layer.k.as_mut_ptr(),
-                    d_slots.as_ptr() as *const i32,
-                    n as i32,
-                    cols as i32,
+        match layer.storage {
+            KvStorage::F32 => check(
+                unsafe {
+                    ffi::lk_kv_write_single(
+                        rb.as_ptr(),
+                        layer.k.as_mut_ptr(),
+                        d_slots.as_ptr() as *const i32,
+                        n as i32,
+                        cols as i32,
+                    )
+                },
+                "kv_write_rows",
+            ),
+            KvStorage::F16 => check(
+                unsafe {
+                    ffi::lk_kv_write_single_f16(
+                        rb.as_ptr(),
+                        layer.k.as_mut_ptr() as *mut c_void,
+                        d_slots.as_ptr() as *const i32,
+                        n as i32,
+                        cols as i32,
+                    )
+                },
+                "kv_write_rows f16",
+            ),
+            KvStorage::Fp8 => {
+                if cols != 576 {
+                    return Err(EngineError::Backend(format!(
+                        "kv_write_rows: FP8 storage requires cols=576 (got {cols})"
+                    )));
+                }
+                check(
+                    unsafe {
+                        ffi::lk_kv_write_single_fp8(
+                            rb.as_ptr(),
+                            layer.k.as_mut_ptr() as *mut c_void,
+                            d_slots.as_ptr() as *const i32,
+                            n as i32,
+                            512,
+                            64,
+                        )
+                    },
+                    "kv_write_rows fp8",
                 )
-            },
-            "kv_write_rows",
-        )
+            }
+        }
     }
 
     fn kv_read_rows(&self, layer_prefix: &str, slots: &[i32]) -> Result<TensorHandle> {
@@ -7803,21 +8922,60 @@ impl ComputeBackend for CudaBackend {
             .ok_or_else(|| {
                 EngineError::Backend(format!("kv_read_rows: no KV cache for {layer_prefix}"))
             })?;
+        if layer.swa_ring_cap > 0 {
+            return Err(EngineError::Backend(format!(
+                "kv_read_rows: SWA ring layer {layer_prefix} does not support raw slot reads"
+            )));
+        }
         let cols = layer.head_dim * layer.num_kv_heads;
         let out = DeviceBuffer::alloc(slots.len() * cols)?;
         let d_slots = self.host_input_i32(slots)?;
-        check(
-            unsafe {
-                ffi::lk_gather_rows(
-                    layer.k.as_ptr(),
-                    d_slots.as_ptr() as *const i32,
-                    out.as_mut_ptr(),
-                    slots.len() as i32,
-                    cols as i32,
-                )
-            },
-            "kv_read_rows",
-        )?;
+        match layer.storage {
+            KvStorage::F32 => check(
+                unsafe {
+                    ffi::lk_gather_rows(
+                        layer.k.as_ptr(),
+                        d_slots.as_ptr() as *const i32,
+                        out.as_mut_ptr(),
+                        slots.len() as i32,
+                        cols as i32,
+                    )
+                },
+                "kv_read_rows",
+            )?,
+            KvStorage::F16 => check(
+                unsafe {
+                    ffi::lk_gather_rows_f16(
+                        layer.k.as_ptr() as *const c_void,
+                        d_slots.as_ptr() as *const i32,
+                        out.as_mut_ptr(),
+                        slots.len() as i32,
+                        cols as i32,
+                    )
+                },
+                "kv_read_rows f16",
+            )?,
+            KvStorage::Fp8 => {
+                if cols != 576 {
+                    return Err(EngineError::Backend(format!(
+                        "kv_read_rows: FP8 storage requires cols=576 (got {cols})"
+                    )));
+                }
+                check(
+                    unsafe {
+                        ffi::lk_gather_rows_fp8(
+                            layer.k.as_ptr() as *const c_void,
+                            d_slots.as_ptr() as *const i32,
+                            out.as_mut_ptr(),
+                            slots.len() as i32,
+                            512,
+                            64,
+                        )
+                    },
+                    "kv_read_rows fp8",
+                )?;
+            }
+        }
         Ok(self.tensor(vec![slots.len(), cols], out))
     }
 
@@ -7914,6 +9072,7 @@ impl ComputeBackend for CudaBackend {
                     window,
                     selected,
                 )?;
+                drop(qt);
                 let ab = self.buf(&attn)?;
                 let out = DeviceBuffer::alloc(t * heads * value_mla)?;
                 check(
@@ -8026,6 +9185,7 @@ impl ComputeBackend for CudaBackend {
             window,
             selected,
         )?;
+        drop(qt);
         let ab = self.buf(&attn)?;
         let out = DeviceBuffer::alloc(t * heads * value_mla)?;
         let r = if t > 16 {
@@ -8539,7 +9699,113 @@ impl ComputeBackend for CudaBackend {
             let t = !keys.to_vec_u64(rows)?[0] as u32;
             return Ok(vec![t]);
         }
+        if std::env::var_os("LK_HOST_SAMPLE").is_none() {
+            let draft_ids = vec![-1i32; num_seqs];
+            let seeds: Vec<u64> = params
+                .iter()
+                .map(|p| {
+                    p.seed
+                        .unwrap_or_else(|| self.rng.lock().expect("rng").next_u64())
+                })
+                .collect();
+            if let Some(res) = self.verify_stochastic_rows(logits, &draft_ids, params, &seeds)? {
+                return Ok(res.into_iter().map(|(_, full, _)| full).collect());
+            }
+        }
         self.sample_on_host(logits, num_seqs, params)
+    }
+
+    fn verify_stochastic_rows(
+        &self,
+        logits: &TensorHandle,
+        draft_ids: &[i32],
+        params: &[SamplingParams],
+        seeds: &[u64],
+    ) -> Result<Option<Vec<(f32, u32, u32)>>> {
+        if std::env::var_os("LK_HOST_SAMPLE").is_some() {
+            return Ok(None);
+        }
+        let (rows, vocab) = logits.try_dims2("verify_stochastic_rows")?;
+        if rows == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if draft_ids.len() != rows || params.len() != rows || seeds.len() != rows {
+            return Err(EngineError::InvalidArgument(format!(
+                "verify_stochastic_rows: shape mismatch rows={rows} drafts={} params={} seeds={}",
+                draft_ids.len(),
+                params.len(),
+                seeds.len()
+            )));
+        }
+        let b = self.buf(logits)?;
+        // Pack all per-row metadata into ONE async pinned upload (zero sync H2D stalls!):
+        // layout in u32 words: [drafts(rows), temps(rows), top_ks(rows), top_ps(rows), pad(0|1), seeds(2*rows)]
+        let seed_off_u32 = (4 * rows + 1) & !1usize; // 8-byte aligned for u64 seeds
+        let mut packed = vec![0i32; seed_off_u32 + 2 * rows];
+        for r in 0..rows {
+            packed[r] = draft_ids[r];
+            let temp = if params[r].is_greedy() {
+                0.0f32
+            } else {
+                params[r].temperature
+            };
+            packed[rows + r] = temp.to_bits() as i32;
+            packed[2 * rows + r] = params[r].top_k as i32;
+            packed[3 * rows + r] = params[r].top_p.to_bits() as i32;
+            let s = seeds[r];
+            packed[seed_off_u32 + 2 * r] = (s & 0xffff_ffff) as u32 as i32;
+            packed[seed_off_u32 + 2 * r + 1] = (s >> 32) as u32 as i32;
+        }
+        let d_meta = self.host_input_i32(&packed)?;
+        let base_i32 = d_meta.as_ptr() as *const i32;
+        let d_drafts = base_i32;
+        let d_temps = unsafe { (base_i32.add(rows)) as *const f32 };
+        let d_topks = unsafe { base_i32.add(2 * rows) };
+        let d_topps = unsafe { (base_i32.add(3 * rows)) as *const f32 };
+        let d_seeds = unsafe { (base_i32.add(seed_off_u32)) as *const u64 };
+
+        // Pack outputs into one contiguous 3*rows buffer for a single tiny D2H sync (12 B/row)
+        let d_out = DeviceBuffer::alloc(rows * 3)?;
+        let d_p_draft = d_out.as_mut_ptr();
+        let d_full_tok = unsafe { (d_out.as_mut_ptr() as *mut i32).add(rows) };
+        let d_res_tok = unsafe { (d_out.as_mut_ptr() as *mut i32).add(rows * 2) };
+        check(
+            unsafe {
+                ffi::lk_cuda_verify_rows(
+                    b.as_ptr(),
+                    rows as i32,
+                    vocab as i32,
+                    d_drafts,
+                    d_temps,
+                    d_topks,
+                    d_topps,
+                    d_seeds,
+                    d_p_draft,
+                    d_full_tok,
+                    d_res_tok,
+                )
+            },
+            "verify_stochastic_rows",
+        )?;
+        let mut h_raw = vec![0u32; rows * 3];
+        check(
+            unsafe {
+                ffi::lk_cuda_memcpy_d2h_stream(
+                    h_raw.as_mut_ptr() as *mut c_void,
+                    d_out.as_ptr() as *const c_void,
+                    h_raw.len() * 4,
+                )
+            },
+            "verify_stochastic_rows d2h",
+        )?;
+        let mut out = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let p_d = f32::from_bits(h_raw[r]);
+            let full = h_raw[rows + r];
+            let res = h_raw[rows * 2 + r];
+            out.push((p_d, full, res));
+        }
+        Ok(Some(out))
     }
 
     fn hy4_indexer_pool(
@@ -8563,7 +9829,7 @@ impl ComputeBackend for CudaBackend {
             .ok_or_else(|| {
                 EngineError::Backend(format!("hy4_indexer_pool: no KV cache for {cache_prefix}"))
             })?;
-        if layer.fp16 {
+        if layer.storage == KvStorage::Fp8 {
             return Ok(None);
         }
         let ape_ids: Vec<u32> = (0..kpool as u32).collect();
@@ -8571,20 +9837,37 @@ impl ComputeBackend for CudaBackend {
         let ape_b = self.buf(&ape)?;
         let d_slots = self.host_input_i32(pool_slots)?;
         let out = DeviceBuffer::alloc(n_pool * idx_dim)?;
-        check(
-            unsafe {
-                ffi::lk_hy4_indexer_pool(
-                    layer.k.as_ptr(),
-                    d_slots.as_ptr() as *const i32,
-                    ape_b.as_ptr(),
-                    n_pool as i32,
-                    kpool as i32,
-                    idx_dim as i32,
-                    out.as_mut_ptr(),
-                )
-            },
-            "hy4_indexer_pool",
-        )?;
+        match layer.storage {
+            KvStorage::F32 => check(
+                unsafe {
+                    ffi::lk_hy4_indexer_pool(
+                        layer.k.as_ptr(),
+                        d_slots.as_ptr() as *const i32,
+                        ape_b.as_ptr(),
+                        n_pool as i32,
+                        kpool as i32,
+                        idx_dim as i32,
+                        out.as_mut_ptr(),
+                    )
+                },
+                "hy4_indexer_pool",
+            )?,
+            KvStorage::F16 => check(
+                unsafe {
+                    ffi::lk_hy4_indexer_pool_f16(
+                        layer.k.as_ptr() as *const c_void,
+                        d_slots.as_ptr() as *const i32,
+                        ape_b.as_ptr(),
+                        n_pool as i32,
+                        kpool as i32,
+                        idx_dim as i32,
+                        out.as_mut_ptr(),
+                    )
+                },
+                "hy4_indexer_pool f16",
+            )?,
+            KvStorage::Fp8 => unreachable!(),
+        }
         Ok(Some(self.tensor(vec![n_pool, idx_dim], out)))
     }
 
@@ -8768,6 +10051,11 @@ impl ComputeBackend for CudaBackend {
                     "dfly_mla_block: no KV cache for {target_layer_prefix}"
                 ))
             })?;
+        if layer.swa_ring_cap > 0 {
+            return Err(EngineError::Backend(format!(
+                "dfly_mla_block: target layer {target_layer_prefix} uses SWA ring storage"
+            )));
+        }
         let sinks = self.weight(sinks_prefix)?;
         let CudaWeight::F32 { data: sinks, .. } = &*sinks else {
             return Err(EngineError::MissingWeight(format!("{sinks_prefix} (f32)")));
@@ -8831,12 +10119,17 @@ impl ComputeBackend for CudaBackend {
             prefix_lens.iter().copied().max().unwrap_or(0) + width as i32
         };
         let attn = DeviceBuffer::alloc(t * heads * kv_lora)?;
+        let kc_dtype = match layer.storage {
+            KvStorage::F32 => 0,
+            KvStorage::F16 => 1,
+            KvStorage::Fp8 => 2,
+        };
         check(
             unsafe {
                 ffi::lk_dfly_mla_attention(
                     absorbed.as_ptr(),
                     layer.k.as_ptr() as *const c_void,
-                    i32::from(layer.fp16),
+                    kc_dtype,
                     kb.as_ptr(),
                     sinks.as_ptr(),
                     d_pref.as_ptr() as *const i32,
@@ -8883,24 +10176,25 @@ impl ComputeBackend for CudaBackend {
         num_kv_heads: usize,
         head_dim: usize,
     ) -> Result<()> {
+        let storage = self.resolve_kv_storage(layer_prefix, num_kv_heads, head_dim)?;
         let mut kv = self.kv.write().expect("kv");
         if let Some(l) = kv.get(layer_prefix) {
             if l.num_blocks == num_blocks
                 && l.block_size == block_size
                 && l.num_kv_heads == num_kv_heads
                 && l.head_dim == head_dim
+                && l.storage == storage
+                && l.swa_ring_cap == 0
             {
                 return Ok(());
             }
         }
-        // Use FP16 storage for compressed MLA attention caches (blk.*.attn):
-        // halves KV VRAM (~400 MiB saved!) and doubles MLA attention BW.
-        let fp16 = layer_prefix.ends_with(".attn")
-            && num_kv_heads == 1
-            && head_dim.is_multiple_of(2)
-            && std::env::var_os("LK_KV_F32").is_none();
-        let n = num_blocks * block_size * num_kv_heads * head_dim;
-        let alloc_floats = if fp16 { n.div_ceil(2) } else { n };
+        let row_floats = match storage {
+            KvStorage::F32 => num_kv_heads * head_dim,
+            KvStorage::F16 => (num_kv_heads * head_dim).div_ceil(2),
+            KvStorage::Fp8 => KV_FP8_ROW_FLOATS,
+        };
+        let alloc_floats = num_blocks * block_size * row_floats;
         let k = DeviceBuffer::alloc(alloc_floats)?;
         check(
             unsafe { ffi::lk_cuda_memset(k.as_mut_ptr() as *mut _, 0, alloc_floats * 4) },
@@ -8913,12 +10207,254 @@ impl ComputeBackend for CudaBackend {
                 num_blocks,
                 num_kv_heads,
                 head_dim,
-                fp16,
+                storage,
+                swa_ring_cap: 0,
+                swa_window: 0,
                 k,
                 v: Mutex::new(None),
             }),
         );
         Ok(())
+    }
+
+    fn allocate_swa_kv_cache(
+        &self,
+        layer_prefix: &str,
+        num_blocks: usize,
+        block_size: usize,
+        max_seqs: usize,
+        ring_cap: usize,
+        window: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<bool> {
+        // SWA ring storage currently applies to compressed MLA layers (`num_kv_heads == 1`).
+        if !layer_prefix.ends_with(".attn")
+            || num_kv_heads != 1
+            || max_seqs == 0
+            || window == 0
+            || ring_cap <= window
+            || std::env::var_os("LK_NO_SWA_RING").is_some()
+        {
+            self.allocate_kv_cache(layer_prefix, num_blocks, block_size, num_kv_heads, head_dim)?;
+            return Ok(false);
+        }
+        let storage = self.resolve_kv_storage(layer_prefix, num_kv_heads, head_dim)?;
+        let mut kv = self.kv.write().expect("kv");
+        if let Some(l) = kv.get(layer_prefix) {
+            if l.num_blocks == num_blocks
+                && l.block_size == block_size
+                && l.num_kv_heads == num_kv_heads
+                && l.head_dim == head_dim
+                && l.storage == storage
+                && l.swa_ring_cap == ring_cap
+                && l.swa_window == window
+            {
+                self.swa_rings
+                    .lock()
+                    .expect("swa_rings")
+                    .ensure_capacity(max_seqs);
+                return Ok(true);
+            }
+        }
+        let row_floats = match storage {
+            KvStorage::F32 => head_dim,
+            KvStorage::F16 => head_dim.div_ceil(2),
+            KvStorage::Fp8 => KV_FP8_ROW_FLOATS,
+        };
+        let alloc_floats = max_seqs * ring_cap * row_floats;
+        let k = DeviceBuffer::alloc(alloc_floats)?;
+        check(
+            unsafe { ffi::lk_cuda_memset(k.as_mut_ptr() as *mut _, 0, alloc_floats * 4) },
+            "memset swa ring k",
+        )?;
+        self.swa_rings
+            .lock()
+            .expect("swa_rings")
+            .ensure_capacity(max_seqs);
+        kv.insert(
+            layer_prefix.to_string(),
+            Arc::new(CudaKvLayer {
+                block_size,
+                num_blocks,
+                num_kv_heads,
+                head_dim,
+                storage,
+                swa_ring_cap: ring_cap,
+                swa_window: window,
+                k,
+                v: Mutex::new(None),
+            }),
+        );
+        Ok(true)
+    }
+
+    fn save_swa_snapshot(
+        &self,
+        request_id: u64,
+        prefix_key: u128,
+        prefix_tokens: usize,
+    ) -> Result<()> {
+        if prefix_tokens == 0 {
+            return Ok(());
+        }
+        let swa_layers: Vec<(String, Arc<CudaKvLayer>)> = {
+            let kv = self.kv.read().expect("kv");
+            kv.iter()
+                .filter(|(_, l)| l.swa_ring_cap > 0)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        if swa_layers.is_empty() {
+            return Ok(());
+        }
+        let max_snaps: usize = std::env::var("LK_SWA_SNAPSHOTS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(4);
+        if max_snaps == 0 {
+            return Ok(());
+        }
+        let mut st = self.swa_rings.lock().expect("swa_rings");
+        let Some(&slot) = st.req_to_slot.get(&request_id) else {
+            return Ok(());
+        };
+        if let Some(pos) = st
+            .snapshots
+            .iter()
+            .position(|s| s.prefix_key == prefix_key && s.prefix_tokens == prefix_tokens)
+        {
+            if let Some(snap) = st.snapshots.remove(pos) {
+                st.snapshots.push_back(snap);
+            }
+            return Ok(());
+        }
+        let mut saved_layers = Vec::with_capacity(swa_layers.len());
+        for (name, layer) in &swa_layers {
+            let saved_rows = prefix_tokens.min(layer.swa_window);
+            if saved_rows == 0 {
+                continue;
+            }
+            let row_floats = layer.row_floats();
+            let row_bytes = layer.row_bytes();
+            let buf = DeviceBuffer::alloc(saved_rows * row_floats)?;
+            let lo = prefix_tokens - saved_rows;
+            let ring_base = slot * layer.swa_ring_cap;
+            let start_off = lo % layer.swa_ring_cap;
+            let first = saved_rows.min(layer.swa_ring_cap - start_off);
+            let second = saved_rows - first;
+            let src_base = layer.k.as_ptr() as *const u8;
+            let dst_base = buf.as_mut_ptr() as *mut u8;
+            check(
+                unsafe {
+                    ffi::lk_cuda_memcpy_d2d_stream(
+                        dst_base as *mut c_void,
+                        src_base.add((ring_base + start_off) * row_bytes) as *const c_void,
+                        first * row_bytes,
+                    )
+                },
+                "save_swa_snapshot part1",
+            )?;
+            if second > 0 {
+                check(
+                    unsafe {
+                        ffi::lk_cuda_memcpy_d2d_stream(
+                            dst_base.add(first * row_bytes) as *mut c_void,
+                            src_base.add(ring_base * row_bytes) as *const c_void,
+                            second * row_bytes,
+                        )
+                    },
+                    "save_swa_snapshot part2",
+                )?;
+            }
+            saved_layers.push((name.clone(), saved_rows, row_bytes, buf));
+        }
+        while st.snapshots.len() >= max_snaps {
+            st.snapshots.pop_front();
+        }
+        st.snapshots.push_back(SwaSnapshot {
+            prefix_key,
+            prefix_tokens,
+            layers: saved_layers,
+        });
+        Ok(())
+    }
+
+    fn restore_swa_snapshot(
+        &self,
+        request_id: u64,
+        prefix_key: u128,
+        prefix_tokens: usize,
+    ) -> Result<bool> {
+        if prefix_tokens == 0 {
+            return Ok(true);
+        }
+        let kv = self.kv.read().expect("kv");
+        let n_swa = kv.values().filter(|l| l.swa_ring_cap > 0).count();
+        if n_swa == 0 {
+            return Ok(true);
+        }
+        let mut st = self.swa_rings.lock().expect("swa_rings");
+        let Some(pos) = st
+            .snapshots
+            .iter()
+            .position(|s| s.prefix_key == prefix_key && s.prefix_tokens == prefix_tokens)
+        else {
+            return Ok(false);
+        };
+        let snap = &st.snapshots[pos];
+        if snap.layers.len() != n_swa {
+            return Ok(false);
+        }
+        for (name, saved_rows, row_bytes, _) in &snap.layers {
+            let Some(layer) = kv.get(name) else {
+                return Ok(false);
+            };
+            if layer.swa_ring_cap == 0
+                || layer.row_bytes() != *row_bytes
+                || *saved_rows != prefix_tokens.min(layer.swa_window)
+            {
+                return Ok(false);
+            }
+        }
+        let slot = st.slot_for(request_id)?;
+        let snap = &st.snapshots[pos];
+        for (name, saved_rows, row_bytes, buf) in &snap.layers {
+            let layer = &kv[name];
+            let lo = prefix_tokens - *saved_rows;
+            let ring_base = slot * layer.swa_ring_cap;
+            let start_off = lo % layer.swa_ring_cap;
+            let first = (*saved_rows).min(layer.swa_ring_cap - start_off);
+            let second = *saved_rows - first;
+            let dst_base = layer.k.as_mut_ptr() as *mut u8;
+            let src_base = buf.as_ptr() as *const u8;
+            check(
+                unsafe {
+                    ffi::lk_cuda_memcpy_d2d_stream(
+                        dst_base.add((ring_base + start_off) * *row_bytes) as *mut c_void,
+                        src_base as *const c_void,
+                        first * *row_bytes,
+                    )
+                },
+                "restore_swa_snapshot part1",
+            )?;
+            if second > 0 {
+                check(
+                    unsafe {
+                        ffi::lk_cuda_memcpy_d2d_stream(
+                            dst_base.add(ring_base * *row_bytes) as *mut c_void,
+                            src_base.add(first * *row_bytes) as *const c_void,
+                            second * *row_bytes,
+                        )
+                    },
+                    "restore_swa_snapshot part2",
+                )?;
+            }
+        }
+        if let Some(snap) = st.snapshots.remove(pos) {
+            st.snapshots.push_back(snap);
+        }
+        Ok(true)
     }
 
     fn kv_num_blocks(&self, layer_prefix: &str) -> Option<usize> {
@@ -8942,11 +10478,10 @@ impl ComputeBackend for CudaBackend {
         let dd = DeviceBuffer::from_bytes(&d)?;
         let kv = self.kv.read().expect("kv");
         for l in kv.values() {
-            let row_floats = if l.fp16 {
-                (l.num_kv_heads * l.head_dim) / 2
-            } else {
-                l.num_kv_heads * l.head_dim
-            };
+            if l.swa_ring_cap > 0 {
+                continue;
+            }
+            let row_floats = l.row_floats();
             check(
                 unsafe {
                     ffi::lk_kv_copy(
@@ -9008,6 +10543,16 @@ impl ComputeBackend for CudaBackend {
                             .checked_div(l)
                             .unwrap_or(0)
                     }),
+                    (
+                        "pcie_decode_experts".into(),
+                        self.pcie_decode_experts
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    ),
+                    (
+                        "pcie_decode_pairs".into(),
+                        self.pcie_decode_pairs
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    ),
                 ]
             })
             .unwrap_or_default()
@@ -11952,6 +13497,892 @@ mod tests {
                 "mul_sigmoid mismatch at t={t}"
             );
         }
+    }
+
+    #[test]
+    fn mla_attention_fp8_matches_cpu() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(b) = CudaBackend::new(CudaOptions {
+            kv_cache_dtype: "fp8".into(),
+            ..CudaOptions::default()
+        }) else {
+            return;
+        };
+        let cpu = backend_cpu::CpuBackend::default();
+        let (kv_lora, rope, n_heads, bs, blocks) = (512usize, 64usize, 32usize, 8usize, 16usize);
+        let row_len = kv_lora + rope;
+        b.allocate_kv_cache("blk.0.attn", blocks, bs, 1, row_len)
+            .unwrap();
+        assert_eq!(b.kv.read().unwrap()["blk.0.attn"].storage, KvStorage::Fp8);
+        cpu.allocate_kv_cache("blk.0.attn", blocks, bs, 1, row_len)
+            .unwrap();
+
+        let sinks: Vec<f32> = (0..n_heads).map(|i| -0.5 + 0.03 * i as f32).collect();
+        let w = WeightData::new(vec![n_heads], QuantType::F32, f32_bytes(&sinks)).unwrap();
+        b.load_weight("blk.0.sinks", w.clone()).unwrap();
+        cpu.load_weight("blk.0.sinks", w).unwrap();
+
+        let mut st = 0x1234_5678_9abc_def0u64;
+        let mut next_f = || -> f32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((st >> 40) as f32) / 16777216.0 - 0.5) * 0.4
+        };
+        // Prefill 10 tokens for seq 0, 6 tokens for seq 1
+        let n_pre = 16usize;
+        let q_pre: Vec<f32> = (0..n_pre * n_heads * row_len).map(|_| next_f()).collect();
+        let k_pre: Vec<f32> = (0..n_pre * row_len).map(|_| next_f()).collect();
+        let gq = up(&b, q_pre.clone(), vec![n_pre, n_heads * row_len]);
+        let gk = up(&b, k_pre.clone(), vec![n_pre, row_len]);
+        let cq = cpu.host_tensor(n_pre, n_heads * row_len, q_pre).unwrap();
+        let ck = cpu.host_tensor(n_pre, row_len, k_pre).unwrap();
+        let slots_pre: Vec<i32> = (0..10).chain(16..22).collect();
+        let tables_pre = vec![0i32, 1, 2, 0];
+        let ctx_g = ForwardContext {
+            profile: KernelDispatchProfile::HighThroughputBatched,
+            cu_seqlens_q: &[0, 10, 16],
+            slot_mapping: &slots_pre,
+            seq_lens: &[10, 6],
+            block_tables: &tables_pre,
+            max_blocks_per_seq: 2,
+            max_seq_len: 10,
+            block_size: bs,
+            backend: &b,
+            seq_ids: &[1, 2],
+            history: &[],
+        };
+        let ctx_c = ForwardContext {
+            backend: &cpu,
+            ..ctx_g
+        };
+        let go = b
+            .mla_attention(
+                &gq,
+                &gk,
+                "blk.0.attn",
+                &ctx_g,
+                kv_lora,
+                row_len,
+                "blk.0.sinks",
+                0,
+                None,
+            )
+            .unwrap();
+        let co = cpu
+            .mla_attention(
+                &cq,
+                &ck,
+                "blk.0.attn",
+                &ctx_c,
+                kv_lora,
+                row_len,
+                "blk.0.sinks",
+                0,
+                None,
+            )
+            .unwrap();
+        let err_pre = maxdiff(&b.get_floats(&go).unwrap(), &cpu.get_floats(&co).unwrap());
+        assert!(err_pre < 0.02, "fp8 mla prefill maxdiff={err_pre}");
+
+        // Decode 1 token per seq + verify kv_read_rows FP8 dequant
+        let q_dec: Vec<f32> = (0..2 * n_heads * row_len).map(|_| next_f()).collect();
+        let k_dec: Vec<f32> = (0..2 * row_len).map(|_| next_f()).collect();
+        let gqd = up(&b, q_dec.clone(), vec![2, n_heads * row_len]);
+        let gkd = up(&b, k_dec.clone(), vec![2, row_len]);
+        let cqd = cpu.host_tensor(2, n_heads * row_len, q_dec).unwrap();
+        let ckd = cpu.host_tensor(2, row_len, k_dec).unwrap();
+        let ctx_gd = ForwardContext {
+            profile: KernelDispatchProfile::LowLatencySingle,
+            cu_seqlens_q: &[0, 1, 2],
+            slot_mapping: &[10, 22],
+            seq_lens: &[11, 7],
+            block_tables: &tables_pre,
+            max_blocks_per_seq: 2,
+            max_seq_len: 11,
+            block_size: bs,
+            backend: &b,
+            seq_ids: &[1, 2],
+            history: &[],
+        };
+        let ctx_cd = ForwardContext {
+            backend: &cpu,
+            ..ctx_gd
+        };
+        let god = b
+            .mla_attention(
+                &gqd,
+                &gkd,
+                "blk.0.attn",
+                &ctx_gd,
+                kv_lora,
+                row_len,
+                "blk.0.sinks",
+                0,
+                None,
+            )
+            .unwrap();
+        let cod = cpu
+            .mla_attention(
+                &cqd,
+                &ckd,
+                "blk.0.attn",
+                &ctx_cd,
+                kv_lora,
+                row_len,
+                "blk.0.sinks",
+                0,
+                None,
+            )
+            .unwrap();
+        let err_dec = maxdiff(&b.get_floats(&god).unwrap(), &cpu.get_floats(&cod).unwrap());
+        assert!(err_dec < 0.02, "fp8 mla decode maxdiff={err_dec}");
+
+        let rd_g = b
+            .get_floats(&b.kv_read_rows("blk.0.attn", &[0, 10, 22]).unwrap())
+            .unwrap();
+        let rd_c = cpu
+            .get_floats(&cpu.kv_read_rows("blk.0.attn", &[0, 10, 22]).unwrap())
+            .unwrap();
+        let err_rd = maxdiff(&rd_g, &rd_c);
+        assert!(err_rd < 0.02, "fp8 kv_read_rows maxdiff={err_rd}");
+    }
+
+    #[test]
+    fn mla_attention_swa_ring_matches_paged_and_snapshots() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(b_ring) = CudaBackend::new(CudaOptions {
+            kv_cache_dtype: "fp16".into(),
+            ..CudaOptions::default()
+        }) else {
+            return;
+        };
+        let b_page = CudaBackend::new(CudaOptions {
+            kv_cache_dtype: "fp16".into(),
+            ..CudaOptions::default()
+        })
+        .unwrap();
+        let (kv_lora, rope, n_heads, bs, blocks) = (512usize, 64usize, 32usize, 4usize, 16usize);
+        let row_len = kv_lora + rope;
+        let (window, ring_cap) = (6usize, 16usize);
+        let used_ring = b_ring
+            .allocate_swa_kv_cache("blk.2.attn", blocks, bs, 2, ring_cap, window, 1, row_len)
+            .unwrap();
+        assert!(used_ring);
+        b_page
+            .allocate_kv_cache("blk.2.attn", blocks, bs, 1, row_len)
+            .unwrap();
+
+        let sinks: Vec<f32> = (0..n_heads).map(|i| -0.3 + 0.02 * i as f32).collect();
+        let w = WeightData::new(vec![n_heads], QuantType::F32, f32_bytes(&sinks)).unwrap();
+        b_ring.load_weight("blk.2.sinks", w.clone()).unwrap();
+        b_page.load_weight("blk.2.sinks", w).unwrap();
+
+        let mut st = 0xfeed_face_cafe_babe_u64;
+        let mut next_f = || -> f32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((st >> 40) as f32) / 16777216.0 - 0.5) * 0.4
+        };
+        // Feed 24 tokens in chunks [8, 8, 4, 1, 1, 1, 1] so the 16-slot ring wraps around.
+        let total = 24usize;
+        let q_all: Vec<f32> = (0..total * n_heads * row_len).map(|_| next_f()).collect();
+        let k_all: Vec<f32> = (0..total * row_len).map(|_| next_f()).collect();
+        let tables: Vec<i32> = (0..8).collect();
+        let mut pos = 0usize;
+        for chunk in [8usize, 8, 4, 1, 1, 1, 1] {
+            let qv = q_all[pos * n_heads * row_len..(pos + chunk) * n_heads * row_len].to_vec();
+            let kv = k_all[pos * row_len..(pos + chunk) * row_len].to_vec();
+            let slots: Vec<i32> = (pos as i32..(pos + chunk) as i32).collect();
+            let seq_len = (pos + chunk) as i32;
+            let ctx_r = ForwardContext {
+                profile: KernelDispatchProfile::LowLatencySingle,
+                cu_seqlens_q: &[0, chunk as i32],
+                slot_mapping: &slots,
+                seq_lens: &[seq_len],
+                block_tables: &tables,
+                max_blocks_per_seq: tables.len(),
+                max_seq_len: seq_len as usize,
+                block_size: bs,
+                backend: &b_ring,
+                seq_ids: &[101],
+                history: &[],
+            };
+            let ctx_p = ForwardContext {
+                backend: &b_page,
+                ..ctx_r
+            };
+            let gr = b_ring
+                .mla_attention(
+                    &up(&b_ring, qv.clone(), vec![chunk, n_heads * row_len]),
+                    &up(&b_ring, kv.clone(), vec![chunk, row_len]),
+                    "blk.2.attn",
+                    &ctx_r,
+                    kv_lora,
+                    row_len,
+                    "blk.2.sinks",
+                    window,
+                    None,
+                )
+                .unwrap();
+            let gp = b_page
+                .mla_attention(
+                    &up(&b_page, qv, vec![chunk, n_heads * row_len]),
+                    &up(&b_page, kv, vec![chunk, row_len]),
+                    "blk.2.attn",
+                    &ctx_p,
+                    kv_lora,
+                    row_len,
+                    "blk.2.sinks",
+                    window,
+                    None,
+                )
+                .unwrap();
+            let err = maxdiff(
+                &b_ring.get_floats(&gr).unwrap(),
+                &b_page.get_floats(&gp).unwrap(),
+            );
+            assert!(
+                err < 1e-5,
+                "swa ring vs paged mismatch at pos={pos} chunk={chunk}: {err}"
+            );
+            pos += chunk;
+            if pos == 20 {
+                // Save snapshot at pos=20 (wraps across ring boundary 14..20 mod 16 = [14,15,0,1,2,3])
+                b_ring.save_swa_snapshot(101, 0xdeadbeef_u128, 20).unwrap();
+            }
+        }
+        // Release req 101, restore snapshot into req 202 at pos=20, and verify tokens 20..24 match paged!
+        b_ring.reset_recurrent_state(101);
+        assert!(b_ring
+            .restore_swa_snapshot(202, 0xdeadbeef_u128, 20)
+            .unwrap());
+        assert!(!b_ring
+            .restore_swa_snapshot(202, 0x11112222_u128, 20)
+            .unwrap());
+        for step in 20..24 {
+            let qv = q_all[step * n_heads * row_len..(step + 1) * n_heads * row_len].to_vec();
+            let kv = k_all[step * row_len..(step + 1) * row_len].to_vec();
+            let slots = [step as i32];
+            let seq_len = (step + 1) as i32;
+            let ctx_r = ForwardContext {
+                profile: KernelDispatchProfile::LowLatencySingle,
+                cu_seqlens_q: &[0, 1],
+                slot_mapping: &slots,
+                seq_lens: &[seq_len],
+                block_tables: &tables,
+                max_blocks_per_seq: tables.len(),
+                max_seq_len: seq_len as usize,
+                block_size: bs,
+                backend: &b_ring,
+                seq_ids: &[202],
+                history: &[],
+            };
+            let ctx_p = ForwardContext {
+                backend: &b_page,
+                ..ctx_r
+            };
+            let gr = b_ring
+                .mla_attention(
+                    &up(&b_ring, qv.clone(), vec![1, n_heads * row_len]),
+                    &up(&b_ring, kv.clone(), vec![1, row_len]),
+                    "blk.2.attn",
+                    &ctx_r,
+                    kv_lora,
+                    row_len,
+                    "blk.2.sinks",
+                    window,
+                    None,
+                )
+                .unwrap();
+            let gp = b_page
+                .mla_attention(
+                    &up(&b_page, qv, vec![1, n_heads * row_len]),
+                    &up(&b_page, kv, vec![1, row_len]),
+                    "blk.2.attn",
+                    &ctx_p,
+                    kv_lora,
+                    row_len,
+                    "blk.2.sinks",
+                    window,
+                    None,
+                )
+                .unwrap();
+            let err = maxdiff(
+                &b_ring.get_floats(&gr).unwrap(),
+                &b_page.get_floats(&gp).unwrap(),
+            );
+            assert!(
+                err < 1e-5,
+                "swa snapshot restore mismatch at step={step}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn hy4_indexer_pool_f16_matches_f32() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(b) = CudaBackend::new(CudaOptions::default()) else {
+            return;
+        };
+        let cpu = backend_cpu::CpuBackend::default();
+        let (idx_dim, kpool, n_pool) = (128usize, 4usize, 6usize);
+        b.allocate_kv_cache("blk.0.attn.indexer", 8, 4, 1, 2 * idx_dim)
+            .unwrap();
+        assert_eq!(
+            b.kv.read().unwrap()["blk.0.attn.indexer"].storage,
+            KvStorage::F16
+        );
+        cpu.allocate_kv_cache("blk.0.attn.indexer", 8, 4, 1, 2 * idx_dim)
+            .unwrap();
+
+        let mut st = 0x1122_3344_5566_7788_u64;
+        let mut next_f = || -> f32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((st >> 40) as f32) / 16777216.0 - 0.5) * 1.5
+        };
+        let n_rows = n_pool * kpool;
+        let rows_data: Vec<f32> = (0..n_rows * 2 * idx_dim).map(|_| next_f()).collect();
+        let ape_data: Vec<f32> = (0..kpool * idx_dim).map(|_| next_f()).collect();
+        let slots: Vec<i32> = (0..n_rows as i32).collect();
+        let w_ape =
+            WeightData::new(vec![kpool, idx_dim], QuantType::F32, f32_bytes(&ape_data)).unwrap();
+        b.load_weight("blk.0.ape", w_ape.clone()).unwrap();
+        cpu.load_weight("blk.0.ape", w_ape).unwrap();
+
+        b.kv_write_rows(
+            "blk.0.attn.indexer",
+            &up(&b, rows_data.clone(), vec![n_rows, 2 * idx_dim]),
+            &slots,
+        )
+        .unwrap();
+        cpu.kv_write_rows(
+            "blk.0.attn.indexer",
+            &cpu.host_tensor(n_rows, 2 * idx_dim, rows_data).unwrap(),
+            &slots,
+        )
+        .unwrap();
+
+        let rd_g = b
+            .get_floats(&b.kv_read_rows("blk.0.attn.indexer", &slots).unwrap())
+            .unwrap();
+        let rd_c = cpu
+            .get_floats(&cpu.kv_read_rows("blk.0.attn.indexer", &slots).unwrap())
+            .unwrap();
+        assert!(
+            maxdiff(&rd_g, &rd_c) < 2e-3,
+            "f16 indexer kv_read_rows mismatch"
+        );
+
+        let gp = b
+            .hy4_indexer_pool(
+                "blk.0.attn.indexer",
+                &slots,
+                "blk.0.ape",
+                n_pool,
+                kpool,
+                idx_dim,
+            )
+            .unwrap()
+            .expect("cuda f16 hy4_indexer_pool");
+        let gpu_out = b.get_floats(&gp).unwrap();
+        // Reference FP32 pooling on CPU
+        let mut ref_out = vec![0f32; n_pool * idx_dim];
+        for pi in 0..n_pool {
+            for c in 0..idx_dim {
+                let mut mx = f32::NEG_INFINITY;
+                let mut lg = [0f32; 8];
+                for m in 0..kpool {
+                    let s = slots[pi * kpool + m] as usize;
+                    let v = rd_c[s * (2 * idx_dim) + idx_dim + c] + ape_data[m * idx_dim + c];
+                    lg[m] = v;
+                    mx = mx.max(v);
+                }
+                let mut sum = 0f32;
+                for v in lg.iter_mut().take(kpool) {
+                    *v = (*v - mx).exp();
+                    sum += *v;
+                }
+                let mut acc = 0f32;
+                for m in 0..kpool {
+                    let s = slots[pi * kpool + m] as usize;
+                    acc += (lg[m] / sum) * rd_c[s * (2 * idx_dim) + c];
+                }
+                ref_out[pi * idx_dim + c] = acc;
+            }
+        }
+        let err = maxdiff(&gpu_out, &ref_out);
+        assert!(err < 2e-3, "f16 hy4_indexer_pool maxdiff={err}");
+    }
+
+    #[test]
+    fn linear_bf16_matches_f32() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(b) = CudaBackend::new(CudaOptions::default()) else {
+            return;
+        };
+        let cpu = backend_cpu::CpuBackend::default();
+        let (rows, cols) = (512usize, 3072usize);
+        let mut st = 0xabcd_ef01_2345_6789_u64;
+        let mut next_f = || -> f32 {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((st >> 40) as f32) / 16777216.0 - 0.5) * 0.5
+        };
+        // Exact BF16-representable F32 values (low 16 bits == 0), matching Hy4 routers.
+        let w_f32: Vec<f32> = (0..rows * cols)
+            .map(|_| f32::from_bits(next_f().to_bits() & 0xffff_0000))
+            .collect();
+        let wd = WeightData::new(vec![rows, cols], QuantType::F32, f32_bytes(&w_f32)).unwrap();
+        b.load_weight("blk.1.ffn_gate_inp", wd.clone()).unwrap();
+        cpu.load_weight("blk.1.ffn_gate_inp", wd).unwrap();
+        assert!(
+            matches!(
+                *b.weights.read().unwrap()["blk.1.ffn_gate_inp"],
+                CudaWeight::Bf16 { .. }
+            ),
+            "expected bit-exact BF16 router to store as CudaWeight::Bf16"
+        );
+        for m in [1usize, 2, 4, 8, 12] {
+            let x: Vec<f32> = (0..m * cols).map(|_| next_f()).collect();
+            let gx = up(&b, x.clone(), vec![m, cols]);
+            let cx = cpu.host_tensor(m, cols, x).unwrap();
+            let go = b
+                .linear(
+                    &gx,
+                    "blk.1.ffn_gate_inp",
+                    KernelDispatchProfile::LowLatencySingle,
+                )
+                .unwrap();
+            let co = cpu
+                .linear(
+                    &cx,
+                    "blk.1.ffn_gate_inp",
+                    KernelDispatchProfile::LowLatencySingle,
+                )
+                .unwrap();
+            let err = maxdiff(&b.get_floats(&go).unwrap(), &cpu.get_floats(&co).unwrap());
+            assert!(err < 1e-4, "bf16 linear m={m} maxdiff={err}");
+        }
+    }
+
+    #[test]
+    fn decode_pcie_hybrid_split_matches_local() {
+        let (b, _guard) = backend();
+        let (k, n) = (1536usize, 768usize);
+        let gu_bytes = n * (k / 64) * 36;
+        let d_bytes = k * (n / 64) * 36;
+        let blob_bytes = 2 * gu_bytes + d_bytes;
+        let n_exp = 6usize; // > PrefillRingState::N_SLOTS (4) to stress ring wrap-around!
+        let mut blobs: Vec<Vec<u8>> = Vec::with_capacity(n_exp);
+        let mut dev_blobs: Vec<DeviceBuffer> = Vec::with_capacity(n_exp);
+        let mut rng = backend_cpu::SmallRng::new(777);
+        for _ in 0..n_exp {
+            let mut host = vec![0u8; blob_bytes];
+            for v in host.iter_mut() {
+                *v = rng.next_u64() as u8;
+            }
+            for chunk in host.chunks_mut(36) {
+                for sc in &mut chunk[..4] {
+                    *sc = 0x18 + (*sc & 0x1f);
+                }
+            }
+            dev_blobs.push(DeviceBuffer::from_bytes(&host).unwrap());
+            blobs.push(host);
+        }
+        let sc = [0.05f32, 0.05f32, 0.05f32, 0.0f32];
+        let peer_ok = unsafe { ffi::lk_peer_init(0, 1) } == 0;
+        for m in [1usize, 4, 8] {
+            let x = rng_vec(m * k, 300 + m as u64);
+            let dx = Arc::new(DeviceBuffer::from_slice(&x).unwrap());
+            // Reference: all 6 experts resident on GPU0
+            let mut ref_gpu = GpuPairs::default();
+            let mut p0_ptrs: Vec<*const c_void> = Vec::new();
+            let mut p0_scales: Vec<f32> = Vec::new();
+            let mut p0_first: Vec<i32> = Vec::new();
+            let mut p0_len: Vec<i32> = Vec::new();
+            let mut p0_tokens: Vec<i32> = Vec::new();
+            let mut p0_weights: Vec<f32> = Vec::new();
+            let mut p1_ptrs: Vec<*const c_void> = Vec::new();
+            let mut p1_scales: Vec<f32> = Vec::new();
+            let mut p1_first: Vec<i32> = Vec::new();
+            let mut p1_len: Vec<i32> = Vec::new();
+            let mut p1_tokens: Vec<i32> = Vec::new();
+            let mut p1_weights: Vec<f32> = Vec::new();
+            for e in 0..n_exp {
+                let to_peer = peer_ok && (e & 1) == 1;
+                if to_peer {
+                    p1_ptrs.push(blobs[e].as_ptr() as *const c_void);
+                    p1_scales.extend_from_slice(&sc);
+                    p1_first.push(p1_tokens.len() as i32);
+                    p1_len.push(m as i32);
+                } else {
+                    p0_ptrs.push(blobs[e].as_ptr() as *const c_void);
+                    p0_scales.extend_from_slice(&sc);
+                    p0_first.push(p0_tokens.len() as i32);
+                    p0_len.push(m as i32);
+                }
+                for t in 0..m {
+                    let w = 0.12 + 0.02 * ((e + t) as f32);
+                    ref_gpu.push(t, w, dev_blobs[e].as_ptr() as usize, &sc);
+                    if to_peer {
+                        p1_tokens.push(t as i32);
+                        p1_weights.push(w);
+                    } else {
+                        p0_tokens.push(t as i32);
+                        p0_weights.push(w);
+                    }
+                }
+            }
+            let out_ref = DeviceBuffer::zeroed(m * k).unwrap();
+            assert_eq!(
+                unsafe {
+                    ffi::lk_local_moe_nvfp4(
+                        dx.as_ptr(),
+                        out_ref.as_mut_ptr(),
+                        m as i32,
+                        k as i32,
+                        n as i32,
+                        10.0,
+                        ref_gpu.exp_ptrs.as_ptr(),
+                        ref_gpu.exp_scales.as_ptr(),
+                        ref_gpu.exp_first.as_ptr(),
+                        ref_gpu.exp_len.as_ptr(),
+                        ref_gpu.exp_ptrs.len() as i32,
+                        ref_gpu.tokens.as_ptr(),
+                        ref_gpu.weights.as_ptr(),
+                        ref_gpu.tokens.len() as i32,
+                    )
+                },
+                0
+            );
+            let out_stream = DeviceBuffer::zeroed(m * k).unwrap();
+            assert_eq!(
+                unsafe {
+                    ffi::lk_local_moe_nvfp4_stream(
+                        dx.as_ptr(),
+                        out_stream.as_mut_ptr(),
+                        m as i32,
+                        k as i32,
+                        n as i32,
+                        10.0,
+                        0,
+                        p0_ptrs.as_ptr(),
+                        p0_scales.as_ptr(),
+                        p0_first.as_ptr(),
+                        p0_len.as_ptr(),
+                        p0_ptrs.len() as i32,
+                        p0_tokens.as_ptr(),
+                        p0_weights.as_ptr(),
+                        p0_tokens.len() as i32,
+                    )
+                },
+                0
+            );
+            if peer_ok && !p1_ptrs.is_empty() {
+                assert_eq!(
+                    unsafe {
+                        ffi::lk_peer_moe_decode_prep(
+                            0,
+                            1,
+                            dx.as_ptr(),
+                            std::ptr::null(),
+                            m as i32,
+                            k as i32,
+                            1,
+                        )
+                    },
+                    0
+                );
+                assert_eq!(
+                    unsafe {
+                        ffi::lk_peer_moe_nvfp4_stream(
+                            0,
+                            1,
+                            m as i32,
+                            k as i32,
+                            n as i32,
+                            10.0,
+                            0,
+                            p1_ptrs.as_ptr(),
+                            p1_scales.as_ptr(),
+                            p1_first.as_ptr(),
+                            p1_len.as_ptr(),
+                            p1_ptrs.len() as i32,
+                            p1_tokens.as_ptr(),
+                            p1_weights.as_ptr(),
+                            p1_tokens.len() as i32,
+                        )
+                    },
+                    0
+                );
+                assert_eq!(
+                    unsafe { ffi::lk_peer_moe_join(0, 1, out_stream.as_mut_ptr(), (m * k) as i32) },
+                    0
+                );
+            }
+            unsafe { ffi::lk_cuda_stream_synchronize() };
+            let a = out_ref.to_vec(m * k).unwrap();
+            let c = out_stream.to_vec(m * k).unwrap();
+            let diff = maxdiff(&a, &c);
+            eprintln!("decode_pcie_stream m={m} peer={peer_ok}: maxdiff={diff:.3e}");
+            assert!(diff < 1e-4, "decode_pcie_stream m={m} diff {diff}");
+        }
+        // Also unit-test DecodeSplitTracker greedy heuristic
+        let tr = DecodeSplitTracker::default();
+        assert_eq!(tr.choose_k_pcie(2, &[1, 1], 2, false), 0); // 2 tiny misses -> CPU only
+        assert_eq!(tr.choose_k_pcie(4, &[2, 2, 1, 1, 1, 1], 2, false), 0); // single-stream unpinned -> CPU faster
+        assert!(tr.choose_k_pcie(6, &[5, 4, 3, 2, 2, 1, 1, 1, 1, 1], 2, true) >= 2); // pinned -> dual PCIe wins
+        assert_eq!(tr.choose_k_pcie(12, &[4; 24], 2, false), 0); // unpinned -> avoid CPU memcpy contention
+        assert!(tr.choose_k_pcie(12, &[4; 24], 2, true) >= 4); // pinned heavy multi-stream -> dual PCIe wins
+        let _ = b;
+    }
+
+    #[test]
+    fn verify_stochastic_rows_matches_reference() {
+        let (b, _guard) = backend();
+        let vocab = 1024usize;
+        let mut logits = vec![-2.0f32; vocab];
+        // Give 6 distinct high-probability tokens + ties
+        logits[10] = 3.0;
+        logits[20] = 2.4;
+        logits[30] = 2.0;
+        logits[40] = 1.5;
+        logits[50] = 1.5; // tie with 40
+        logits[60] = 0.8;
+
+        // Helper reference distribution matching backend-cpu/high_throughput
+        let ref_probs = |row: &[f32], p: &SamplingParams| -> Vec<f32> {
+            let mut cands: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+            if p.top_k > 0 && p.top_k < cands.len() {
+                cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                cands.truncate(p.top_k);
+            }
+            if p.top_p < 1.0 {
+                cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let max = cands[0].1;
+                let z: f32 = cands.iter().map(|(_, v)| (v - max).exp()).sum();
+                let mut cum = 0.0f32;
+                let mut keep = cands.len();
+                for (i, (_, v)) in cands.iter().enumerate() {
+                    cum += (v - max).exp() / z;
+                    if cum > p.top_p {
+                        keep = i + 1;
+                        break;
+                    }
+                }
+                cands.truncate(keep);
+            }
+            let max = cands
+                .iter()
+                .map(|(_, v)| *v)
+                .fold(f32::NEG_INFINITY, f32::max);
+            let mut out = vec![0.0f32; row.len()];
+            let mut sum = 0.0f32;
+            for (id, v) in cands {
+                let w = ((v - max) / p.temperature).exp();
+                out[id] = w;
+                sum += w;
+            }
+            for x in &mut out {
+                *x /= sum;
+            }
+            out
+        };
+
+        let cases = [
+            SamplingParams {
+                temperature: 0.7,
+                top_k: 0,
+                top_p: 1.0,
+                ..Default::default()
+            },
+            SamplingParams {
+                temperature: 0.7,
+                top_k: 4,
+                top_p: 1.0,
+                ..Default::default()
+            },
+            SamplingParams {
+                temperature: 0.7,
+                top_k: 0,
+                top_p: 0.85,
+                ..Default::default()
+            },
+            SamplingParams {
+                temperature: 0.8,
+                top_k: 5,
+                top_p: 0.90,
+                ..Default::default()
+            },
+        ];
+
+        // 1. Check exact p_draft on every case for draft=10 and draft=30 and draft=999
+        for params in &cases {
+            let rp = ref_probs(&logits, params);
+            let mut batch = Vec::new();
+            for _ in 0..3 {
+                batch.extend_from_slice(&logits);
+            }
+            let t = up(&b, batch, vec![3, vocab]);
+            let out = b
+                .verify_stochastic_rows(
+                    &t,
+                    &[10, 30, 999],
+                    &[params.clone(), params.clone(), params.clone()],
+                    &[111, 222, 333],
+                )
+                .unwrap()
+                .expect("gpu verify");
+            assert!(
+                (out[0].0 - rp[10]).abs() < 1e-4,
+                "p_draft[10] mismatch: gpu={} ref={} params={params:?}",
+                out[0].0,
+                rp[10]
+            );
+            assert!(
+                (out[1].0 - rp[30]).abs() < 1e-4,
+                "p_draft[30] mismatch: gpu={} ref={} params={params:?}",
+                out[1].0,
+                rp[30]
+            );
+            assert!(
+                (out[2].0 - rp[999]).abs() < 1e-4,
+                "p_draft[999] mismatch: gpu={} ref={} params={params:?}",
+                out[2].0,
+                rp[999]
+            );
+            // Residual draw must never equal draft_id when another token has nonzero prob
+            assert_ne!(out[0].2, 10);
+            assert_ne!(out[1].2, 30);
+        }
+
+        // 2. Statistical check over 1500 draws: empirical full & residual match exact probs
+        let params = SamplingParams {
+            temperature: 0.7,
+            top_k: 5,
+            top_p: 0.95,
+            ..Default::default()
+        };
+        let rp = ref_probs(&logits, &params);
+        let n_draws = 1500usize;
+        let mut batch = Vec::with_capacity(n_draws * vocab);
+        for _ in 0..n_draws {
+            batch.extend_from_slice(&logits);
+        }
+        let t = up(&b, batch, vec![n_draws, vocab]);
+        let drafts = vec![10i32; n_draws];
+        let pvec = vec![params.clone(); n_draws];
+        let seeds: Vec<u64> = (1..=n_draws as u64)
+            .map(|s| s * 0x9e37_79b9_7f4a_7c15)
+            .collect();
+        let out = b
+            .verify_stochastic_rows(&t, &drafts, &pvec, &seeds)
+            .unwrap()
+            .expect("gpu verify batch");
+        let mut full_cnt = [0usize; 6];
+        let mut res_cnt = [0usize; 6];
+        let ids = [10u32, 20, 30, 40, 50, 60];
+        for &(_, full, res) in &out {
+            assert_ne!(res, 10, "residual draw returned rejected draft token");
+            if let Some(i) = ids.iter().position(|&x| x == full) {
+                full_cnt[i] += 1;
+            }
+            if let Some(i) = ids.iter().position(|&x| x == res) {
+                res_cnt[i] += 1;
+            }
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            let emp_full = full_cnt[i] as f32 / n_draws as f32;
+            let exp_full = rp[id as usize];
+            assert!(
+                (emp_full - exp_full).abs() < 0.04,
+                "full dist mismatch for id={id}: emp={emp_full:.3} exp={exp_full:.3}"
+            );
+            if id != 10 {
+                let emp_res = res_cnt[i] as f32 / n_draws as f32;
+                let exp_res = rp[id as usize] / (1.0 - rp[10]);
+                assert!(
+                    (emp_res - exp_res).abs() < 0.04,
+                    "res dist mismatch for id={id}: emp={emp_res:.3} exp={exp_res:.3}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn hy4_doorbell_and_async_cpu_join_match_sync() {
+        let (_b, _guard) = backend();
+        // 1. Test mapped pinned route doorbell across 10 rapid signals
+        for _ in 0..10 {
+            let mut seq = 0u32;
+            assert_eq!(unsafe { ffi::lk_cuda_route_doorbell_record(&mut seq) }, 0);
+            assert!(seq > 0);
+            assert_eq!(unsafe { ffi::lk_cuda_route_doorbell_wait(seq) }, 0);
+        }
+
+        // 2. Test fire-and-forget async CPU->GPU doorbell join across 6 consecutive
+        //    pipelined layers (wrapping the 2-slot g_cpu_async ring 3x) vs sync join!
+        let (k, n, m) = (1536usize, 768usize, 4usize);
+        let gu_bytes = n * (k / 64) * 36;
+        let d_bytes = k * (n / 64) * 36;
+        let blob_bytes = 2 * gu_bytes + d_bytes;
+        let mut host_blob = vec![0u8; blob_bytes];
+        let mut rng = backend_cpu::SmallRng::new(4242);
+        for v in host_blob.iter_mut() {
+            *v = rng.next_u64() as u8;
+        }
+        for chunk in host_blob.chunks_mut(36) {
+            for sc in &mut chunk[..4] {
+                *sc = 0x18 + (*sc & 0x1f);
+            }
+        }
+        let sc = [0.05f32, 0.05f32, 0.05f32, 0.0f32];
+        let members: Vec<(usize, f32)> = (0..m).map(|t| (t, 0.25 + 0.05 * t as f32)).collect();
+        let jobs = [(host_blob.as_ptr() as usize, sc, members.as_slice())];
+
+        for layer in 0..6usize {
+            let x = rng_vec(m * k, 900 + layer as u64);
+            let mut ref_host = vec![0f32; m * k];
+            cpu_pool::NumaExpertPool::global()
+                .dispatch(&x, &jobs, m, k, n, 10.0)
+                .join_into(&mut ref_host);
+
+            let out_dev = DeviceBuffer::zeroed(m * k).unwrap();
+            let mut h_buf: *mut f32 = std::ptr::null_mut();
+            let mut h_flag: *mut u32 = std::ptr::null_mut();
+            let mut seq = 0u32;
+            let mut slot = 0i32;
+            assert_eq!(
+                unsafe {
+                    ffi::lk_cuda_cpu_async_begin(
+                        m * k,
+                        &mut h_buf,
+                        &mut h_flag,
+                        &mut seq,
+                        &mut slot,
+                    )
+                },
+                0
+            );
+            cpu_pool::NumaExpertPool::global()
+                .dispatch_to_doorbell(&x, &jobs, m, k, n, 10.0, h_buf, h_flag, seq);
+            assert_eq!(
+                unsafe {
+                    ffi::lk_cuda_cpu_async_join(out_dev.as_mut_ptr(), slot, seq, (m * k) as i32)
+                },
+                0
+            );
+            let mut db_seq = 0u32;
+            assert_eq!(
+                unsafe { ffi::lk_cuda_route_doorbell_record(&mut db_seq) },
+                0
+            );
+            assert_eq!(unsafe { ffi::lk_cuda_route_doorbell_wait(db_seq) }, 0);
+            let got = out_dev.to_vec(m * k).unwrap();
+            let diff = maxdiff(&ref_host, &got);
+            assert!(
+                diff == 0.0,
+                "async cpu doorbell join layer={layer} maxdiff={diff}"
+            );
+        }
+        cpu_pool::NumaExpertPool::global().wait_async_idle();
     }
 }
 

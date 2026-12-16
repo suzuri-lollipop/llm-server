@@ -224,6 +224,15 @@ impl ComputeBackend for Traced {
     ) -> Result<Vec<u32>> {
         self.inner.sample_next_tokens(l, n, p)
     }
+    fn verify_stochastic_rows(
+        &self,
+        l: &TensorHandle,
+        draft_ids: &[i32],
+        p: &[SamplingParams],
+        seeds: &[u64],
+    ) -> Result<Option<Vec<(f32, u32, u32)>>> {
+        self.inner.verify_stochastic_rows(l, draft_ids, p, seeds)
+    }
     fn reshape(&self, x: &TensorHandle, r: usize, c: usize) -> Result<TensorHandle> {
         self.inner.reshape(x, r, c)
     }
@@ -306,6 +315,26 @@ impl ComputeBackend for Traced {
         hd: usize,
     ) -> Result<()> {
         self.inner.allocate_kv_cache(p, nb, bs, kvh, hd)
+    }
+    fn allocate_swa_kv_cache(
+        &self,
+        p: &str,
+        nb: usize,
+        bs: usize,
+        ms: usize,
+        rc: usize,
+        win: usize,
+        kvh: usize,
+        hd: usize,
+    ) -> Result<bool> {
+        self.inner
+            .allocate_swa_kv_cache(p, nb, bs, ms, rc, win, kvh, hd)
+    }
+    fn save_swa_snapshot(&self, id: u64, key: u128, pt: usize) -> Result<()> {
+        self.inner.save_swa_snapshot(id, key, pt)
+    }
+    fn restore_swa_snapshot(&self, id: u64, key: u128, pt: usize) -> Result<bool> {
+        self.inner.restore_swa_snapshot(id, key, pt)
     }
     fn kv_num_blocks(&self, p: &str) -> Option<usize> {
         self.inner.kv_num_blocks(p)

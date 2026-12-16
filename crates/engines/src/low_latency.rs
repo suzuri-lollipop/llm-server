@@ -81,6 +81,7 @@ impl LowLatencyEngine {
                 model.head_dim(),
             )?;
         }
+        model.allocate_aux_kv_caches(backend.as_ref(), blocks, bs)?;
         let spec_ngram = if models::model_is_recurrent(model.as_ref()) {
             0
         } else {
@@ -129,6 +130,11 @@ impl LowLatencyEngine {
                 )?;
             }
         }
+        model.allocate_aux_kv_caches(
+            self.backend.as_ref(),
+            self.config.scheduler.num_kv_blocks,
+            self.config.scheduler.block_size,
+        )?;
         self.cache.reset(&mut self.pool);
         self.model = model;
         Ok(())

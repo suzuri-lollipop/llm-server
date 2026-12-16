@@ -502,6 +502,16 @@ pub struct SchedulerConfig {
     pub max_prefill_tokens: usize,
     /// Upper bound of prompt tokens scheduled for one request in one step.
     pub per_request_chunk_cap: usize,
+    /// Maximum prefill tokens piggybacked onto a step that already has active
+    /// decoding sequences (`0` = no extra cap beyond `max_prefill_tokens`).
+    /// Standalone prefill steps still use the full `max_prefill_tokens` /
+    /// `per_request_chunk_cap` budgets.
+    pub decode_prefill_tokens: usize,
+    /// While active decode sequences are running, piggyback prefill chunks once
+    /// every `decode_prefill_interval` steps (`1` = every step; `>= 2` reserves
+    /// intervening steps for decode-only execution so speculative drafting and
+    /// decode tail-skip stay active).
+    pub decode_prefill_interval: usize,
     pub max_num_seqs: usize,
     /// Tokens per KV block (page).
     pub block_size: usize,
@@ -519,6 +529,8 @@ impl SchedulerConfig {
             max_num_batched_tokens: 4096,
             max_prefill_tokens: 3072,
             per_request_chunk_cap: 1024,
+            decode_prefill_tokens: 256,
+            decode_prefill_interval: 1,
             max_num_seqs: 32,
             block_size: 16,
             num_kv_blocks: 1024,

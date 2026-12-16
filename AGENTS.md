@@ -93,7 +93,7 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 5. 同一入力を持つ射影は `Backend::linears` で融合、共有エキスパートは `moe_with_shared`、hc ミキサーは `hc_mix` に寄せる (既存の融合パターンを壊さない)。
 
 ### 4.4 スケジューラ / KV キャッシュに触る
-* 予算は 3 値分離のまま (`max_num_batched_tokens` / `max_prefill_tokens` / `per_request_chunk_cap`)。1 値に統合しないこと — バッチが 1 に潰れる既知の落とし穴。
+* 予算は 3 値分離のまま (`max_num_batched_tokens` / `max_prefill_tokens` / `per_request_chunk_cap`) に加え、decode 共存時専用の `decode_prefill_tokens` (`--decode-prefill-tokens`) / `decode_prefill_interval` (`--decode-prefill-interval`) で Tail ITL を分離制御する。1 値に統合しないこと — バッチが 1 に潰れる既知の落とし穴。
 * decode は常に最優先。「prefill を待つ」変更は Tail ITL の回帰テストを落とす。
 * KV / リカレント状態のデータ操作は**必ず ForwardStream 経由** (`engines/src/stream.rs`)。素のスレッドで `copy_block` しない。
 * プリエンプションは `PreemptionMode::Recompute` が既定。`Swap` は予約枠なので実装せずに挙動を変えない。
@@ -148,6 +148,7 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | `LK_NO_SCREEN_HEAD` | DFly2 ドラフタ用 2-bit スクリーニング `argmax_linear` を無効化して厳密全行 `linear + argmax` に |
 | `LK_NO_L2_PREFETCH` | GPU0 L2 キャッシュ先読み (`cp.async.bulk.prefetch.L2.global`) を無効化 |
 | `LK_CPU_FP32` | CPU エキスパートティアの AVX2 Q8_0 活性量子化パスを無効化して厳密 FP32 AVX2 へ切替 |
+| `LK_NO_C_KERNELS` | 全 C/AVX2/ASM ホストカーネル (GEMV / FP32 4-acc ASM dot / Engram E4M3 先読み LUT / Phase-2 リダクション) を無効化して純 Rust パスへ切替 (`--no-c-kernels` と同じ) |
 | `LK_MOE_FP32` | GPU 側 grouped NVFP4 MoE の `__half2` `F2FP` パスを無効化して厳密 FP32 へ切替 |
 | `LK_KV_F32` | KV を FP32 保持 (既定は int8 パス) |
 | `LK_RPW` / `LK_WARPS` | GEMV の rows-per-warp / warp 数の手動指定 |

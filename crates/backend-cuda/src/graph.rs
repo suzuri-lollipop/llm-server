@@ -266,6 +266,12 @@ impl GraphState {
                 Ok(sites[idx].device.view(0, capacity))
             }
             Mode::Capturing | Mode::Replaying => {
+                if v.len() > capacity {
+                    return Err(EngineError::Backend(format!(
+                        "graph site {idx}: {} block-table entries exceed padded capacity {capacity}",
+                        v.len()
+                    )));
+                }
                 let site = sites
                     .get(idx)
                     .ok_or_else(|| EngineError::Backend(format!("graph site {idx} missing")))?;
@@ -286,13 +292,12 @@ impl GraphState {
                 Ok(site.device.view(0, capacity))
             }
             Mode::Idle => {
-                let mut padded = vec![0i32; capacity];
-                let n = v.len().min(capacity);
-                padded[..n].copy_from_slice(&v[..n]);
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(padded.as_ptr() as *const u8, capacity * 4)
-                };
-                self.arena_input(bytes, capacity)
+                let cap = capacity.max(v.len());
+                let mut padded = vec![0i32; cap];
+                padded[..v.len()].copy_from_slice(v);
+                let bytes =
+                    unsafe { std::slice::from_raw_parts(padded.as_ptr() as *const u8, cap * 4) };
+                self.arena_input(bytes, cap)
             }
         }
     }

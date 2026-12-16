@@ -300,33 +300,48 @@ impl Hy4ForCausalLM {
         let t = input_ids.len();
         let gathered = be.embedding(&rows, "per_layer_token_embd")?; // [T*cols, 96]
         let table = be.reshape(&gathered, t, cols * eng.head_dim)?;
+        drop(gathered);
         let r = be.rmsnorm_groups(
             &table,
             &self.n(layer, "engram_lookup_norm"),
             cols,
             ENGRAM_EPS,
         )?;
+        drop(table);
         let valid_t = be.host_tensor(t, 1, valid)?;
         let r = be.mul_rows(&r, &valid_t)?;
         let kv = be.linear(&r, &self.n(layer, "engram_kv"), p)?; // [T, n*(hc+1)]
+        drop(r);
         let kv = be.add_bias(&kv, &self.n(layer, "engram_kv_b"))?;
         let (key, value) = be.split_cols(&kv, n * hc)?; // key [T, hc*n], value [T, n]
-                                                        // gate = sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot)),
-                                                        // dot = rms(x) . (egate * rms(key)) / sqrt(n)
-        let xn = be.rmsnorm_groups(x, &self.n(layer, "engram_gate"), hc, ENGRAM_EPS)?;
+        drop(kv);
+        // gate = sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot)),
+        // dot = rms(x) . (egate * rms(key)) / sqrt(n)
         let keyn = self.norm_streams(be, &key, hc, n)?;
+        drop(key);
+        let xn = be.rmsnorm_groups(x, &self.n(layer, "engram_gate"), hc, ENGRAM_EPS)?;
         let gate = be.ple_gate(&xn, &keyn, hc)?; // [T, hc]
+        drop(xn);
+        drop(keyn);
         let signal = be.rmsnorm(&value, &self.n(layer, "engram_pre_gamma"), ENGRAM_EPS)?; // [T, n]
-                                                                                          // the gate is per stream: [T, hc] -> [T*hc, 1] -> [T*hc, n] -> [T, hc*n],
-                                                                                          // so stream s's gate precedes its n channels (repeat_groups copies rows)
-        let gate_wide = be.reshape(
-            &be.repeat_groups(&be.reshape(&gate, t * hc, 1)?, n)?,
-            t,
-            hc * n,
-        )?;
+        drop(value);
+        // the gate is per stream: [T, hc] -> [T*hc, 1] -> [T*hc, n] -> [T, hc*n],
+        // so stream s's gate precedes its n channels (repeat_groups copies rows)
+        let gate_wide = {
+            let g1 = be.reshape(&gate, t * hc, 1)?;
+            let g2 = be.repeat_groups(&g1, n)?;
+            be.reshape(&g2, t, hc * n)?
+        };
+        drop(gate);
         let scale = be.add_bias(&gate_wide, &self.n(layer, "engram_hc_scale"))?; // [T, hc*n]
-        let delta = be.mul(&be.repeat_groups(&signal, hc)?, &scale)?;
+        drop(gate_wide);
+        let signal_rep = be.repeat_groups(&signal, hc)?;
+        drop(signal);
+        let delta = be.mul(&signal_rep, &scale)?;
+        drop(signal_rep);
+        drop(scale);
         let delta = be.mul_rows(&delta, &valid_t)?;
+        drop(valid_t);
         be.add(x, &delta)
     }
 
@@ -378,22 +393,32 @@ impl Hy4ForCausalLM {
         let n_kva = self.n(layer, "attn_kv_a_mqa");
         let n_gate = self.n(layer, "attn_gate");
         let projs = be.linears(cur, &[&n_qa, &n_kva, &n_gate], p)?;
-        let (qr_raw, kv_pe, gate_raw) = (&projs[0], &projs[1], &projs[2]);
+        let mut projs = projs.into_iter();
+        let qr_raw = projs.next().unwrap();
+        let kv_pe = projs.next().unwrap();
+        let gate_raw = projs.next().unwrap();
         // q: low-rank query, per head [nope | rope]
-        let qr = be.rmsnorm(qr_raw, &self.n(layer, "attn_q_a_norm"), self.eps())?;
-        let q = be.linear(&qr, &self.n(layer, "attn_q_b"), p)?; // [T, H*key_mla]
-        let q = self.rope_tail(be, &q, positions, heads, h4.key_length_mla, rope, theta)?;
+        let qr = be.rmsnorm(&qr_raw, &self.n(layer, "attn_q_a_norm"), self.eps())?;
+        drop(qr_raw);
+        let q = {
+            let q_raw = be.linear(&qr, &self.n(layer, "attn_q_b"), p)?; // [T, H*key_mla]
+            self.rope_tail(be, &q_raw, positions, heads, h4.key_length_mla, rope, theta)?
+        };
         // k / v: the compressed row [c_kv | k_pe]; v = c_kv
-        let (c_kv, k_pe) = be.split_cols(kv_pe, kv_lora)?;
+        let (c_kv, k_pe) = be.split_cols(&kv_pe, kv_lora)?;
+        drop(kv_pe);
         let c_kv = be.rmsnorm(&c_kv, &self.n(layer, "attn_kv_a_norm"), self.eps())?;
         let k_pe = be.rope(&k_pe, positions, theta, RopeType::Norm, rope, rope)?;
         let k = be.concat_cols(&c_kv, &k_pe)?; // [T, 576]
-                                               // sparse selection for long contexts
+        drop(c_kv);
+        drop(k_pe);
+        // sparse selection for long contexts
         let selected = if h4.is_indexed(layer) {
             self.indexer_select(be, cur, &qr, positions, ctx, layer, p)?
         } else {
             None
         };
+        drop(qr);
         if let Some((rows, dst)) = export_sel {
             dst.clear();
             dst.reserve(rows.len());
@@ -432,7 +457,10 @@ impl Hy4ForCausalLM {
             window,
             selected.as_deref(),
         )?; // [T, H*value_mla]
-        let attn = be.mul_sigmoid(&attn, gate_raw)?;
+        drop(q);
+        drop(k);
+        let attn = be.mul_sigmoid(&attn, &gate_raw)?;
+        drop(gate_raw);
         be.linear(&attn, &self.n(layer, "attn_output"), p)
     }
 
@@ -698,7 +726,9 @@ impl Hy4ForCausalLM {
             let n_g = self.n(layer, "ffn_gate");
             let n_u = self.n(layer, "ffn_up");
             let gu = be.linears(cur, &[&n_g, &n_u], p)?;
-            let out = be.linear(&be.silu_mul(&gu[0], &gu[1])?, &self.n(layer, "ffn_down"), p)?;
+            let act = be.silu_mul(&gu[0], &gu[1])?;
+            drop(gu);
+            let out = be.linear(&act, &self.n(layer, "ffn_down"), p)?;
             return Ok((out, None));
         }
         if let Some((moe, shared)) = be.hy4_ffn_fused(
@@ -830,6 +860,7 @@ impl Hy4ForCausalLM {
         let scales = self.mixer_scales(be)?;
         let emb = be.embedding(input_ids, &self.g("token_embd"))?;
         let mut x = be.repeat_groups(&emb, hc)?; // [T, hc*n]
+        drop(emb);
         let module_of = |l: usize| -> Option<usize> {
             self.hy4
                 .engram
@@ -891,6 +922,8 @@ impl Hy4ForCausalLM {
                 &post,
                 hc,
             )?;
+            drop(cur);
+            drop(post);
             if prof {
                 attn_us += ta.elapsed().as_micros();
             }
@@ -914,6 +947,9 @@ impl Hy4ForCausalLM {
                 &post,
                 hc,
             )?;
+            drop(cur);
+            drop(cur_b);
+            drop(post);
             if prof {
                 ffn_us += tf.elapsed().as_micros();
             }
@@ -924,7 +960,9 @@ impl Hy4ForCausalLM {
         let n = self.cfg.hidden_size;
         let flat = be.reshape(&x, t, hc * n)?;
         let normed = be.rmsnorm_plain(&flat, self.eps())?;
+        drop(flat);
         let mixes = be.linear(&normed, &self.g("output_hc_fn"), p)?; // [T, hc]
+        drop(normed);
         let pre = be.add_bias(
             &be.scale(&mixes, scales[self.cfg.num_layers][0])?,
             &self.g("output_hc_base"),
@@ -1055,6 +1093,35 @@ impl CausalLM for Hy4ForCausalLM {
 
     fn kv_cache_layer_prefix(&self, layer: usize) -> String {
         format!("blk.{layer}.attn")
+    }
+
+    fn layer_sliding_window(&self, layer: usize) -> Option<usize> {
+        if self.hy4.is_swa(layer) && self.hy4.sliding_window > 0 {
+            Some(self.hy4.sliding_window)
+        } else {
+            None
+        }
+    }
+
+    fn allocate_aux_kv_caches(
+        &self,
+        backend: &dyn ComputeBackend,
+        num_blocks: usize,
+        block_size: usize,
+    ) -> Result<()> {
+        let idx_dim = self.hy4.indexer_key_length;
+        for (layer, &is_indexed) in self.hy4.is_indexed.iter().enumerate() {
+            if is_indexed {
+                backend.allocate_kv_cache(
+                    &format!("blk.{layer}.attn.indexer"),
+                    num_blocks,
+                    block_size,
+                    1,
+                    2 * idx_dim,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 

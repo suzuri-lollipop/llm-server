@@ -769,6 +769,26 @@ pub trait ComputeBackend: Send + Sync {
         params: &[SamplingParams],
     ) -> Result<Vec<u32>>;
 
+    /// Optional GPU-side exact stochastic sampling and Leviathan/Chen
+    /// speculative verification over `logits` `[rows, vocab]`.
+    ///
+    /// For each row `r`, returns `(p_draft, full_tok, res_tok)`:
+    /// * `p_draft`: exact target probability `p(draft_ids[r])` under `params[r]`
+    ///   (`0.0` when `draft_ids[r] < 0`).
+    /// * `full_tok`: exact draw from `p(·)` under `params[r]` and `seeds[r]`.
+    /// * `res_tok`: exact draw from residual `p(· | x != draft_ids[r])`.
+    ///
+    /// Backends returning `Ok(None)` fall back to host verification.
+    fn verify_stochastic_rows(
+        &self,
+        _logits: &TensorHandle,
+        _draft_ids: &[i32],
+        _params: &[SamplingParams],
+        _seeds: &[u64],
+    ) -> Result<Option<Vec<(f32, u32, u32)>>> {
+        Ok(None)
+    }
+
     // --------------------------------------------------------- grouped ops
     /// Reinterpret a tensor's elements as `[rows, cols]` (no data movement).
     fn reshape(&self, x: &TensorHandle, rows: usize, cols: usize) -> Result<TensorHandle>;
@@ -1019,6 +1039,48 @@ pub trait ComputeBackend: Send + Sync {
         num_kv_heads: usize,
         head_dim: usize,
     ) -> Result<()>;
+
+    /// Create (or resize) a compact per-sequence sliding-window ring KV cache
+    /// (`max_seqs * ring_cap` rows instead of `num_blocks * block_size`),
+    /// falling back to a full paged KV cache on backends that do not support it.
+    #[allow(clippy::too_many_arguments)]
+    fn allocate_swa_kv_cache(
+        &self,
+        layer_prefix: &str,
+        num_blocks: usize,
+        block_size: usize,
+        _max_seqs: usize,
+        _ring_cap: usize,
+        _window: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+    ) -> Result<bool> {
+        self.allocate_kv_cache(layer_prefix, num_blocks, block_size, num_kv_heads, head_dim)?;
+        Ok(false)
+    }
+
+    /// Save a compact tail-window snapshot of all SWA ring layers for `request_id`
+    /// keyed by `(prefix_key, prefix_tokens)` so future prefix-cache hits on the
+    /// exact same prefix can restore SWA state in O(window) D2D time.
+    fn save_swa_snapshot(
+        &self,
+        _request_id: u64,
+        _prefix_key: u128,
+        _prefix_tokens: usize,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Restore a previously saved SWA tail-window snapshot into `request_id`'s
+    /// ring slot. Returns `Ok(true)` if restored, `Ok(false)` if unavailable.
+    fn restore_swa_snapshot(
+        &self,
+        _request_id: u64,
+        _prefix_key: u128,
+        _prefix_tokens: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 
     /// Number of blocks allocated for `layer_prefix`.
     fn kv_num_blocks(&self, layer_prefix: &str) -> Option<usize>;

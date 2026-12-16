@@ -5,6 +5,7 @@ mod http;
 
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use clap::Parser;
 
 #[derive(Parser, Debug)]
@@ -34,6 +35,11 @@ struct Args {
     /// Tokens per KV block.
     #[arg(long)]
     block_size: Option<usize>,
+    /// CUDA: KV cache storage precision (`auto`, `fp8`, `fp16`, `f32`).
+    /// `auto` uses FP8 (E4M3 c_kv + FP16 k_pe) for 576-wide MLA layers and FP16
+    /// for sparse indexer caches.
+    #[arg(long, default_value = "auto")]
+    kv_cache_dtype: String,
     /// Maximum context length.
     #[arg(long)]
     context_len: Option<usize>,
@@ -49,10 +55,16 @@ struct Args {
     /// Per-request chunk cap.
     #[arg(long)]
     chunk_cap: Option<usize>,
+    /// Prefill token cap when sharing a step with active decode sequences (0 = uncapped; defaults to 16 with --host-experts, else 256).
+    #[arg(long)]
+    decode_prefill_tokens: Option<usize>,
+    /// Steps between piggybacked prefill chunks while decode is active (1 = every step; >= 2 reserves intervening steps for decode + DFly2).
+    #[arg(long)]
+    decode_prefill_interval: Option<usize>,
     /// Rayon threads for the CPU backend.
     #[arg(long, default_value_t = 0)]
     threads: usize,
-    /// Disable the C/AVX2 kernels (CPU).
+    /// Disable the C/AVX2/ASM host kernels (CPU GEMV, FP32 dot, Engram E4M3, CPU MoE reduction).
     #[arg(long)]
     no_c_kernels: bool,
     /// Dequantize all weights to FP32 at load.
@@ -89,6 +101,10 @@ struct Args {
     /// CUDA: disable the NUMA CPU expert tier (stream misses over PCIe instead).
     #[arg(long)]
     no_cpu_experts: bool,
+    /// CUDA: disable decode-time CPU + dual-GPU PCIe hybrid miss splitting (run
+    /// all decode/verify misses on CPU only).
+    #[arg(long)]
+    no_decode_pcie_split: bool,
     /// CUDA: lossy decode routing (Basalt --route-tail-skip R). Skip a non-resident
     /// expert when every window entry naming it ranks R or lower by router weight
     /// (0-based of top-k). Fewer missed experts -> faster decode, small accuracy
@@ -114,6 +130,48 @@ struct Args {
     /// `.basalt` pack includes a DFly2 drafter; pass `--spec 0` to disable).
     #[arg(long)]
     spec: Option<usize>,
+    /// Disable n-gram SuffixDrafter lookup/hybrid speculative extension.
+    #[arg(long)]
+    no_suffix_draft: bool,
+}
+
+fn apply_scheduler_overrides(config: &mut engine_core::EngineConfig, args: &Args) {
+    if let Some(b) = args.kv_blocks {
+        config.scheduler.num_kv_blocks = b;
+    }
+    if let Some(b) = args.block_size {
+        config.scheduler.block_size = b;
+    }
+    if let Some(c) = args.context_len {
+        config.scheduler.context_len = c;
+    } else if let Some(top_k) = config.model.qwen4.as_ref().and_then(|q| q.qsa_top_k) {
+        // the QSA layers attend densely only within the selection budget;
+        // cap the default context so longer prompts are refused at admission
+        config.scheduler.context_len = config.scheduler.context_len.min(top_k);
+    }
+    if let Some(m) = args.max_seqs {
+        config.scheduler.max_num_seqs = m;
+    }
+    if let Some(t) = args.max_batched_tokens {
+        config.scheduler.max_num_batched_tokens = t;
+    }
+    if let Some(t) = args.max_prefill_tokens {
+        config.scheduler.max_prefill_tokens = t;
+    }
+    if let Some(t) = args.chunk_cap {
+        config.scheduler.per_request_chunk_cap = t;
+    }
+    if let Some(t) = args.decode_prefill_tokens {
+        config.scheduler.decode_prefill_tokens = t;
+    } else if args.host_experts {
+        // Host-offloaded MoE (e.g. Hy4-flash) stalls active decode for 1-2 s
+        // under a 256-token piggyback chunk; default to 16 tokens so mixed
+        // steps stay responsive while standalone prefill keeps full chunks.
+        config.scheduler.decode_prefill_tokens = config.scheduler.decode_prefill_tokens.min(16);
+    }
+    if let Some(iv) = args.decode_prefill_interval {
+        config.scheduler.decode_prefill_interval = iv.max(1);
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -124,12 +182,21 @@ fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
     let args = Args::parse();
+    if args.no_c_kernels {
+        kernels_c::set_c_kernels_disabled(true);
+    }
     // Lossy decode routing knobs read by the CUDA backend per step.
     if args.route_tail_skip > 0 {
         std::env::set_var("LK_ROUTE_TAIL_SKIP", args.route_tail_skip.to_string());
     }
     if args.route_prior > 0.0 {
         std::env::set_var("LK_ROUTE_PRIOR", args.route_prior.to_string());
+    }
+    if args.no_decode_pcie_split {
+        std::env::set_var("LK_NO_DECODE_PCIE_SPLIT", "1");
+    }
+    if args.no_suffix_draft {
+        std::env::set_var("LK_NO_SUFFIX_DRAFT", "1");
     }
 
     models::install_global();
@@ -146,11 +213,13 @@ fn main() -> anyhow::Result<()> {
                     device: args.device,
                     host_experts: args.host_experts,
                     cpu_experts: use_cpu_experts,
+                    kv_cache_dtype: args.kv_cache_dtype.clone(),
                     ..Default::default()
                 })?);
                 use engine_core::ComputeBackend as _;
                 tracing::info!(
                     cpu_experts = use_cpu_experts,
+                    kv_cache_dtype = %args.kv_cache_dtype,
                     "backend: {}",
                     b.device_description()
                 );
@@ -180,9 +249,10 @@ fn main() -> anyhow::Result<()> {
     // a .basalt pack (Hy4-flash) carries its own metadata; GGUF files go
     // through the GGUF loader
     let is_basalt = args.model.ends_with(".basalt");
-    let (mut config, model, mut tokenizer) = if is_basalt {
+    let (config, model, mut tokenizer) = if is_basalt {
         let mut pack = basalt::Pack::open(&args.model)?;
-        let config = pack.config()?;
+        let mut config = pack.config()?;
+        apply_scheduler_overrides(&mut config, &args);
         // Stage routed experts into NUMA-striped anonymous RAM in parallel.
         if args.backend == "cuda" && !args.no_stage_experts {
             let t = std::time::Instant::now();
@@ -226,44 +296,6 @@ fn main() -> anyhow::Result<()> {
                 "DFly2 speculative drafter loaded (Q8_0/Q4_0 projections)"
             );
         }
-        // the GPU keeps the most routed experts resident (a fixed slot pool)
-        #[cfg(feature = "cuda")]
-        if let Some(cuda) = cuda_backend.clone() {
-            use engine_core::ComputeBackend as _;
-            let slot_bytes = cuda
-                .weight_shape("blk.1.experts.0.blob")
-                .map(|s| s[1])
-                .unwrap_or(0);
-            if slot_bytes > 0 {
-                let (free, total) = cuda.memory_info()?;
-                tracing::info!(
-                    free_gib = free as f64 / 1073741824.0,
-                    total_gib = total as f64 / 1073741824.0,
-                    slot_bytes,
-                    "gpu memory before the expert tier"
-                );
-                let slots = cuda.init_expert_tier(
-                    slot_bytes,
-                    args.expert_slots,
-                    args.vram_reserve_mib * 1048576,
-                )?;
-                tracing::info!(
-                    slots,
-                    gib = (slots * slot_bytes) as f64 / 1073741824.0,
-                    "expert tier on the GPU"
-                );
-                if let Some(prof) = &args.expert_profile {
-                    let w =
-                        cuda.warm_expert_tier_from_profile(std::path::Path::new(prof), &|l, e| {
-                            // l is already the blk index (warm_expert_tier_from_profile
-                            // converts the profile's 0-based MoE layer to blk index)
-                            let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
-                            Ok((b.as_ptr(), b.len()))
-                        })?;
-                    tracing::info!(warmed = w, "expert tier warmed from the routing profile");
-                }
-            }
-        }
         tracing::info!(
             arch = %config.model.architecture,
             tensors = report.tensors,
@@ -279,42 +311,19 @@ fn main() -> anyhow::Result<()> {
     } else {
         let loader = gguf::GgufLoader::new(&args.model);
         let info = loader.inspect()?;
-        let model = engine_core::registry::build_global(&info.config, "")?;
+        let mut config = info.config.clone();
+        apply_scheduler_overrides(&mut config, &args);
+        let model = engine_core::registry::build_global(&config, "")?;
         let n = loader.load(&info, backend.as_ref())?;
         tracing::info!(arch = %info.config.model.architecture, weights = n, "model loaded from {}", args.model);
         let tokenizer = match &args.tokenizer {
             Some(dir) => llm_tokenizer::Tokenizer::from_hf_dir(dir)?,
             None => llm_tokenizer::Tokenizer::from_gguf(&info.tokenizer, &args.model)?,
         };
-        (info.config.clone(), model, tokenizer)
+        (config, model, tokenizer)
     };
     let secs = t0.elapsed().as_secs_f64();
     tracing::info!(secs, "model loaded from {}", args.model);
-    if let Some(b) = args.kv_blocks {
-        config.scheduler.num_kv_blocks = b;
-    }
-    if let Some(b) = args.block_size {
-        config.scheduler.block_size = b;
-    }
-    if let Some(c) = args.context_len {
-        config.scheduler.context_len = c;
-    } else if let Some(top_k) = config.model.qwen4.as_ref().and_then(|q| q.qsa_top_k) {
-        // the QSA layers attend densely only within the selection budget;
-        // cap the default context so longer prompts are refused at admission
-        config.scheduler.context_len = config.scheduler.context_len.min(top_k);
-    }
-    if let Some(m) = args.max_seqs {
-        config.scheduler.max_num_seqs = m;
-    }
-    if let Some(t) = args.max_batched_tokens {
-        config.scheduler.max_num_batched_tokens = t;
-    }
-    if let Some(t) = args.max_prefill_tokens {
-        config.scheduler.max_prefill_tokens = t;
-    }
-    if let Some(t) = args.chunk_cap {
-        config.scheduler.per_request_chunk_cap = t;
-    }
     if !is_basalt {
         if let Some(dir) = &args.tokenizer {
             tokenizer = llm_tokenizer::Tokenizer::from_hf_dir(dir)?;
@@ -325,11 +334,12 @@ fn main() -> anyhow::Result<()> {
     }
     let tokenizer = Arc::new(tokenizer);
     tracing::info!(
-        "tokenizer: {} tokens, model {:?}, bos {:?} eos {:?}",
+        "tokenizer: {} tokens, model {:?}, bos {:?} eos {:?} think {:?}",
         tokenizer.inner.get_vocab_size(false),
         tokenizer.model_name,
         tokenizer.bos_token_id,
-        tokenizer.eos_token_id
+        tokenizer.eos_token_id,
+        tokenizer.think_token_ids()
     );
     let eos = tokenizer.eos_token_id;
     let spec_k = args.spec.unwrap_or_else(|| {
@@ -339,10 +349,83 @@ fn main() -> anyhow::Result<()> {
             0
         }
     });
+    // Allocate all KV caches (including auxiliary indexer caches) synchronously
+    // before sizing the GPU expert tier or binding HTTP: this ensures the tier
+    // never starves KV allocation and any OOM fails closed at startup.
+    let sched_kv_blocks = config.scheduler.num_kv_blocks;
+    let sched_block_size = config.scheduler.block_size;
+    let sched_context_len = config.scheduler.context_len;
+    let sched_max_seqs = config.scheduler.max_num_seqs;
+    let sched_decode_prefill_tokens = config.scheduler.decode_prefill_tokens;
+    let sched_decode_prefill_interval = config.scheduler.decode_prefill_interval;
+    let engine = engines::HighThroughputEngine::new(config, model, Arc::clone(&backend))
+        .with_context(|| {
+            format!(
+                "engine init failed while allocating KV cache (kv_blocks={sched_kv_blocks}, block_size={sched_block_size}, context_len={sched_context_len})"
+            )
+        })?;
+    tracing::info!(
+        kv_blocks = sched_kv_blocks,
+        block_size = sched_block_size,
+        context_len = sched_context_len,
+        max_seqs = sched_max_seqs,
+        decode_prefill_tokens = sched_decode_prefill_tokens,
+        decode_prefill_interval = sched_decode_prefill_interval,
+        swa_ring = engine.has_swa_ring(),
+        kv_cache_dtype = %args.kv_cache_dtype,
+        "engine initialized (KV caches allocated)"
+    );
+    // Size the GPU expert tier from the remaining VRAM after dense weights and
+    // KV caches are resident, leaving `vram_reserve_mib` for runtime activations.
+    #[cfg(feature = "cuda")]
+    if is_basalt {
+        if let Some(cuda) = cuda_backend.clone() {
+            use engine_core::ComputeBackend as _;
+            let slot_bytes = cuda
+                .weight_shape("blk.1.experts.0.blob")
+                .map(|s| s[1])
+                .unwrap_or(0);
+            if slot_bytes > 0 {
+                let (free, total) = cuda.memory_info()?;
+                tracing::info!(
+                    free_gib = free as f64 / 1073741824.0,
+                    total_gib = total as f64 / 1073741824.0,
+                    slot_bytes,
+                    "gpu memory before the expert tier"
+                );
+                let reserve_bytes = args.vram_reserve_mib * 1048576;
+                if free < reserve_bytes {
+                    tracing::warn!(
+                        free_mib = free / 1048576,
+                        vram_reserve_mib = args.vram_reserve_mib,
+                        "free GPU memory after KV cache is below --vram-reserve-mib; local expert tier will use 0 slots and runtime activations may OOM"
+                    );
+                }
+                let slots = cuda.init_expert_tier(slot_bytes, args.expert_slots, reserve_bytes)?;
+                tracing::info!(
+                    slots,
+                    gib = (slots * slot_bytes) as f64 / 1073741824.0,
+                    "expert tier on the GPU"
+                );
+                if slots > 0 {
+                    if let Some(prof) = &args.expert_profile {
+                        let w = cuda.warm_expert_tier_from_profile(
+                            std::path::Path::new(prof),
+                            &|l, e| {
+                                // l is already the blk index (warm_expert_tier_from_profile
+                                // converts the profile's 0-based MoE layer to blk index)
+                                let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
+                                Ok((b.as_ptr(), b.len()))
+                            },
+                        )?;
+                        tracing::info!(warmed = w, "expert tier warmed from the routing profile");
+                    }
+                }
+            }
+        }
+    }
     let handle = engine_thread::EngineHandle::spawn(
-        config,
-        model,
-        backend,
+        engine,
         eos,
         args.overlap,
         spec_k,
