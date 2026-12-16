@@ -79,12 +79,16 @@ int lk_peer_moe_join(int main_dev, int peer_dev, float * d0_out, int n_elems);
 int lk_add_inplace(float * dst, const float * src, int n);
 /* cuBLAS FP16 Tensor Core quantized GEMM (m > 4) + Prefill MoE streaming TC */
 int lk_gemm_quant_fp16_tc(int dtype, const uint8_t * w_packed, const float * x_f32, float * out_f32, int m, int k, int n);
+int lk_gemm_q8_0_i8_tc_multi(const float * x, const uint8_t * w0, const uint8_t * w1, const uint8_t * w2, const uint8_t * w3,
+                             float * o0, float * o1, float * o2, float * o3,
+                             int n0, int n1, int n2, int n3, int nmat, int m, int k);
 int lk_moe_nvfp4_tc_prefill(const float * x, const void * const * blobs, const uint8_t * is_host,
                             const float * scales, const int * exp_first, const int * exp_len, int n_experts,
                             const int * pair_tokens, const float * pair_weights, int n_pairs,
-                            int hidden, int ffn, float limit, float * out);
-int lk_peer_moe_tc_prefill_prep(int main_dev, int peer_dev, const float * d0_x, int m, int hidden, int zero_peer_out);
-int lk_peer_moe_tc_prefill_exec(int main_dev, int peer_dev, int m, int hidden, int ffn, float limit,
+                            int hidden, int ffn, float limit, int host_pinned, float * out);
+int lk_peer_moe_tc_prefill_prep(int main_dev, int peer_dev, const float * d0_x, const float * h_x_pinned,
+                                int m, int hidden, int zero_peer_out);
+int lk_peer_moe_tc_prefill_exec(int main_dev, int peer_dev, int m, int hidden, int ffn, float limit, int host_pinned,
                                 const void * const * blobs, const uint8_t * is_host,
                                 const float * scales, const int * exp_first, const int * exp_len, int n_experts,
                                 const int * pair_tokens, const float * pair_weights, int n_pairs);
@@ -115,6 +119,11 @@ int lk_hy4_idx_paged_topk(const float * iq, const float * w, const void * pool_f
                           const int * tok_seq, const int * tok_visible, const int * block_tables,
                           int max_blocks, int pools_per_block, int n_tokens, int heads, int idx_dim,
                           int keep_pools, int max_vis, int * out_pools, int * out_counts);
+int lk_hy4_idx_expand_pools_to_cells(const int * pools, const int * pool_counts,
+                                     const int * tok_seq, const int * tok_rank,
+                                     const int * block_tables, int max_blocks, int block_size,
+                                     int kpool, int keep_pools, int max_sel, int n_tokens,
+                                     int * out_cells, int * out_n_sel);
 /* 2-pass exact screened Q8_0 lm_head argmax (for DFly2 drafting) */
 int lk_build_q8_screen2(const uint8_t * w_q8, uint32_t * codes, void * scales_f16, int rows, int cols);
 int lk_q8_screen2_argmax(const float * x, const uint8_t * w_q8, const uint32_t * codes, const void * scales_f16,
@@ -125,6 +134,9 @@ int lk_cuda_init(int device, int * cc_major, int * cc_minor, char * name, int na
 int lk_cuda_memory(int device, size_t * free_bytes, size_t * total_bytes);
 void * lk_cuda_malloc(size_t bytes);
 void lk_cuda_free(void * p);
+void * lk_cuda_malloc_async(size_t bytes);
+void lk_cuda_free_async(void * p);
+void lk_cuda_mempool_trim(void);
 int lk_cuda_memcpy_h2d(void * dst, const void * src, size_t bytes);
 int lk_cuda_memcpy_d2h(void * dst, const void * src, size_t bytes);
 int lk_cuda_memset(void * dst, int value, size_t bytes);

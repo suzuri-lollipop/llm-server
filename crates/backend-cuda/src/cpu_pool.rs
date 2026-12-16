@@ -65,8 +65,11 @@ struct SharedBatch {
     limit: f32,
     gu_row_bytes: usize,
     d_row_bytes: usize,
+    x_q8_row_bytes: usize,
     act_q8_row_bytes: usize,
+    x_host_ptr: usize,
     use_q8: bool,
+    parallel_x_q8: bool,
     p1_chunks: usize,
     p1_inline_q8: bool,
     p2_row_dynamic: bool,
@@ -81,6 +84,9 @@ struct PoolInner {
     host_cpu: Option<usize>,
     generation: AtomicU64,
     all_done_gen: AtomicU64,
+    /// Optional Phase-0 parallel input activation quantization (`total_m > 32`).
+    p0_next: PaddedAtomicUsize,
+    node_p0_done: [PaddedAtomicUsize; 2],
     /// Per-socket cache-line-isolated task & barrier counters (zero cross-socket RMWs!).
     node_p1_next: [PaddedAtomicUsize; 2],
     node_p1_done: [PaddedAtomicUsize; 2],
@@ -144,20 +150,31 @@ impl<'a> CpuJobHandle<'a> {
 
     /// Wait for all NUMA workers to finish Phase 2 and copy the reduced
     /// `[total_m, hidden]` output directly into `dst` (e.g. a pinned H2D buffer).
-    pub fn join_into(mut self, dst: &mut [f32]) {
-        if !self.done {
-            let inner = &self.pool.inner;
-            while inner.all_done_gen.load(Ordering::Acquire) < self.expected_gen {
-                std::hint::spin_loop();
-            }
-            inner.batch_ptr.store(0, Ordering::Release);
+    pub fn join_into(self, dst: &mut [f32]) {
+        let _ = self.join_into_us(dst);
+    }
+
+    /// Like [`Self::join_into`], also returning pure CPU compute duration in microseconds
+    /// measured from dispatch to the last finishing worker (independent of GPU overlap).
+    pub fn join_into_us(mut self, dst: &mut [f32]) -> u64 {
+        if self.done {
+            return 0;
+        }
+        let inner = &self.pool.inner;
+        while inner.all_done_gen.load(Ordering::Acquire) < self.expected_gen {
+            std::hint::spin_loop();
+        }
+        inner.batch_ptr.store(0, Ordering::Release);
+        let us = {
+            let batch = self.pool.scratch.lock().expect("cpu pool scratch");
             if !self.wrote_direct {
-                let batch = self.pool.scratch.lock().expect("cpu pool scratch");
                 dst[..self.total_elems].copy_from_slice(&batch.out_acc[..self.total_elems]);
             }
-            self.done = true;
-            self.pool.active.store(false, Ordering::Release);
-        }
+            batch.finish_us.load(Ordering::Relaxed)
+        };
+        self.done = true;
+        self.pool.active.store(false, Ordering::Release);
+        us
     }
 
     /// Wait for all NUMA workers to finish Phase 2 and return the reduced
@@ -306,6 +323,8 @@ impl NumaExpertPool {
             host_cpu,
             generation: AtomicU64::new(0),
             all_done_gen: AtomicU64::new(0),
+            p0_next: PaddedAtomicUsize::new(0),
+            node_p0_done: [PaddedAtomicUsize::new(0), PaddedAtomicUsize::new(0)],
             node_p1_next: [PaddedAtomicUsize::new(0), PaddedAtomicUsize::new(0)],
             node_p1_done: [PaddedAtomicUsize::new(0), PaddedAtomicUsize::new(0)],
             node_p1_q8_next: [PaddedAtomicUsize::new(0), PaddedAtomicUsize::new(0)],
@@ -362,8 +381,11 @@ impl NumaExpertPool {
                 limit: 0.0,
                 gu_row_bytes: 0,
                 d_row_bytes: 0,
+                x_q8_row_bytes: 0,
                 act_q8_row_bytes: 0,
+                x_host_ptr: 0,
                 use_q8: false,
+                parallel_x_q8: false,
                 p1_chunks: 1,
                 p1_inline_q8: true,
                 p2_row_dynamic: false,
@@ -491,17 +513,25 @@ impl NumaExpertPool {
             }
             if use_q8 {
                 let x_q8_stride = (hidden / 64) * kernels_c::NVFP4_Q8_BLOCK_BYTES;
+                batch.x_q8_row_bytes = x_q8_stride;
                 let need_xq = total_m * x_q8_stride;
                 if batch.all_x_q8.len() < need_xq {
                     batch.all_x_q8.resize(need_xq, 0);
                 }
-                for t in 0..total_m {
-                    unsafe {
-                        kernels_c::nvfp4_quant_act(
-                            x_host.as_ptr().add(t * hidden),
-                            batch.all_x_q8.as_mut_ptr().add(t * x_q8_stride),
-                            hidden,
-                        );
+                // For large sync batches (`total_m > 32`, `x_host` borrowed for the entire
+                // handle lifetime), offload `nvfp4_quant_act` to the NUMA workers in Phase 0.
+                let par_q8 = total_m > 32 && !wrote_direct;
+                batch.parallel_x_q8 = par_q8;
+                batch.x_host_ptr = if par_q8 { x_host.as_ptr() as usize } else { 0 };
+                if !par_q8 {
+                    for t in 0..total_m {
+                        unsafe {
+                            kernels_c::nvfp4_quant_act(
+                                x_host.as_ptr().add(t * hidden),
+                                batch.all_x_q8.as_mut_ptr().add(t * x_q8_stride),
+                                hidden,
+                            );
+                        }
                     }
                 }
                 let xq_base = batch.all_x_q8.as_ptr() as usize;
@@ -565,6 +595,9 @@ impl NumaExpertPool {
                     total_pairs += m;
                 }
                 batch.act_q8_row_bytes = 0;
+                batch.x_q8_row_bytes = 0;
+                batch.parallel_x_q8 = false;
+                batch.x_host_ptr = 0;
             }
             let need_act = total_pairs * ffn;
             if batch.act_buf.len() < need_act {
@@ -623,10 +656,10 @@ impl NumaExpertPool {
                 batch.p1_inline_q8 = false;
             }
 
-            // Disjoint 16-row dynamic Phase 2 (`total_m <= 16`):
+            // Disjoint 16-row dynamic Phase 2 (all `total_m`):
             // Each task owns 16 output rows (64 bytes = 1 cache line, zero false
-            // sharing) across all jobs, writing directly into `out_base` in L1
-            // with ZERO `p2_scratch`, ZERO intermediate barrier, and ZERO 20-way reduction!
+            // sharing) across all jobs, writing directly into `out_base` with
+            // zero intermediate barrier and dynamic work-stealing across all cores!
             let p2_span0 = if self.inner.split_mode {
                 hidden / 2
             } else {
@@ -637,13 +670,15 @@ impl NumaExpertPool {
             } else {
                 hidden
             };
-            batch.p2_row_dynamic = total_m <= 16
-                && p2_span0 >= 16
+            batch.p2_row_dynamic = p2_span0 >= 16
                 && p2_span0.is_multiple_of(16)
                 && p2_span1 >= 16
                 && p2_span1.is_multiple_of(16);
 
             let raw_ptr = (&**batch as *const SharedBatch) as usize;
+            self.inner.p0_next.0.store(0, Ordering::Relaxed);
+            self.inner.node_p0_done[0].0.store(0, Ordering::Relaxed);
+            self.inner.node_p0_done[1].0.store(0, Ordering::Relaxed);
             self.inner.node_p1_next[0].0.store(0, Ordering::Relaxed);
             self.inner.node_p1_next[1].0.store(0, Ordering::Relaxed);
             self.inner.node_p1_done[0].0.store(0, Ordering::Relaxed);
@@ -855,6 +890,35 @@ fn worker_loop(
         let use_q8 = batch.use_q8;
         let act_q8_row = batch.act_q8_row_bytes;
 
+        // Optional Phase 0: parallel input activation quantization (`total_m > 32`).
+        if batch.parallel_x_q8 {
+            let x_src = batch.x_host_ptr as *const f32;
+            let x_q8_dst = batch.all_x_q8.as_ptr() as *mut u8;
+            let x_q8_stride = batch.x_q8_row_bytes;
+            loop {
+                let t = inner.p0_next.0.fetch_add(1, Ordering::Relaxed);
+                if t >= total_m {
+                    break;
+                }
+                unsafe {
+                    kernels_c::nvfp4_quant_act(
+                        x_src.add(t * hidden),
+                        x_q8_dst.add(t * x_q8_stride),
+                        hidden,
+                    );
+                }
+            }
+            inner.node_p0_done[side].0.fetch_add(1, Ordering::AcqRel);
+            while inner.node_p0_done[side].0.load(Ordering::Acquire) < side_total {
+                std::hint::spin_loop();
+            }
+            if other_total > 0 {
+                while inner.node_p0_done[other_side].0.load(Ordering::Acquire) < other_total {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
         // Phase 1: dynamic per-NUMA-node work-stealing over cache-line aligned
         // `(job, chunk)` tasks in this socket's local half of `gate` & `up`.
         let (p1_base, p1_span) = node_span(ffn, side, split_mode);
@@ -967,19 +1031,32 @@ fn worker_loop(
 
         // Phase 2: down projection on this socket's local half of `down`.
         if batch.p2_row_dynamic {
-            const CHUNK: usize = 16;
             let (p2_base, p2_span) = node_span(hidden, side, split_mode);
-            let n_chunks = p2_span / CHUNK;
-            let mut local = [0.0f32; 16 * CHUNK];
-            let local_elems = total_m * CHUNK;
+            // Use 8-row chunks when 16-row chunks leave a steep wave tail on this socket
+            // (e.g. 768 / 16 = 48 chunks on 20 cores = 2.4 -> 3 waves, wasting 25% of Phase 2;
+            //  768 / 8 = 96 chunks on 20 cores = 4.8 -> 5 waves = 4% tail + 16 KB L1D-hot `local_out`!).
+            let chunk = if p2_span.is_multiple_of(8)
+                && side_total > 0
+                && !(p2_span / 16).is_multiple_of(side_total)
+                && p2_span / 8 >= side_total * 2
+            {
+                8usize
+            } else {
+                16usize
+            };
+            let n_chunks = p2_span / chunk;
+            let local_elems = total_m * chunk;
+            if local_out.len() < local_elems {
+                local_out.resize(local_elems, 0.0);
+            }
+            let local_ptr = local_out.as_mut_ptr();
             loop {
                 let c = inner.node_p2_next[side].0.fetch_add(1, Ordering::Relaxed);
                 if c >= n_chunks {
                     break;
                 }
-                let r0 = p2_base + c * CHUNK;
-                local[..local_elems].fill(0.0);
-                let local_ptr = local.as_mut_ptr();
+                let r0 = p2_base + c * chunk;
+                local_out[..local_elems].fill(0.0);
                 for job in &batch.jobs {
                     let down_ptr = unsafe { (job.blob_ptr as *const u8).add(2 * gu_bytes) };
                     let w_ptr = unsafe { all_wts.add(job.pair_offset) };
@@ -995,9 +1072,9 @@ fn worker_loop(
                                 act_q8_mat,
                                 job.pair_len,
                                 ffn,
-                                CHUNK,
+                                chunk,
                                 0,
-                                CHUNK,
+                                chunk,
                                 t_ptr,
                                 local_ptr,
                             );
@@ -1012,9 +1089,9 @@ fn worker_loop(
                                 act_mat,
                                 job.pair_len,
                                 ffn,
-                                CHUNK,
+                                chunk,
                                 0,
-                                CHUNK,
+                                chunk,
                                 t_ptr,
                                 local_ptr,
                             );
@@ -1024,9 +1101,9 @@ fn worker_loop(
                 for t in 0..total_m {
                     unsafe {
                         std::ptr::copy_nonoverlapping(
-                            local_ptr.add(t * CHUNK),
+                            local_ptr.add(t * chunk),
                             out_base.add(t * hidden + r0),
-                            CHUNK,
+                            chunk,
                         );
                     }
                 }

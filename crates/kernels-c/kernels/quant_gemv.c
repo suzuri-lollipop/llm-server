@@ -1339,16 +1339,18 @@ void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
         }
     } else {
         float gv[8], uv[8];
-        for (int c = 0; c < m; c += 8) {
-            int mc = (m - c < 8) ? (m - c) : 8;
-            const lk_q8_act64_t * const * xsub = xqs + c;
-            for (int j = row_start; j < row_end; ++j) {
-                const uint8_t * rg = gate + (size_t) j * stride;
-                const uint8_t * ru = up + (size_t) j * stride;
-                if (j + 1 < row_end) {
-                    _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
-                    _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
-                }
+        for (int j = row_start; j < row_end; ++j) {
+            const uint8_t * rg = gate + (size_t) j * stride;
+            const uint8_t * ru = up + (size_t) j * stride;
+            if (j + 1 < row_end) {
+                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+            }
+            // Row-outer / 8-token-inner keeps each 864-byte NVFP4 weight row
+            // 100% L1D-hot across all token chunks when m > 8 (zero RAM reloads!).
+            for (int c = 0; c < m; c += 8) {
+                int mc = (m - c < 8) ? (m - c) : 8;
+                const lk_q8_act64_t * const * xsub = xqs + c;
                 nvfp4_q8_dot_1r_m(rg, xsub, mc, nb, gv);
                 nvfp4_q8_dot_1r_m(ru, xsub, mc, nb, uv);
                 for (int t = 0; t < mc; ++t) {
@@ -1471,12 +1473,13 @@ void lk_nvfp4_down_rows_q8(const uint8_t * down, float s_down,
     }
     const lk_q8_act64_t * ptrs[8];
     float dv[8];
-    for (int c = 0; c < m; c += 8) {
-        int mc = (m - c < 8) ? (m - c) : 8;
-        for (int t = 0; t < mc; ++t) ptrs[t] = act_base + (size_t) (c + t) * nb;
-        for (int i = row_start; i < row_end; ++i) {
-            const uint8_t * rd = down + (size_t) i * stride;
-            if (i + 1 < row_end) _mm_prefetch((const char *) (rd + stride), _MM_HINT_T0);
+    for (int i = row_start; i < row_end; ++i) {
+        const uint8_t * rd = down + (size_t) i * stride;
+        if (i + 1 < row_end) _mm_prefetch((const char *) (rd + stride), _MM_HINT_T0);
+        // Row-outer / 8-token-inner keeps each down weight row 100% L1D-hot for m > 8!
+        for (int c = 0; c < m; c += 8) {
+            int mc = (m - c < 8) ? (m - c) : 8;
+            for (int t = 0; t < mc; ++t) ptrs[t] = act_base + (size_t) (c + t) * nb;
             nvfp4_q8_dot_1r_m(rd, ptrs, mc, nb, dv);
             for (int t = 0; t < mc; ++t) {
                 out_acc[(size_t) tok_idx[c + t] * hidden + i] += dv[t] * s_down * weights[c + t];

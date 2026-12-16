@@ -435,9 +435,9 @@ impl HighThroughputEngine {
         if !self.spec_active() {
             return Ok((draft_map, meta_map));
         }
-        // Skip drafting when prefill work will actually piggyback onto this step;
-        // on decode-only pacing steps (`!next_step_allows_piggyback_prefill()`),
-        // keep speculative drafting active!
+        // Skip MTP drafting on piggyback prefill steps (keeps Qwen4 recurrent/graph path
+        // untouched), while allowing Hy4 DFly2 + SuffixDrafter to ride on mixed decode+prefill
+        // steps where prefill already pays the MoE expert read cost (`LK_NO_MIXED_SPEC=1` disables).
         let any_prefill = (!self.scheduler.waiting.is_empty()
             || self
                 .scheduler
@@ -445,7 +445,7 @@ impl HighThroughputEngine {
                 .iter()
                 .any(|e| !e.seq.is_finished() && e.seq.remaining_prefill_tokens() > 0))
             && self.scheduler.next_step_allows_piggyback_prefill();
-        if any_prefill {
+        if any_prefill && (!self.dfly_active() || std::env::var_os("LK_NO_MIXED_SPEC").is_some()) {
             return Ok((draft_map, meta_map));
         }
         if self.mtp_active() {
@@ -1289,6 +1289,7 @@ impl HighThroughputEngine {
                 let mut keep_rows: Vec<(u64, usize)> = Vec::new();
                 let mut verify_commits: Vec<(u64, usize, usize)> = Vec::new();
                 let mut seq_accepted: Vec<usize> = vec![0; out.scheduled.len()];
+                let has_prefill = out.scheduled.iter().any(|s| !s.is_decode);
                 for (seq_i, s) in out.scheduled.iter().enumerate() {
                     if !s.emits {
                         committed.push(Vec::new());
@@ -1298,7 +1299,11 @@ impl HighThroughputEngine {
                     if s.spec_drafts.is_empty() {
                         committed.push(vec![sampled_ids[r0]]);
                         keep_rows.push((s.request_id, r0));
-                        if s.is_decode && draft_batch_size == 0 && out.scheduled.len() == 1 {
+                        if s.is_decode
+                            && !has_prefill
+                            && draft_batch_size == 0
+                            && out.scheduled.len() == 1
+                        {
                             // Record baseline 1-token round cost for DraftPolicy.
                             if params[seq_i].temperature <= 0.0 {
                                 self.draft_policy_greedy.observe(&[], 0, round_ms);
@@ -1349,7 +1354,10 @@ impl HighThroughputEngine {
                                 }
                             }
                             if draft_batch_size == 1 && !meta.dfly_confs.is_empty() {
-                                pol.observe(&meta.dfly_confs, accepted.min(n_dfly), round_ms);
+                                // On mixed decode+prefill steps pass 0.0 ms so confidence
+                                // bins update without polluting decode-only latency costs.
+                                let obs_ms = if has_prefill { 0.0 } else { round_ms };
+                                pol.observe(&meta.dfly_confs, accepted.min(n_dfly), obs_ms);
                             }
                         }
                         committed.push(toks);

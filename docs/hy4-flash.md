@@ -73,11 +73,10 @@ Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NV
 
 | 項目 | 従来 (lossless / tail-skip 8) | **最適化後 (lossless)** | **最適化後 (`--route-tail-skip 8`)** |
 | :-- | :-- | :-- | :-- |
-| decode, 1 ストリーム (**262k + `--kv int8`**) | — | — | **53.62 tok/s** (262k int8 MLA KV 最適化後; 4,657 tok live sparse decode **~45.8 tok/s**; コールド HTTP 初回 128 tok ~42.7 tok/s, accept 60–63%, tier hit 82.2%) |
-| decode, 1 ストリーム (8k FP32 KV, 128 tok 平均) | 26.5 tok/s / ~27.6 tok/s | **39.8 tok/s** (36.7–42.9, **+50%**) | **48.0 tok/s** (45.7–50.3, **+74%**) |
-| decode, 4 ストリーム (4×96 tok) | 集計 35.1 tok/s (9.8/req) | **集計 60.5 tok/s** (17.1/req, **+72%**) | **集計 77.7 tok/s** (22.2/req, **+121%**) |
-| decode, 8 ストリーム (8×96 tok) | 集計 61.5 tok/s (8.2/req) / 77.6 | **集計 93.7 tok/s** (12.8/req, **+52%**) | **集計 123.6 tok/s** (17.3/req, **+59%**) |
-| TTFT (プロンプト 39–40 tok) | ~800 ms | **358–393 ms** | **364–438 ms** |
+| decode, 1 ストリーム (**262k + `--kv int8`**) | — | — | **53.62 tok/s** (262k int8 MLA KV 最適化後; 4,657 tok live sparse decode **~45.8 tok/s**; コールド HTTP 初回 128 tok ~49.9 tok/s, Paris greedy **62.7 tok/s**) |
+| **decode 同居 prefill (1,277 tok piggyback, 262k + `--kv int8`)** | Stream A **5.82 tok/s** (ITL mean 284.8 / p95 334.9 ms), Stream B TTFT 22.72 s (**56.2 tok/s**) | — | Stream A **14.12 tok/s (+143%)**, ITL **203.1 / p95 238.1 ms**, Stream B TTFT 16.32 s (**78.3 tok/s, +39%**) |
+| **単独長文 prefill (1k / 4k / 10k / 21k tok, 262k + `--kv int8`)** | 1k: **88.7 tok/s** (14.66 s) / 4k: **84.0 tok/s** (59.62 s) | — | 1k: **293.6 tok/s (3.31×, 4.43 s)** / 4k: **283.5 tok/s (3.38×, 17.66 s)** / 10.6k: **286.9 tok/s** / 21.1k: **286.4 tok/s** (フラットスケーリング) |
+| TTFT (短文プロンプト 37 tok / 28 tok) | 725.3 ms / 1,896 ms | **358–393 ms** | **272.5 ms (-62%)** / **491.5 ms (-74%)** |
 | DFly2 ドラフト時間 (B=1 / B=4) | ~9.4 ms / — | **3.5–4.1 ms** (B=1) / **8.3 ms** (B=4) | 同左 |
 | サーバ起動時間 (profile warm 込) | ~30 s | **16–25 s** | **16–25 s** |
 | プロンプト到着時の既存ストリーム | decode 優先 + chunked prefill で停止しない。decode 同居時の piggyback prefill は `--decode-prefill-tokens` (`--host-experts` 既定 16、通常 256) と `--decode-prefill-interval` (既定 1、2 以上で decode 専用ステップに DFly2 維持) で分離制御、単独 prefill は full chunk | 同左 | 同左 |
@@ -93,6 +92,22 @@ Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NV
    * 低優先ストリーム上のゼロ PCIe `cp.async.bulk.prefetch.L2.global` (`k_l2_prefetch_bulk`, 16 MiB) で GPU0 の CPU 待ち時間に次層 attention 重みを 48 MiB L2 へ先読み（`LK_NO_L2_PREFETCH=1` で無効化可能）。
 5. **DFly2 2-bit Lloyd-Max `__dp4a` スクリーニング `argmax_linear` + 校正済み `DraftPolicy`**: 2-bit 索引で 1,024 候補へ絞り厳密 Q8_0 再スコア（2.7× 高速化、厳密 argmax 一致）。`DraftPolicy` に非均一高信頼度ビン・コールドスパイク耐性・古い窓の減衰・`effective_max_k` による動的 DFly2 ブロック幅縮小を導入。
 6. **262,144 コンテキスト + grouped-64 symmetric INT8 MLA KV (`--kv int8`) + SWA テールスナップショット + ハイブリッド最適化統合**: MLA 576 要素行を 64 要素グループ単位で対称 int8 量子化し、262k コンテキスト分の KV プールを ~2.23 GiB に圧縮（SWA 30 層リング KV バッファ + 128-bit prefix hash テールスナップショットでマルチターン Prefix Cache を維持、FP16 ページ化 sparse indexer プールを起動時先行確保、exact-BF16 ルーター、ホスト常駐 `token_embd`、層別初期ヒート、mapped pinned route doorbell + ゼロコピー CPU MoE doorbell リング、3-gram `SuffixDrafter`、`--pin-experts` 時デュアル GPU decode PCIe ハイブリッド分散をすべて統合）。単体 decode **53.62 tok/s** (`--route-tail-skip 8`)、4,657 トークンの live sparse-indexed decode で **~45.8 tok/s** を達成。HTTP スモークテスト (`/health`, `/v1/chat/completions`, `/v1/messages`, stream true/false) すべて通過。
+7. **Hy4-flash Prefill 総合最適化 (2026-12-16、decode 同居 / 1k–21k 長文 / 短文 TTFT すべて実パック検証・Basalt 同条件比較済み)**:
+   * **Stream-ordered async alloc/free (`> 8 MiB`) + pool-trim 保護**: `cudaMallocAsync`/`cudaFreeAsync` により prefill チャンクごとの同期 `cudaFree` ストールを根絶し、生 `cudaMalloc` 確保時は `lk_malloc_trim` (`cudaMemPoolTrimTo`) でプール枯渇 OOM を防止。
+   * **`hy4_ffn_fused` の `m ≤ 16` 段差撤廃 + 動的 CPU/Dual-GPU 非対称ロードバランシング + 8-slot 先行プリステージ**: 全 `e ≤ TIER_GRID_EXPERTS` でゼロアロケーション分類・2ロック batch LRU・`m ≤ 64` ゼロコピー doorbell・L2 プリフェッチを共通化。`DecodeSplitTracker` に prefill 専用 CPU EMA 較正と GPU0/GPU1 常駐 TC 非対称負荷の最小最大配分を追加（`m ≤ 64` は 100% NUMA CPU 側で処理、`m > 64` は最重 miss を Dual-GPU PCIe TC へ配分）。`run_tc_prefill_pipeline` は `[gate; up]` 融合 + `N_SLOTS = 8` 先行ステージング（`--pin-experts` 時は `dev_list` 起動前に DMA 開始、未ピン時は AVX2 非一時ストア `fast_stage_memcpy_nt`）を実装。GPU1 `peer_reserve` を 512 MiB に独立化（GPU0 の 2 GiB 予約継承を解消し +170 常駐スロット復帰）。
+   * **decode 同居ステップでの DFly2 投機維持 + Q8_0 / BF16 / MLA Tensor Core 拡張**: 混在ステップでも DFly2 ドラフトを許可 (`LK_NO_MIXED_SPEC=1`)。`9 ≤ m ≤ 32` に直接 Q8_0 INT8 Tensor Core GEMM (`k_gemm_q8_0_i8_tc`, `mma.sync.m16n8k32`, `LK_NO_Q8_I8_TC=1`)、`m ≥ 9` の BF16 ルーター射影に cuBLAS BF16 Tensor Core GEMM（4k チャンクの 512 回 GEMV ループ ~770 ms → ~4 ms）、Q8_0/NVFP4/MLA TC 閾値最適化、`TC_{W,X}_MAX_HALFS` 32 MiB 拡張、Layer-41 最終層早期 row gather を実装。
+   * **Blackwell Tensor Core FlashMLA-Prefill (`<BQ, HG>`) + TC Q16 スパースインデクサー + サブチャンク化**:
+     * `k_mla_attention_i8_tc_mh16<4, 1>`（密/SWA 4 クエリ共有 KV）および `<1, 4>` / `<1, 2>`（64/32 head 疎・混在 Split-K で全 head が 1 つの `sm_kv` タイルを共有し KV 帯域・INT8 逆量子化を 4×/2× 削減、`LK_NO_MLA_TC=1`）。
+     * `k_hy4_idx_paged_score_tc_q16`（16 クエリ×64 キー Tensor Core スパースインデクサー）+ `k_hy4_idx_expand_pools_to_cells`（GPU 常駐セル展開）。
+     * `attention` (`T > 1536` 時 1024 分割、`T ≤ 1536` 単一パス) / `engram` (512 分割) のサブチャンク化により、単独 prefill の既定チャンクを未ピン **2,048** / `--pin-experts` **4,096** へ拡大しつつピーク VRAM を 2 GiB 予約枠内に収容。`k_dequant_nvfp4_to_fp16` も Blackwell `cvt.rn.f16x2.e2m1x2` 128B コアレス書き込み化。
+   * **CPU NVFP4 カーネル L1D 最適化 + Phase-2 8行チャンク化**: `quant_gemv.c` の `m > 8` ループ順序を row-outer 化して 864B 重み行の L1D 常駐を維持し、`cpu_pool.rs` の Phase-2 動的チャンクを 8 行化して端数ロスを 25% → 4% へ削減。
+   * **実測改善 (`base` → 現行、262k + `--kv int8` + `--route-tail-skip 8` + `--host-experts` + `--cpu-experts`、同実機 Basalt `--kv fp8` 比較)**:
+     * **短文 TTFT (37 tok)** / 起動時間: `base` **725.3 ms** → 未ピン **314.7 ms (起動 20.0 s)** / `--pin-experts` **304–308 ms (起動 25.1 s)**（Basalt **829.1 ms / 起動 47.4 s** に対し **2.7× 高速・起動約 2× 高速**）。
+     * **単独 prefill (`--pin-experts` 既定 `T=4096`)**: 1k (1,301 tok) **88.7 → 701.5 tok/s (7.91×、Basalt `381.1` の 1.84×)**、4k (5,006 tok) **84.0 → 795–833 tok/s (9.5–9.9×)**、10.8k **863–879 tok/s**、21.6k **857.7 tok/s**（`--max-prefill-tokens 8192 --vram-reserve-mib 3200` で単一 8k チャンク **1,012.6 tok/s**、4k **853.9 tok/s** / 10.8k **930.2 tok/s**）。未ピン既定 (`T=2048`) でも 1k **451.8 tok/s**（Basalt 超え）/ 4k **456.5 tok/s (5.43×)**。
+     * **decode 同居時 prefill (1,277 tok Stream B 到着中、Stream A 稼働)**:
+       * 既定 (`--decode-prefill-tokens 16 --decode-prefill-interval 1`): Stream A **5.82 → 12.45 tok/s** / ITL p95 **334.9 → 234.9 ms**（未ピン **227.1 ms**）/ Stream B **22.72 → 16.33–16.78 s**（完全無停止・低遅延最優先）。
+       * バランス (`--decode-prefill-tokens 128 --decode-prefill-interval 2`): Stream B **5.96 s (214.2 tok/s)** / Stream A 窓内 **8.50 tok/s** (最大停止 576 ms、全体 **26.56 tok/s**)。
+       * 高速混在 (`--decode-prefill-tokens 256 --decode-prefill-interval 4`): Stream B **4.22 s (302.7 tok/s、5.39× 高速化)** / Stream A 窓内 **10.12 tok/s** (平均 round ITL **243.7 ms**、最大 728 ms、全体 **32.52 tok/s**) — Basalt の **3.4 秒完全フリーズ (窓内 1.97 tok/s)** なしで肉薄する TTFT を両立。
 
 ### 検証ゲート
 
@@ -133,6 +148,6 @@ cargo build --release -p server --features cuda
 
 * vision (`vision/mmproj`) は読み込まない (DFly2 ドラフターは対応済み)。
 * KV は grouped-64 int8 (`--kv int8`) / FP16 / FP32 に対応済み（Basalt の `--kv fp8` 相当の FP8 KV は未実装）。
-* `--max-context` 1M は KV プール次第。indexer の選択はホスト側 (Rust、並列) で、prefill が長いとボトルネックになる。
+* `--max-context` 1M は KV プール次第。CUDA では sparse indexer のプール更新・TC Q16 スコアリング・top-k・セル展開まで GPU 常駐化済み（21.6k prefill で **857.7 tok/s** 維持）。
 * ルーティングの softmax モード (`expert_gating_func = 1`) は実装済みだが実パックでは未検証。
 * compute peer は P2P が有効な 2 GPU 構成で動作。単一 GPU / P2P 不可の場合は自動的にローカルティアへフォールバック。

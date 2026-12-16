@@ -169,8 +169,27 @@ fn apply_scheduler_overrides(
     } else if args.host_experts {
         // Host-offloaded MoE (e.g. Hy4-flash) stalls active decode for 1-2 s
         // under a 256-token piggyback chunk; default to 16 tokens so mixed
-        // steps stay responsive while standalone prefill keeps full chunks.
+        // steps stay responsive while standalone prefill uses large chunks
+        // (amortizing the 78 GiB non-resident experts across 2,048 tokens!).
         config.scheduler.decode_prefill_tokens = config.scheduler.decode_prefill_tokens.min(16);
+    }
+    if config.model.hy4.is_some() && args.host_experts {
+        // With --pin-experts, PCIe DMA runs at full zero-copy speed so a
+        // 4,096-token solo chunk halves host MoE weight scans vs 2,048 while
+        // sub-chunked attention/engram keep peak VRAM bounded.
+        let solo_chunk = if args.pin_experts { 4096 } else { 2048 };
+        if args.max_prefill_tokens.is_none() {
+            config.scheduler.max_prefill_tokens =
+                config.scheduler.max_prefill_tokens.max(solo_chunk);
+        }
+        if args.chunk_cap.is_none() {
+            config.scheduler.per_request_chunk_cap =
+                config.scheduler.per_request_chunk_cap.max(solo_chunk);
+        }
+        if args.max_batched_tokens.is_none() {
+            config.scheduler.max_num_batched_tokens =
+                config.scheduler.max_num_batched_tokens.max(solo_chunk);
+        }
     }
     if let Some(iv) = args.decode_prefill_interval {
         config.scheduler.decode_prefill_interval = iv.max(1);
@@ -418,7 +437,13 @@ fn main() -> anyhow::Result<()> {
                 .map(|s| s[1])
                 .unwrap_or(0);
             if slot_bytes > 0 {
-                let reserve_bytes = (args.vram_reserve_mib.max(960)) * 1048576;
+                let min_reserve_mib =
+                    if config.model.hy4.is_some() && config.scheduler.max_prefill_tokens >= 2048 {
+                        2048usize
+                    } else {
+                        960usize
+                    };
+                let reserve_bytes = (args.vram_reserve_mib.max(min_reserve_mib)) * 1048576;
                 let (free, total) = cuda.memory_info()?;
                 tracing::info!(
                     free_gib = free as f64 / 1073741824.0,

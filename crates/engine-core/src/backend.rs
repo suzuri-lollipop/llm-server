@@ -272,6 +272,38 @@ pub trait ComputeBackend: Send + Sync {
     /// compute the vocabulary projection only for the positions that emit.
     fn gather_rows(&self, input: &TensorHandle, rows: &[u32]) -> Result<TensorHandle>;
 
+    /// Slice contiguous rows `[start .. start + count)` from a 2-D tensor -> `[count, cols]`.
+    fn slice_rows(&self, input: &TensorHandle, start: usize, count: usize) -> Result<TensorHandle> {
+        let rows: Vec<u32> = (start..start + count).map(|r| r as u32).collect();
+        self.gather_rows(input, &rows)
+    }
+
+    /// Concatenate 2-D tensors along the row axis -> `[sum(rows), cols]`.
+    fn concat_rows(&self, parts: &[&TensorHandle]) -> Result<TensorHandle> {
+        if parts.is_empty() {
+            return Err(crate::EngineError::InvalidArgument(
+                "concat_rows: empty".into(),
+            ));
+        }
+        if parts.len() == 1 {
+            return Ok(parts[0].clone());
+        }
+        let cols = parts[0].shape()[1];
+        let mut total_rows = 0usize;
+        let mut out = Vec::new();
+        for p in parts {
+            let (r, c) = p.try_dims2("concat_rows")?;
+            if c != cols {
+                return Err(crate::EngineError::InvalidArgument(format!(
+                    "concat_rows: col mismatch {c} vs {cols}"
+                )));
+            }
+            total_rows += r;
+            out.extend_from_slice(&self.get_floats(p)?);
+        }
+        self.host_tensor(total_rows, cols, out)
+    }
+
     /// `silu(x)` element-wise.
     fn silu(&self, x: &TensorHandle) -> Result<TensorHandle>;
 
@@ -1236,6 +1268,28 @@ pub trait ComputeBackend: Send + Sync {
         _idx_dim: usize,
         _keep_pools: usize,
     ) -> Result<Option<Vec<Vec<usize>>>> {
+        Ok(None)
+    }
+
+    /// GPU-resident paged indexer top-K selection + physical KV cell expansion on device.
+    /// Stages `(d_sel, d_nsel, max_sel)` internally for the immediately following
+    /// `mla_block`/`mla_attention` call on `layer_prefix` (zero D2H/H2D round-trip during
+    /// prefill). When `export_rows` is `Some(rows)`, copies back ONLY those rows' cell lists
+    /// for DFly2 reuse. Returns `Ok(None)` when not supported.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_indexer_paged_select_device(
+        &self,
+        _layer_prefix: &str,
+        _iq: &TensorHandle,
+        _w: &TensorHandle,
+        _ctx: &ForwardContext,
+        _kpool: usize,
+        _heads: usize,
+        _idx_dim: usize,
+        _keep_pools: usize,
+        _max_sel: usize,
+        _export_rows: Option<&[u32]>,
+    ) -> Result<Option<Vec<Vec<i32>>>> {
         Ok(None)
     }
 

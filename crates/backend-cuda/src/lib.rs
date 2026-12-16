@@ -36,6 +36,9 @@ mod ffi {
         pub fn lk_cuda_memory(device: i32, free: *mut usize, total: *mut usize) -> i32;
         pub fn lk_cuda_malloc(bytes: usize) -> *mut c_void;
         pub fn lk_cuda_free(p: *mut c_void);
+        pub fn lk_cuda_malloc_async(bytes: usize) -> *mut c_void;
+        pub fn lk_cuda_free_async(p: *mut c_void);
+        pub fn lk_cuda_mempool_trim();
         pub fn lk_cuda_memcpy_h2d(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn lk_cuda_memcpy_d2h(dst: *mut c_void, src: *const c_void, bytes: usize) -> i32;
         pub fn lk_cuda_memset(dst: *mut c_void, value: i32, bytes: usize) -> i32;
@@ -1171,6 +1174,24 @@ mod ffi {
             k: i32,
             n: i32,
         ) -> i32;
+        pub fn lk_gemm_q8_0_i8_tc_multi(
+            x: *const f32,
+            w0: *const u8,
+            w1: *const u8,
+            w2: *const u8,
+            w3: *const u8,
+            o0: *mut f32,
+            o1: *mut f32,
+            o2: *mut f32,
+            o3: *mut f32,
+            n0: i32,
+            n1: i32,
+            n2: i32,
+            n3: i32,
+            nmat: i32,
+            m: i32,
+            k: i32,
+        ) -> i32;
         pub fn lk_moe_nvfp4_tc_prefill(
             x: *const f32,
             blobs: *const *const c_void,
@@ -1185,12 +1206,14 @@ mod ffi {
             hidden: i32,
             ffn: i32,
             limit: f32,
+            host_pinned: i32,
             out: *mut f32,
         ) -> i32;
         pub fn lk_peer_moe_tc_prefill_prep(
             main_dev: i32,
             peer_dev: i32,
             d0_x: *const f32,
+            h_x_pinned: *const f32,
             m: i32,
             hidden: i32,
             zero_peer_out: i32,
@@ -1202,6 +1225,7 @@ mod ffi {
             hidden: i32,
             ffn: i32,
             limit: f32,
+            host_pinned: i32,
             blobs: *const *const c_void,
             is_host: *const u8,
             scales: *const f32,
@@ -1349,6 +1373,21 @@ mod ffi {
             out_pools: *mut i32,
             out_counts: *mut i32,
         ) -> i32;
+        pub fn lk_hy4_idx_expand_pools_to_cells(
+            pools: *const i32,
+            pool_counts: *const i32,
+            tok_seq: *const i32,
+            tok_rank: *const i32,
+            block_tables: *const i32,
+            max_blocks: i32,
+            block_size: i32,
+            kpool: i32,
+            keep_pools: i32,
+            max_sel: i32,
+            n_tokens: i32,
+            out_cells: *mut i32,
+            out_n_sel: *mut i32,
+        ) -> i32;
         pub fn lk_dfly_build_block(
             slot0: *const f32,
             mask_emb: *const f32,
@@ -1473,6 +1512,11 @@ mod ffi {
         std::ptr::null_mut()
     }
     pub fn lk_cuda_free(_: *mut c_void) {}
+    pub fn lk_cuda_malloc_async(_: usize) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    pub fn lk_cuda_free_async(_: *mut c_void) {}
+    pub fn lk_cuda_mempool_trim() {}
     pub fn lk_cuda_memcpy_h2d(_: *mut c_void, _: *const c_void, _: usize) -> i32 {
         -1
     }
@@ -2768,6 +2812,27 @@ mod ffi {
         -1
     }
     #[allow(clippy::too_many_arguments)]
+    pub fn lk_gemm_q8_0_i8_tc_multi(
+        _: *const f32,
+        _: *const u8,
+        _: *const u8,
+        _: *const u8,
+        _: *const u8,
+        _: *mut f32,
+        _: *mut f32,
+        _: *mut f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
     pub fn lk_moe_nvfp4_tc_prefill(
         _: *const f32,
         _: *const *const c_void,
@@ -2782,13 +2847,16 @@ mod ffi {
         _: i32,
         _: i32,
         _: f32,
+        _: i32,
         _: *mut f32,
     ) -> i32 {
         -1
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn lk_peer_moe_tc_prefill_prep(
         _: i32,
         _: i32,
+        _: *const f32,
         _: *const f32,
         _: i32,
         _: i32,
@@ -2804,6 +2872,7 @@ mod ffi {
         _: i32,
         _: i32,
         _: f32,
+        _: i32,
         _: *const *const c_void,
         _: *const u8,
         _: *const f32,
@@ -2968,6 +3037,24 @@ mod ffi {
         _: *const i32,
         _: *const i32,
         _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: *mut i32,
+        _: *mut i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn lk_hy4_idx_expand_pools_to_cells(
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
         _: i32,
         _: i32,
         _: i32,
@@ -3198,6 +3285,8 @@ pub struct DeviceBuffer {
     pub len: usize,
     /// Pool size class (the allocation may be larger than `len`).
     class: usize,
+    /// Allocated via stream-ordered `cudaMallocAsync` (must be freed with `cudaFreeAsync`).
+    async_alloc: bool,
     /// A view into another buffer keeps that base alive and frees nothing.
     owner: Option<Arc<DeviceBuffer>>,
 }
@@ -3343,6 +3432,7 @@ pub fn pool_top_up_for(needed: &HashMap<usize, usize>) -> Result<()> {
                 ptr,
                 len: 0,
                 class,
+                async_alloc: false,
                 owner: None,
             });
         }
@@ -3452,6 +3542,7 @@ impl DeviceBuffer {
                 b.class = 0;
                 drop(b);
             }
+            unsafe { ffi::lk_cuda_mempool_trim() };
             ptr = unsafe { ffi::lk_cuda_malloc(alloc_bytes) };
         }
         if ptr.is_null() {
@@ -3467,6 +3558,7 @@ impl DeviceBuffer {
             ptr,
             len: alloc_bytes.div_ceil(4),
             class: 0,
+            async_alloc: false,
             owner: None,
         })
     }
@@ -3514,9 +3606,22 @@ impl DeviceBuffer {
             }
         }
         let bytes = class * 4;
-        let mut ptr = unsafe { ffi::lk_cuda_malloc(bytes) };
+        let large_temp = len > POOL_MAX_FLOATS;
+        let mut async_alloc = false;
+        let mut ptr = if large_temp {
+            let p = unsafe { ffi::lk_cuda_malloc_async(bytes) };
+            if !p.is_null() {
+                async_alloc = true;
+                p
+            } else {
+                unsafe { ffi::lk_cuda_malloc(bytes) }
+            }
+        } else {
+            unsafe { ffi::lk_cuda_malloc(bytes) }
+        };
         if ptr.is_null() {
-            // Reclaim idle cached scratch buffers from the thread-local pool and upload arena.
+            // Reclaim idle cached scratch buffers from the thread-local pool, upload arena,
+            // and stream-ordered CUDA mempool.
             flush_pending_cpu_moe();
             unsafe { ffi::lk_cuda_stream_synchronize() };
             if let Ok(mut g) = UPLOAD_ARENA.lock() {
@@ -3537,7 +3642,19 @@ impl DeviceBuffer {
                 b.class = 0; // force real lk_cuda_free on drop instead of re-pooling
                 drop(b);
             }
-            ptr = unsafe { ffi::lk_cuda_malloc(bytes) };
+            unsafe { ffi::lk_cuda_mempool_trim() };
+            ptr = if large_temp {
+                let p = unsafe { ffi::lk_cuda_malloc_async(bytes) };
+                if !p.is_null() {
+                    async_alloc = true;
+                    p
+                } else {
+                    async_alloc = false;
+                    unsafe { ffi::lk_cuda_malloc(bytes) }
+                }
+            } else {
+                unsafe { ffi::lk_cuda_malloc(bytes) }
+            };
         }
         if ptr.is_null() {
             let (mut free, mut total) = (0usize, 0usize);
@@ -3559,6 +3676,7 @@ impl DeviceBuffer {
             ptr,
             len,
             class,
+            async_alloc,
             owner: None,
         })
     }
@@ -3570,6 +3688,7 @@ impl DeviceBuffer {
             ptr: unsafe { (self.ptr as *mut u8).add(offset_bytes) } as *mut c_void,
             len,
             class: 0,
+            async_alloc: false,
             owner: Some(Arc::clone(self)),
         }
     }
@@ -3674,6 +3793,10 @@ impl Drop for DeviceBuffer {
         if self.owner.is_some() {
             return;
         }
+        if self.async_alloc {
+            unsafe { ffi::lk_cuda_free_async(self.ptr) };
+            return;
+        }
         let class = self.class;
         if class == 0 || class > POOL_MAX_FLOATS {
             unsafe { ffi::lk_cuda_free(self.ptr) };
@@ -3696,6 +3819,7 @@ impl Drop for DeviceBuffer {
                     ptr: self.ptr,
                     len: 0,
                     class,
+                    async_alloc: false,
                     owner: None,
                 });
                 true
@@ -3837,15 +3961,29 @@ fn gather_rows_host(
     let mut rows = vec![0f32; ids.len() * hidden];
     let (bs, bpb) = (dtype.block_size(), dtype.bytes_per_block().unwrap());
     let row_bytes = (hidden / bs) * bpb;
-    if dtype == QuantType::E4M3 && ids.len() <= 512 {
+    if dtype == QuantType::E4M3 {
         let lut = e4m3_lut();
-        for (i, &id) in ids.iter().enumerate() {
-            let start = id as usize * row_bytes;
-            let slice = &src[start..start + row_bytes];
-            let dst = &mut rows[i * hidden..(i + 1) * hidden];
-            for (d, &b) in dst.iter_mut().zip(slice.iter()) {
-                *d = lut[b as usize];
+        // Keep single-threaded LUT copy up to 8,192 rows (T=512 * 16 Engram heads = 768 KB)
+        // so rayon never contends with the 40 spinning NumaExpertPool workers.
+        if ids.len() <= 8192 {
+            for (i, &id) in ids.iter().enumerate() {
+                let start = id as usize * row_bytes;
+                let slice = &src[start..start + row_bytes];
+                let dst = &mut rows[i * hidden..(i + 1) * hidden];
+                for (d, &b) in dst.iter_mut().zip(slice.iter()) {
+                    *d = lut[b as usize];
+                }
             }
+        } else {
+            rows.par_chunks_mut(hidden)
+                .zip(ids.par_iter())
+                .for_each(|(dst, &id)| {
+                    let start = id as usize * row_bytes;
+                    let slice = &src[start..start + row_bytes];
+                    for (d, &b) in dst.iter_mut().zip(slice.iter()) {
+                        *d = lut[b as usize];
+                    }
+                });
         }
         return Ok(rows);
     }
@@ -4015,11 +4153,17 @@ struct SwaSnapshot {
     layers: Vec<(String, usize, usize, DeviceBuffer)>,
 }
 
-/// Adaptive estimator for decode/verify CPU vs dual-GPU PCIe hybrid miss splitting.
+/// Adaptive estimator for decode/verify & prefill CPU vs dual-GPU PCIe hybrid miss splitting.
 struct DecodeSplitTracker {
     cpu_us_per_exp: f32,
     cpu_us_per_pair: f32,
+    /// Large-batch prefill (`m > 64`) CPU cost model (8-wide AVX2 amortized over many experts).
+    prefill_cpu_us_per_exp: f32,
+    prefill_cpu_us_per_pair: f32,
+    /// Estimated GPU-resident TC expert duration (µs) for asymmetric GPU0/GPU1 load balancing.
+    res_tc_us: f32,
     pcie_us_pinned: f32,
+    pcie_us_unpinned: f32,
 }
 
 impl Default for DecodeSplitTracker {
@@ -4027,25 +4171,153 @@ impl Default for DecodeSplitTracker {
         Self {
             cpu_us_per_exp: 32.0,
             cpu_us_per_pair: 14.0,
-            // Direct zero-copy Gen3 x16 DMA (~3.8 MiB / 11 GB/s) when `--pin-experts` is set.
-            pcie_us_pinned: 360.0,
+            prefill_cpu_us_per_exp: 80.0,
+            prefill_cpu_us_per_pair: 4.5,
+            res_tc_us: 35.0,
+            // Direct zero-copy Gen3 x16 DMA (~3.80 MiB / 11.5 GB/s ≈ 330 µs) when `--pin-experts` is set.
+            pcie_us_pinned: 320.0,
+            // Unpinned host RAM -> pinned staging memcpy + Gen3 x16 DMA (~6.5 GB/s aggregate).
+            pcie_us_unpinned: 1200.0,
         }
     }
 }
 
 impl DecodeSplitTracker {
     /// Choose how many of the largest-`m_e` missed experts (sorted descending by
+    /// member count) should stream to Dual-GPU TC prefill (`m > 16`) and which GPU
+    /// (`false` = GPU0, `true` = GPU1 peer) each offloaded expert goes to, minimizing
+    /// `max(T_cpu, T_gpu0, T_gpu1)` while accounting for asymmetric GPU0/GPU1 resident TC load.
+    #[allow(clippy::too_many_arguments)]
+    fn choose_tc_prefill_split(
+        &self,
+        m: usize,
+        miss_lens_desc: &[usize],
+        res_tc_gpu0: usize,
+        res_tc_gpu1: usize,
+        n_links: usize,
+        host_pinned: bool,
+        out_to_peer: &mut Vec<bool>,
+    ) -> usize {
+        out_to_peer.clear();
+        let n_miss = miss_lens_desc.len();
+        if m <= 16 || n_miss < 2 || n_links == 0 {
+            return 0;
+        }
+        // Keep decode & mixed decode+prefill steps (`m <= 64`) on zero-copy doorbell
+        // `pipelined_cpu` so TC prefill never stalls GPU0's `g_stream` behind PCIe DMA!
+        if m <= 64 {
+            return 0;
+        }
+        // Only offload heavy experts (`m_e >= 12`) where GPU TC amortizes FP16 dequant+GEMM.
+        let eligible = miss_lens_desc.iter().take_while(|&&len| len >= 12).count();
+        if eligible == 0 {
+            return 0;
+        }
+        let pcie_unit = if host_pinned {
+            self.pcie_us_pinned
+        } else {
+            self.pcie_us_unpinned
+        };
+        let exp_cost = |len: usize| -> f32 {
+            if m > 64 {
+                self.prefill_cpu_us_per_exp + self.prefill_cpu_us_per_pair * (len as f32)
+            } else {
+                let passes = len.div_ceil(8) as f32;
+                self.cpu_us_per_exp * passes + self.cpu_us_per_pair * (len as f32)
+            }
+        };
+        let mut rem_cpu: f32 = miss_lens_desc.iter().map(|&l| exp_cost(l)).sum();
+        let res_unit = self.res_tc_us * (1.0 + (m as f32) / 3072.0);
+        let mut gpu0_t = (res_tc_gpu0 as f32) * res_unit;
+        let mut gpu1_t = if n_links >= 2 {
+            (res_tc_gpu1 as f32) * res_unit
+        } else {
+            0.0
+        };
+        let base_gpu = gpu0_t.max(gpu1_t);
+        if rem_cpu <= base_gpu + pcie_unit * 0.5 {
+            return 0;
+        }
+        let mut k_tc = 0usize;
+        while k_tc < eligible {
+            let cur = rem_cpu.max(gpu0_t.max(gpu1_t));
+            let to_peer = n_links >= 2 && gpu1_t < gpu0_t;
+            let next_g0 = if to_peer { gpu0_t } else { gpu0_t + pcie_unit };
+            let next_g1 = if to_peer { gpu1_t + pcie_unit } else { gpu1_t };
+            let next_cpu = (rem_cpu - exp_cost(miss_lens_desc[k_tc])).max(0.0);
+            let next = next_cpu.max(next_g0.max(next_g1));
+            if next + 25.0 < cur {
+                out_to_peer.push(to_peer);
+                gpu0_t = next_g0;
+                gpu1_t = next_g1;
+                rem_cpu = next_cpu;
+                k_tc += 1;
+            } else {
+                break;
+            }
+        }
+        k_tc
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn observe_tc_host(
+        &mut self,
+        m: usize,
+        host_g0: usize,
+        host_g1: usize,
+        res_g0: usize,
+        res_g1: usize,
+        host_pinned: bool,
+        us: u64,
+    ) {
+        let max_host = host_g0.max(host_g1);
+        if max_host < 2 || us == 0 || us > 2_000_000 {
+            return;
+        }
+        // When `host_pinned`, `run_tc_prefill_pipeline` launches zero-copy async DMA +
+        // compute on `g_stream` and returns in ~2ms CPU time without syncing; do NOT
+        // let host enqueue time poison `pcie_us_pinned` (keep calibrated Gen3 x16 DMA ~360us).
+        if host_pinned {
+            return;
+        }
+        let busier_res = if host_g1 >= host_g0 { res_g1 } else { res_g0 };
+        let res_unit = self.res_tc_us * (1.0 + (m as f32) / 1536.0);
+        let est_res_us = (busier_res as f32) * res_unit;
+        let host_us = ((us as f32) - est_res_us).max((us as f32) * 0.4);
+        let per_link = host_us / (max_host as f32);
+        let alpha = 0.12f32;
+        self.pcie_us_unpinned =
+            (self.pcie_us_unpinned * (1.0 - alpha) + per_link * alpha).clamp(350.0, 3000.0);
+    }
+
+    fn observe_prefill_cpu(&mut self, n_exp: usize, n_pairs: usize, actual_us: u64) {
+        if n_exp < 8 || n_pairs == 0 || actual_us == 0 || actual_us > 2_000_000 {
+            return;
+        }
+        let pred = (self.prefill_cpu_us_per_exp * (n_exp as f32)
+            + self.prefill_cpu_us_per_pair * (n_pairs as f32))
+            .max(1.0);
+        let ratio = ((actual_us as f32) / pred).clamp(0.5, 2.0);
+        let alpha = 0.12f32;
+        let scale = 1.0 - alpha + alpha * ratio;
+        self.prefill_cpu_us_per_exp = (self.prefill_cpu_us_per_exp * scale).clamp(25.0, 250.0);
+        self.prefill_cpu_us_per_pair = (self.prefill_cpu_us_per_pair * scale).clamp(1.0, 20.0);
+    }
+
+    /// Choose how many of the largest-`m_e` missed experts (sorted descending by
     /// member count) should stream over PCIe across `n_links` GPUs to minimize
     /// `max(cpu_us, pcie_us)`.
     fn choose_k_pcie(
         &self,
-        _m: usize,
+        m: usize,
         miss_lens_desc: &[usize],
         n_links: usize,
         host_pinned: bool,
     ) -> usize {
         let n_miss = miss_lens_desc.len();
-        if n_miss < 2 || n_links == 0 || !host_pinned {
+        // Keep mixed decode+prefill steps (`m >= 12`) 100% on zero-copy doorbell `pipelined_cpu`
+        // so `dec_pcie` never blocks the next layer's attention behind synchronous `g_stream` DMA!
+        if m >= 12 || n_miss < 2 || n_links == 0 || !host_pinned {
             return 0;
         }
         let pcie_unit = self.pcie_us_pinned;
@@ -4057,13 +4329,15 @@ impl DecodeSplitTracker {
                 self.cpu_us_per_exp * (e as f32) + self.cpu_us_per_pair * (p as f32)
             }
         };
-        if est_cpu(n_miss, total_pairs) <= pcie_unit * 1.20 {
+        // Only split heavy multi-stream decode misses onto `g_stream` PCIe when CPU miss
+        // work genuinely dominates `g_stream` overlap (`est_cpu > 3.5 * pcie_unit`).
+        if est_cpu(n_miss, total_pairs) <= pcie_unit * 3.50 {
             return 0;
         }
         let mut k_pcie = 0usize;
         let mut cpu_exp = n_miss;
         let mut cpu_pairs = total_pairs;
-        let max_pcie = (n_links * 4).min(n_miss);
+        let max_pcie = (n_links * 2).min(n_miss);
         let est_pcie = |k: usize| -> f32 {
             if k == 0 {
                 0.0
@@ -4160,6 +4434,15 @@ impl IdxStageState {
             self.free_slots.push(idx);
         }
     }
+}
+
+/// GPU-resident expanded sparse cell selection staged by
+/// `hy4_indexer_paged_select_device` and consumed once by `mla_attention`.
+struct PendingMlaSel {
+    d_sel: DeviceBuffer,
+    d_nsel: DeviceBuffer,
+    max_sel: usize,
+    n_tokens: usize,
 }
 
 /// Compact paged FP16 pooled-key cache for one Hy4 sparse indexer layer:
@@ -4468,8 +4751,11 @@ impl Drop for PeerSlots {
     }
 }
 
-/// Reusable scratch buffers for zero-allocation decode MoE partitioning & dispatch.
+/// Reusable scratch buffers for zero-allocation decode & mixed-prefill MoE partitioning & dispatch.
 struct MoeScratch {
+    ids: Vec<u32>,
+    wts: Vec<f32>,
+    tail: Vec<bool>,
     non_tail_gen: Vec<u32>,
     tail_gen: u32,
     exp_head: Vec<i32>,
@@ -4486,6 +4772,34 @@ struct MoeScratch {
     peer_len: Vec<i32>,
     peer_tokens: Vec<i32>,
     peer_weights: Vec<f32>,
+    tc_blobs: Vec<usize>,
+    tc_is_host: Vec<u8>,
+    tc_scales: Vec<f32>,
+    tc_first: Vec<i32>,
+    tc_len: Vec<i32>,
+    tc_tokens: Vec<i32>,
+    tc_weights: Vec<f32>,
+    ptc_blobs: Vec<usize>,
+    ptc_is_host: Vec<u8>,
+    ptc_scales: Vec<f32>,
+    ptc_first: Vec<i32>,
+    ptc_len: Vec<i32>,
+    ptc_tokens: Vec<i32>,
+    ptc_weights: Vec<f32>,
+    dec_pcie0_blobs: Vec<usize>,
+    dec_pcie0_scales: Vec<f32>,
+    dec_pcie0_first: Vec<i32>,
+    dec_pcie0_len: Vec<i32>,
+    dec_pcie0_tokens: Vec<i32>,
+    dec_pcie0_weights: Vec<f32>,
+    dec_pcie1_blobs: Vec<usize>,
+    dec_pcie1_scales: Vec<f32>,
+    dec_pcie1_first: Vec<i32>,
+    dec_pcie1_len: Vec<i32>,
+    dec_pcie1_tokens: Vec<i32>,
+    dec_pcie1_weights: Vec<f32>,
+    miss_lens: Vec<usize>,
+    tc_to_peer: Vec<bool>,
     cpu_jobs: Vec<(usize, [f32; 4], usize, usize)>,
     hit_slots: Vec<usize>,
     deferred_fills: Vec<(usize, *const u8, usize)>,
@@ -4496,24 +4810,55 @@ unsafe impl Send for MoeScratch {}
 impl Default for MoeScratch {
     fn default() -> Self {
         Self {
+            ids: Vec::with_capacity(1024),
+            wts: Vec::with_capacity(1024),
+            tail: Vec::with_capacity(256),
             non_tail_gen: vec![0u32; TIER_GRID_EXPERTS],
             tail_gen: 0,
             exp_head: vec![-1i32; TIER_GRID_EXPERTS],
-            pair_next: Vec::with_capacity(256),
-            pair_tok: Vec::with_capacity(256),
-            pair_wt: Vec::with_capacity(256),
-            active_experts: Vec::with_capacity(128),
-            grouped_members: Vec::with_capacity(256),
-            expert_ranges: Vec::with_capacity(128),
+            pair_next: Vec::with_capacity(1024),
+            pair_tok: Vec::with_capacity(1024),
+            pair_wt: Vec::with_capacity(1024),
+            active_experts: Vec::with_capacity(512),
+            grouped_members: Vec::with_capacity(1024),
+            expert_ranges: Vec::with_capacity(512),
             gpu: GpuPairs::default(),
-            peer_ptrs: Vec::with_capacity(64),
-            peer_scales: Vec::with_capacity(256),
-            peer_first: Vec::with_capacity(64),
-            peer_len: Vec::with_capacity(64),
-            peer_tokens: Vec::with_capacity(128),
-            peer_weights: Vec::with_capacity(128),
-            cpu_jobs: Vec::with_capacity(64),
-            hit_slots: Vec::with_capacity(128),
+            peer_ptrs: Vec::with_capacity(128),
+            peer_scales: Vec::with_capacity(512),
+            peer_first: Vec::with_capacity(128),
+            peer_len: Vec::with_capacity(128),
+            peer_tokens: Vec::with_capacity(256),
+            peer_weights: Vec::with_capacity(256),
+            tc_blobs: Vec::new(),
+            tc_is_host: Vec::new(),
+            tc_scales: Vec::new(),
+            tc_first: Vec::new(),
+            tc_len: Vec::new(),
+            tc_tokens: Vec::new(),
+            tc_weights: Vec::new(),
+            ptc_blobs: Vec::new(),
+            ptc_is_host: Vec::new(),
+            ptc_scales: Vec::new(),
+            ptc_first: Vec::new(),
+            ptc_len: Vec::new(),
+            ptc_tokens: Vec::new(),
+            ptc_weights: Vec::new(),
+            dec_pcie0_blobs: Vec::new(),
+            dec_pcie0_scales: Vec::new(),
+            dec_pcie0_first: Vec::new(),
+            dec_pcie0_len: Vec::new(),
+            dec_pcie0_tokens: Vec::new(),
+            dec_pcie0_weights: Vec::new(),
+            dec_pcie1_blobs: Vec::new(),
+            dec_pcie1_scales: Vec::new(),
+            dec_pcie1_first: Vec::new(),
+            dec_pcie1_len: Vec::new(),
+            dec_pcie1_tokens: Vec::new(),
+            dec_pcie1_weights: Vec::new(),
+            miss_lens: Vec::with_capacity(128),
+            tc_to_peer: Vec::with_capacity(128),
+            cpu_jobs: Vec::with_capacity(256),
+            hit_slots: Vec::with_capacity(256),
             deferred_fills: Vec::with_capacity(4),
         }
     }
@@ -5397,6 +5742,9 @@ pub struct CudaBackend {
     kv_dtype: RwLock<engine_core::KvDtype>,
     /// Compact paged FP16 pooled-key caches for Hy4 sparse indexer layers.
     hy4_idx_pools: RwLock<HashMap<String, Arc<Hy4IdxPoolLayer>>>,
+    /// GPU-resident expanded sparse KV cell selections staged for the immediately
+    /// following `mla_attention` call (zero D2H/H2D round-trip during prefill!).
+    pending_mla_sel: Mutex<HashMap<String, PendingMlaSel>>,
     /// Tail-window snapshots across SWA ring layers for prefix-cache reuse.
     swa_snapshots: Mutex<VecDeque<SwaSnapshot>>,
     /// Adaptive decode/verify CPU vs dual-GPU PCIe hybrid miss splitter.
@@ -5521,6 +5869,7 @@ impl CudaBackend {
             kv: RwLock::new(HashMap::new()),
             kv_dtype: RwLock::new(engine_core::KvDtype::Auto),
             hy4_idx_pools: RwLock::new(HashMap::new()),
+            pending_mla_sel: Mutex::new(HashMap::new()),
             swa_snapshots: Mutex::new(VecDeque::new()),
             decode_split: Arc::new(Mutex::new(DecodeSplitTracker::default())),
             pcie_decode_experts: std::sync::atomic::AtomicU64::new(0),
@@ -6041,15 +6390,18 @@ impl CudaBackend {
         let mut peer_launched = peer_launched;
         if !tc_blobs.is_empty() || !ptc_blobs.is_empty() {
             tier.wait_bg_fill_idle();
+            let hp_flag = i32::from(self.host_locked.load(std::sync::atomic::Ordering::Relaxed));
             if !ptc_blobs.is_empty() {
                 let pdev = peer_dev_opt.expect("peer device");
                 let zero_out = if peer_launched.is_none() { 1 } else { 0 };
+                let xh_ptr = pre_copied_x_pinned.map_or(std::ptr::null(), |xh| xh.as_ptr());
                 check(
                     unsafe {
                         ffi::lk_peer_moe_tc_prefill_prep(
                             self.options.device,
                             pdev,
                             x.as_ptr(),
+                            xh_ptr,
                             m as i32,
                             hidden as i32,
                             zero_out,
@@ -6078,6 +6430,7 @@ impl CudaBackend {
                             hidden as i32,
                             ffn_n as i32,
                             limit,
+                            hp_flag,
                             b_ref.as_ptr() as *const *const c_void,
                             h_ref.as_ptr(),
                             s_ref.as_ptr(),
@@ -6108,6 +6461,7 @@ impl CudaBackend {
                             hidden as i32,
                             ffn_n as i32,
                             limit,
+                            hp_flag,
                             out.as_mut_ptr(),
                         )
                     }
@@ -6511,7 +6865,7 @@ impl CudaBackend {
     /// full GDDR7 bandwidth (~617 GB/s) and exchanges only tiny activation /
     /// partial-sum tensors (~6 KB/token), so PHB/PCIe bandwidth and BAR1 size
     /// never bottleneck weight reads.
-    fn alloc_peer_tier(&self, slot_bytes: usize, reserve_bytes: usize) -> Option<PeerSlots> {
+    fn alloc_peer_tier(&self, slot_bytes: usize, _reserve_bytes: usize) -> Option<PeerSlots> {
         if std::env::var_os("LK_NO_PEER").is_some() {
             return None;
         }
@@ -6528,8 +6882,9 @@ impl CudaBackend {
                 eprintln!("peer GPU {peer}: lk_peer_init failed, skipping peer compute tier");
                 continue;
             }
-            // Reserve headroom on peer for MoE activation/scratch + TC prefill buffers (384 MiB).
-            let peer_reserve = reserve_bytes.max(384 << 20);
+            // Reserve headroom on peer GPU1 for MoE activations + N_SLOTS=8 prefill ring (512 MiB).
+            // GPU1 never runs attention/engram/KV-cache, so do NOT inherit GPU0's 2 GiB reserve!
+            let peer_reserve = 512usize << 20;
             let mut slots = free.saturating_sub(peer_reserve) / slot_bytes.max(1);
             if let Ok(v) = std::env::var("LK_PEER_SLOTS") {
                 if let Ok(n) = v.parse::<usize>() {
@@ -6687,8 +7042,10 @@ impl CudaBackend {
         let gemv = profile.matmul_kernel(m) == engine_core::MatmulKernel::Gemv;
         let x_ptr = x.as_ptr();
         let out_ptr = out.as_mut_ptr();
-        // Dequant->FP16 + cuBLAS TC GEMM writes+reads 2B/elem of FP16 scratch:
-        // - Q8_0 (1.06 B/elem): 8-row RPW=2 GEMV beats TC up to m < 24.
+        // Tensor Core GEMM dispatch:
+        // - Q8_0: direct INT8 MMA (`mma.sync.m16n8k32`, 0 FP16 VRAM scratch) wins once m >= 9
+        //   (beats 2-3x 8-row GEMV passes while leaving m <= 8 decode/verify untouched).
+        // - PackedQ8R: dequant->FP16 + cuBLAS TC wins once m >= 12.
         // - Q4_0 (0.56 B/elem): 8-row RPW=2 GEMV beats TC up to m < 32 (huge win for DFly2 B=4 W=4!).
         // - Q4K / NVFP4 (4-row GEMV): TC wins once m >= 16.
         let allow_tc = !self.no_tc_gemm
@@ -6696,8 +7053,8 @@ impl CudaBackend {
                 CudaWeight::Packed {
                     dtype: QuantType::Q8_0,
                     ..
-                }
-                | CudaWeight::PackedQ8R { .. } => m >= 24,
+                } => m >= 9,
+                CudaWeight::PackedQ8R { .. } => m >= 12,
                 CudaWeight::Packed {
                     dtype: QuantType::Q4_0,
                     ..
@@ -8674,26 +9031,40 @@ impl ComputeBackend for CudaBackend {
         };
         drop(d_both);
 
-        // Fast zero-allocation + pipelined zero-copy CPU MoE path for decode/verify (`m <= 16`).
-        if m <= 16 && n_out <= 256 && e <= TIER_GRID_EXPERTS {
-            let mut ids = [0u32; 256];
-            let mut wts = [0.0f32; 256];
-            ids[..n_out].copy_from_slice(&rh[..n_out]);
+        // Unified zero-allocation + lock-free tier + pipelined zero-copy CPU doorbell +
+        // dual-GPU PCIe / TC prefill fast path for ALL `e <= TIER_GRID_EXPERTS`
+        // (eliminates the `m = 17` cliff on decode-coexisting prefill steps!).
+        if e <= TIER_GRID_EXPERTS {
+            let mut scratch = self.moe_scratch.lock().expect("moe_scratch");
+            scratch.ids.clear();
+            scratch.ids.extend_from_slice(&rh[..n_out]);
+            scratch.wts.clear();
+            scratch.wts.reserve(n_out);
             for i in 0..n_out {
-                wts[i] = f32::from_bits(rh[n_out + i]);
+                scratch.wts.push(f32::from_bits(rh[n_out + i]));
             }
             drop(route_buf);
 
             let mut max_ex = 0usize;
-            for &id in &ids[..n_out] {
+            for &id in &scratch.ids {
                 if (id as usize) < e && (id as usize + 1) > max_ex {
                     max_ex = id as usize + 1;
                 }
             }
-            let mut scratch = self.moe_scratch.lock().expect("moe_scratch");
+            // Lossy decode tail-skip stays strictly restricted to decode/verify (`m * k <= 256`);
+            // prefill and mixed-prefill batches always run exact routing.
             let tail_skip = self.route_tail_skip;
-            if tail_skip >= 1 && tail_skip < k {
-                let mut tail = [false; 256];
+            if tail_skip >= 1 && tail_skip < k && n_out <= 256 {
+                let MoeScratch {
+                    ids,
+                    wts,
+                    tail,
+                    non_tail_gen,
+                    tail_gen,
+                    ..
+                } = &mut *scratch;
+                tail.clear();
+                tail.resize(n_out, false);
                 for tok in 0..m {
                     let row = &wts[tok * k..(tok + 1) * k];
                     for (j, &wi) in row.iter().enumerate() {
@@ -8706,17 +9077,17 @@ impl ComputeBackend for CudaBackend {
                         tail[tok * k + j] = rank >= tail_skip;
                     }
                 }
-                scratch.tail_gen = scratch.tail_gen.wrapping_add(1);
-                if scratch.tail_gen == 0 {
-                    scratch.non_tail_gen.fill(0);
-                    scratch.tail_gen = 1;
+                *tail_gen = tail_gen.wrapping_add(1);
+                if *tail_gen == 0 {
+                    non_tail_gen.fill(0);
+                    *tail_gen = 1;
                 }
-                let gen = scratch.tail_gen;
+                let gen = *tail_gen;
                 for i in 0..n_out {
                     if !tail[i] {
                         let ex = ids[i] as usize;
                         if ex < max_ex {
-                            scratch.non_tail_gen[ex] = gen;
+                            non_tail_gen[ex] = gen;
                         }
                     }
                 }
@@ -8725,7 +9096,7 @@ impl ComputeBackend for CudaBackend {
                     if ex >= max_ex || tier.is_resident_fast(layer, ex) {
                         continue;
                     }
-                    if scratch.non_tail_gen[ex] != gen {
+                    if non_tail_gen[ex] != gen {
                         ids[i] = u32::MAX;
                         wts[i] = 0.0;
                     }
@@ -8734,6 +9105,8 @@ impl ComputeBackend for CudaBackend {
 
             // Group active (expert -> [(tok, wt)]) with ZERO heap allocations!
             let MoeScratch {
+                ids,
+                wts,
                 exp_head,
                 pair_next,
                 pair_tok,
@@ -8748,6 +9121,34 @@ impl ComputeBackend for CudaBackend {
                 peer_len,
                 peer_tokens,
                 peer_weights,
+                tc_blobs,
+                tc_is_host,
+                tc_scales,
+                tc_first,
+                tc_len,
+                tc_tokens,
+                tc_weights,
+                ptc_blobs,
+                ptc_is_host,
+                ptc_scales,
+                ptc_first,
+                ptc_len,
+                ptc_tokens,
+                ptc_weights,
+                dec_pcie0_blobs,
+                dec_pcie0_scales,
+                dec_pcie0_first,
+                dec_pcie0_len,
+                dec_pcie0_tokens,
+                dec_pcie0_weights,
+                dec_pcie1_blobs,
+                dec_pcie1_scales,
+                dec_pcie1_first,
+                dec_pcie1_len,
+                dec_pcie1_tokens,
+                dec_pcie1_weights,
+                miss_lens,
+                tc_to_peer,
                 cpu_jobs,
                 hit_slots,
                 deferred_fills,
@@ -8794,6 +9195,8 @@ impl ComputeBackend for CudaBackend {
 
             let can_step_fill = tier.begin_layer(layer)?;
             let meta_table = self.get_expert_meta(experts_prefix, max_ex)?;
+            let use_tc_prefill = m > 16 && !self.no_tc_prefill;
+            let peer_dev_opt = tier.peer_device();
             gpu.clear();
             peer_ptrs.clear();
             peer_scales.clear();
@@ -8801,6 +9204,32 @@ impl ComputeBackend for CudaBackend {
             peer_len.clear();
             peer_tokens.clear();
             peer_weights.clear();
+            tc_blobs.clear();
+            tc_is_host.clear();
+            tc_scales.clear();
+            tc_first.clear();
+            tc_len.clear();
+            tc_tokens.clear();
+            tc_weights.clear();
+            ptc_blobs.clear();
+            ptc_is_host.clear();
+            ptc_scales.clear();
+            ptc_first.clear();
+            ptc_len.clear();
+            ptc_tokens.clear();
+            ptc_weights.clear();
+            dec_pcie0_blobs.clear();
+            dec_pcie0_scales.clear();
+            dec_pcie0_first.clear();
+            dec_pcie0_len.clear();
+            dec_pcie0_tokens.clear();
+            dec_pcie0_weights.clear();
+            dec_pcie1_blobs.clear();
+            dec_pcie1_scales.clear();
+            dec_pcie1_first.clear();
+            dec_pcie1_len.clear();
+            dec_pcie1_tokens.clear();
+            dec_pcie1_weights.clear();
             cpu_jobs.clear();
             hit_slots.clear();
             deferred_fills.clear();
@@ -8827,20 +9256,44 @@ impl ComputeBackend for CudaBackend {
                 match resident {
                     Some(slot) if tier.is_peer(slot) => {
                         hit_slots.push(slot);
-                        peer_ptrs.push(tier.ptr(slot) as *const c_void);
-                        peer_scales.extend_from_slice(&sc);
-                        peer_first.push(peer_tokens.len() as i32);
-                        peer_len.push(members.len() as i32);
-                        for &(tok, w) in members {
-                            peer_tokens.push(tok as i32);
-                            peer_weights.push(w);
+                        if use_tc_prefill && members.len() >= 16 {
+                            ptc_blobs.push(tier.ptr(slot) as usize);
+                            ptc_is_host.push(0);
+                            ptc_scales.extend_from_slice(&sc);
+                            ptc_first.push(ptc_tokens.len() as i32);
+                            ptc_len.push(members.len() as i32);
+                            for &(tok, w) in members {
+                                ptc_tokens.push(tok as i32);
+                                ptc_weights.push(w);
+                            }
+                        } else {
+                            peer_ptrs.push(tier.ptr(slot) as *const c_void);
+                            peer_scales.extend_from_slice(&sc);
+                            peer_first.push(peer_tokens.len() as i32);
+                            peer_len.push(members.len() as i32);
+                            for &(tok, w) in members {
+                                peer_tokens.push(tok as i32);
+                                peer_weights.push(w);
+                            }
                         }
                     }
                     Some(slot) => {
                         hit_slots.push(slot);
-                        let p = tier.ptr(slot) as usize;
-                        for &(tok, w) in members {
-                            gpu.push(tok, w, p, &sc);
+                        if use_tc_prefill && members.len() >= 16 {
+                            tc_blobs.push(tier.ptr(slot) as usize);
+                            tc_is_host.push(0);
+                            tc_scales.extend_from_slice(&sc);
+                            tc_first.push(tc_tokens.len() as i32);
+                            tc_len.push(members.len() as i32);
+                            for &(tok, w) in members {
+                                tc_tokens.push(tok as i32);
+                                tc_weights.push(w);
+                            }
+                        } else {
+                            let p = tier.ptr(slot) as usize;
+                            for &(tok, w) in members {
+                                gpu.push(tok, w, p, &sc);
+                            }
                         }
                     }
                     None => {
@@ -8860,38 +9313,90 @@ impl ComputeBackend for CudaBackend {
                 .map(|w| w.rows())
                 .unwrap_or(1536);
 
-            // Optional decode/verify CPU + dual-GPU PCIe hybrid miss splitting:
-            // activates only when host experts are page-locked (`--pin-experts`)
-            // or forced via `LK_DECODE_PCIE_SHARE`, keeping 0 overhead in the
-            // default unpinned path.
-            let peer_dev_opt = tier.peer_device();
             let host_pinned = self.host_locked.load(std::sync::atomic::Ordering::Relaxed);
-            let mut dec_pcie0_blobs: Vec<usize> = Vec::new();
-            let mut dec_pcie0_scales: Vec<f32> = Vec::new();
-            let mut dec_pcie0_first: Vec<i32> = Vec::new();
-            let mut dec_pcie0_len: Vec<i32> = Vec::new();
-            let mut dec_pcie0_tokens: Vec<i32> = Vec::new();
-            let mut dec_pcie0_weights: Vec<f32> = Vec::new();
-            let mut dec_pcie1_blobs: Vec<usize> = Vec::new();
-            let mut dec_pcie1_scales: Vec<f32> = Vec::new();
-            let mut dec_pcie1_first: Vec<i32> = Vec::new();
-            let mut dec_pcie1_len: Vec<i32> = Vec::new();
-            let mut dec_pcie1_tokens: Vec<i32> = Vec::new();
-            let mut dec_pcie1_weights: Vec<f32> = Vec::new();
+            let n_links = if peer_dev_opt.is_some() { 2 } else { 1 };
+            let res_tc_gpu0 = tc_blobs.len();
+            let res_tc_gpu1 = ptc_blobs.len();
+            let mut tc_host_g0 = 0usize;
+            let mut tc_host_g1 = 0usize;
+
+            // Dynamic minmax balancing of host-missed experts between 40-core NUMA CPU
+            // and Dual-GPU PCIe TC prefill (`m > 16`): keeps 100% of mixed-step misses
+            // (`m <= 64`, unpinned) on fast NUMA CPU + zero-copy doorbell, and at large `m`
+            // (`T = 128..1024`) offloads ONLY the heaviest `m_e >= 12` misses to whichever
+            // GPU has lighter projected load so `T_cpu ~= T_gpu0 ~= T_gpu1`!
+            if use_tc_prefill && cpu_jobs.len() >= 2 {
+                cpu_jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.3 - j.2));
+                miss_lens.clear();
+                miss_lens.extend(cpu_jobs.iter().map(|j| j.3 - j.2));
+                let k_tc = self
+                    .decode_split
+                    .lock()
+                    .expect("decode_split")
+                    .choose_tc_prefill_split(
+                        m,
+                        miss_lens,
+                        res_tc_gpu0,
+                        res_tc_gpu1,
+                        n_links,
+                        host_pinned,
+                        tc_to_peer,
+                    )
+                    .min(cpu_jobs.len());
+                if k_tc > 0 {
+                    let mut tc_pairs = 0usize;
+                    for (idx, &(blob_ptr, sc, start, end)) in cpu_jobs[..k_tc].iter().enumerate() {
+                        let members = &grouped_members[start..end];
+                        tc_pairs += members.len();
+                        let to_peer =
+                            peer_dev_opt.is_some() && tc_to_peer.get(idx).copied().unwrap_or(false);
+                        if to_peer {
+                            tc_host_g1 += 1;
+                            ptc_blobs.push(blob_ptr);
+                            ptc_is_host.push(1);
+                            ptc_scales.extend_from_slice(&sc);
+                            ptc_first.push(ptc_tokens.len() as i32);
+                            ptc_len.push(members.len() as i32);
+                            for &(tok, w) in members {
+                                ptc_tokens.push(tok as i32);
+                                ptc_weights.push(w);
+                            }
+                        } else {
+                            tc_host_g0 += 1;
+                            tc_blobs.push(blob_ptr);
+                            tc_is_host.push(1);
+                            tc_scales.extend_from_slice(&sc);
+                            tc_first.push(tc_tokens.len() as i32);
+                            tc_len.push(members.len() as i32);
+                            for &(tok, w) in members {
+                                tc_tokens.push(tok as i32);
+                                tc_weights.push(w);
+                            }
+                        }
+                    }
+                    cpu_jobs.drain(..k_tc);
+                    cpu_pairs = cpu_pairs.saturating_sub(tc_pairs);
+                }
+            }
+            let tc_host_count = tc_host_g0 + tc_host_g1;
+
+            // Optional decode / mixed-prefill CPU + dual-GPU PCIe hybrid miss splitting
+            // (grouped F2FP stream for `m_e < 12` when `--pin-experts` is set).
             if !self.no_decode_pcie_split
                 && cpu_jobs.len() >= 2
+                && tc_host_count == 0
                 && (host_pinned || self.decode_pcie_share_override.is_some())
             {
                 cpu_jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.3 - j.2));
-                let n_links = if peer_dev_opt.is_some() { 2 } else { 1 };
                 let k_pcie = if let Some(share) = self.decode_pcie_share_override {
                     ((cpu_jobs.len() as f32) * share).round() as usize
                 } else {
-                    let lens: Vec<usize> = cpu_jobs.iter().map(|j| j.3 - j.2).collect();
+                    miss_lens.clear();
+                    miss_lens.extend(cpu_jobs.iter().map(|j| j.3 - j.2));
                     self.decode_split
                         .lock()
                         .expect("decode_split")
-                        .choose_k_pcie(m, &lens, n_links, host_pinned)
+                        .choose_k_pcie(m, miss_lens, n_links, host_pinned)
                 }
                 .min(cpu_jobs.len());
                 if k_pcie > 0 {
@@ -8931,8 +9436,8 @@ impl ComputeBackend for CudaBackend {
             }
 
             // Immediately dispatch 40-core NUMA CPU pool NON-BLOCKING (<4us after route sync)!
-            // When mapped doorbell ring succeeds, workers write directly into mapped pinned
-            // `h_out` and release `h_flag = seq` so GPU0 wakes without blocking this thread!
+            // Keep mapped doorbell ring active for ALL decode & mixed-prefill steps (`m <= 64`)
+            // even when GPU-resident experts run on `tc_blobs`/`ptc_blobs`!
             let t_after_part = if prof {
                 Some(std::time::Instant::now())
             } else {
@@ -8941,7 +9446,8 @@ impl ComputeBackend for CudaBackend {
             let mut pipelined_cpu: Option<(cpu_pool::CpuJobHandle<'static>, i32, u32)> = None;
             let mut sync_cpu: Option<cpu_pool::CpuJobHandle<'static>> = None;
             if !cpu_jobs.is_empty() {
-                let want_pipe = !self.no_cpu_pipeline && self.graph.mode() == graph::Mode::Idle;
+                let want_pipe =
+                    !self.no_cpu_pipeline && self.graph.mode() == graph::Mode::Idle && m <= 64;
                 let mut ring_slot = 0i32;
                 let mut h_out: *mut f32 = std::ptr::null_mut();
                 let mut h_flag: *mut u32 = std::ptr::null_mut();
@@ -9029,8 +9535,110 @@ impl ComputeBackend for CudaBackend {
                 self.launch_moe_kernels(&x, gpu, &mut out, m, hidden, limit)?;
             }
 
-            // Dual-GPU concurrent decode PCIe hybrid streaming (overlaps with CPU pool;
-            // executed before lk_cpu_moe_ring_wait_and_add so g_stream has no waiting doorbell).
+            // Dual-GPU Concurrent Large-M Prefill Tensor Core Pipeline (reuses pinned `xh`!)
+            let hp_flag = i32::from(host_pinned);
+            if !tc_blobs.is_empty() || !ptc_blobs.is_empty() {
+                tier.wait_bg_fill_idle();
+                let t_tc0 = std::time::Instant::now();
+                if !ptc_blobs.is_empty() {
+                    let pdev = peer_dev_opt.expect("peer device");
+                    let zero_out = if peer_launched.is_none() { 1 } else { 0 };
+                    check(
+                        unsafe {
+                            ffi::lk_peer_moe_tc_prefill_prep(
+                                self.options.device,
+                                pdev,
+                                x.as_ptr(),
+                                xh.as_ptr(),
+                                m as i32,
+                                hidden as i32,
+                                zero_out,
+                            )
+                        },
+                        "peer moe tc prep",
+                    )?;
+                    peer_launched = Some(pdev);
+                }
+                let main_dev = self.options.device;
+                let (rc0, rc1) = std::thread::scope(|s| {
+                    let h1 = if !ptc_blobs.is_empty() {
+                        let pdev = peer_dev_opt.expect("peer device");
+                        let b_ref = &*ptc_blobs;
+                        let h_ref = &*ptc_is_host;
+                        let s_ref = &*ptc_scales;
+                        let f_ref = &*ptc_first;
+                        let l_ref = &*ptc_len;
+                        let t_ref = &*ptc_tokens;
+                        let w_ref = &*ptc_weights;
+                        Some(s.spawn(move || unsafe {
+                            ffi::lk_peer_moe_tc_prefill_exec(
+                                main_dev,
+                                pdev,
+                                m as i32,
+                                hidden as i32,
+                                ffn_n as i32,
+                                limit,
+                                hp_flag,
+                                b_ref.as_ptr() as *const *const c_void,
+                                h_ref.as_ptr(),
+                                s_ref.as_ptr(),
+                                f_ref.as_ptr(),
+                                l_ref.as_ptr(),
+                                b_ref.len() as i32,
+                                t_ref.as_ptr(),
+                                w_ref.as_ptr(),
+                                t_ref.len() as i32,
+                            )
+                        }))
+                    } else {
+                        None
+                    };
+                    let r0 = if !tc_blobs.is_empty() {
+                        unsafe {
+                            ffi::lk_moe_nvfp4_tc_prefill(
+                                x.as_ptr(),
+                                tc_blobs.as_ptr() as *const *const c_void,
+                                tc_is_host.as_ptr(),
+                                tc_scales.as_ptr(),
+                                tc_first.as_ptr(),
+                                tc_len.as_ptr(),
+                                tc_blobs.len() as i32,
+                                tc_tokens.as_ptr(),
+                                tc_weights.as_ptr(),
+                                tc_tokens.len() as i32,
+                                hidden as i32,
+                                ffn_n as i32,
+                                limit,
+                                hp_flag,
+                                out.as_mut_ptr(),
+                            )
+                        }
+                    } else {
+                        0
+                    };
+                    let r1 = h1.map(|h| h.join().unwrap_or(1)).unwrap_or(0);
+                    (r0, r1)
+                });
+                check(rc0, "moe tc prefill gpu0")?;
+                check(rc1, "moe tc prefill gpu1")?;
+                if tc_host_count >= 2 {
+                    let tc_us = t_tc0.elapsed().as_micros() as u64;
+                    self.decode_split
+                        .lock()
+                        .expect("decode_split")
+                        .observe_tc_host(
+                            m,
+                            tc_host_g0,
+                            tc_host_g1,
+                            res_tc_gpu0,
+                            res_tc_gpu1,
+                            host_pinned,
+                            tc_us,
+                        );
+                }
+            }
+
+            // Dual-GPU concurrent decode / mixed-prefill PCIe hybrid streaming
             if !dec_pcie0_blobs.is_empty() || !dec_pcie1_blobs.is_empty() {
                 if !dec_pcie1_blobs.is_empty() {
                     let pdev = peer_dev_opt.expect("peer device");
@@ -9052,16 +9660,15 @@ impl ComputeBackend for CudaBackend {
                     peer_launched = Some(pdev);
                 }
                 let main_dev = self.options.device;
-                let hp_flag = i32::from(host_pinned);
                 let (rc0, rc1) = std::thread::scope(|s| {
                     let h1 = if !dec_pcie1_blobs.is_empty() {
                         let pdev = peer_dev_opt.expect("peer device");
-                        let b_ref = &dec_pcie1_blobs;
-                        let s_ref = &dec_pcie1_scales;
-                        let f_ref = &dec_pcie1_first;
-                        let l_ref = &dec_pcie1_len;
-                        let t_ref = &dec_pcie1_tokens;
-                        let w_ref = &dec_pcie1_weights;
+                        let b_ref = &*dec_pcie1_blobs;
+                        let s_ref = &*dec_pcie1_scales;
+                        let f_ref = &*dec_pcie1_first;
+                        let l_ref = &*dec_pcie1_len;
+                        let t_ref = &*dec_pcie1_tokens;
+                        let w_ref = &*dec_pcie1_weights;
                         Some(s.spawn(move || unsafe {
                             ffi::lk_peer_moe_nvfp4_stream(
                                 main_dev,
@@ -9115,7 +9722,12 @@ impl ComputeBackend for CudaBackend {
             }
 
             // GPU0 L2 Cache Read-Ahead during GPU0's idle wait behind CPU MoE
-            if pipelined_cpu.is_some() || sync_cpu.is_some() {
+            let mut l2_prefetch_active = false;
+            if (pipelined_cpu.is_some() || sync_cpu.is_some())
+                && tc_blobs.is_empty()
+                && ptc_blobs.is_empty()
+                && m <= 64
+            {
                 let next_layer = layer + 1;
                 let cand_names = [
                     format!("blk.{next_layer}.attn_q_a"),
@@ -9154,12 +9766,11 @@ impl ComputeBackend for CudaBackend {
                     unsafe {
                         ffi::lk_l2_prefetch_begin(ptrs.as_ptr(), sizes.as_ptr(), count as i32);
                     }
+                    l2_prefetch_active = true;
                 }
             }
 
             // Join GPU1 Compute Peer BEFORE waiting on CPU doorbell!
-            // GPU1 finishes in ~90-140us while CPU runs ~300-500us, so GPU0 copies
-            // and adds GPU1's partial sum while CPU is still working (0 post-CPU stall).
             if let Some(pdev) = peer_launched {
                 check(
                     unsafe {
@@ -9201,15 +9812,23 @@ impl ComputeBackend for CudaBackend {
             } else if let Some(handle) = sync_cpu {
                 let mut h2d_buf = self.cpu_h2d_pinned.lock().expect("h2d pinned");
                 let dst = h2d_buf.as_f32_slice_mut(m * hidden)?;
-                let t0 = std::time::Instant::now();
-                handle.join_into(dst);
-                let cpu_pure_us = t0.elapsed().as_micros() as u64;
+                let cpu_pure_us = handle.join_into_us(dst);
+                if l2_prefetch_active {
+                    unsafe { ffi::lk_l2_prefetch_stop() };
+                }
                 sync_pure_cpu_us = cpu_pure_us;
-                self.decode_split.lock().expect("decode_split").observe_cpu(
-                    cpu_jobs.len(),
-                    cpu_pairs,
-                    cpu_pure_us,
-                );
+                if m <= 64 {
+                    self.decode_split.lock().expect("decode_split").observe_cpu(
+                        cpu_jobs.len(),
+                        cpu_pairs,
+                        cpu_pure_us,
+                    );
+                } else {
+                    self.decode_split
+                        .lock()
+                        .expect("decode_split")
+                        .observe_prefill_cpu(cpu_jobs.len(), cpu_pairs, cpu_pure_us);
+                }
                 let d_cpu = DeviceBuffer::alloc(m * hidden)?;
                 check(
                     unsafe {
@@ -9241,10 +9860,10 @@ impl ComputeBackend for CudaBackend {
                 None
             };
 
-            // Batch-update LRU heat + pin slots (2 locks total instead of ~100/layer!),
+            // Batch-update LRU heat + pin slots (2 locks total instead of ~100-512/layer!),
             // then queue at most 1 non-blocking background fill while slots are pinned.
-            let n_gpu0 = gpu.exp_ptrs.len();
-            let n_gpu1 = peer_ptrs.len();
+            let n_gpu0 = gpu.exp_ptrs.len() + tc_blobs.len();
+            let n_gpu1 = peer_ptrs.len() + ptc_blobs.len();
             let n_cpu = cpu_jobs.len();
             tier.record_hits_and_pin_batch(hit_slots);
             if unrecorded_misses > 0 {
@@ -9268,6 +9887,7 @@ impl ComputeBackend for CudaBackend {
                     miss_layers: usize,
                     gpu0_exp: usize,
                     gpu1_exp: usize,
+                    tc_host_exp: usize,
                     cpu_exp: usize,
                     cpu_pairs: usize,
                     flush_us: u64,
@@ -9301,6 +9921,7 @@ impl ComputeBackend for CudaBackend {
                 }
                 st.gpu0_exp += n_gpu0;
                 st.gpu1_exp += n_gpu1;
+                st.tc_host_exp += tc_host_count;
                 st.cpu_exp += n_cpu;
                 st.cpu_pairs += cpu_pairs;
                 st.flush_us += flush_u;
@@ -9319,11 +9940,12 @@ impl ComputeBackend for CudaBackend {
                 st.fill_us += fill_u;
                 if layer == 41 {
                     eprintln!(
-                        "[hy4 moe-dec T={m}] L={} missL={} exp(g0={} g1={} cpu={} {}p) | flush={:.2}ms (pure_cpu={:.2}ms) rsync={:.2}ms (hit={:.2} miss={:.2}) part={:.2}ms disp={:.2}ms peer={:.2}ms gq={:.2}ms fill={:.2}ms",
+                        "[hy4 moe-dec T={m}] L={} missL={} exp(g0={} g1={} tch={} cpu={} {}p) | flush={:.2}ms (pure_cpu={:.2}ms) rsync={:.2}ms (hit={:.2} miss={:.2}) part={:.2}ms disp={:.2}ms peer={:.2}ms gq={:.2}ms fill={:.2}ms",
                         st.layers,
                         st.miss_layers,
                         st.gpu0_exp,
                         st.gpu1_exp,
+                        st.tc_host_exp,
                         st.cpu_exp,
                         st.cpu_pairs,
                         st.flush_us as f64 / 1000.0,
@@ -9450,9 +10072,12 @@ impl ComputeBackend for CudaBackend {
             )
         });
         let can_q8_m1 = all_q8 && m == 1 && k.is_multiple_of(128);
-        let can_q8_multi = all_q8 && (2..24).contains(&m) && k.is_multiple_of(128);
+        let can_q8_i8_tc =
+            all_q8 && !self.no_tc_gemm && (9..=32).contains(&m) && k.is_multiple_of(32);
+        let q8_multi_max = if self.no_tc_gemm { 24 } else { 9 };
+        let can_q8_multi = all_q8 && (2..q8_multi_max).contains(&m) && k.is_multiple_of(128);
         let can_q4_multi = all_q4 && (1..32).contains(&m) && k.is_multiple_of(32);
-        if (!can_q8_m1 && !can_q8_multi && !can_q4_multi)
+        if (!can_q8_m1 && !can_q8_multi && !can_q4_multi && !can_q8_i8_tc)
             || prefixes.len() < 2
             || prefixes.len() > 4
         {
@@ -9488,6 +10113,58 @@ impl ComputeBackend for CudaBackend {
                 _ => unreachable!(),
             })
             .collect();
+        if can_q8_i8_tc {
+            let outs: Vec<DeviceBuffer> = weights
+                .iter()
+                .map(|w| DeviceBuffer::alloc(m * w.rows()))
+                .collect::<Result<_>>()?;
+            let op: Vec<*mut f32> = outs.iter().map(|o| o.as_mut_ptr()).collect();
+            let arg = |i: usize| -> (*const u8, *mut f32, i32) {
+                if i < prefixes.len() {
+                    (wp[i], op[i], ns[i])
+                } else {
+                    (std::ptr::null(), std::ptr::null_mut(), 0)
+                }
+            };
+            let (w0, o0, n0) = arg(0);
+            let (w1, o1, n1) = arg(1);
+            let (w2, o2, n2) = arg(2);
+            let (w3, o3, n3) = arg(3);
+            let rc = unsafe {
+                ffi::lk_gemm_q8_0_i8_tc_multi(
+                    x.as_ptr(),
+                    w0,
+                    w1,
+                    w2,
+                    w3,
+                    o0,
+                    o1,
+                    o2,
+                    o3,
+                    n0,
+                    n1,
+                    n2,
+                    n3,
+                    ns.len() as i32,
+                    m as i32,
+                    k as i32,
+                )
+            };
+            if rc == 0 {
+                let handles: Vec<TensorHandle> = outs
+                    .into_iter()
+                    .zip(weights.iter())
+                    .map(|(o, w)| self.tensor(vec![m, w.rows()], o))
+                    .collect();
+                return Ok(handles);
+            }
+            // Fallback (e.g. LK_NO_Q8_I8_TC=1 or pre-Ampere GPU): fall back to per-matrix linear()
+            drop(outs);
+            return prefixes
+                .iter()
+                .map(|p| self.linear(input, p, _profile))
+                .collect();
+        }
         if can_q8_m1 {
             let outs: Vec<DeviceBuffer> = weights
                 .iter()
@@ -9821,6 +10498,77 @@ impl ComputeBackend for CudaBackend {
             "gather_rows",
         )?;
         Ok(self.tensor(vec![rows.len(), cols], out))
+    }
+
+    fn slice_rows(&self, input: &TensorHandle, start: usize, count: usize) -> Result<TensorHandle> {
+        let x = self.buf(input)?;
+        let (rows, cols) = input.try_dims2("slice_rows")?;
+        if start + count > rows {
+            return Err(EngineError::InvalidArgument(format!(
+                "slice_rows: [{start}..{}) out of bounds for {rows}",
+                start + count
+            )));
+        }
+        if let Some(t) = self.replaying() {
+            return Ok(t);
+        }
+        let out = DeviceBuffer::alloc(count * cols)?;
+        if count > 0 && cols > 0 {
+            check(
+                unsafe {
+                    ffi::lk_cuda_memcpy_d2d_stream(
+                        out.as_mut_ptr() as *mut c_void,
+                        x.as_ptr().add(start * cols) as *const c_void,
+                        count * cols * 4,
+                    )
+                },
+                "slice_rows d2d",
+            )?;
+        }
+        Ok(self.tensor(vec![count, cols], out))
+    }
+
+    fn concat_rows(&self, parts: &[&TensorHandle]) -> Result<TensorHandle> {
+        if parts.is_empty() {
+            return Err(EngineError::InvalidArgument("concat_rows: empty".into()));
+        }
+        if parts.len() == 1 {
+            return Ok(parts[0].clone());
+        }
+        let cols = parts[0].try_dims2("concat_rows")?.1;
+        let mut total_rows = 0usize;
+        let mut bufs = Vec::with_capacity(parts.len());
+        for p in parts {
+            let (r, c) = p.try_dims2("concat_rows")?;
+            if c != cols {
+                return Err(EngineError::InvalidArgument(format!(
+                    "concat_rows: col mismatch {c} vs {cols}"
+                )));
+            }
+            total_rows += r;
+            bufs.push((r, self.buf(p)?));
+        }
+        if let Some(t) = self.replaying() {
+            return Ok(t);
+        }
+        let out = DeviceBuffer::alloc(total_rows * cols)?;
+        let mut off = 0usize;
+        for (r, b) in bufs {
+            if r > 0 && cols > 0 {
+                check(
+                    unsafe {
+                        ffi::lk_cuda_memcpy_d2d_stream(
+                            out.as_mut_ptr().add(off * cols) as *mut c_void,
+                            b.as_ptr() as *const c_void,
+                            r * cols * 4,
+                        )
+                    },
+                    "concat_rows d2d",
+                )?;
+            }
+            off += r;
+        }
+        Ok(self.tensor(vec![total_rows, cols], out))
     }
 
     fn silu(&self, x: &TensorHandle) -> Result<TensorHandle> {
@@ -11649,7 +12397,13 @@ impl ComputeBackend for CudaBackend {
                 )?;
             }
         }
-        // sparse selection: the cells of every query token, padded to the widest list
+        // sparse selection: prefer explicit host list if provided, otherwise consume
+        // GPU-resident cell list staged by `hy4_indexer_paged_select_device` (zero D2H/H2D!).
+        let pending_sel = self
+            .pending_mla_sel
+            .lock()
+            .expect("pending_mla_sel")
+            .remove(layer_prefix);
         let (d_sel, d_nsel, max_sel) = match selected {
             Some(lists) if !lists.is_empty() => {
                 let max_sel = lists.iter().map(Vec::len).max().unwrap_or(0);
@@ -11665,7 +12419,12 @@ impl ComputeBackend for CudaBackend {
                     max_sel as i32,
                 )
             }
-            _ => (None, None, 0),
+            _ => match pending_sel {
+                Some(p) if p.n_tokens == n_tokens && p.max_sel > 0 => {
+                    (Some(p.d_sel), Some(p.d_nsel), p.max_sel as i32)
+                }
+                _ => (None, None, 0),
+            },
         };
         let out = DeviceBuffer::alloc(n_tokens * n_heads * kv_lora)?;
         let sel_ptr = d_sel
@@ -13302,6 +14061,173 @@ impl ComputeBackend for CudaBackend {
             out.push(row.iter().map(|&p| p as usize).collect());
         }
         Ok(Some(out))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_indexer_paged_select_device(
+        &self,
+        layer_prefix: &str,
+        iq: &TensorHandle,
+        w: &TensorHandle,
+        ctx: &ForwardContext,
+        kpool: usize,
+        heads: usize,
+        idx_dim: usize,
+        keep_pools: usize,
+        max_sel: usize,
+        export_rows: Option<&[u32]>,
+    ) -> Result<Option<Vec<Vec<i32>>>> {
+        let Some(idx_layer) = self
+            .hy4_idx_pools
+            .read()
+            .expect("hy4 idx")
+            .get(layer_prefix)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let n_tokens = ctx.slot_mapping.len();
+        self.pending_mla_sel
+            .lock()
+            .expect("pending_mla_sel")
+            .remove(layer_prefix);
+        if n_tokens == 0 || keep_pools == 0 || max_sel == 0 {
+            let exported = export_rows
+                .map(|r| vec![Vec::new(); r.len()])
+                .unwrap_or_default();
+            return Ok(Some(exported));
+        }
+        let mut tok_seq = vec![0i32; n_tokens];
+        let mut tok_vis = vec![0i32; n_tokens];
+        let mut tok_rank = vec![0i32; n_tokens];
+        for seq in 0..ctx.seq_lens.len() {
+            let qs = ctx.cu_seqlens_q[seq] as usize;
+            let qe = ctx.cu_seqlens_q[seq + 1] as usize;
+            let n_new = qe - qs;
+            let kv_len = ctx.seq_lens[seq] as usize;
+            let total_pools = kv_len / kpool;
+            for j in 0..n_new {
+                let t = qs + j;
+                let rank = kv_len - n_new + j;
+                tok_seq[t] = seq as i32;
+                tok_vis[t] = (rank / kpool).min(total_pools) as i32;
+                tok_rank[t] = rank as i32;
+            }
+        }
+        let max_vis = tok_vis.iter().copied().max().unwrap_or(0).max(1) as usize;
+        let d_iq = self.buf(iq)?;
+        let d_w = self.buf(w)?;
+        let d_tseq = self.host_input_i32(&tok_seq)?;
+        let d_tvis = self.host_input_i32(&tok_vis)?;
+        let d_trank = self.host_input_i32(&tok_rank)?;
+        let d_tables = self.graph.host_input_padded_i32(ctx.block_tables, 16384)?;
+        let pools_elems = n_tokens * keep_pools;
+        let d_packed = DeviceBuffer::alloc(pools_elems + n_tokens)?;
+        let d_out_pools = d_packed.as_mut_ptr() as *mut i32;
+        let d_out_counts = unsafe { d_out_pools.add(pools_elems) };
+        check(
+            unsafe {
+                ffi::lk_hy4_idx_paged_topk(
+                    d_iq.as_ptr(),
+                    d_w.as_ptr(),
+                    idx_layer.pool_f16.as_ptr() as *const c_void,
+                    d_tseq.as_ptr() as *const i32,
+                    d_tvis.as_ptr() as *const i32,
+                    d_tables.as_ptr() as *const i32,
+                    ctx.max_blocks_per_seq as i32,
+                    idx_layer.pools_per_block as i32,
+                    n_tokens as i32,
+                    heads as i32,
+                    idx_dim as i32,
+                    keep_pools as i32,
+                    max_vis as i32,
+                    d_out_pools,
+                    d_out_counts,
+                )
+            },
+            "hy4_idx_paged_topk",
+        )?;
+        let d_sel = DeviceBuffer::alloc(n_tokens * max_sel)?;
+        let d_nsel = DeviceBuffer::alloc(n_tokens)?;
+        check(
+            unsafe {
+                ffi::lk_hy4_idx_expand_pools_to_cells(
+                    d_out_pools as *const i32,
+                    d_out_counts as *const i32,
+                    d_tseq.as_ptr() as *const i32,
+                    d_trank.as_ptr() as *const i32,
+                    d_tables.as_ptr() as *const i32,
+                    ctx.max_blocks_per_seq as i32,
+                    idx_layer.block_size as i32,
+                    kpool as i32,
+                    keep_pools as i32,
+                    max_sel as i32,
+                    n_tokens as i32,
+                    d_sel.as_mut_ptr() as *mut i32,
+                    d_nsel.as_mut_ptr() as *mut i32,
+                )
+            },
+            "hy4_idx_expand_pools_to_cells",
+        )?;
+        // Copy back ONLY the few rows needed for DFly2 reuse (0 bytes D2H during prefill!).
+        let exported = if let Some(rows) = export_rows {
+            if rows.is_empty() {
+                Vec::new()
+            } else {
+                flush_pending_cpu_moe();
+                let mut h_nsel = vec![0i32; n_tokens];
+                check(
+                    unsafe {
+                        ffi::lk_cuda_memcpy_d2h_stream(
+                            h_nsel.as_mut_ptr() as *mut c_void,
+                            d_nsel.as_ptr() as *const c_void,
+                            n_tokens * 4,
+                        )
+                    },
+                    "hy4_idx_expand nsel d2h",
+                )?;
+                let mut out = Vec::with_capacity(rows.len());
+                for &r in rows {
+                    let ri = r as usize;
+                    if ri >= n_tokens {
+                        out.push(Vec::new());
+                        continue;
+                    }
+                    let cnt = (h_nsel[ri].max(0) as usize).min(max_sel);
+                    let mut cells = vec![0i32; cnt];
+                    if cnt > 0 {
+                        check(
+                            unsafe {
+                                ffi::lk_cuda_memcpy_d2h_stream(
+                                    cells.as_mut_ptr() as *mut c_void,
+                                    (d_sel.as_ptr() as *const i32).add(ri * max_sel)
+                                        as *const c_void,
+                                    cnt * 4,
+                                )
+                            },
+                            "hy4_idx_expand row d2h",
+                        )?;
+                    }
+                    out.push(cells);
+                }
+                out
+            }
+        } else {
+            Vec::new()
+        };
+        self.pending_mla_sel
+            .lock()
+            .expect("pending_mla_sel")
+            .insert(
+                layer_prefix.to_string(),
+                PendingMlaSel {
+                    d_sel,
+                    d_nsel,
+                    max_sel,
+                    n_tokens,
+                },
+            );
+        Ok(Some(exported))
     }
 
     fn set_kv_cache_dtype(&self, dtype: engine_core::KvDtype) -> Result<()> {
@@ -16515,6 +17441,200 @@ mod tests {
     }
 
     #[test]
+    fn nvfp4_tc_fused_expert_matches_cpu() {
+        let ((b, _guard), _cpu) = (backend(), backend_cpu::CpuBackend::default());
+        // Test both BM=32 (m_e <= 32) and BM=64 (m_e > 32) across non-tile-aligned m_e!
+        let (hidden, ffn) = (256usize, 128usize);
+        let gu_bytes = ffn * (hidden / 64) * 36;
+        let dn_bytes = hidden * (ffn / 64) * 36;
+        let blob_bytes = 2 * gu_bytes + dn_bytes;
+        let mut raw = vec![0u8; blob_bytes];
+        let mut rng = backend_cpu::SmallRng::new(2026);
+        for v in raw.iter_mut() {
+            *v = rng.next_u64() as u8;
+        }
+        // Keep UE4M3 scales bounded (exponent 3..6) so FP16 activations stay well-scaled
+        for chunk in raw.chunks_mut(36) {
+            for sc in &mut chunk[..4] {
+                *sc = ((3 + (*sc % 4)) << 3) | (*sc & 7);
+            }
+        }
+        let wg_dq = gguf::dequant::dequantize_weight(
+            &WeightData::new(
+                vec![ffn, hidden],
+                QuantType::Nvfp4,
+                bytes::Bytes::copy_from_slice(&raw[..gu_bytes]),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let wu_dq = gguf::dequant::dequantize_weight(
+            &WeightData::new(
+                vec![ffn, hidden],
+                QuantType::Nvfp4,
+                bytes::Bytes::copy_from_slice(&raw[gu_bytes..2 * gu_bytes]),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let wd_dq = gguf::dequant::dequantize_weight(
+            &WeightData::new(
+                vec![hidden, ffn],
+                QuantType::Nvfp4,
+                bytes::Bytes::copy_from_slice(&raw[2 * gu_bytes..]),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let d_blob = DeviceBuffer::from_bytes(&raw).unwrap();
+        let (s_gate, s_up, s_down, limit) = (0.25f32, 0.30f32, 0.20f32, 7.0f32);
+        let scales = [s_gate, s_up, s_down, 0.0f32];
+
+        for &m_e in &[1usize, 7, 17, 32, 33, 64, 73] {
+            let m_total = m_e + 11;
+            let x = rng_vec(m_total * hidden, 300 + m_e as u64);
+            let d_x = DeviceBuffer::from_slice(&x).unwrap();
+            let d_out = DeviceBuffer::zeroed(m_total * hidden).unwrap();
+            let pair_tokens: Vec<i32> = (0..m_e).map(|i| ((i * 7 + 3) % m_total) as i32).collect();
+            let pair_weights: Vec<f32> = (0..m_e).map(|i| 0.1 + 0.01 * (i as f32)).collect();
+            let blobs: [*const c_void; 1] = [d_blob.as_ptr() as *const c_void];
+            let is_host: [u8; 1] = [0];
+            let exp_first: [i32; 1] = [0];
+            let exp_len: [i32; 1] = [m_e as i32];
+            check(
+                unsafe {
+                    ffi::lk_moe_nvfp4_tc_prefill(
+                        d_x.as_ptr(),
+                        blobs.as_ptr(),
+                        is_host.as_ptr(),
+                        scales.as_ptr(),
+                        exp_first.as_ptr(),
+                        exp_len.as_ptr(),
+                        1,
+                        pair_tokens.as_ptr(),
+                        pair_weights.as_ptr(),
+                        m_e as i32,
+                        hidden as i32,
+                        ffn as i32,
+                        limit,
+                        0,
+                        d_out.as_mut_ptr(),
+                    )
+                },
+                "nvfp4 tc fused expert",
+            )
+            .unwrap();
+            let got = d_out.to_vec(m_total * hidden).unwrap();
+
+            let mut exp = vec![0f32; m_total * hidden];
+            for pi in 0..m_e {
+                let tok = pair_tokens[pi] as usize;
+                let wt = pair_weights[pi];
+                let mut act = vec![0f32; ffn];
+                for j in 0..ffn {
+                    let mut g = 0f32;
+                    let mut u = 0f32;
+                    for c in 0..hidden {
+                        let xv = x[tok * hidden + c];
+                        g += xv * wg_dq[j * hidden + c];
+                        u += xv * wu_dq[j * hidden + c];
+                    }
+                    g *= s_gate;
+                    u *= s_up;
+                    if g > limit {
+                        g = limit;
+                    }
+                    u = u.clamp(-limit, limit);
+                    act[j] = (g / (1.0 + (-g).exp())) * u;
+                }
+                for o in 0..hidden {
+                    let mut y = 0f32;
+                    for j in 0..ffn {
+                        y += act[j] * wd_dq[o * ffn + j];
+                    }
+                    exp[tok * hidden + o] += y * s_down * wt;
+                }
+            }
+            let max_abs = exp.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            let d = maxdiff(&got, &exp);
+            let rel = d / max_abs;
+            assert!(
+                rel < 4e-3,
+                "nvfp4 tc fused mismatch at m_e={m_e}: maxdiff={d:.4e} max_abs={max_abs:.2} rel={rel:.4e}"
+            );
+        }
+
+        // Microbenchmark at real Hy4-flash expert shape (hidden=3456, ffn=1536, m_e=64)
+        let (rh, rf, rm) = (3456usize, 1536usize, 64usize);
+        let r_gu = rf * (rh / 64) * 36;
+        let r_dn = rh * (rf / 64) * 36;
+        let r_blob = DeviceBuffer::zeroed((2 * r_gu + r_dn) / 4).unwrap();
+        let r_x = DeviceBuffer::zeroed(rm * rh).unwrap();
+        let r_out = DeviceBuffer::zeroed(rm * rh).unwrap();
+        let r_toks: Vec<i32> = (0..rm as i32).collect();
+        let r_wts = vec![0.125f32; rm];
+        let blobs: [*const c_void; 1] = [r_blob.as_ptr() as *const c_void];
+        let is_host: [u8; 1] = [0];
+        let exp_first: [i32; 1] = [0];
+        let exp_len: [i32; 1] = [rm as i32];
+        for _ in 0..5 {
+            assert_eq!(
+                unsafe {
+                    ffi::lk_moe_nvfp4_tc_prefill(
+                        r_x.as_ptr(),
+                        blobs.as_ptr(),
+                        is_host.as_ptr(),
+                        scales.as_ptr(),
+                        exp_first.as_ptr(),
+                        exp_len.as_ptr(),
+                        1,
+                        r_toks.as_ptr(),
+                        r_wts.as_ptr(),
+                        rm as i32,
+                        rh as i32,
+                        rf as i32,
+                        limit,
+                        0,
+                        r_out.as_mut_ptr(),
+                    )
+                },
+                0
+            );
+        }
+        unsafe { ffi::lk_cuda_stream_synchronize() };
+        b.timer_start();
+        for _ in 0..100 {
+            assert_eq!(
+                unsafe {
+                    ffi::lk_moe_nvfp4_tc_prefill(
+                        r_x.as_ptr(),
+                        blobs.as_ptr(),
+                        is_host.as_ptr(),
+                        scales.as_ptr(),
+                        exp_first.as_ptr(),
+                        exp_len.as_ptr(),
+                        1,
+                        r_toks.as_ptr(),
+                        r_wts.as_ptr(),
+                        rm as i32,
+                        rh as i32,
+                        rf as i32,
+                        limit,
+                        0,
+                        r_out.as_mut_ptr(),
+                    )
+                },
+                0
+            );
+        }
+        let us = b.timer_stop_ms() * 1000.0 / 100.0;
+        let bw = (2 * r_gu + r_dn) as f64 / (us as f64 * 1e-6) / 1e9;
+        eprintln!(
+            "Hy4 NVFP4 TC expert (3456x1536, m_e=64): {us:.1} us/expert ({bw:.1} GB/s effective NVFP4)"
+        );
+    }
+
+    #[test]
     fn argmax_linear_q8_matches_exact() {
         let (b, _guard) = backend();
         let (rows, cols) = (65536usize, 3072usize);
@@ -16637,7 +17757,7 @@ mod tests {
                 names.push(name);
             }
             let pref: Vec<&str> = names.iter().map(String::as_str).collect();
-            for m in [1usize, 2, 4, 5, 6, 8, 12, 16] {
+            for m in [1usize, 2, 4, 5, 6, 8, 9, 12, 16, 19, 32, 70] {
                 let x = rng_vec(m * k, 700 + m as u64 + blk_bytes as u64);
                 let gx = up(&b, x.clone(), vec![m, k]);
                 let cx = cpu.host_tensor(m, k, x).unwrap();
@@ -16647,14 +17767,35 @@ mod tests {
                 let co = cpu
                     .linears(&cx, &pref, KernelDispatchProfile::LowLatencySingle)
                     .unwrap();
+                let is_q8_i8_tc =
+                    dtype == QuantType::Q8_0 && (9..=32).contains(&m) && !b.no_tc_gemm;
+                let is_fp16_tc = ((dtype == QuantType::Q8_0 && m > 32)
+                    || (dtype == QuantType::Q4_0 && m >= 32))
+                    && !b.no_tc_gemm;
                 for (i, (gt, ct)) in go.iter().zip(co.iter()).enumerate() {
                     let gv = b.get_floats(gt).unwrap();
                     let cv = cpu.get_floats(ct).unwrap();
                     let diff = maxdiff(&gv, &cv);
-                    assert!(
-                        diff < 2e-3,
-                        "linears {suffix} m={m} mat={i}: maxdiff={diff:.3e}"
-                    );
+                    if is_q8_i8_tc {
+                        let scale = cv.iter().fold(1.0f32, |acc, &v| acc.max(v.abs()));
+                        let rel = diff / scale;
+                        assert!(
+                            rel < 1e-2,
+                            "linears {suffix} INT8 TC m={m} mat={i}: maxdiff={diff:.3e} rel={rel:.3e}"
+                        );
+                    } else if is_fp16_tc {
+                        let scale = cv.iter().fold(1.0f32, |acc, &v| acc.max(v.abs()));
+                        let rel = diff / scale;
+                        assert!(
+                            rel < 3e-3,
+                            "linears {suffix} FP16 TC m={m} mat={i}: maxdiff={diff:.3e} rel={rel:.3e}"
+                        );
+                    } else {
+                        assert!(
+                            diff < 2e-3,
+                            "linears {suffix} m={m} mat={i}: maxdiff={diff:.3e}"
+                        );
+                    }
                 }
             }
         }
@@ -17178,6 +18319,54 @@ mod tests {
             .unwrap()
             .unwrap();
 
+        // Verify GPU-resident pool->cell expansion (`hy4_indexer_paged_select_device`)
+        // matches host expansion of `gpu_top` bit-for-bit!
+        let gpu_dev_cells = b
+            .hy4_indexer_paged_select_device(
+                "blk.3.attn",
+                &g_iq,
+                &g_w,
+                &ctx_q,
+                kpool,
+                heads,
+                idx_dim,
+                keep,
+                (keep + 1) * kpool,
+                Some(&[0, 1, 2]),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(gpu_dev_cells.len(), 3);
+        for ti in 0..3 {
+            let rank = total_toks - 3 + ti;
+            let group = rank / kpool;
+            let mut host_cells: Vec<i32> = Vec::new();
+            for &g in &gpu_top[ti] {
+                let base_pos = g * kpool;
+                let blk = ctx_q.block_tables[base_pos / bs] * bs as i32;
+                let off = (base_pos % bs) as i32;
+                for m in 0..kpool as i32 {
+                    host_cells.push(blk + off + m);
+                }
+            }
+            for m in 0..kpool {
+                let rm = group * kpool + m;
+                if rm <= rank {
+                    host_cells.push(ctx_q.block_tables[rm / bs] * bs as i32 + (rm % bs) as i32);
+                }
+            }
+            assert_eq!(
+                gpu_dev_cells[ti], host_cells,
+                "GPU-expanded cells diverged from host expansion for token {ti}"
+            );
+        }
+        assert!(b
+            .pending_mla_sel
+            .lock()
+            .unwrap()
+            .remove("blk.3.attn")
+            .is_some());
+
         // Exact CPU reference over `true_vg` (FP16-rounded pooled keys to isolate selection logic)
         let n_pools = total_toks / kpool;
         let mut ref_pooled = vec![0f32; n_pools * idx_dim];
@@ -17371,6 +18560,137 @@ mod tests {
             overlap >= keep_262k - 2,
             "262k paged indexer overlap too low: {overlap}/{keep_262k}"
         );
+
+        // Part C: Tensor Core Q16 sparse indexer (`k_hy4_idx_paged_score_tc_q16`, n_tokens >= 16)
+        // Test 37 queries across 2 sequences (non-multiple of 16 Q, non-multiple of 64 pools = 270,
+        // mix of vis <= keep and vis > keep) against exact FP32 CPU reference.
+        let nq_tc = 37usize;
+        let keep_tc = 32usize;
+        let max_vis_tc = 270usize;
+        let iq_tc = rng_vec(nq_tc * heads * idx_dim, 9101);
+        let w_tc = rng_vec(nq_tc * heads, 9102);
+        let g_iq_tc = up(&b, iq_tc.clone(), vec![nq_tc, heads * idx_dim]);
+        let g_w_tc = up(&b, w_tc.clone(), vec![nq_tc, heads]);
+        // Two sequences: seq 0 has 21 tokens (vis 20..260), seq 1 has 16 tokens (vis 255..270)
+        // Block table maps seq 0 -> blocks 0..68, seq 1 -> blocks 100..168 (distinct pools!)
+        let max_blk_tc = 70usize;
+        let mut tab_tc = vec![0i32; 2 * max_blk_tc];
+        for i in 0..max_blk_tc {
+            tab_tc[i] = i as i32;
+            tab_tc[max_blk_tc + i] = (100 + i) as i32;
+        }
+        let mut tseq_tc = Vec::with_capacity(nq_tc);
+        let mut tvis_tc = Vec::with_capacity(nq_tc);
+        for q in 0..nq_tc {
+            if q < 21 {
+                tseq_tc.push(0i32);
+                tvis_tc.push((20 + q * 12) as i32);
+            } else {
+                tseq_tc.push(1i32);
+                tvis_tc.push((255 + (q - 21)) as i32);
+            }
+        }
+        let d_tseq_tc = b.host_input_i32(&tseq_tc).unwrap();
+        let d_tvis_tc = b.host_input_i32(&tvis_tc).unwrap();
+        let d_tab_tc = b.host_input_i32(&tab_tc).unwrap();
+        let d_out_tc = DeviceBuffer::alloc(nq_tc * keep_tc).unwrap();
+        let d_cnt_tc = DeviceBuffer::alloc(nq_tc).unwrap();
+        assert_eq!(
+            unsafe {
+                ffi::lk_hy4_idx_paged_topk(
+                    b.buf(&g_iq_tc).unwrap().as_ptr(),
+                    b.buf(&g_w_tc).unwrap().as_ptr(),
+                    d_pool.as_ptr() as *const c_void,
+                    d_tseq_tc.as_ptr() as *const i32,
+                    d_tvis_tc.as_ptr() as *const i32,
+                    d_tab_tc.as_ptr() as *const i32,
+                    max_blk_tc as i32,
+                    4,
+                    nq_tc as i32,
+                    heads as i32,
+                    idx_dim as i32,
+                    keep_tc as i32,
+                    max_vis_tc as i32,
+                    d_out_tc.as_mut_ptr() as *mut i32,
+                    d_cnt_tc.as_mut_ptr() as *mut i32,
+                )
+            },
+            0
+        );
+        unsafe { ffi::lk_cuda_stream_synchronize() };
+        let mut h_out_tc = vec![0i32; nq_tc * keep_tc];
+        let mut h_cnt_tc = vec![0i32; nq_tc];
+        assert_eq!(
+            unsafe {
+                ffi::lk_cuda_memcpy_d2h(
+                    h_out_tc.as_mut_ptr() as *mut c_void,
+                    d_out_tc.as_ptr() as *const c_void,
+                    h_out_tc.len() * 4,
+                )
+            },
+            0
+        );
+        assert_eq!(
+            unsafe {
+                ffi::lk_cuda_memcpy_d2h(
+                    h_cnt_tc.as_mut_ptr() as *mut c_void,
+                    d_cnt_tc.as_ptr() as *const c_void,
+                    h_cnt_tc.len() * 4,
+                )
+            },
+            0
+        );
+        for q in 0..nq_tc {
+            let seq = tseq_tc[q] as usize;
+            let vis = tvis_tc[q] as usize;
+            let expected_cnt = vis.min(keep_tc);
+            assert_eq!(
+                h_cnt_tc[q] as usize, expected_cnt,
+                "TC indexer count mismatch at q={q}"
+            );
+            if vis <= keep_tc {
+                let got: Vec<usize> = h_out_tc[q * keep_tc..q * keep_tc + expected_cnt]
+                    .iter()
+                    .map(|&v| v as usize)
+                    .collect();
+                let exp: Vec<usize> = (0..vis).collect();
+                assert_eq!(got, exp, "TC indexer passthrough mismatch at q={q}");
+            } else {
+                let mut cpu_sc: Vec<(f32, usize)> = (0..vis)
+                    .map(|g| {
+                        let blk = tab_tc[seq * max_blk_tc + g / 4] as usize;
+                        let pslot = blk * 4 + (g % 4);
+                        let base = pslot * idx_dim;
+                        let mut s = 0f32;
+                        for h in 0..heads {
+                            let qo = (q * heads + h) * idx_dim;
+                            let mut dot = 0f32;
+                            for d in 0..idx_dim {
+                                dot +=
+                                    iq_tc[qo + d] * gguf::dequant::f16_to_f32(h_pool_f16[base + d]);
+                            }
+                            if dot > 0.0 {
+                                s += w_tc[q * heads + h] * dot;
+                            }
+                        }
+                        (s, g)
+                    })
+                    .collect();
+                cpu_sc.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                let cpu_set: std::collections::HashSet<usize> =
+                    cpu_sc.iter().take(keep_tc).map(|&(_, g)| g).collect();
+                let gpu_set: std::collections::HashSet<usize> = h_out_tc
+                    [q * keep_tc..q * keep_tc + keep_tc]
+                    .iter()
+                    .map(|&g| g as usize)
+                    .collect();
+                let ov = cpu_set.intersection(&gpu_set).count();
+                assert!(
+                    ov >= keep_tc - 1,
+                    "TC indexer Q16 overlap too low at q={q} (seq={seq}, vis={vis}): {ov}/{keep_tc}"
+                );
+            }
+        }
         b.reset_recurrent_state(77);
     }
 
@@ -18337,7 +19657,7 @@ mod tests {
             &*be.weight("blk.1.ffn_gate_inp").unwrap(),
             CudaWeight::Bf16 { .. }
         ));
-        for m in [1usize, 4, 8] {
+        for m in [1usize, 4, 8, 19, 65] {
             let x_v = rng_vec(m * cols, 700 + m as u64);
             let x = be.tensor(vec![m, cols], DeviceBuffer::from_slice(&x_v).unwrap());
             let y = be
@@ -18359,7 +19679,16 @@ mod tests {
                 }
             }
             let d = maxdiff(&got, &expected);
-            assert!(d < 1e-4, "bf16 router m={m} maxdiff={d:.3e}");
+            if m <= 8 {
+                assert!(d < 1e-4, "bf16 router m={m} maxdiff={d:.3e}");
+            } else {
+                let mag = expected.iter().fold(1.0f32, |a, v| a.max(v.abs()));
+                assert!(
+                    d / mag < 8e-3,
+                    "bf16 router TC m={m} maxdiff={d:.3e} mag={mag:.2} rel={:.3e}",
+                    d / mag
+                );
+            }
         }
 
         // 2. SWA ring snapshot save/restore roundtrip under INT8 MLA KV
@@ -18465,6 +19794,464 @@ mod tests {
         let o1 = run_q(1);
         let o2 = run_q(2);
         assert_eq!(o1, o2, "restored SWA snapshot must be bit-identical");
+    }
+
+    #[test]
+    fn mixed_prefill_async_alloc_tc_fused_and_mla_splitk_match_ref() {
+        let (be, _g) = backend();
+        let cpu = backend_cpu::CpuBackend::default();
+
+        // 1. > 8 MiB stream-ordered async allocation round-trip + clean trim
+        let big_len = POOL_MAX_FLOATS + 4096;
+        {
+            let big = DeviceBuffer::zeroed(big_len).unwrap();
+            assert!(
+                big.async_alloc,
+                "large scratch buffer should use cudaMallocAsync"
+            );
+            let head = big.to_vec(16).unwrap();
+            assert!(head.iter().all(|&v| v == 0.0));
+        }
+        unsafe { ffi::lk_cuda_mempool_trim() };
+
+        // 2. Mixed decode+prefill INT8 MLA MH16 (n_tokens = 17: 1 long decode + 16 short prefill)
+        //    exercises both int4/float4 vectorized KV load and Split-K for skewed KV lengths!
+        be.set_kv_cache_dtype(engine_core::KvDtype::Int8).unwrap();
+        let (heads, kv_lora, rope) = (32usize, 512usize, 64usize);
+        let row_len = kv_lora + rope;
+        let bs = 16usize;
+        let prefill_hist = 320usize; // 20 blocks -> max_kv >= 256 triggers split_k = 4
+        let new_prefill = 16usize;
+        let total_blocks = 32usize;
+        be.allocate_kv_cache("blk.9.attn", total_blocks, bs, 1, row_len)
+            .unwrap();
+        cpu.allocate_kv_cache("blk.9.attn", total_blocks, bs, 1, row_len)
+            .unwrap();
+        let sinks_v = rng_vec(heads, 7101);
+        let mut s_bytes = Vec::with_capacity(heads * 4);
+        for &s in &sinks_v {
+            s_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        for target in [&be as &dyn ComputeBackend, &cpu as &dyn ComputeBackend] {
+            target
+                .load_weight(
+                    "blk.9.attn_sinks",
+                    WeightData {
+                        shape: vec![heads],
+                        dtype: QuantType::F32,
+                        data: bytes::Bytes::from(s_bytes.clone()),
+                    },
+                )
+                .unwrap();
+        }
+        // Populate 320 history tokens on seq 1
+        let k_hist = rng_vec(prefill_hist * row_len, 7102);
+        let q_hist = rng_vec(prefill_hist * heads * row_len, 7103);
+        let hist_slots: Vec<i32> = (0..prefill_hist as i32).collect();
+        let hist_table: Vec<i32> = (0..21).collect();
+        let ctx_hist_be = ForwardContext {
+            profile: engine_core::KernelDispatchProfile::HighThroughputBatched,
+            cu_seqlens_q: &[0, prefill_hist as i32],
+            slot_mapping: &hist_slots,
+            seq_lens: &[prefill_hist as i32],
+            block_tables: &hist_table,
+            max_blocks_per_seq: hist_table.len(),
+            max_seq_len: prefill_hist,
+            block_size: bs,
+            backend: &be,
+            seq_ids: &[1],
+            history: &[],
+        };
+        let out_hist_gpu = be
+            .get_floats(
+                &be.mla_attention(
+                    &be.tensor(
+                        vec![prefill_hist, heads * row_len],
+                        DeviceBuffer::from_slice(&q_hist).unwrap(),
+                    ),
+                    &be.tensor(
+                        vec![prefill_hist, row_len],
+                        DeviceBuffer::from_slice(&k_hist).unwrap(),
+                    ),
+                    "blk.9.attn",
+                    &ctx_hist_be,
+                    kv_lora,
+                    row_len,
+                    "blk.9.attn_sinks",
+                    0,
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let ctx_hist_cpu = ForwardContext {
+            backend: &cpu,
+            ..ctx_hist_be
+        };
+        let out_hist_cpu = cpu
+            .get_floats(
+                &cpu.mla_attention(
+                    &TensorHandle::matrix(prefill_hist, heads * row_len, Arc::new(q_hist)),
+                    &TensorHandle::matrix(prefill_hist, row_len, Arc::new(k_hist)),
+                    "blk.9.attn",
+                    &ctx_hist_cpu,
+                    kv_lora,
+                    row_len,
+                    "blk.9.attn_sinks",
+                    0,
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let hist_d = maxdiff(&out_hist_gpu, &out_hist_cpu);
+        assert!(
+            hist_d < 8e-3,
+            "dense prefill INT8 FlashMLA TC (BQ=4, T=320) maxdiff={hist_d:.3e}"
+        );
+        // Now run a mixed step: seq 1 decodes 1 token (pos 320), seq 2 prefills 16 tokens (pos 0..15)
+        let n_mix = 1 + new_prefill; // 17 tokens -> mh16 + split_k
+        let q_mix = rng_vec(n_mix * heads * row_len, 7104);
+        let k_mix = rng_vec(n_mix * row_len, 7105);
+        let mut mix_slots = vec![prefill_hist as i32];
+        for j in 0..new_prefill {
+            mix_slots.push((22 * bs + j) as i32);
+        }
+        let max_blks = 21usize;
+        let mut mix_tables = vec![0i32; 2 * max_blks];
+        for (b_i, slot) in mix_tables.iter_mut().enumerate().take(21) {
+            *slot = b_i as i32;
+        }
+        mix_tables[max_blks] = 22;
+        let ctx_mix_be = ForwardContext {
+            profile: engine_core::KernelDispatchProfile::HighThroughputBatched,
+            cu_seqlens_q: &[0, 1, n_mix as i32],
+            slot_mapping: &mix_slots,
+            seq_lens: &[(prefill_hist + 1) as i32, new_prefill as i32],
+            block_tables: &mix_tables,
+            max_blocks_per_seq: max_blks,
+            max_seq_len: prefill_hist + 1,
+            block_size: bs,
+            backend: &be,
+            seq_ids: &[1, 2],
+            history: &[],
+        };
+        let out_gpu = be
+            .get_floats(
+                &be.mla_attention(
+                    &be.tensor(
+                        vec![n_mix, heads * row_len],
+                        DeviceBuffer::from_slice(&q_mix).unwrap(),
+                    ),
+                    &be.tensor(
+                        vec![n_mix, row_len],
+                        DeviceBuffer::from_slice(&k_mix).unwrap(),
+                    ),
+                    "blk.9.attn",
+                    &ctx_mix_be,
+                    kv_lora,
+                    row_len,
+                    "blk.9.attn_sinks",
+                    0,
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let ctx_mix_cpu = ForwardContext {
+            backend: &cpu,
+            ..ctx_mix_be
+        };
+        let out_cpu = cpu
+            .get_floats(
+                &cpu.mla_attention(
+                    &TensorHandle::matrix(n_mix, heads * row_len, Arc::new(q_mix)),
+                    &TensorHandle::matrix(n_mix, row_len, Arc::new(k_mix)),
+                    "blk.9.attn",
+                    &ctx_mix_cpu,
+                    kv_lora,
+                    row_len,
+                    "blk.9.attn_sinks",
+                    0,
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let mla_d = maxdiff(&out_gpu, &out_cpu);
+        assert!(
+            mla_d < 8e-3,
+            "mixed decode+prefill INT8 MLA MH16 split-K maxdiff={mla_d:.3e}"
+        );
+        // Also verify sparse INT8 FlashMLA TC (BQ=1, selected != None, non-multiple of 32!)
+        let sparse_sel: Vec<Vec<i32>> = (0..n_mix)
+            .map(|ti| {
+                if ti == 0 {
+                    (0..75i32).map(|j| j * 4).collect()
+                } else {
+                    (0..(ti.min(16) as i32)).collect()
+                }
+            })
+            .collect();
+        let q_sp = rng_vec(n_mix * heads * row_len, 7106);
+        let k_sp = rng_vec(n_mix * row_len, 7107);
+        let out_sp_gpu = be
+            .get_floats(
+                &be.mla_attention(
+                    &be.tensor(
+                        vec![n_mix, heads * row_len],
+                        DeviceBuffer::from_slice(&q_sp).unwrap(),
+                    ),
+                    &be.tensor(
+                        vec![n_mix, row_len],
+                        DeviceBuffer::from_slice(&k_sp).unwrap(),
+                    ),
+                    "blk.9.attn",
+                    &ctx_mix_be,
+                    kv_lora,
+                    row_len,
+                    "blk.9.attn_sinks",
+                    0,
+                    Some(&sparse_sel),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let out_sp_cpu = cpu
+            .get_floats(
+                &cpu.mla_attention(
+                    &TensorHandle::matrix(n_mix, heads * row_len, Arc::new(q_sp)),
+                    &TensorHandle::matrix(n_mix, row_len, Arc::new(k_sp.clone())),
+                    "blk.9.attn",
+                    &ctx_mix_cpu,
+                    kv_lora,
+                    row_len,
+                    "blk.9.attn_sinks",
+                    0,
+                    Some(&sparse_sel),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let sp_d = maxdiff(&out_sp_gpu, &out_sp_cpu);
+        assert!(
+            sp_d < 8e-3,
+            "sparse INT8 FlashMLA TC (BQ=1, HG=2, selected) maxdiff={sp_d:.3e}"
+        );
+        // Also verify 64-head sparse INT8 FlashMLA TC (BQ=1, HG=4 -> 4x KV sharing!)
+        let heads64 = 64usize;
+        let sinks64 = rng_vec(heads64, 7111);
+        let mut s64_bytes = Vec::with_capacity(heads64 * 4);
+        for &s in &sinks64 {
+            s64_bytes.extend_from_slice(&s.to_le_bytes());
+        }
+        for target in [&be as &dyn ComputeBackend, &cpu as &dyn ComputeBackend] {
+            target
+                .load_weight(
+                    "blk.9.attn_sinks64",
+                    WeightData {
+                        shape: vec![heads64],
+                        dtype: QuantType::F32,
+                        data: bytes::Bytes::from(s64_bytes.clone()),
+                    },
+                )
+                .unwrap();
+        }
+        let q_sp64 = rng_vec(n_mix * heads64 * row_len, 7112);
+        let out_sp64_gpu = be
+            .get_floats(
+                &be.mla_attention(
+                    &be.tensor(
+                        vec![n_mix, heads64 * row_len],
+                        DeviceBuffer::from_slice(&q_sp64).unwrap(),
+                    ),
+                    &be.tensor(
+                        vec![n_mix, row_len],
+                        DeviceBuffer::from_slice(&k_sp).unwrap(),
+                    ),
+                    "blk.9.attn",
+                    &ctx_mix_be,
+                    kv_lora,
+                    row_len,
+                    "blk.9.attn_sinks64",
+                    0,
+                    Some(&sparse_sel),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let out_sp64_cpu = cpu
+            .get_floats(
+                &cpu.mla_attention(
+                    &TensorHandle::matrix(n_mix, heads64 * row_len, Arc::new(q_sp64)),
+                    &TensorHandle::matrix(n_mix, row_len, Arc::new(k_sp.clone())),
+                    "blk.9.attn",
+                    &ctx_mix_cpu,
+                    kv_lora,
+                    row_len,
+                    "blk.9.attn_sinks64",
+                    0,
+                    Some(&sparse_sel),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let sp64_d = maxdiff(&out_sp64_gpu, &out_sp64_cpu);
+        assert!(
+            sp64_d < 8e-3,
+            "sparse INT8 FlashMLA TC (BQ=1, HG=4, selected) maxdiff={sp64_d:.3e}"
+        );
+
+        // 3. Fused [gate; up] TC prefill (both host_pinned=0 and host_pinned=1) +
+        //    NumaExpertPool mixed/prefill path (m=40: parallel Phase-0 quant + dynamic Phase-2)
+        //    (`launch_moe_kernels` defaults to Hy4's 1536x1536 latent expert shape).
+        let (k, n) = (1536usize, 1536usize);
+        let blob_bytes = 3 * n * (k / 64) * 36;
+        let mut host = vec![0u8; blob_bytes];
+        let mut rng = backend_cpu::SmallRng::new(777);
+        for v in host.iter_mut() {
+            *v = rng.next_u64() as u8;
+        }
+        for chunk in host.chunks_mut(36) {
+            for sc in &mut chunk[..4] {
+                *sc = 0x18 + (*sc & 0x1f);
+            }
+        }
+        let d_blob = DeviceBuffer::from_bytes(&host).unwrap();
+        let sc = [0.05f32, 0.05f32, 0.05f32, 0.0f32];
+        let m = 40usize;
+        let x = rng_vec(m * k, 7106);
+        let dx = Arc::new(DeviceBuffer::from_slice(&x).unwrap());
+        let mut gpu = GpuPairs::default();
+        let mut members = Vec::with_capacity(m);
+        let mut toks_i32 = Vec::with_capacity(m);
+        let mut wts = Vec::with_capacity(m);
+        for t in 0..m {
+            let w = 0.15 + 0.01 * t as f32;
+            gpu.push(t, w, d_blob.as_ptr() as usize, &sc);
+            members.push((t, w));
+            toks_i32.push(t as i32);
+            wts.push(w);
+        }
+        let mut out_ref = DeviceBuffer::zeroed(m * k).unwrap();
+        be.launch_moe_kernels(&dx, &gpu, &mut out_ref, m, k, 10.0)
+            .unwrap();
+        let ref_v = out_ref.to_vec(m * k).unwrap();
+
+        // 3a. TC prefill fused [gate; up] with resident + unpinned host + pinned host
+        let mut pinned = PinnedHostBuf::new();
+        let p_ptr = pinned.ensure_bytes(blob_bytes).unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(host.as_ptr(), p_ptr, blob_bytes) };
+        for (blob_ptr, is_host, hp_flag, tag) in [
+            (d_blob.as_ptr() as *const c_void, 0u8, 0i32, "dev"),
+            (host.as_ptr() as *const c_void, 1u8, 0i32, "host_unpinned"),
+            (p_ptr as *const c_void, 1u8, 1i32, "host_pinned"),
+        ] {
+            let out_tc = DeviceBuffer::zeroed(m * k).unwrap();
+            let blobs = [blob_ptr];
+            let is_h = [is_host];
+            let first = [0i32];
+            let len = [m as i32];
+            assert_eq!(
+                unsafe {
+                    ffi::lk_moe_nvfp4_tc_prefill(
+                        dx.as_ptr(),
+                        blobs.as_ptr(),
+                        is_h.as_ptr(),
+                        sc.as_ptr(),
+                        first.as_ptr(),
+                        len.as_ptr(),
+                        1,
+                        toks_i32.as_ptr(),
+                        wts.as_ptr(),
+                        m as i32,
+                        k as i32,
+                        n as i32,
+                        10.0,
+                        hp_flag,
+                        out_tc.as_mut_ptr(),
+                    )
+                },
+                0,
+                "lk_moe_nvfp4_tc_prefill ({tag}) failed"
+            );
+            let tc_v = out_tc.to_vec(m * k).unwrap();
+            let d_tc = maxdiff(&ref_v, &tc_v);
+            let max_abs = ref_v
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0f32, f32::max)
+                .max(1e-6);
+            assert!(
+                d_tc / max_abs < 5e-3,
+                "tc_prefill fused gate+up ({tag}) rel_err={:.3e} (maxdiff={d_tc:.3e})",
+                d_tc / max_abs
+            );
+        }
+
+        // 3b. NumaExpertPool at m=40 (parallel Phase-0 quant + dynamic Phase-2 up to 64)
+        let jobs = [(host.as_ptr() as usize, sc, members.as_slice())];
+        let cpu_v = cpu_pool::NumaExpertPool::global()
+            .dispatch(&x, &jobs, m, k, n, 10.0)
+            .join();
+        let mse: f32 = ref_v
+            .iter()
+            .zip(cpu_v.iter())
+            .map(|(a, b)| (a - b) * (a - b))
+            .sum::<f32>()
+            / ref_v.len() as f32;
+        let rms_ref: f32 = (ref_v.iter().map(|a| a * a).sum::<f32>() / ref_v.len() as f32)
+            .sqrt()
+            .max(1e-6);
+        let rel_rmse = mse.sqrt() / rms_ref;
+        assert!(
+            rel_rmse < 2e-2,
+            "numa cpu pool m=40 (parallel p0 + dynamic p2) rel_rmse={rel_rmse:.3e}"
+        );
+
+        // 4. DecodeSplitTracker::choose_tc_prefill_split balances mixed vs large prefill
+        let mut tracker = DecodeSplitTracker::default();
+        let mut to_peer = Vec::new();
+        // Mixed decode+prefill (m=18, unpinned): must keep 0 on unpinned PCIe TC
+        let mix_lens = vec![14usize, 12, 10, 6, 4, 2, 1, 1];
+        assert_eq!(
+            tracker.choose_tc_prefill_split(18, &mix_lens, 10, 20, 2, false, &mut to_peer),
+            0
+        );
+        // Large prefill (m=512, 280 missed experts): moves only a balanced heavy subset
+        // and routes more host experts to GPU0 when GPU1 has more resident TC experts.
+        let mut big_lens: Vec<usize> = (0..280)
+            .map(|i| if i < 60 { 40 - i / 2 } else { 10 - (i % 9) })
+            .collect();
+        big_lens.sort_unstable_by(|a, b| b.cmp(a));
+        let k_unpinned =
+            tracker.choose_tc_prefill_split(512, &big_lens, 60, 120, 2, false, &mut to_peer);
+        let n_g0 = to_peer.iter().filter(|&&p| !p).count();
+        let n_g1 = to_peer.iter().filter(|&&p| p).count();
+        assert_eq!(n_g0 + n_g1, k_unpinned);
+        assert!(
+            k_unpinned > 0 && k_unpinned <= 60,
+            "unpinned T=512 should offload only heavy experts, got {k_unpinned}"
+        );
+        assert!(
+            n_g0 > n_g1,
+            "GPU0 ({n_g0}) should take more host TC experts than busier GPU1 ({n_g1})"
+        );
+        let k_pinned =
+            tracker.choose_tc_prefill_split(512, &big_lens, 60, 120, 2, true, &mut to_peer);
+        assert!(
+            k_pinned >= k_unpinned,
+            "pinned T=512 ({k_pinned}) should offload at least as many as unpinned ({k_unpinned})"
+        );
+        // Observe faster prefill CPU -> shrinks prefill cost and reduces unpinned PCIe share
+        let before = tracker.prefill_cpu_us_per_exp;
+        for _ in 0..8 {
+            tracker.observe_prefill_cpu(200, 1600, 12_000);
+        }
+        assert!(
+            tracker.prefill_cpu_us_per_exp < before,
+            "observe_prefill_cpu should adapt downward when CPU is faster"
+        );
     }
 }
 
