@@ -453,6 +453,7 @@ impl Scheduler {
         &mut self,
         total: &mut usize,
         prefill: &mut usize,
+        chunk_cap: usize,
         out: &mut SchedulerOutput,
         prefix_validator: &mut Option<&mut dyn FnMut(u64, &[u32]) -> Result<bool>>,
     ) -> Result<bool> {
@@ -496,11 +497,7 @@ impl Scheduler {
             return Ok(false);
         }
         let mut remaining = e.seq.remaining_prefill_tokens().max(1);
-        let mut n = remaining
-            .min(self.config.per_request_chunk_cap)
-            .min(*prefill)
-            .min(*total)
-            .max(1);
+        let mut n = remaining.min(chunk_cap).min(*prefill).min(*total).max(1);
         let mut needed = (matched + n).div_ceil(bs).saturating_sub(e.blocks.len());
         if self.pool.num_free_blocks() < needed + self.watermark_blocks {
             // cold cached prefixes give way before the request waits: nothing
@@ -543,11 +540,7 @@ impl Scheduler {
                     e.seq.num_cached_tokens = 0;
                     matched = 0;
                     remaining = e.seq.remaining_prefill_tokens().max(1);
-                    n = remaining
-                        .min(self.config.per_request_chunk_cap)
-                        .min(*prefill)
-                        .min(*total)
-                        .max(1);
+                    n = remaining.min(chunk_cap).min(*prefill).min(*total).max(1);
                     needed = n.div_ceil(bs);
                     if self.pool.num_free_blocks() < needed + self.watermark_blocks {
                         let short = needed + self.watermark_blocks - self.pool.num_free_blocks();
@@ -674,6 +667,26 @@ impl Scheduler {
             self.decode_prefill_countdown = 0;
         }
 
+        // On pure-prefill steps with tight piggyback throttling (`decode_prefill_tokens
+        // < max_prefill_tokens`), balance the prefill chunk budget evenly across all
+        // concurrent prefilling/waiting requests so one prompt doesn't finish early
+        // and throttle the remaining prompts down to `decode_prefill_tokens` per step.
+        let pure_prefill = out.scheduled.is_empty();
+        let balance_prefills = pure_prefill
+            && self.config.decode_prefill_tokens > 0
+            && self.config.decode_prefill_tokens < self.config.max_prefill_tokens;
+        let mut rem_prefill_seqs = if balance_prefills {
+            let running_pre = self
+                .running
+                .iter()
+                .filter(|e| !e.seq.is_finished() && e.seq.remaining_prefill_tokens() > 0)
+                .count();
+            let waiting_room = self.config.max_num_seqs.saturating_sub(self.running.len());
+            running_pre + self.waiting.len().min(waiting_room)
+        } else {
+            0
+        };
+
         // Phase 2: continue prefill of running sequences with the leftover budget.
         let mut idx = 0;
         while idx < self.running.len() {
@@ -682,10 +695,14 @@ impl Scheduler {
             }
             let remaining = self.running[idx].seq.remaining_prefill_tokens();
             if remaining > 0 && !self.running[idx].seq.is_finished() {
-                let n = remaining
-                    .min(self.config.per_request_chunk_cap)
-                    .min(prefill)
-                    .min(total);
+                let cap = if rem_prefill_seqs >= 2 {
+                    self.config
+                        .per_request_chunk_cap
+                        .min(prefill.div_ceil(rem_prefill_seqs))
+                } else {
+                    self.config.per_request_chunk_cap
+                };
+                let n = remaining.min(cap).min(prefill).min(total);
                 if self.ensure_blocks(idx, self.running[idx].seq.num_computed_tokens + n, &mut out)
                 {
                     self.push_chunk(idx, n, false, &mut out)?;
@@ -693,15 +710,30 @@ impl Scheduler {
                     prefill -= n;
                     self.metrics.prefill_tokens += n as u64;
                 }
+                rem_prefill_seqs = rem_prefill_seqs.saturating_sub(1);
             }
             idx += 1;
         }
 
         // Phase 3: admit waiting requests while there is budget and room.
         while total > 0 && prefill > 0 && self.running.len() < self.config.max_num_seqs {
-            if !self.admit_front(&mut total, &mut prefill, &mut out, &mut prefix_validator)? {
+            let cap = if rem_prefill_seqs >= 2 {
+                self.config
+                    .per_request_chunk_cap
+                    .min(prefill.div_ceil(rem_prefill_seqs))
+            } else {
+                self.config.per_request_chunk_cap
+            };
+            if !self.admit_front(
+                &mut total,
+                &mut prefill,
+                cap,
+                &mut out,
+                &mut prefix_validator,
+            )? {
                 break;
             }
+            rem_prefill_seqs = rem_prefill_seqs.saturating_sub(1);
         }
 
         if out.input_ids.is_empty() {
@@ -1169,5 +1201,43 @@ mod tests {
         assert_eq!(out.scheduled.len(), 2);
         assert_eq!(out.scheduled[1].num_new_tokens, 10);
         s.update_after_forward(&out, &[11, 0]);
+    }
+
+    #[test]
+    fn pure_prefill_balances_concurrent_prompts() {
+        let mut c = cfg(512, 16, 2048, 2048, 2048);
+        c.decode_prefill_tokens = 16;
+        c.context_len = 8192;
+        let mut s = Scheduler::new(c);
+        s.set_num_blocks(512);
+        // 4 concurrent 1400-token prompts should share the 2048 chunk (512 each)
+        // and all finish prefill together in 3 full chunks rather than throttling
+        // requests 2..4 down to 16 tokens/step!
+        for id in 1..=4 {
+            s.add_request(SequenceRequest::new(id, vec![id as u32; 1400]))
+                .unwrap();
+        }
+        let out1 = s.schedule().unwrap();
+        assert_eq!(out1.scheduled.len(), 4);
+        assert!(out1
+            .scheduled
+            .iter()
+            .all(|x| x.num_new_tokens == 512 && !x.emits));
+        s.update_after_forward(&out1, &[0; 4]);
+
+        let out2 = s.schedule().unwrap();
+        assert_eq!(out2.scheduled.len(), 4);
+        assert!(out2
+            .scheduled
+            .iter()
+            .all(|x| x.num_new_tokens == 512 && !x.emits));
+        s.update_after_forward(&out2, &[0; 4]);
+
+        let out3 = s.schedule().unwrap();
+        assert_eq!(out3.scheduled.len(), 4);
+        assert!(out3
+            .scheduled
+            .iter()
+            .all(|x| x.num_new_tokens == 376 && x.emits));
     }
 }

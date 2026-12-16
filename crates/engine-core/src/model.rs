@@ -4,7 +4,7 @@
 //! recurrent state, multi-token prediction - is an optional trait that a model
 //! implements on top, so new capabilities never widen the base signature.
 
-use crate::backend::{ComputeBackend, ForwardContext};
+use crate::backend::{ComputeBackend, ForwardContext, SparseSelectionDevice};
 use crate::config::ModelConfig;
 use crate::tensor::TensorHandle;
 use crate::Result;
@@ -182,6 +182,41 @@ pub trait CausalLM: Send + Sync {
             "this model does not support DFly2 drafting".into(),
         ))
     }
+
+    /// Zero-sync variant of [`Self::draft_dfly2`] accepting device-resident
+    /// sparse selections per DFly2 target index layer (`[layer][b] = Some((handle, row))`).
+    #[allow(clippy::too_many_arguments)]
+    fn draft_dfly2_device(
+        &self,
+        backend: &dyn ComputeBackend,
+        seeds: &[u32],
+        positions: &[u32],
+        target_hidden: &TensorHandle,
+        prefix_lens: &[i32],
+        block_tables: &[i32],
+        max_blocks_per_seq: usize,
+        block_size: usize,
+        target_selections: &[Vec<Vec<i32>>],
+        _target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
+        max_k: usize,
+        conf_threshold: f32,
+        early_stop: Option<DraftEarlyStop<'_>>,
+    ) -> Result<DraftProposal> {
+        self.draft_dfly2(
+            backend,
+            seeds,
+            positions,
+            target_hidden,
+            prefix_lens,
+            block_tables,
+            max_blocks_per_seq,
+            block_size,
+            target_selections,
+            max_k,
+            conf_threshold,
+            early_stop,
+        )
+    }
 }
 
 /// Optional per-step early-stop predicate for single-stream DFly2 drafting:
@@ -199,6 +234,9 @@ pub struct VerifyForwardOutput {
     /// Per DFly2 target index layer, per requested row: selected physical KV slots
     /// (empty inner `Vec` means dense: attend all prefix positions `0..=pos`).
     pub target_selections: Vec<Vec<Vec<i32>>>,
+    /// Zero-sync device-resident counterpart to `target_selections`:
+    /// `[layer][row] = Some((device_handle, row_idx_in_handle))`.
+    pub target_selections_device: Vec<Vec<Option<(SparseSelectionDevice, usize)>>>,
     /// Optional full-batch trunk pre-head hidden states `[T, hc * hidden]` for
     /// in-file MTP KV synchronization during prefill (when `logit_rows.len() < T`).
     pub mtp_all_hidden: Option<TensorHandle>,

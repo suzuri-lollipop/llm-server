@@ -599,28 +599,17 @@ impl NumaExpertPool {
                 batch.parallel_x_q8 = false;
                 batch.x_host_ptr = 0;
             }
-            let need_act = total_pairs * ffn;
-            if batch.act_buf.len() < need_act {
-                batch.act_buf.resize(need_act, 0.0);
-            }
-            if !wrote_direct && batch.out_acc.len() < total_elems {
-                batch.out_acc.resize(total_elems, 0.0);
-            }
-            batch.total_m = total_m;
-            batch.total_pairs = total_pairs;
-            batch.hidden = hidden;
-            batch.ffn = ffn;
-            batch.limit = limit;
-            batch.gu_row_bytes = (hidden / 64) * 36;
-            batch.d_row_bytes = (ffn / 64) * 36;
-
             // Choose Phase-1 chunks to eliminate idle-core and 2x tail imbalance
             // on small expert counts (`n_jobs = 1..3`, 80%+ of decode layers!).
             let n_jobs = batch.jobs.len().max(1);
             let p1_span = if self.inner.split_mode { ffn / 2 } else { ffn };
+            let p1_aligned_64 = ffn.is_multiple_of(64)
+                && p1_span.is_multiple_of(64)
+                && p1_span >= 64
+                && (!self.inner.split_mode || (ffn - ffn / 2).is_multiple_of(64));
             if use_q8 {
                 let max_p1_64 = (p1_span / 64).max(1);
-                if n_jobs <= 3 && p1_span.is_multiple_of(64) && p1_span >= 64 {
+                if n_jobs <= 3 && p1_aligned_64 {
                     // 48 total tasks per socket across 20 cores -> 0 idle cores!
                     // Socket-local parallel Q8 quantization runs in <0.5 us right
                     // after Phase 1 while `act_buf` is L2-hot on this socket.
@@ -629,7 +618,7 @@ impl NumaExpertPool {
                     batch.p1_chunks = chunks;
                     batch.p1_inline_q8 =
                         chunks <= max_p1_64 && (p1_span / 64).is_multiple_of(chunks);
-                } else {
+                } else if p1_aligned_64 {
                     let want_p1 = if n_jobs <= 8 {
                         12
                     } else if n_jobs <= 16 {
@@ -639,6 +628,10 @@ impl NumaExpertPool {
                     };
                     batch.p1_chunks = want_p1.min(max_p1_64);
                     batch.p1_inline_q8 = true;
+                } else {
+                    let want_p1 = if n_jobs <= 8 { 12 } else { 6 };
+                    batch.p1_chunks = want_p1.min((p1_span / 16).max(1));
+                    batch.p1_inline_q8 = false;
                 }
             } else {
                 let want_p1 = if n_jobs == 1 {
@@ -655,6 +648,24 @@ impl NumaExpertPool {
                 batch.p1_chunks = want_p1.min((p1_span / 16).max(1));
                 batch.p1_inline_q8 = false;
             }
+            // Skip allocating/touching FP32 `act_buf` (~74 MiB on 2k prefill!) when
+            // Phase 1 quantizes directly from a 2 KiB L1D stack tile into `act_q8_buf`.
+            if !use_q8 || !batch.p1_inline_q8 {
+                let need_act = total_pairs * ffn;
+                if batch.act_buf.len() < need_act {
+                    batch.act_buf.resize(need_act, 0.0);
+                }
+            }
+            if !wrote_direct && batch.out_acc.len() < total_elems {
+                batch.out_acc.resize(total_elems, 0.0);
+            }
+            batch.total_m = total_m;
+            batch.total_pairs = total_pairs;
+            batch.hidden = hidden;
+            batch.ffn = ffn;
+            batch.limit = limit;
+            batch.gu_row_bytes = (hidden / 64) * 36;
+            batch.d_row_bytes = (ffn / 64) * 36;
 
             // Disjoint 16-row dynamic Phase 2 (all `total_m`):
             // Each task owns 16 output rows (64 bytes = 1 cache line, zero false
@@ -939,9 +950,15 @@ fn worker_loop(
             if j0 < j1 {
                 let gate_ptr = job.blob_ptr as *const u8;
                 let up_ptr = unsafe { gate_ptr.add(gu_bytes) };
-                let act_out = unsafe { act_base.add(job.pair_offset * ffn) };
                 if use_q8 {
-                    let act_q8_out = if p1_inline_q8 {
+                    let inline_tile =
+                        p1_inline_q8 && (j0 & 63) == 0 && (j1 & 63) == 0 && ffn.is_multiple_of(64);
+                    let act_out = if inline_tile {
+                        std::ptr::null_mut()
+                    } else {
+                        unsafe { act_base.add(job.pair_offset * ffn) }
+                    };
+                    let act_q8_out = if inline_tile {
                         unsafe { act_q8_base.add(job.pair_offset * act_q8_row) }
                     } else {
                         std::ptr::null_mut()
@@ -965,6 +982,7 @@ fn worker_loop(
                         );
                     }
                 } else {
+                    let act_out = unsafe { act_base.add(job.pair_offset * ffn) };
                     let x_ptr = unsafe { all_x.add(job.x_offset) };
                     unsafe {
                         kernels_c::nvfp4_gate_up_rows(

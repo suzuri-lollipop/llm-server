@@ -1263,8 +1263,11 @@ static inline void nvfp4_q8_dot_1r_m(const uint8_t * __restrict__ src,
 
 // Phase-1 Q8_0 NVFP4 gate+up+SwiGLU over rows `[row_start, row_end)`.
 // `x_q8_ptrs[t]` points to token `t`'s pre-packed `(k/64) * 128` byte activation.
-// If `act_q8_out != NULL` and `row_start, row_end` are multiples of 64, also
-// quantizes the just-computed SwiGLU activations into `act_q8_out` while L1-hot!
+// If `act_q8_out != NULL` and `row_start, row_end, n` are multiples of 64:
+//   - when `act_out == NULL`, writes SwiGLU outputs directly into a 2 KiB L1D-hot
+//     stack tile `[8][64]` and quantizes straight into `act_q8_out` (0 bytes of
+//     dead FP32 `act_buf` write traffic on DDR4!).
+//   - when `act_out != NULL`, writes `act_out` and quantizes while L1-hot.
 __attribute__((target("avx2,fma")))
 void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
                               float s_gate, float s_up, float limit,
@@ -1274,6 +1277,132 @@ void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
     const int nb = k / 64;
     const size_t stride = (size_t) nb * 36;
     const lk_q8_act64_t * const * xqs = (const lk_q8_act64_t * const *) x_q8_ptrs;
+    if (act_out == NULL) {
+        if (act_q8_out == NULL || (row_start & 63) != 0 || (row_end & 63) != 0 || (n & 63) != 0) {
+            return;
+        }
+        const size_t q_row_bytes = (size_t) (n / 64) * 128;
+        if (m == 1) {
+            const lk_q8_act64_t * x0 = xqs[0];
+            float tile[64];
+            for (int jb = row_start; jb < row_end; jb += 64) {
+                for (int jj = 0; jj < 64; jj += 2) {
+                    const int j = jb + jj;
+                    const uint8_t * rg0 = gate + (size_t) j * stride;
+                    const uint8_t * ru0 = up + (size_t) j * stride;
+                    if (j + 2 < row_end) {
+                        _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
+                        _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
+                    }
+                    float g0, g1, u0, u1;
+                    nvfp4_q8_dot_4r_m1(rg0, rg0 + stride, ru0, ru0 + stride, x0, nb, &g0, &g1, &u0, &u1);
+                    tile[jj]     = swiglu_clamped(g0 * s_gate, u0 * s_up, limit);
+                    tile[jj + 1] = swiglu_clamped(g1 * s_gate, u1 * s_up, limit);
+                }
+                lk_nvfp4_quant_act(tile, act_q8_out + (size_t) (jb / 64) * 128, 64);
+            }
+        } else if (m == 2) {
+            const lk_q8_act64_t * x0 = xqs[0];
+            const lk_q8_act64_t * x1 = xqs[1];
+            float tile[2][64];
+            for (int jb = row_start; jb < row_end; jb += 64) {
+                for (int jj = 0; jj < 64; ++jj) {
+                    const int j = jb + jj;
+                    const uint8_t * rg = gate + (size_t) j * stride;
+                    const uint8_t * ru = up + (size_t) j * stride;
+                    if (j + 1 < row_end) {
+                        _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                        _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+                    }
+                    float gv[2], uv[2];
+                    nvfp4_q8_dot_2r_m2(rg, ru, x0, x1, nb, gv, uv);
+                    tile[0][jj] = swiglu_clamped(gv[0] * s_gate, uv[0] * s_up, limit);
+                    tile[1][jj] = swiglu_clamped(gv[1] * s_gate, uv[1] * s_up, limit);
+                }
+                const size_t q_off = (size_t) (jb / 64) * 128;
+                lk_nvfp4_quant_act(tile[0], act_q8_out + q_off, 64);
+                lk_nvfp4_quant_act(tile[1], act_q8_out + q_row_bytes + q_off, 64);
+            }
+        } else if (m == 3) {
+            float tile[3][64];
+            for (int jb = row_start; jb < row_end; jb += 64) {
+                for (int jj = 0; jj < 64; ++jj) {
+                    const int j = jb + jj;
+                    const uint8_t * rg = gate + (size_t) j * stride;
+                    const uint8_t * ru = up + (size_t) j * stride;
+                    if (j + 1 < row_end) {
+                        _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                        _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+                    }
+                    float gv[3], uv[3];
+                    nvfp4_q8_dot_2r_m3(rg, ru, xqs, nb, gv, uv);
+                    tile[0][jj] = swiglu_clamped(gv[0] * s_gate, uv[0] * s_up, limit);
+                    tile[1][jj] = swiglu_clamped(gv[1] * s_gate, uv[1] * s_up, limit);
+                    tile[2][jj] = swiglu_clamped(gv[2] * s_gate, uv[2] * s_up, limit);
+                }
+                const size_t q_off = (size_t) (jb / 64) * 128;
+                for (int t = 0; t < 3; ++t) {
+                    lk_nvfp4_quant_act(tile[t], act_q8_out + (size_t) t * q_row_bytes + q_off, 64);
+                }
+            }
+        } else if (m == 4) {
+            float tile[4][64];
+            for (int jb = row_start; jb < row_end; jb += 64) {
+                for (int jj = 0; jj < 64; ++jj) {
+                    const int j = jb + jj;
+                    const uint8_t * rg = gate + (size_t) j * stride;
+                    const uint8_t * ru = up + (size_t) j * stride;
+                    if (j + 1 < row_end) {
+                        _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                        _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+                    }
+                    float gv[4], uv[4];
+                    nvfp4_q8_dot_2r_m4(rg, ru, xqs, nb, gv, uv);
+                    for (int t = 0; t < 4; ++t) {
+                        tile[t][jj] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
+                    }
+                }
+                const size_t q_off = (size_t) (jb / 64) * 128;
+                for (int t = 0; t < 4; ++t) {
+                    lk_nvfp4_quant_act(tile[t], act_q8_out + (size_t) t * q_row_bytes + q_off, 64);
+                }
+            }
+        } else {
+            // 64 rows of gate+up = 110.6 KiB (L2-resident across all 8-token chunks!)
+            // and tile[8][64] = 2 KiB (L1D-resident!) -> zero DDR4 act_buf traffic.
+            float tile[8][64];
+            float gv[8], uv[8];
+            for (int jb = row_start; jb < row_end; jb += 64) {
+                const size_t q_off = (size_t) (jb / 64) * 128;
+                for (int c = 0; c < m; c += 8) {
+                    const int mc = (m - c < 8) ? (m - c) : 8;
+                    const lk_q8_act64_t * const * xsub = xqs + c;
+                    for (int jj = 0; jj < 64; ++jj) {
+                        const int j = jb + jj;
+                        const uint8_t * rg = gate + (size_t) j * stride;
+                        const uint8_t * ru = up + (size_t) j * stride;
+                        if (jj + 1 < 64) {
+                            _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                            _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+                        }
+                        nvfp4_q8_dot_1r_m(rg, xsub, mc, nb, gv);
+                        nvfp4_q8_dot_1r_m(ru, xsub, mc, nb, uv);
+                        for (int t = 0; t < mc; ++t) {
+                            tile[t][jj] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
+                        }
+                    }
+                    for (int t = 0; t < mc; ++t) {
+                        lk_nvfp4_quant_act(
+                            tile[t],
+                            act_q8_out + (size_t) (c + t) * q_row_bytes + q_off,
+                            64
+                        );
+                    }
+                }
+            }
+        }
+        return;
+    }
     if (m == 1) {
         const lk_q8_act64_t * x0 = xqs[0];
         int j = row_start;

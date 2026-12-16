@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use engine_core::{
-    CausalLM, ComputeBackend, EngineConfig, Result, SamplingParams, SequenceRequest, TensorHandle,
-    VerifyForwardOutput,
+    CausalLM, ComputeBackend, EngineConfig, Result, SamplingParams, SequenceRequest,
+    SparseSelectionDevice, TensorHandle, VerifyForwardOutput,
 };
 use models::dfly2::DraftPolicy;
 use scheduler::{Scheduler, SchedulerOutput, StepOutput};
@@ -59,6 +59,8 @@ struct SeqDflyState {
     last_hidden: TensorHandle,
     /// Per DFly2 target index layer: sparse physical KV slots (empty = dense).
     last_selections: Vec<Vec<i32>>,
+    /// Per DFly2 target index layer: zero-sync device-resident sparse selection handle + row.
+    last_selections_device: Vec<Option<(SparseSelectionDevice, usize)>>,
 }
 
 struct SeqMtpState {
@@ -478,9 +480,10 @@ impl HighThroughputEngine {
             }
         }
         let total_bsz = eligible.len();
-        if total_bsz == 0 || total_bsz > self.spec_max_batch {
+        if total_bsz == 0 {
             return Ok((draft_map, meta_map));
         }
+        let allow_dfly = total_bsz <= self.spec_max_batch;
         // Scale draft window with concurrent decode batch size so total verify
         // tokens stay in the sweet spot of GPU/CPU MoE amortization.
         let k_cap = match total_bsz {
@@ -495,12 +498,14 @@ impl HighThroughputEngine {
         let suffix_max_cap = match total_bsz {
             1 => 7usize,
             2 => 5usize,
-            _ => k_cap,
+            3 | 4 => k_cap,
+            _ => self.spec_k.min(3),
         };
         let fixed_k = std::env::var_os("LK_SPEC_FIXED_K").is_some();
 
         // Phase A: Sync per-sequence SuffixDrafter and check pure-lookup bypass
-        // (0.01 ms CPU lookup -> skips ~4-10 ms DFly2 forward on strong suffix hits!).
+        // (0.01 ms CPU lookup -> skips ~4-10 ms DFly2 forward on strong suffix hits,
+        // and stays active even when `total_bsz > spec_max_batch` where DFly2 is skipped!).
         let mut dfly_eligible: Vec<usize> = Vec::with_capacity(total_bsz);
         for &idx in &eligible {
             let e = &self.scheduler.running[idx];
@@ -524,9 +529,10 @@ impl HighThroughputEngine {
                     .entry(req_id)
                     .or_insert_with(|| SuffixDrafter::new(&e.seq.prompt_tokens));
                 drafter.sync_tokens(&e.seq.prompt_tokens, &e.seq.generated_tokens);
-                if seq_suffix_cap >= 4 {
+                let min_lookup_drafts = if allow_dfly { 4 } else { 2 };
+                if seq_suffix_cap >= min_lookup_drafts {
                     if let Some((mut l_toks, mlen)) = drafter.draft(&[], 5, seq_suffix_cap) {
-                        if l_toks.len() >= 4 {
+                        if l_toks.len() >= min_lookup_drafts {
                             if total_bsz == 1 && !fixed_k {
                                 let pol = if is_greedy {
                                     &self.draft_policy_greedy
@@ -553,7 +559,9 @@ impl HighThroughputEngine {
                     }
                 }
             }
-            dfly_eligible.push(idx);
+            if allow_dfly {
+                dfly_eligible.push(idx);
+            }
         }
 
         let bsz = dfly_eligible.len();
@@ -607,15 +615,23 @@ impl HighThroughputEngine {
         let n_sel_layers = req_ids
             .first()
             .and_then(|id| self.dfly_states.get(id))
-            .map(|st| st.last_selections.len())
+            .map(|st| {
+                st.last_selections
+                    .len()
+                    .max(st.last_selections_device.len())
+            })
             .unwrap_or(0);
         let mut target_selections: Vec<Vec<Vec<i32>>> = vec![Vec::with_capacity(bsz); n_sel_layers];
+        let mut target_selections_device: Vec<Vec<Option<(SparseSelectionDevice, usize)>>> =
+            vec![Vec::with_capacity(bsz); n_sel_layers];
         let mut hiddens: Vec<TensorHandle> = Vec::with_capacity(bsz);
         for id in &req_ids {
             let st = &self.dfly_states[id];
             hiddens.push(st.last_hidden.clone());
             for l in 0..n_sel_layers {
                 target_selections[l].push(st.last_selections.get(l).cloned().unwrap_or_default());
+                target_selections_device[l]
+                    .push(st.last_selections_device.get(l).and_then(|v| v.clone()));
             }
         }
 
@@ -659,7 +675,7 @@ impl HighThroughputEngine {
             let stop_ref: Option<engine_core::DraftEarlyStop<'_>> = stop_cb
                 .as_ref()
                 .map(|f| f as engine_core::DraftEarlyStop<'_>);
-            model.draft_dfly2(
+            model.draft_dfly2_device(
                 be,
                 &seeds,
                 &positions,
@@ -669,6 +685,7 @@ impl HighThroughputEngine {
                 max_blocks,
                 bs,
                 &target_selections,
+                &target_selections_device,
                 eff_max_k,
                 conf_threshold,
                 stop_ref,
@@ -1001,7 +1018,7 @@ impl HighThroughputEngine {
                     .all(|(i, _)| params[i].is_greedy());
             let greedy_export = all_greedy_emit
                 && (self.mtp_active() || self.dfly_active())
-                && logit_rows.len() <= 8;
+                && logit_rows.len() <= 24;
             let graph_tag = if single_decode && self.mtp_active() {
                 let base = if greedy_export { 200u32 } else { 100u32 };
                 Some((
@@ -1547,28 +1564,46 @@ impl HighThroughputEngine {
                     }
                 } else {
                     // Extract per-request carried DFly2 hidden state and sparse selections
-                    // for sequences that are still running after this step.
-                    for (req_id, row_idx) in keep_rows {
-                        if finished_ids.contains(&req_id) {
-                            continue;
-                        }
-                        let hidden_row = if total_rows == 1 && row_idx == 0 {
-                            export.hidden.clone()
-                        } else {
-                            let h = export.hidden.clone();
-                            let r = row_idx as u32;
-                            self.run_on_backend(move |be| be.gather_rows(&h, &[r]))?
-                        };
+                    // for sequences that are still running after this step (single batched
+                    // ForwardStream call instead of B separate round-trips).
+                    let active_keep: Vec<(u64, usize)> = keep_rows
+                        .into_iter()
+                        .filter(|(req_id, _)| !finished_ids.contains(req_id))
+                        .collect();
+                    let hidden_rows: Vec<TensorHandle> = if active_keep.is_empty() {
+                        Vec::new()
+                    } else if active_keep.len() == 1 && total_rows == 1 && active_keep[0].1 == 0 {
+                        vec![export.hidden.clone()]
+                    } else {
+                        let h = export.hidden.clone();
+                        let row_ids: Vec<u32> =
+                            active_keep.iter().map(|&(_, r)| r as u32).collect();
+                        self.run_on_backend(move |be| {
+                            let mut gathered = Vec::with_capacity(row_ids.len());
+                            for r in row_ids {
+                                gathered.push(be.gather_rows(&h, &[r])?);
+                            }
+                            Ok(gathered)
+                        })?
+                    };
+                    for ((req_id, row_idx), hidden_row) in active_keep.into_iter().zip(hidden_rows)
+                    {
                         let sels: Vec<Vec<i32>> = export
                             .target_selections
                             .iter()
                             .map(|layer_sels| layer_sels.get(row_idx).cloned().unwrap_or_default())
+                            .collect();
+                        let sels_dev: Vec<Option<(SparseSelectionDevice, usize)>> = export
+                            .target_selections_device
+                            .iter()
+                            .map(|layer_sels| layer_sels.get(row_idx).and_then(|v| v.clone()))
                             .collect();
                         self.dfly_states.insert(
                             req_id,
                             SeqDflyState {
                                 last_hidden: hidden_row,
                                 last_selections: sels,
+                                last_selections_device: sels_dev,
                             },
                         );
                     }

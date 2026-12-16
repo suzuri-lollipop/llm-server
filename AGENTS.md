@@ -146,7 +146,7 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | `LK_CUDA_NO_MULTI` / `LK_CUDA_NO_M1` | 複数行 GEMV / m=1 Q8_0 専用パスを無効化 |
 | `LK_CUDA_REPACK` | 重みの repack を有効化 |
 | `LK_NO_TC_GEMM` / `LK_NO_TC_PREFILL` | テンソルコア GEMM (Q8_0 `m ≥ 12`, BF16 ルーター `m ≥ 9`, Q4_0 `m ≥ 32`, Q4_K/NVFP4 `m ≥ 16`) / prefill を無効化 |
-| `LK_NO_Q8_I8_TC` | Q8_0 直接 INT8 Tensor Core GEMM (`k_gemm_q8_0_i8_tc`, `9 ≤ m ≤ 32`, `mma.sync.m16n8k32`) を無効化して cuBLAS FP16 TC へ戻す |
+| `LK_NO_Q8_I8_TC` | Q8_0 warp コアレス確定 Split-K INT8 Tensor Core GEMM (`k_gemm_q8_i8_warp_tc`, `7 ≤ m ≤ 64`, `mma.sync.m16n8k32`) および MLA INT8 TC (`k_mla_q8_i8_tc`) を無効化して cuBLAS FP16 TC へ戻す |
 | `LK_NO_MLA_TC` | Blackwell Tensor Core FlashMLA-Prefill (`k_mla_attention_i8_tc_mh16<BQ,HG>`, `mma.sync.m16n8k16`) および TC Q16 スパースインデクサー (`k_hy4_idx_paged_score_tc_q16`) を無効化して FP32 経路へ戻す |
 | `LK_NO_CPU_PIPELINE` | CPU エキスパートティアの zero-copy + doorbell パイプラインを止め、同期 H2D 合算に戻す (切り分け用) |
 | `LK_NO_DFLY_Q4_DP4A` | DFly2 ドラフターの Q4_0 `__dp4a` GEMV (Q8_1 活性量子化) を無効化して FP32 経路へ |
@@ -157,6 +157,7 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | `LK_CPU_FP32` | CPU エキスパートティアの AVX2 Q8_0 活性量子化パスを無効化して厳密 FP32 AVX2 へ切替 |
 | `LK_NO_C_KERNELS` | 全 C/AVX2/ASM ホストカーネル (GEMV / FP32 4-acc ASM dot / Engram E4M3 先読み LUT) を無効化して純 Rust パスへ切替 (`--no-c-kernels` と同じ) |
 | `LK_MOE_FP32` | GPU 側 grouped NVFP4 MoE (`__half2` `F2FP`) および Q4_K `__half2` MoE (`k_moe_*_h2`) を無効化して厳密 FP32 へ切替 |
+| `LK_NO_DIRECT_NVFP4_TC` | GPU 側オンチップ直接 NVFP4 Tensor Core MoE prefill (`k_moe_nvfp4_tc_{gate_up,down}`, `mma.sync.m16n8k16`) を無効化して cuBLAS FP16 逆量子化経路へ戻す |
 | `LK_KV_DTYPE` | KV ストレージ型の上書き (`auto` / `f32` / `f16` / `int8`、`--kv` / `--kv-cache-dtype` と同等) |
 | `LK_KV_F32` | KV を FP32 保持に強制 (`LK_KV_DTYPE=f32` より優先) |
 | `LK_NO_SWA_RING` / `LK_SWA_SNAPSHOTS` | SWA リング KV 無効化 / Prefix Cache 再利用用の SWA テールスナップショット保持上限 (既定 4) |

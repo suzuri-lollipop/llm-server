@@ -14,19 +14,12 @@
 
 use engine_core::{
     ComputeBackend, Dfly2Config, DraftEarlyStop, DraftProposal, Hy4Config, KernelDispatchProfile,
-    Result, TensorHandle,
+    Result, SparseSelectionDevice, TensorHandle,
 };
 
 /// Run one DFly2 block draft pass for a batch of `B = seeds.len()` decoding
-/// sequences.
-///
-/// * `seeds[b]` is the last sampled/accepted token (placed at slot 0, position `positions[b]`).
-/// * `target_hidden` has shape `[B, hidden]` (target post-`output_norm` state at `positions[b] - 1`).
-/// * `prefix_lens[b]` is the number of committed target KV tokens (`== positions[b]`).
-/// * `target_selections[layer_i][b]` holds the target sparse indexer slots for
-///   `dfly.target_index_layers[layer_i]` (empty means dense prefix `0..prefix_lens[b]`).
+/// sequences (host sparse selections).
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::needless_range_loop)]
 pub fn propose_dfly2(
     be: &dyn ComputeBackend,
     hy4: &Hy4Config,
@@ -40,6 +33,55 @@ pub fn propose_dfly2(
     max_blocks_per_seq: usize,
     block_size: usize,
     target_selections: &[Vec<Vec<i32>>],
+    max_k: usize,
+    conf_threshold: f32,
+    early_stop: Option<DraftEarlyStop<'_>>,
+) -> Result<DraftProposal> {
+    propose_dfly2_device(
+        be,
+        hy4,
+        dfly,
+        eps,
+        seeds,
+        positions,
+        target_hidden,
+        prefix_lens,
+        block_tables,
+        max_blocks_per_seq,
+        block_size,
+        target_selections,
+        &[],
+        max_k,
+        conf_threshold,
+        early_stop,
+    )
+}
+
+/// Run one DFly2 block draft pass for a batch of `B = seeds.len()` decoding
+/// sequences with optional zero-sync device-resident sparse selections.
+///
+/// * `seeds[b]` is the last sampled/accepted token (placed at slot 0, position `positions[b]`).
+/// * `target_hidden` has shape `[B, hidden]` (target post-`output_norm` state at `positions[b] - 1`).
+/// * `prefix_lens[b]` is the number of committed target KV tokens (`== positions[b]`).
+/// * `target_selections[layer_i][b]` / `target_selections_device[layer_i][b]` holds
+///   the target sparse indexer slots for `dfly.target_index_layers[layer_i]`
+///   (empty / `None` means dense prefix `0..prefix_lens[b]`).
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::needless_range_loop)]
+pub fn propose_dfly2_device(
+    be: &dyn ComputeBackend,
+    hy4: &Hy4Config,
+    dfly: &Dfly2Config,
+    eps: f32,
+    seeds: &[u32],
+    positions: &[u32],
+    target_hidden: &TensorHandle,
+    prefix_lens: &[i32],
+    block_tables: &[i32],
+    max_blocks_per_seq: usize,
+    block_size: usize,
+    target_selections: &[Vec<Vec<i32>>],
+    target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
     max_k: usize,
     conf_threshold: f32,
     early_stop: Option<DraftEarlyStop<'_>>,
@@ -122,7 +164,8 @@ pub fn propose_dfly2(
         )?; // [B*W, 576]
 
         let sel_slice = target_selections.get(i).map(|v| v.as_slice());
-        let attn = be.dfly_mla_block(
+        let sel_dev_slice = target_selections_device.get(i).map(|v| v.as_slice());
+        let attn = be.dfly_mla_block_device(
             &q,
             &k_block,
             &target_kv,
@@ -134,6 +177,7 @@ pub fn propose_dfly2(
             max_blocks_per_seq,
             block_size,
             sel_slice,
+            sel_dev_slice,
             bsz,
             width,
             kv_lora,
@@ -160,28 +204,37 @@ pub fn propose_dfly2(
     let state = be.rmsnorm(&x, "dfly.final_norm", eps)?; // [B * W, H]
     let t_layers = if prof { tl0.elapsed().as_micros() } else { 0 };
 
-    // 3. Sequential hidden_correction + confidence_head + target lm_head over slots 1..=max_k
+    // 3. Sequential hidden_correction + confidence_head + target lm_head over slots 1..=max_k.
+    //    Compact active sequences after each confidence gate so stopped sequences
+    //    do not waste hc / confidence / 120k-vocab lm_head work on later draft slots.
     let th0 = std::time::Instant::now();
     let has_conf = be.has_weight("dfly.conf.proj") && be.has_weight("dfly.conf.bias");
     let mut prev_emb = seed_emb;
     let mut tokens: Vec<Vec<u32>> = vec![Vec::with_capacity(max_k); bsz];
     let mut confidences: Vec<Vec<f32>> = vec![Vec::with_capacity(max_k); bsz];
-    let mut active = vec![true; bsz];
+    let mut active_idx: Vec<usize> = (0..bsz).collect();
     let mut cum_prob = vec![1.0f32; bsz];
 
     for step in 0..max_k {
-        let rows: Vec<u32> = (0..bsz).map(|b| (b * width + step + 1) as u32).collect();
-        let slot_state = be.gather_rows(&state, &rows)?; // [B, H]
+        let n_act = active_idx.len();
+        if n_act == 0 {
+            break;
+        }
+        let rows: Vec<u32> = active_idx
+            .iter()
+            .map(|&b| (b * width + step + 1) as u32)
+            .collect();
+        let slot_state = be.gather_rows(&state, &rows)?; // [n_act, H]
                                                          // Order is strictly [hidden_norm(slot_state), embed_norm(prev_emb)]!
         let c = be.concat_cols(
             &be.rmsnorm(&slot_state, "dfly.hc.hidden_norm", eps)?,
             &be.rmsnorm(&prev_emb, "dfly.hc.embed_norm", eps)?,
-        )?; // [B, 2H]
+        )?; // [n_act, 2H]
         let mut hc_gu = be.linears(&c, &["dfly.hc.gate", "dfly.hc.up"], p)?;
         let hu = hc_gu.pop().unwrap();
         let hg = hc_gu.pop().unwrap();
         let hd = be.linear(&be.silu_mul(&hg, &hu)?, "dfly.hc.down", p)?;
-        let corrected = be.add(&slot_state, &hd)?; // [B, H]
+        let corrected = be.add(&slot_state, &hd)?; // [n_act, H]
 
         // Evaluate confidence BEFORE the expensive lm_head so hopeless tail
         // drafts stop without running the vocabulary projection.
@@ -193,15 +246,14 @@ pub fn propose_dfly2(
                 .map(|v| 1.0 / (1.0 + (-v).exp()))
                 .collect()
         } else {
-            vec![1.0f32; bsz]
+            vec![1.0f32; n_act]
         };
 
-        let mut any_active = false;
-        for b in 0..bsz {
-            if !active[b] {
-                continue;
-            }
-            let prob = probs[b];
+        let mut next_active: Vec<usize> = Vec::with_capacity(n_act);
+        let mut kept_local: Vec<u32> = Vec::with_capacity(n_act);
+        let mut kept_probs: Vec<f32> = Vec::with_capacity(n_act);
+        for (local_i, &b) in active_idx.iter().enumerate() {
+            let prob = probs[local_i];
             cum_prob[b] *= prob;
             // For step 0 use a gentler floor (0.5 * threshold) so we still draft
             // 1 token on borderline steps; for later steps cut when per-token
@@ -213,25 +265,28 @@ pub fn propose_dfly2(
             };
             let policy_stop =
                 bsz == 1 && b == 0 && early_stop.is_some_and(|f| f(&confidences[0], prob));
-            if policy_stop
-                || (conf_threshold > 0.0 && (prob < min_p || (step > 0 && cum_prob[b] < 0.08)))
+            if !(policy_stop
+                || (conf_threshold > 0.0 && (prob < min_p || (step > 0 && cum_prob[b] < 0.08))))
             {
-                active[b] = false;
-            } else {
-                any_active = true;
+                next_active.push(b);
+                kept_local.push(local_i as u32);
+                kept_probs.push(prob);
             }
         }
-        if !any_active {
+        if next_active.is_empty() {
             break;
         }
-
-        let step_ids = be.argmax_linear(&corrected, "output", p)?; // [B]
-        for b in 0..bsz {
-            if active[b] {
-                tokens[b].push(step_ids[b]);
-                confidences[b].push(probs[b]);
-            }
+        let corrected_kept = if kept_local.len() == n_act {
+            corrected
+        } else {
+            be.gather_rows(&corrected, &kept_local)?
+        };
+        let step_ids = be.argmax_linear(&corrected_kept, "output", p)?; // [kept]
+        for (k, &b) in next_active.iter().enumerate() {
+            tokens[b].push(step_ids[k]);
+            confidences[b].push(kept_probs[k]);
         }
+        active_idx = next_active;
         if step + 1 < max_k {
             prev_emb = be.embedding(&step_ids, "token_embd")?;
         }

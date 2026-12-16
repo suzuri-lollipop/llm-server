@@ -13,10 +13,25 @@
 //!   asynchronous stream must serialize them there, which is the rule that
 //!   keeps hybrid recurrent models (Mamba / DeltaNet) race free.
 
+use std::any::Any;
+use std::sync::Arc;
+
 use crate::config::{KvDtype, RopeType, SamplingParams};
 use crate::tensor::TensorHandle;
 use crate::weights::WeightData;
 use crate::Result;
+
+/// Opaque backend-resident sparse KV cell selection table (`[num_rows, max_sel]`
+/// plus per-row counts `[num_rows]`).
+///
+/// Allows target sparse attention to export selections to DFly2 without D2H/H2D
+/// round-trips or mid-layer stream synchronizations.
+#[derive(Clone)]
+pub struct SparseSelectionDevice {
+    pub num_rows: usize,
+    pub max_sel: usize,
+    pub data: Arc<dyn Any + Send + Sync>,
+}
 
 /// Which family of kernels a call should dispatch to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1208,6 +1223,55 @@ pub trait ComputeBackend: Send + Sync {
         )
     }
 
+    /// Read-only MLA attention block for DFly2 drafting with optional
+    /// backend-resident sparse selections (`selected_device[b] = Some((handle, row_idx))`).
+    /// Falls back to [`Self::dfly_mla_block`] when `selected_device` is empty/unused.
+    #[allow(clippy::too_many_arguments)]
+    fn dfly_mla_block_device(
+        &self,
+        q: &TensorHandle,
+        k_block: &TensorHandle,
+        target_layer_prefix: &str,
+        wk_b_prefix: &str,
+        wv_b_prefix: &str,
+        sinks_prefix: &str,
+        prefix_lens: &[i32],
+        block_tables: &[i32],
+        max_blocks_per_seq: usize,
+        block_size: usize,
+        selected: Option<&[Vec<i32>]>,
+        selected_device: Option<&[Option<(SparseSelectionDevice, usize)>]>,
+        bsz: usize,
+        width: usize,
+        kv_lora: usize,
+        key_mla: usize,
+        nope: usize,
+        value_mla: usize,
+        scale_dim: usize,
+    ) -> Result<TensorHandle> {
+        let _ = selected_device;
+        self.dfly_mla_block(
+            q,
+            k_block,
+            target_layer_prefix,
+            wk_b_prefix,
+            wv_b_prefix,
+            sinks_prefix,
+            prefix_lens,
+            block_tables,
+            max_blocks_per_seq,
+            block_size,
+            selected,
+            bsz,
+            width,
+            kv_lora,
+            key_mla,
+            nope,
+            value_mla,
+            scale_dim,
+        )
+    }
+
     /// Fused Hy4/DFly2 MLA KV preparation: splits `kv_pe [T, kv_lora + rope]`
     /// into `(c_kv, k_pe)`, RMSNorms `c_kv` with `norm_prefix`, applies
     /// `RopeType::Norm` to `k_pe`, and concatenates `[c_kv_norm | k_pe_rot]`.
@@ -1290,6 +1354,29 @@ pub trait ComputeBackend: Send + Sync {
         _max_sel: usize,
         _export_rows: Option<&[u32]>,
     ) -> Result<Option<Vec<Vec<i32>>>> {
+        Ok(None)
+    }
+
+    /// Zero-sync variant of [`Self::hy4_indexer_paged_select_device`]: keeps
+    /// exported `export_rows` cell lists device-resident in an opaque
+    /// [`SparseSelectionDevice`] handle (no D2H memcpy, no stream sync, no CPU
+    /// MoE flush). Returns `Ok(None)` if unsupported, `Ok(Some(None))` when
+    /// handled with no exported handle (e.g. `export_rows` is `None` or empty),
+    /// or `Ok(Some(Some(handle)))` with row `i` corresponding to `export_rows[i]`.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_indexer_paged_select_device_handle(
+        &self,
+        _layer_prefix: &str,
+        _iq: &TensorHandle,
+        _w: &TensorHandle,
+        _ctx: &ForwardContext,
+        _kpool: usize,
+        _heads: usize,
+        _idx_dim: usize,
+        _keep_pools: usize,
+        _max_sel: usize,
+        _export_rows: Option<&[u32]>,
+    ) -> Result<Option<Option<SparseSelectionDevice>>> {
         Ok(None)
     }
 

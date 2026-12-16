@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use engine_core::{
     ComputeBackend, EngineError, ForwardContext, QuantType, Result, RopeType, SamplingParams,
-    TensorHandle, WeightData,
+    SparseSelectionDevice, TensorHandle, WeightData,
 };
 
 /// Real kernels (compiled by `build.rs` with nvcc).
@@ -1049,6 +1049,15 @@ mod ffi {
             q: *const f32,
             wkb: *const u8,
             out: *mut f32,
+            n_tokens: i32,
+            n_heads: i32,
+            nope: i32,
+            kv_lora: i32,
+            rope: i32,
+        ) -> i32;
+        pub fn lk_mla_absorb_q8_to_fp16(
+            q: *const f32,
+            wkb: *const u8,
             n_tokens: i32,
             n_heads: i32,
             nope: i32,
@@ -2679,6 +2688,18 @@ mod ffi {
     ) -> i32 {
         -1
     }
+    #[allow(clippy::too_many_arguments)]
+    pub fn lk_mla_absorb_q8_to_fp16(
+        _: *const f32,
+        _: *const u8,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
     pub fn lk_mla_vproj_q8(
         _: *const f32,
         _: *const u8,
@@ -3287,12 +3308,38 @@ pub struct DeviceBuffer {
     class: usize,
     /// Allocated via stream-ordered `cudaMallocAsync` (must be freed with `cudaFreeAsync`).
     async_alloc: bool,
+    /// Allocated from the isolated global `SPARSE_SEL_POOL` (never pins `cudaMallocAsync` super-slabs).
+    sparse_sel: bool,
     /// A view into another buffer keeps that base alive and frees nothing.
     owner: Option<Arc<DeviceBuffer>>,
 }
 
 unsafe impl Send for DeviceBuffer {}
 unsafe impl Sync for DeviceBuffer {}
+
+/// Global thread-safe free list dedicated to small cross-step sparse selection buffers
+/// (`CudaSparseSel`), kept completely separate from `cudaMallocAsync` so long-lived
+/// 16 KiB DFly2 handles never pin 256 MiB prefill super-slabs in the default mempool.
+struct RawCudaPtr(*mut c_void);
+unsafe impl Send for RawCudaPtr {}
+
+fn sparse_sel_pool() -> &'static Mutex<HashMap<usize, Vec<RawCudaPtr>>> {
+    static POOL: std::sync::OnceLock<Mutex<HashMap<usize, Vec<RawCudaPtr>>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn drain_sparse_sel_pool() {
+    let drained: Vec<RawCudaPtr> = sparse_sel_pool()
+        .lock()
+        .expect("sparse_sel_pool")
+        .drain()
+        .flat_map(|(_, v)| v)
+        .collect();
+    for p in drained {
+        unsafe { ffi::lk_cuda_free(p.0) };
+    }
+}
 
 // Size-class free list for device buffers: every op allocates its output,
 // and a cudaMalloc/cudaFree pair per op costs more than the kernel.
@@ -3433,6 +3480,7 @@ pub fn pool_top_up_for(needed: &HashMap<usize, usize>) -> Result<()> {
                 len: 0,
                 class,
                 async_alloc: false,
+                sparse_sel: false,
                 owner: None,
             });
         }
@@ -3559,6 +3607,7 @@ impl DeviceBuffer {
             len: alloc_bytes.div_ceil(4),
             class: 0,
             async_alloc: false,
+            sparse_sel: false,
             owner: None,
         })
     }
@@ -3571,6 +3620,52 @@ impl DeviceBuffer {
             "memset exact",
         )?;
         Ok(b)
+    }
+
+    /// Isolated cross-step small allocation for `CudaSparseSel`:
+    /// safe to retain across steps and drop from any thread without polluting
+    /// the thread-local pool or pinning `cudaMallocAsync` prefill super-slabs.
+    fn alloc_sparse_sel(floats: usize) -> Result<Self> {
+        let len = floats.max(1);
+        let class = size_class(len);
+        const MAX_POOLED_FLOATS: usize = 65536; // 256 KiB cap (covers up to 32 rows x 2048 cells)
+        if class <= MAX_POOLED_FLOATS {
+            if let Some(raw) = sparse_sel_pool()
+                .lock()
+                .expect("sparse_sel_pool")
+                .get_mut(&class)
+                .and_then(Vec::pop)
+            {
+                return Ok(Self {
+                    ptr: raw.0,
+                    len,
+                    class,
+                    async_alloc: false,
+                    sparse_sel: true,
+                    owner: None,
+                });
+            }
+            let bytes = class * 4;
+            let mut ptr = unsafe { ffi::lk_cuda_malloc(bytes) };
+            if ptr.is_null() {
+                unsafe { ffi::lk_cuda_mempool_trim() };
+                ptr = unsafe { ffi::lk_cuda_malloc(bytes) };
+            }
+            if ptr.is_null() {
+                return Err(EngineError::Backend(format!(
+                    "cuda: failed to allocate sparse_sel {bytes} bytes"
+                )));
+            }
+            return Ok(Self {
+                ptr,
+                len,
+                class,
+                async_alloc: false,
+                sparse_sel: true,
+                owner: None,
+            });
+        }
+        Self::alloc_exact_bytes(len * 4)
     }
 
     /// Take `len` floats from the pool (or the device); the buffer returns
@@ -3642,6 +3737,7 @@ impl DeviceBuffer {
                 b.class = 0; // force real lk_cuda_free on drop instead of re-pooling
                 drop(b);
             }
+            drain_sparse_sel_pool();
             unsafe { ffi::lk_cuda_mempool_trim() };
             ptr = if large_temp {
                 let p = unsafe { ffi::lk_cuda_malloc_async(bytes) };
@@ -3677,6 +3773,7 @@ impl DeviceBuffer {
             len,
             class,
             async_alloc,
+            sparse_sel: false,
             owner: None,
         })
     }
@@ -3689,6 +3786,7 @@ impl DeviceBuffer {
             len,
             class: 0,
             async_alloc: false,
+            sparse_sel: false,
             owner: Some(Arc::clone(self)),
         }
     }
@@ -3793,6 +3891,18 @@ impl Drop for DeviceBuffer {
         if self.owner.is_some() {
             return;
         }
+        if self.sparse_sel {
+            let class = self.class;
+            let mut pool = sparse_sel_pool().lock().expect("sparse_sel_pool");
+            let entry = pool.entry(class).or_default();
+            if entry.len() < 64 {
+                entry.push(RawCudaPtr(self.ptr));
+                return;
+            }
+            drop(pool);
+            unsafe { ffi::lk_cuda_free(self.ptr) };
+            return;
+        }
         if self.async_alloc {
             unsafe { ffi::lk_cuda_free_async(self.ptr) };
             return;
@@ -3820,6 +3930,7 @@ impl Drop for DeviceBuffer {
                     len: 0,
                     class,
                     async_alloc: false,
+                    sparse_sel: false,
                     owner: None,
                 });
                 true
@@ -3962,6 +4073,25 @@ fn gather_rows_host(
     let (bs, bpb) = (dtype.block_size(), dtype.bytes_per_block().unwrap());
     let row_bytes = (hidden / bs) * bpb;
     if dtype == QuantType::E4M3 {
+        #[cfg(target_arch = "x86_64")]
+        if kernels_c::c_kernels_enabled() && row_bytes == hidden && !ids.is_empty() {
+            let max_rows = src.len() / hidden.max(1);
+            if ids.iter().all(|&id| (id as usize) < max_rows) {
+                if ids.len() <= 8192 {
+                    unsafe {
+                        kernels_c::gather_e4m3_rows(src, ids, hidden, &mut rows);
+                    }
+                } else {
+                    const CHUNK_ROWS: usize = 1024;
+                    rows.par_chunks_mut(CHUNK_ROWS * hidden)
+                        .zip(ids.par_chunks(CHUNK_ROWS))
+                        .for_each(|(dst_chunk, id_chunk)| unsafe {
+                            kernels_c::gather_e4m3_rows(src, id_chunk, hidden, dst_chunk);
+                        });
+                }
+                return Ok(rows);
+            }
+        }
         let lut = e4m3_lut();
         // Keep single-threaded LUT copy up to 8,192 rows (T=512 * 16 Engram heads = 768 KB)
         // so rayon never contends with the 40 spinning NumaExpertPool workers.
@@ -4173,11 +4303,12 @@ impl Default for DecodeSplitTracker {
             cpu_us_per_pair: 14.0,
             prefill_cpu_us_per_exp: 80.0,
             prefill_cpu_us_per_pair: 4.5,
-            res_tc_us: 35.0,
+            // Batched direct NVFP4 TC runs all resident experts in 2 launches (~18us/exp).
+            res_tc_us: 18.0,
             // Direct zero-copy Gen3 x16 DMA (~3.80 MiB / 11.5 GB/s ≈ 330 µs) when `--pin-experts` is set.
             pcie_us_pinned: 320.0,
-            // Unpinned host RAM -> pinned staging memcpy + Gen3 x16 DMA (~6.5 GB/s aggregate).
-            pcie_us_unpinned: 1200.0,
+            // Unpinned host RAM -> pinned staging memcpy + Gen3 x16 DMA (dynamically refined by observe_tc_host).
+            pcie_us_unpinned: 950.0,
         }
     }
 }
@@ -4281,13 +4412,13 @@ impl DecodeSplitTracker {
             return;
         }
         let busier_res = if host_g1 >= host_g0 { res_g1 } else { res_g0 };
-        let res_unit = self.res_tc_us * (1.0 + (m as f32) / 1536.0);
+        let res_unit = self.res_tc_us * (1.0 + (m as f32) / 3072.0);
         let est_res_us = (busier_res as f32) * res_unit;
         let host_us = ((us as f32) - est_res_us).max((us as f32) * 0.4);
         let per_link = host_us / (max_host as f32);
         let alpha = 0.12f32;
         self.pcie_us_unpinned =
-            (self.pcie_us_unpinned * (1.0 - alpha) + per_link * alpha).clamp(350.0, 3000.0);
+            (self.pcie_us_unpinned * (1.0 - alpha) + per_link * alpha).clamp(350.0, 2500.0);
     }
 
     fn observe_prefill_cpu(&mut self, n_exp: usize, n_pairs: usize, actual_us: u64) {
@@ -4436,13 +4567,19 @@ impl IdxStageState {
     }
 }
 
-/// GPU-resident expanded sparse cell selection staged by
-/// `hy4_indexer_paged_select_device` and consumed once by `mla_attention`.
-struct PendingMlaSel {
+/// Shared GPU-resident expanded sparse KV cell list (`[n_rows, max_sel]` + `[n_rows]`),
+/// shared between `pending_mla_sel` and zero-sync DFly2 `SparseSelectionDevice` handles.
+struct CudaSparseSel {
     d_sel: DeviceBuffer,
     d_nsel: DeviceBuffer,
     max_sel: usize,
-    n_tokens: usize,
+    n_rows: usize,
+}
+
+/// GPU-resident expanded sparse cell selection staged by
+/// `hy4_indexer_paged_select_device` and consumed once by `mla_attention`.
+struct PendingMlaSel {
+    sel: Arc<CudaSparseSel>,
 }
 
 /// Compact paged FP16 pooled-key cache for one Hy4 sparse indexer layer:
@@ -7043,8 +7180,9 @@ impl CudaBackend {
         let x_ptr = x.as_ptr();
         let out_ptr = out.as_mut_ptr();
         // Tensor Core GEMM dispatch:
-        // - Q8_0: direct INT8 MMA (`mma.sync.m16n8k32`, 0 FP16 VRAM scratch) wins once m >= 9
-        //   (beats 2-3x 8-row GEMV passes while leaving m <= 8 decode/verify untouched).
+        // - Q8_0: warp-coalesced Split-K INT8 MMA (`k_gemm_q8_i8_warp_tc`, 0 FP16 VRAM scratch)
+        //   wins once m >= 7 (or m == 6 on wide k >= 8192) up to m <= 64, eliminating the m=8
+        //   dp4a register-spill cliff; cuBLAS FP16 TC handles m > 64 compute-bound prefills.
         // - PackedQ8R: dequant->FP16 + cuBLAS TC wins once m >= 12.
         // - Q4_0 (0.56 B/elem): 8-row RPW=2 GEMV beats TC up to m < 32 (huge win for DFly2 B=4 W=4!).
         // - Q4K / NVFP4 (4-row GEMV): TC wins once m >= 16.
@@ -7053,7 +7191,7 @@ impl CudaBackend {
                 CudaWeight::Packed {
                     dtype: QuantType::Q8_0,
                     ..
-                } => m >= 9,
+                } => m >= 7 || (m == 6 && k >= 8192),
                 CudaWeight::PackedQ8R { .. } => m >= 12,
                 CudaWeight::Packed {
                     dtype: QuantType::Q4_0,
@@ -7764,6 +7902,433 @@ impl CudaBackend {
         }
         Ok(out)
     }
+
+    /// Inner MLA attention implementation shared by `mla_attention` (FP32 `q`)
+    /// and `mla_block` (zero-copy preloaded FP16 `g_mla_q_fp16` when `q_opt` is `None`).
+    #[allow(clippy::too_many_arguments)]
+    fn mla_attention_inner(
+        &self,
+        q_opt: Option<&TensorHandle>,
+        n_tokens: usize,
+        n_heads: usize,
+        k: &TensorHandle,
+        layer_prefix: &str,
+        ctx: &ForwardContext,
+        kv_lora: usize,
+        scale_dim: usize,
+        sinks_prefix: &str,
+        window: usize,
+        selected: Option<&[Vec<i32>]>,
+    ) -> Result<TensorHandle> {
+        let qb_opt = match q_opt {
+            Some(q) => Some(self.buf(q)?),
+            None => None,
+        };
+        let kb = self.buf(k)?;
+        let row_len = k.try_dims2("mla k")?.1;
+        let layer = self
+            .kv
+            .read()
+            .expect("kv")
+            .get(layer_prefix)
+            .cloned()
+            .ok_or_else(|| {
+                EngineError::Backend(format!("mla_attention: no KV cache for {layer_prefix}"))
+            })?;
+        if layer.head_dim != row_len || layer.num_kv_heads != 1 || kv_lora > row_len {
+            return Err(EngineError::Backend(format!(
+                "mla_attention: cache {layer_prefix} is {} x {}, q row {row_len}, kv_lora {kv_lora}",
+                layer.num_kv_heads, layer.head_dim
+            )));
+        }
+        let sinks = self.weight(sinks_prefix)?;
+        let CudaWeight::F32 { data: sinks, .. } = &*sinks else {
+            return Err(EngineError::MissingWeight(format!("{sinks_prefix} (f32)")));
+        };
+        if sinks.len != n_heads {
+            return Err(EngineError::WeightShape {
+                prefix: sinks_prefix.to_string(),
+                expected: vec![n_heads],
+                got: vec![sinks.len],
+            });
+        }
+        if let KvStorage::MlaInt8 {
+            kv_lora: l_kv_lora,
+            rope: l_rope,
+        } = layer.storage
+        {
+            if kv_lora != l_kv_lora || (row_len - kv_lora) != l_rope {
+                return Err(EngineError::Backend(format!(
+                    "mla_attention: MlaInt8 cache {layer_prefix} is ({l_kv_lora}+{l_rope}), got ({kv_lora}+{})",
+                    row_len - kv_lora
+                )));
+            }
+        }
+        let d_cu = self.host_input_i32(ctx.cu_seqlens_q)?;
+        let d_lens = self.host_input_i32(ctx.seq_lens)?;
+        let d_tables = self.graph.host_input_padded_i32(ctx.block_tables, 16384)?;
+
+        // SWA ring layers write/read a compact per-sequence ring instead of the full page pool.
+        let mut ring_guard = layer.ring.as_ref().map(|m| m.lock().expect("swa ring"));
+        let (kc_ptr_mut, ring_bases_dev, ring_cap_i32, write_slots_dev) = if let Some(
+            ref mut ring,
+        ) = ring_guard
+        {
+            let n_seqs = ctx.seq_lens.len();
+            let mut ring_bases = Vec::with_capacity(n_seqs);
+            let mut write_slots = vec![-1i32; n_tokens];
+            let rcap = ring.ring_cap;
+            for seq in 0..n_seqs {
+                let qs = ctx.cu_seqlens_q[seq] as usize;
+                let qe = ctx.cu_seqlens_q[seq + 1] as usize;
+                let n_new = qe - qs;
+                if ring.window + n_new > rcap {
+                    return Err(EngineError::Backend(format!(
+                            "swa ring overflow on {layer_prefix}: window {} + chunk {n_new} > ring_cap {rcap}",
+                            ring.window
+                        )));
+                }
+                let seq_id = ctx.seq_ids.get(seq).copied().unwrap_or(seq as u64);
+                let rslot = ring.slot_for(seq_id)?;
+                let base = (rslot * rcap) as i32;
+                ring_bases.push(base);
+                let kv_len = ctx.seq_lens[seq] as usize;
+                let start_pos = kv_len - n_new;
+                for j in 0..n_new {
+                    let pos = start_pos + j;
+                    write_slots[qs + j] = base + (pos % rcap) as i32;
+                }
+            }
+            let d_rb = self.host_input_i32(&ring_bases)?;
+            let d_ws = self.host_input_i32(&write_slots)?;
+            (ring.buf.as_mut_ptr(), Some(d_rb), rcap as i32, d_ws)
+        } else {
+            let d_ws = self.host_input_i32(ctx.slot_mapping)?;
+            (layer.k.as_mut_ptr(), None, 0i32, d_ws)
+        };
+        let ring_bases_ptr = ring_bases_dev
+            .as_ref()
+            .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32);
+
+        match layer.storage {
+            KvStorage::MlaInt8 { .. } => {
+                check(
+                    unsafe {
+                        ffi::lk_kv_write_single_i8_mla(
+                            kb.as_ptr(),
+                            kc_ptr_mut as *mut c_void,
+                            write_slots_dev.as_ptr() as *const i32,
+                            n_tokens as i32,
+                            kv_lora as i32,
+                            (row_len - kv_lora) as i32,
+                        )
+                    },
+                    "mla kv_write i8",
+                )?;
+            }
+            KvStorage::F16 => {
+                check(
+                    unsafe {
+                        ffi::lk_kv_write_single_f16(
+                            kb.as_ptr(),
+                            kc_ptr_mut as *mut c_void,
+                            write_slots_dev.as_ptr() as *const i32,
+                            n_tokens as i32,
+                            row_len as i32,
+                        )
+                    },
+                    "mla kv_write f16",
+                )?;
+            }
+            KvStorage::F32 | KvStorage::StdInt8 => {
+                check(
+                    unsafe {
+                        ffi::lk_kv_write_single(
+                            kb.as_ptr(),
+                            kc_ptr_mut,
+                            write_slots_dev.as_ptr() as *const i32,
+                            n_tokens as i32,
+                            row_len as i32,
+                        )
+                    },
+                    "mla kv_write",
+                )?;
+            }
+        }
+        // sparse selection: prefer explicit host list if provided, otherwise consume
+        // GPU-resident cell list staged by `hy4_indexer_paged_select_device` (zero D2H/H2D!).
+        let pending_sel = self
+            .pending_mla_sel
+            .lock()
+            .expect("pending_mla_sel")
+            .remove(layer_prefix);
+        let mut _keep_sel_host: Option<(DeviceBuffer, DeviceBuffer)> = None;
+        let mut _keep_sel_arc: Option<Arc<CudaSparseSel>> = None;
+        let (sel_ptr, nsel_ptr, max_sel) = match selected {
+            Some(lists) if !lists.is_empty() => {
+                let max_sel = lists.iter().map(Vec::len).max().unwrap_or(0);
+                let mut flat = vec![0i32; lists.len() * max_sel];
+                let mut counts = vec![0i32; lists.len()];
+                for (i, l) in lists.iter().enumerate() {
+                    counts[i] = l.len() as i32;
+                    flat[i * max_sel..i * max_sel + l.len()].copy_from_slice(l);
+                }
+                let d_sel = self.host_input_i32(&flat)?;
+                let d_nsel = self.host_input_i32(&counts)?;
+                let sp = d_sel.as_ptr() as *const i32;
+                let np = d_nsel.as_ptr() as *const i32;
+                _keep_sel_host = Some((d_sel, d_nsel));
+                (sp, np, max_sel as i32)
+            }
+            _ => match pending_sel {
+                Some(p) if p.sel.n_rows == n_tokens && p.sel.max_sel > 0 => {
+                    let sp = p.sel.d_sel.as_ptr() as *const i32;
+                    let np = p.sel.d_nsel.as_ptr() as *const i32;
+                    let ms = p.sel.max_sel as i32;
+                    _keep_sel_arc = Some(p.sel);
+                    (sp, np, ms)
+                }
+                _ => (std::ptr::null(), std::ptr::null(), 0),
+            },
+        };
+        let out = DeviceBuffer::alloc(n_tokens * n_heads * kv_lora)?;
+        let max_kv = if max_sel > 0 {
+            max_sel
+        } else {
+            let mut m = ctx.seq_lens.iter().copied().max().unwrap_or(0);
+            if window > 0 && m > window as i32 {
+                m = window as i32;
+            }
+            m
+        };
+        let q_ptr = qb_opt.as_ref().map_or(std::ptr::null(), |b| b.as_ptr());
+        let rc = match layer.storage {
+            KvStorage::MlaInt8 { .. } => unsafe {
+                ffi::lk_mla_attention_i8(
+                    q_ptr,
+                    kc_ptr_mut as *const c_void,
+                    sinks.as_ptr(),
+                    d_cu.as_ptr() as *const i32,
+                    d_lens.as_ptr() as *const i32,
+                    d_tables.as_ptr() as *const i32,
+                    ctx.max_blocks_per_seq as i32,
+                    layer.block_size as i32,
+                    n_heads as i32,
+                    kv_lora as i32,
+                    (row_len - kv_lora) as i32,
+                    1.0 / (scale_dim as f32).sqrt(),
+                    window as i32,
+                    sel_ptr,
+                    nsel_ptr,
+                    max_sel,
+                    ring_bases_ptr,
+                    ring_cap_i32,
+                    max_kv,
+                    n_tokens as i32,
+                    out.as_mut_ptr(),
+                )
+            },
+            KvStorage::F16 => {
+                if q_ptr.is_null() {
+                    return Err(EngineError::Backend(
+                        "mla_attention: null FP32 q with F16 KV storage".into(),
+                    ));
+                }
+                unsafe {
+                    ffi::lk_mla_attention_f16(
+                        q_ptr,
+                        kc_ptr_mut as *const c_void,
+                        sinks.as_ptr(),
+                        d_cu.as_ptr() as *const i32,
+                        d_lens.as_ptr() as *const i32,
+                        d_tables.as_ptr() as *const i32,
+                        ctx.max_blocks_per_seq as i32,
+                        layer.block_size as i32,
+                        n_heads as i32,
+                        kv_lora as i32,
+                        (row_len - kv_lora) as i32,
+                        1.0 / (scale_dim as f32).sqrt(),
+                        window as i32,
+                        sel_ptr,
+                        nsel_ptr,
+                        max_sel,
+                        ring_bases_ptr,
+                        ring_cap_i32,
+                        max_kv,
+                        n_tokens as i32,
+                        out.as_mut_ptr(),
+                    )
+                }
+            }
+            KvStorage::F32 | KvStorage::StdInt8 => {
+                if q_ptr.is_null() {
+                    return Err(EngineError::Backend(
+                        "mla_attention: null FP32 q with F32 KV storage".into(),
+                    ));
+                }
+                unsafe {
+                    ffi::lk_mla_attention(
+                        q_ptr,
+                        kc_ptr_mut as *const f32,
+                        sinks.as_ptr(),
+                        d_cu.as_ptr() as *const i32,
+                        d_lens.as_ptr() as *const i32,
+                        d_tables.as_ptr() as *const i32,
+                        ctx.max_blocks_per_seq as i32,
+                        layer.block_size as i32,
+                        n_heads as i32,
+                        kv_lora as i32,
+                        (row_len - kv_lora) as i32,
+                        1.0 / (scale_dim as f32).sqrt(),
+                        window as i32,
+                        sel_ptr,
+                        nsel_ptr,
+                        max_sel,
+                        ring_bases_ptr,
+                        ring_cap_i32,
+                        n_tokens as i32,
+                        out.as_mut_ptr(),
+                    )
+                }
+            }
+        };
+        drop(ring_guard);
+        check(rc, "mla_attention")?;
+        Ok(self.tensor(vec![n_tokens, n_heads * kv_lora], out))
+    }
+
+    /// Run GPU paged indexer top-k + pool-to-cell expansion, staging the result
+    /// into `pending_mla_sel` and returning the shared `Arc<CudaSparseSel>` with
+    /// zero host syncs.
+    #[allow(clippy::too_many_arguments)]
+    fn run_hy4_indexer_paged_select_gpu(
+        &self,
+        layer_prefix: &str,
+        iq: &TensorHandle,
+        w: &TensorHandle,
+        ctx: &ForwardContext,
+        kpool: usize,
+        heads: usize,
+        idx_dim: usize,
+        keep_pools: usize,
+        max_sel: usize,
+        use_async_alloc: bool,
+    ) -> Result<Option<Option<Arc<CudaSparseSel>>>> {
+        let Some(idx_layer) = self
+            .hy4_idx_pools
+            .read()
+            .expect("hy4 idx")
+            .get(layer_prefix)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let n_tokens = ctx.slot_mapping.len();
+        self.pending_mla_sel
+            .lock()
+            .expect("pending_mla_sel")
+            .remove(layer_prefix);
+        if n_tokens == 0 || keep_pools == 0 || max_sel == 0 {
+            return Ok(Some(None));
+        }
+        let mut tok_seq = vec![0i32; n_tokens];
+        let mut tok_vis = vec![0i32; n_tokens];
+        let mut tok_rank = vec![0i32; n_tokens];
+        for seq in 0..ctx.seq_lens.len() {
+            let qs = ctx.cu_seqlens_q[seq] as usize;
+            let qe = ctx.cu_seqlens_q[seq + 1] as usize;
+            let n_new = qe - qs;
+            let kv_len = ctx.seq_lens[seq] as usize;
+            let total_pools = kv_len / kpool;
+            for j in 0..n_new {
+                let t = qs + j;
+                let rank = kv_len - n_new + j;
+                tok_seq[t] = seq as i32;
+                tok_vis[t] = (rank / kpool).min(total_pools) as i32;
+                tok_rank[t] = rank as i32;
+            }
+        }
+        let max_vis = tok_vis.iter().copied().max().unwrap_or(0).max(1) as usize;
+        let d_iq = self.buf(iq)?;
+        let d_w = self.buf(w)?;
+        let d_tseq = self.host_input_i32(&tok_seq)?;
+        let d_tvis = self.host_input_i32(&tok_vis)?;
+        let d_trank = self.host_input_i32(&tok_rank)?;
+        let d_tables = self.graph.host_input_padded_i32(ctx.block_tables, 16384)?;
+        let pools_elems = n_tokens * keep_pools;
+        let d_packed = DeviceBuffer::alloc(pools_elems + n_tokens)?;
+        let d_out_pools = d_packed.as_mut_ptr() as *mut i32;
+        let d_out_counts = unsafe { d_out_pools.add(pools_elems) };
+        check(
+            unsafe {
+                ffi::lk_hy4_idx_paged_topk(
+                    d_iq.as_ptr(),
+                    d_w.as_ptr(),
+                    idx_layer.pool_f16.as_ptr() as *const c_void,
+                    d_tseq.as_ptr() as *const i32,
+                    d_tvis.as_ptr() as *const i32,
+                    d_tables.as_ptr() as *const i32,
+                    ctx.max_blocks_per_seq as i32,
+                    idx_layer.pools_per_block as i32,
+                    n_tokens as i32,
+                    heads as i32,
+                    idx_dim as i32,
+                    keep_pools as i32,
+                    max_vis as i32,
+                    d_out_pools,
+                    d_out_counts,
+                )
+            },
+            "hy4_idx_paged_topk",
+        )?;
+        let use_sparse_pool = use_async_alloc && n_tokens <= 32;
+        let d_sel = if use_sparse_pool {
+            DeviceBuffer::alloc_sparse_sel(n_tokens * max_sel)?
+        } else {
+            DeviceBuffer::alloc(n_tokens * max_sel)?
+        };
+        let d_nsel = if use_sparse_pool {
+            DeviceBuffer::alloc_sparse_sel(n_tokens)?
+        } else {
+            DeviceBuffer::alloc(n_tokens)?
+        };
+        check(
+            unsafe {
+                ffi::lk_hy4_idx_expand_pools_to_cells(
+                    d_out_pools as *const i32,
+                    d_out_counts as *const i32,
+                    d_tseq.as_ptr() as *const i32,
+                    d_trank.as_ptr() as *const i32,
+                    d_tables.as_ptr() as *const i32,
+                    ctx.max_blocks_per_seq as i32,
+                    idx_layer.block_size as i32,
+                    kpool as i32,
+                    keep_pools as i32,
+                    max_sel as i32,
+                    n_tokens as i32,
+                    d_sel.as_mut_ptr() as *mut i32,
+                    d_nsel.as_mut_ptr() as *mut i32,
+                )
+            },
+            "hy4_idx_expand_pools_to_cells",
+        )?;
+        let sel = Arc::new(CudaSparseSel {
+            d_sel,
+            d_nsel,
+            max_sel,
+            n_rows: n_tokens,
+        });
+        self.pending_mla_sel
+            .lock()
+            .expect("pending_mla_sel")
+            .insert(
+                layer_prefix.to_string(),
+                PendingMlaSel {
+                    sel: Arc::clone(&sel),
+                },
+            );
+        Ok(Some(Some(sel)))
+    }
 }
 
 impl ComputeBackend for CudaBackend {
@@ -8265,19 +8830,16 @@ impl ComputeBackend for CudaBackend {
             _ => w,
         };
         // DFly2 speculative drafter projections are 100% verified by the exact target,
-        // so Q8_1 __dp4a is lossless for `dfly.*` Q8_0 and Q4_0 at m = 2..8!
-        if (2..=8).contains(&m)
-            && weight_prefix.starts_with("dfly.")
-            && k >= 1024
-            && k.is_multiple_of(32)
-        {
+        // so Q8_1 __dp4a is lossless for `dfly.*` Q8_0 (m = 2..8; m >= 9 uses INT8 TC)
+        // and Q4_0 (m = 2..32, avoiding slow FP32 Q4_0 GEMV on B=2..8 drafting)!
+        if weight_prefix.starts_with("dfly.") && k >= 1024 && k.is_multiple_of(32) {
             match &*w {
                 CudaWeight::Packed {
                     dtype: QuantType::Q8_0,
                     data,
                     rows,
                     ..
-                } => {
+                } if (2..=8).contains(&m) => {
                     let out = DeviceBuffer::alloc(m * *rows)?;
                     check(
                         unsafe {
@@ -8299,7 +8861,7 @@ impl ComputeBackend for CudaBackend {
                     data,
                     rows,
                     ..
-                } if dfly_q4_dp4a_enabled() => {
+                } if (2..=32).contains(&m) && dfly_q4_dp4a_enabled() => {
                     let out = DeviceBuffer::alloc(m * *rows)?;
                     check(
                         unsafe {
@@ -8799,7 +9361,7 @@ impl ComputeBackend for CudaBackend {
             let tail_skip = self.route_tail_skip;
             let mut ids: Vec<u32> = topk_ids.to_vec();
             let mut wts: Vec<f32> = topk_weights.to_vec();
-            if tail_skip >= 1 && tail_skip < k && m * k <= 256 {
+            if tail_skip >= 1 && tail_skip < k && m * k <= 512 {
                 let layer: usize = experts_prefix
                     .trim_start_matches("blk.")
                     .split('.')
@@ -8952,6 +9514,7 @@ impl ComputeBackend for CudaBackend {
             },
             "hy4_ffn_fused route",
         )?;
+        drop(logits);
 
         let mut route_buf = self.route_pinned.lock().expect("route pinned");
         let rh = route_buf.as_u32_slice_mut(2 * n_out)?;
@@ -8996,7 +9559,9 @@ impl ComputeBackend for CudaBackend {
         //    layer L-1's in-flight pipelined CPU MoE!
         let sh_gu = self.linears(cur, &[shared_gate_prefix, shared_up_prefix], profile)?;
         let act_sh = self.silu_mul(&sh_gu[0], &sh_gu[1])?;
+        drop(sh_gu);
         let shared_out = self.linear(&act_sh, shared_down_prefix, profile)?;
+        drop(act_sh);
 
         // 4. Join any in-flight pipelined CPU MoE from layer L-1 BEFORE blocking
         //    on layer L's route + latent D2H event (guarantees GPU0 never stalls
@@ -9051,10 +9616,10 @@ impl ComputeBackend for CudaBackend {
                     max_ex = id as usize + 1;
                 }
             }
-            // Lossy decode tail-skip stays strictly restricted to decode/verify (`m * k <= 256`);
-            // prefill and mixed-prefill batches always run exact routing.
+            // Lossy decode tail-skip stays strictly restricted to decode/verify (`m * k <= 512`,
+            // i.e. `m <= 32`, matching `route_prior`); prefill batches always run exact routing.
             let tail_skip = self.route_tail_skip;
-            if tail_skip >= 1 && tail_skip < k && n_out <= 256 {
+            if tail_skip >= 1 && tail_skip < k && n_out <= 512 {
                 let MoeScratch {
                     ids,
                     wts,
@@ -9233,7 +9798,10 @@ impl ComputeBackend for CudaBackend {
             cpu_jobs.clear();
             hit_slots.clear();
             deferred_fills.clear();
-            let max_fills_this_layer = if m <= 8 && can_step_fill {
+            // Allow async background FillWorker promotion across decode, parallel
+            // speculative verify, and mixed steps (`m <= 64`), skipping submission
+            // whenever TC prefill uses host PCIe DMA (`tc_host_count > 0`).
+            let max_fills_this_layer = if m <= 64 && can_step_fill {
                 1usize
             } else {
                 0usize
@@ -9870,15 +10438,19 @@ impl ComputeBackend for CudaBackend {
                 tier.misses
                     .fetch_add(unrecorded_misses, std::sync::atomic::Ordering::Relaxed);
             }
-            for &(ex, ptr, len) in deferred_fills.iter() {
-                if tier.miss(layer, ex, ptr, len, false, true)?.is_some() {
-                    tier.record_step_fill();
+            if tc_host_count == 0 {
+                for &(ex, ptr, len) in deferred_fills.iter() {
+                    if tier.miss(layer, ex, ptr, len, false, true)?.is_some() {
+                        tier.record_step_fill();
+                    }
                 }
             }
             tier.unpin_all();
             drop(meta_table);
             drop(scratch);
             drop(d2h_buf);
+            drop(x);
+            drop(latent);
 
             if prof {
                 #[derive(Default)]
@@ -9978,7 +10550,7 @@ impl ComputeBackend for CudaBackend {
             .map(|id| id as usize + 1)
             .unwrap_or(0);
         let tail_skip = self.route_tail_skip;
-        if tail_skip >= 1 && tail_skip < k && m * k <= 256 {
+        if tail_skip >= 1 && tail_skip < k && m * k <= 512 {
             let held = tier.held_experts(layer, n_expert);
             let mut tail = vec![false; m * k];
             for tok in 0..m {
@@ -10031,6 +10603,8 @@ impl ComputeBackend for CudaBackend {
             Some(xh),
         )?;
         drop(d2h_buf);
+        drop(x);
+        drop(latent);
         let moe = self.linear(&moe, routed_up_prefix, profile)?;
         Ok(Some((moe, shared_out)))
     }
@@ -10073,8 +10647,8 @@ impl ComputeBackend for CudaBackend {
         });
         let can_q8_m1 = all_q8 && m == 1 && k.is_multiple_of(128);
         let can_q8_i8_tc =
-            all_q8 && !self.no_tc_gemm && (9..=32).contains(&m) && k.is_multiple_of(32);
-        let q8_multi_max = if self.no_tc_gemm { 24 } else { 9 };
+            all_q8 && !self.no_tc_gemm && (7..=64).contains(&m) && k.is_multiple_of(32);
+        let q8_multi_max = if self.no_tc_gemm { 24 } else { 7 };
         let can_q8_multi = all_q8 && (2..q8_multi_max).contains(&m) && k.is_multiple_of(128);
         let can_q4_multi = all_q4 && (1..32).contains(&m) && k.is_multiple_of(32);
         if (!can_q8_m1 && !can_q8_multi && !can_q4_multi && !can_q8_i8_tc)
@@ -10241,7 +10815,7 @@ impl ComputeBackend for CudaBackend {
             let is_dfly = prefixes.first().is_some_and(|p| p.starts_with("dfly."));
             let use_dp4a_multi = all_q8 && k >= 1024 && (!self.no_dp4a || (mc >= 2 && is_dfly));
             let use_q4_dp4a_multi =
-                !all_q8 && k >= 1024 && mc >= 2 && is_dfly && dfly_q4_dp4a_enabled();
+                !all_q8 && k >= 1024 && m >= 2 && is_dfly && dfly_q4_dp4a_enabled();
             let rc = if use_dp4a_multi {
                 unsafe {
                     ffi::lk_cuda_gemv_q8_0_multi_dp4a(
@@ -12264,263 +12838,22 @@ impl ComputeBackend for CudaBackend {
         window: usize,
         selected: Option<&[Vec<i32>]>,
     ) -> Result<TensorHandle> {
-        let (qb, kb) = (self.buf(q)?, self.buf(k)?);
         let (n_tokens, q_cols) = q.try_dims2("mla q")?;
         let row_len = k.try_dims2("mla k")?.1;
         let n_heads = q_cols / row_len;
-        let layer = self
-            .kv
-            .read()
-            .expect("kv")
-            .get(layer_prefix)
-            .cloned()
-            .ok_or_else(|| {
-                EngineError::Backend(format!("mla_attention: no KV cache for {layer_prefix}"))
-            })?;
-        if layer.head_dim != row_len || layer.num_kv_heads != 1 || kv_lora > row_len {
-            return Err(EngineError::Backend(format!(
-                "mla_attention: cache {layer_prefix} is {} x {}, q row {row_len}, kv_lora {kv_lora}",
-                layer.num_kv_heads, layer.head_dim
-            )));
-        }
-        let sinks = self.weight(sinks_prefix)?;
-        let CudaWeight::F32 { data: sinks, .. } = &*sinks else {
-            return Err(EngineError::MissingWeight(format!("{sinks_prefix} (f32)")));
-        };
-        if sinks.len != n_heads {
-            return Err(EngineError::WeightShape {
-                prefix: sinks_prefix.to_string(),
-                expected: vec![n_heads],
-                got: vec![sinks.len],
-            });
-        }
-        if let KvStorage::MlaInt8 {
-            kv_lora: l_kv_lora,
-            rope: l_rope,
-        } = layer.storage
-        {
-            if kv_lora != l_kv_lora || (row_len - kv_lora) != l_rope {
-                return Err(EngineError::Backend(format!(
-                    "mla_attention: MlaInt8 cache {layer_prefix} is ({l_kv_lora}+{l_rope}), got ({kv_lora}+{})",
-                    row_len - kv_lora
-                )));
-            }
-        }
-        let d_cu = self.host_input_i32(ctx.cu_seqlens_q)?;
-        let d_lens = self.host_input_i32(ctx.seq_lens)?;
-        let d_tables = self.graph.host_input_padded_i32(ctx.block_tables, 16384)?;
-
-        // SWA ring layers write/read a compact per-sequence ring instead of the full page pool.
-        let mut ring_guard = layer.ring.as_ref().map(|m| m.lock().expect("swa ring"));
-        let (kc_ptr_mut, ring_bases_dev, ring_cap_i32, write_slots_dev) = if let Some(
-            ref mut ring,
-        ) = ring_guard
-        {
-            let n_seqs = ctx.seq_lens.len();
-            let mut ring_bases = Vec::with_capacity(n_seqs);
-            let mut write_slots = vec![-1i32; n_tokens];
-            let rcap = ring.ring_cap;
-            for seq in 0..n_seqs {
-                let qs = ctx.cu_seqlens_q[seq] as usize;
-                let qe = ctx.cu_seqlens_q[seq + 1] as usize;
-                let n_new = qe - qs;
-                if ring.window + n_new > rcap {
-                    return Err(EngineError::Backend(format!(
-                            "swa ring overflow on {layer_prefix}: window {} + chunk {n_new} > ring_cap {rcap}",
-                            ring.window
-                        )));
-                }
-                let seq_id = ctx.seq_ids.get(seq).copied().unwrap_or(seq as u64);
-                let rslot = ring.slot_for(seq_id)?;
-                let base = (rslot * rcap) as i32;
-                ring_bases.push(base);
-                let kv_len = ctx.seq_lens[seq] as usize;
-                let start_pos = kv_len - n_new;
-                for j in 0..n_new {
-                    let pos = start_pos + j;
-                    write_slots[qs + j] = base + (pos % rcap) as i32;
-                }
-            }
-            let d_rb = self.host_input_i32(&ring_bases)?;
-            let d_ws = self.host_input_i32(&write_slots)?;
-            (ring.buf.as_mut_ptr(), Some(d_rb), rcap as i32, d_ws)
-        } else {
-            let d_ws = self.host_input_i32(ctx.slot_mapping)?;
-            (layer.k.as_mut_ptr(), None, 0i32, d_ws)
-        };
-        let ring_bases_ptr = ring_bases_dev
-            .as_ref()
-            .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32);
-
-        match layer.storage {
-            KvStorage::MlaInt8 { .. } => {
-                check(
-                    unsafe {
-                        ffi::lk_kv_write_single_i8_mla(
-                            kb.as_ptr(),
-                            kc_ptr_mut as *mut c_void,
-                            write_slots_dev.as_ptr() as *const i32,
-                            n_tokens as i32,
-                            kv_lora as i32,
-                            (row_len - kv_lora) as i32,
-                        )
-                    },
-                    "mla kv_write i8",
-                )?;
-            }
-            KvStorage::F16 => {
-                check(
-                    unsafe {
-                        ffi::lk_kv_write_single_f16(
-                            kb.as_ptr(),
-                            kc_ptr_mut as *mut c_void,
-                            write_slots_dev.as_ptr() as *const i32,
-                            n_tokens as i32,
-                            row_len as i32,
-                        )
-                    },
-                    "mla kv_write f16",
-                )?;
-            }
-            KvStorage::F32 | KvStorage::StdInt8 => {
-                check(
-                    unsafe {
-                        ffi::lk_kv_write_single(
-                            kb.as_ptr(),
-                            kc_ptr_mut,
-                            write_slots_dev.as_ptr() as *const i32,
-                            n_tokens as i32,
-                            row_len as i32,
-                        )
-                    },
-                    "mla kv_write",
-                )?;
-            }
-        }
-        // sparse selection: prefer explicit host list if provided, otherwise consume
-        // GPU-resident cell list staged by `hy4_indexer_paged_select_device` (zero D2H/H2D!).
-        let pending_sel = self
-            .pending_mla_sel
-            .lock()
-            .expect("pending_mla_sel")
-            .remove(layer_prefix);
-        let (d_sel, d_nsel, max_sel) = match selected {
-            Some(lists) if !lists.is_empty() => {
-                let max_sel = lists.iter().map(Vec::len).max().unwrap_or(0);
-                let mut flat = vec![0i32; lists.len() * max_sel];
-                let mut counts = vec![0i32; lists.len()];
-                for (i, l) in lists.iter().enumerate() {
-                    counts[i] = l.len() as i32;
-                    flat[i * max_sel..i * max_sel + l.len()].copy_from_slice(l);
-                }
-                (
-                    Some(self.host_input_i32(&flat)?),
-                    Some(self.host_input_i32(&counts)?),
-                    max_sel as i32,
-                )
-            }
-            _ => match pending_sel {
-                Some(p) if p.n_tokens == n_tokens && p.max_sel > 0 => {
-                    (Some(p.d_sel), Some(p.d_nsel), p.max_sel as i32)
-                }
-                _ => (None, None, 0),
-            },
-        };
-        let out = DeviceBuffer::alloc(n_tokens * n_heads * kv_lora)?;
-        let sel_ptr = d_sel
-            .as_ref()
-            .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32);
-        let nsel_ptr = d_nsel
-            .as_ref()
-            .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32);
-        let max_kv = if max_sel > 0 {
-            max_sel
-        } else {
-            let mut m = ctx.seq_lens.iter().copied().max().unwrap_or(0);
-            if window > 0 && m > window as i32 {
-                m = window as i32;
-            }
-            m
-        };
-        let rc = match layer.storage {
-            KvStorage::MlaInt8 { .. } => unsafe {
-                ffi::lk_mla_attention_i8(
-                    qb.as_ptr(),
-                    kc_ptr_mut as *const c_void,
-                    sinks.as_ptr(),
-                    d_cu.as_ptr() as *const i32,
-                    d_lens.as_ptr() as *const i32,
-                    d_tables.as_ptr() as *const i32,
-                    ctx.max_blocks_per_seq as i32,
-                    layer.block_size as i32,
-                    n_heads as i32,
-                    kv_lora as i32,
-                    (row_len - kv_lora) as i32,
-                    1.0 / (scale_dim as f32).sqrt(),
-                    window as i32,
-                    sel_ptr,
-                    nsel_ptr,
-                    max_sel,
-                    ring_bases_ptr,
-                    ring_cap_i32,
-                    max_kv,
-                    n_tokens as i32,
-                    out.as_mut_ptr(),
-                )
-            },
-            KvStorage::F16 => unsafe {
-                ffi::lk_mla_attention_f16(
-                    qb.as_ptr(),
-                    kc_ptr_mut as *const c_void,
-                    sinks.as_ptr(),
-                    d_cu.as_ptr() as *const i32,
-                    d_lens.as_ptr() as *const i32,
-                    d_tables.as_ptr() as *const i32,
-                    ctx.max_blocks_per_seq as i32,
-                    layer.block_size as i32,
-                    n_heads as i32,
-                    kv_lora as i32,
-                    (row_len - kv_lora) as i32,
-                    1.0 / (scale_dim as f32).sqrt(),
-                    window as i32,
-                    sel_ptr,
-                    nsel_ptr,
-                    max_sel,
-                    ring_bases_ptr,
-                    ring_cap_i32,
-                    max_kv,
-                    n_tokens as i32,
-                    out.as_mut_ptr(),
-                )
-            },
-            KvStorage::F32 | KvStorage::StdInt8 => unsafe {
-                ffi::lk_mla_attention(
-                    qb.as_ptr(),
-                    kc_ptr_mut as *const f32,
-                    sinks.as_ptr(),
-                    d_cu.as_ptr() as *const i32,
-                    d_lens.as_ptr() as *const i32,
-                    d_tables.as_ptr() as *const i32,
-                    ctx.max_blocks_per_seq as i32,
-                    layer.block_size as i32,
-                    n_heads as i32,
-                    kv_lora as i32,
-                    (row_len - kv_lora) as i32,
-                    1.0 / (scale_dim as f32).sqrt(),
-                    window as i32,
-                    sel_ptr,
-                    nsel_ptr,
-                    max_sel,
-                    ring_bases_ptr,
-                    ring_cap_i32,
-                    n_tokens as i32,
-                    out.as_mut_ptr(),
-                )
-            },
-        };
-        drop(ring_guard);
-        check(rc, "mla_attention")?;
-        Ok(self.tensor(vec![n_tokens, n_heads * kv_lora], out))
+        self.mla_attention_inner(
+            Some(q),
+            n_tokens,
+            n_heads,
+            k,
+            layer_prefix,
+            ctx,
+            kv_lora,
+            scale_dim,
+            sinks_prefix,
+            window,
+            selected,
+        )
     }
 
     fn kv_write_rows(&self, layer_prefix: &str, rows: &TensorHandle, slots: &[i32]) -> Result<()> {
@@ -12650,34 +12983,95 @@ impl ComputeBackend for CudaBackend {
         {
             if nope.is_multiple_of(32) && kv_lora.is_multiple_of(32) {
                 let qb = self.buf(q)?;
-                let absorbed = DeviceBuffer::alloc(t * heads * (kv_lora + rope))?;
-                check(
-                    unsafe {
-                        ffi::lk_mla_absorb_q8(
+                // Direct FP16 absorb into `g_mla_q_fp16` when TC FlashMLA-Prefill will run:
+                // skips the 144-288 MiB FP32 `absorbed` buffer allocation AND `k_f32_to_fp16`!
+                let can_direct_fp16 = t >= 9
+                    && kv_lora == 512
+                    && rope == 64
+                    && heads.is_multiple_of(16)
+                    && self
+                        .kv
+                        .read()
+                        .expect("kv")
+                        .get(layer_prefix)
+                        .is_some_and(|l| matches!(l.storage, KvStorage::MlaInt8 { .. }))
+                    && {
+                        let max_kv_est = if let Some(lists) = selected.filter(|l| !l.is_empty()) {
+                            lists.iter().map(Vec::len).max().unwrap_or(0) as i32
+                        } else if let Some(p) = self
+                            .pending_mla_sel
+                            .lock()
+                            .expect("pending_mla_sel")
+                            .get(layer_prefix)
+                            .filter(|p| p.sel.n_rows == t && p.sel.max_sel > 0)
+                        {
+                            p.sel.max_sel as i32
+                        } else {
+                            let mut m = ctx.seq_lens.iter().copied().max().unwrap_or(0);
+                            if window > 0 && m > window as i32 {
+                                m = window as i32;
+                            }
+                            m
+                        };
+                        max_kv_est >= 32
+                    };
+                let attn = if can_direct_fp16
+                    && unsafe {
+                        ffi::lk_mla_absorb_q8_to_fp16(
                             qb.as_ptr(),
                             wk_data.as_ptr() as *const u8,
-                            absorbed.as_mut_ptr(),
                             t as i32,
                             heads as i32,
                             nope as i32,
                             kv_lora as i32,
                             rope as i32,
-                        )
-                    },
-                    "mla_absorb_q8",
-                )?;
-                let qt = self.tensor(vec![t, heads * (kv_lora + rope)], absorbed);
-                let attn = self.mla_attention(
-                    &qt,
-                    k,
-                    layer_prefix,
-                    ctx,
-                    kv_lora,
-                    scale_dim,
-                    sinks_prefix,
-                    window,
-                    selected,
-                )?;
+                        ) == 0
+                    } {
+                    self.mla_attention_inner(
+                        None,
+                        t,
+                        heads,
+                        k,
+                        layer_prefix,
+                        ctx,
+                        kv_lora,
+                        scale_dim,
+                        sinks_prefix,
+                        window,
+                        selected,
+                    )?
+                } else {
+                    let absorbed = DeviceBuffer::alloc(t * heads * (kv_lora + rope))?;
+                    check(
+                        unsafe {
+                            ffi::lk_mla_absorb_q8(
+                                qb.as_ptr(),
+                                wk_data.as_ptr() as *const u8,
+                                absorbed.as_mut_ptr(),
+                                t as i32,
+                                heads as i32,
+                                nope as i32,
+                                kv_lora as i32,
+                                rope as i32,
+                            )
+                        },
+                        "mla_absorb_q8",
+                    )?;
+                    let qt = self.tensor(vec![t, heads * (kv_lora + rope)], absorbed);
+                    let attn = self.mla_attention(
+                        &qt,
+                        k,
+                        layer_prefix,
+                        ctx,
+                        kv_lora,
+                        scale_dim,
+                        sinks_prefix,
+                        window,
+                        selected,
+                    )?;
+                    drop(qt);
+                    attn
+                };
                 let ab = self.buf(&attn)?;
                 let out = DeviceBuffer::alloc(t * heads * value_mla)?;
                 check(
@@ -13168,7 +13562,7 @@ impl ComputeBackend for CudaBackend {
         _profile: engine_core::KernelDispatchProfile,
     ) -> Result<Option<TensorHandle>> {
         let (m, k) = input.try_dims2("argmax_linear_device")?;
-        if !(1..=8).contains(&m)
+        if !(1..=24).contains(&m)
             || !k.is_multiple_of(64)
             || k > 8192
             || std::env::var_os("LK_NO_SCREEN_HEAD").is_some()
@@ -13564,6 +13958,52 @@ impl ComputeBackend for CudaBackend {
         value_mla: usize,
         scale_dim: usize,
     ) -> Result<TensorHandle> {
+        self.dfly_mla_block_device(
+            q,
+            k_block,
+            target_layer_prefix,
+            wk_b_prefix,
+            wv_b_prefix,
+            sinks_prefix,
+            prefix_lens,
+            block_tables,
+            max_blocks_per_seq,
+            block_size,
+            selected,
+            None,
+            bsz,
+            width,
+            kv_lora,
+            key_mla,
+            nope,
+            value_mla,
+            scale_dim,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfly_mla_block_device(
+        &self,
+        q: &TensorHandle,
+        k_block: &TensorHandle,
+        target_layer_prefix: &str,
+        wk_b_prefix: &str,
+        wv_b_prefix: &str,
+        sinks_prefix: &str,
+        prefix_lens: &[i32],
+        block_tables: &[i32],
+        max_blocks_per_seq: usize,
+        block_size: usize,
+        selected: Option<&[Vec<i32>]>,
+        selected_device: Option<&[Option<(SparseSelectionDevice, usize)>]>,
+        bsz: usize,
+        width: usize,
+        kv_lora: usize,
+        key_mla: usize,
+        nope: usize,
+        value_mla: usize,
+        scale_dim: usize,
+    ) -> Result<TensorHandle> {
         let t = bsz * width;
         let q_cols = q.shape()[1];
         let heads = q_cols / key_mla;
@@ -13659,31 +14099,103 @@ impl ComputeBackend for CudaBackend {
             block_tables
         };
         let d_tables = self.host_input_i32(tab_slice)?;
-        let (d_sel, d_nsel, max_sel) = match selected {
-            Some(lists) if lists.iter().any(|l| !l.is_empty()) => {
-                let max_sel = lists.iter().map(Vec::len).max().unwrap_or(0);
-                let mut flat = vec![0i32; bsz * max_sel];
-                let mut counts = vec![0i32; bsz];
-                for (i, l) in lists.iter().enumerate().take(bsz) {
-                    counts[i] = l.len() as i32;
-                    if !l.is_empty() {
-                        flat[i * max_sel..i * max_sel + l.len()].copy_from_slice(l);
-                    }
+        let mut _keep_sel_bufs: Option<(DeviceBuffer, DeviceBuffer)> = None;
+        let (sel_ptr, nsel_ptr, max_sel) = if let Some(devs) =
+            selected_device.filter(|d| d.iter().take(bsz).any(Option::is_some))
+        {
+            if bsz == 1 {
+                let (handle, row_idx) = devs[0].as_ref().unwrap();
+                let row_idx = *row_idx;
+                let sel = handle.data.downcast_ref::<CudaSparseSel>().ok_or_else(|| {
+                    EngineError::Backend("dfly_mla_block: invalid SparseSelectionDevice".into())
+                })?;
+                if row_idx >= sel.n_rows {
+                    return Err(EngineError::Backend(format!(
+                        "dfly_mla_block: sparse selection row {row_idx} >= {}",
+                        sel.n_rows
+                    )));
                 }
-                (
-                    Some(self.host_input_i32(&flat)?),
-                    Some(self.host_input_i32(&counts)?),
-                    max_sel as i32,
-                )
+                let sp = unsafe { (sel.d_sel.as_ptr() as *const i32).add(row_idx * sel.max_sel) };
+                let np = unsafe { (sel.d_nsel.as_ptr() as *const i32).add(row_idx) };
+                (sp, np, sel.max_sel as i32)
+            } else {
+                let max_sel_u = devs
+                    .iter()
+                    .take(bsz)
+                    .flatten()
+                    .map(|(h, _)| h.max_sel)
+                    .max()
+                    .unwrap_or(0);
+                if max_sel_u > 0 {
+                    let d_sel = DeviceBuffer::alloc(bsz * max_sel_u)?;
+                    let d_nsel = DeviceBuffer::zeroed(bsz)?;
+                    for (b, item) in devs.iter().take(bsz).enumerate() {
+                        if let Some((handle, row_idx)) = item {
+                            let sel =
+                                handle.data.downcast_ref::<CudaSparseSel>().ok_or_else(|| {
+                                    EngineError::Backend(
+                                        "dfly_mla_block: invalid SparseSelectionDevice".into(),
+                                    )
+                                })?;
+                            if *row_idx >= sel.n_rows {
+                                return Err(EngineError::Backend(format!(
+                                    "dfly_mla_block: sparse selection row {row_idx} >= {}",
+                                    sel.n_rows
+                                )));
+                            }
+                            check(
+                                unsafe {
+                                    ffi::lk_cuda_memcpy_d2d_stream(
+                                        (d_nsel.as_mut_ptr() as *mut i32).add(b) as *mut c_void,
+                                        (sel.d_nsel.as_ptr() as *const i32).add(*row_idx)
+                                            as *const c_void,
+                                        4,
+                                    )
+                                },
+                                "dfly_mla_block nsel d2d",
+                            )?;
+                            check(
+                                unsafe {
+                                    ffi::lk_cuda_memcpy_d2d_stream(
+                                        (d_sel.as_mut_ptr() as *mut i32).add(b * max_sel_u)
+                                            as *mut c_void,
+                                        (sel.d_sel.as_ptr() as *const i32)
+                                            .add(*row_idx * sel.max_sel)
+                                            as *const c_void,
+                                        sel.max_sel * 4,
+                                    )
+                                },
+                                "dfly_mla_block sel d2d",
+                            )?;
+                        }
+                    }
+                    let sp = d_sel.as_ptr() as *const i32;
+                    let np = d_nsel.as_ptr() as *const i32;
+                    _keep_sel_bufs = Some((d_sel, d_nsel));
+                    (sp, np, max_sel_u as i32)
+                } else {
+                    (std::ptr::null(), std::ptr::null(), 0)
+                }
             }
-            _ => (None, None, 0),
+        } else if let Some(lists) = selected.filter(|l| l.iter().any(|x| !x.is_empty())) {
+            let max_sel_u = lists.iter().map(Vec::len).max().unwrap_or(0);
+            let mut flat = vec![0i32; bsz * max_sel_u];
+            let mut counts = vec![0i32; bsz];
+            for (i, l) in lists.iter().enumerate().take(bsz) {
+                counts[i] = l.len() as i32;
+                if !l.is_empty() {
+                    flat[i * max_sel_u..i * max_sel_u + l.len()].copy_from_slice(l);
+                }
+            }
+            let d_sel = self.host_input_i32(&flat)?;
+            let d_nsel = self.host_input_i32(&counts)?;
+            let sp = d_sel.as_ptr() as *const i32;
+            let np = d_nsel.as_ptr() as *const i32;
+            _keep_sel_bufs = Some((d_sel, d_nsel));
+            (sp, np, max_sel_u as i32)
+        } else {
+            (std::ptr::null(), std::ptr::null(), 0)
         };
-        let sel_ptr = d_sel
-            .as_ref()
-            .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32);
-        let nsel_ptr = d_nsel
-            .as_ref()
-            .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32);
         let max_kv = if max_sel > 0 {
             max_sel + width as i32
         } else {
@@ -14077,98 +14589,28 @@ impl ComputeBackend for CudaBackend {
         max_sel: usize,
         export_rows: Option<&[u32]>,
     ) -> Result<Option<Vec<Vec<i32>>>> {
-        let Some(idx_layer) = self
-            .hy4_idx_pools
-            .read()
-            .expect("hy4 idx")
-            .get(layer_prefix)
-            .cloned()
+        let Some(sel_opt) = self.run_hy4_indexer_paged_select_gpu(
+            layer_prefix,
+            iq,
+            w,
+            ctx,
+            kpool,
+            heads,
+            idx_dim,
+            keep_pools,
+            max_sel,
+            false,
+        )?
         else {
             return Ok(None);
         };
-        let n_tokens = ctx.slot_mapping.len();
-        self.pending_mla_sel
-            .lock()
-            .expect("pending_mla_sel")
-            .remove(layer_prefix);
-        if n_tokens == 0 || keep_pools == 0 || max_sel == 0 {
+        let Some(sel) = sel_opt else {
             let exported = export_rows
                 .map(|r| vec![Vec::new(); r.len()])
                 .unwrap_or_default();
             return Ok(Some(exported));
-        }
-        let mut tok_seq = vec![0i32; n_tokens];
-        let mut tok_vis = vec![0i32; n_tokens];
-        let mut tok_rank = vec![0i32; n_tokens];
-        for seq in 0..ctx.seq_lens.len() {
-            let qs = ctx.cu_seqlens_q[seq] as usize;
-            let qe = ctx.cu_seqlens_q[seq + 1] as usize;
-            let n_new = qe - qs;
-            let kv_len = ctx.seq_lens[seq] as usize;
-            let total_pools = kv_len / kpool;
-            for j in 0..n_new {
-                let t = qs + j;
-                let rank = kv_len - n_new + j;
-                tok_seq[t] = seq as i32;
-                tok_vis[t] = (rank / kpool).min(total_pools) as i32;
-                tok_rank[t] = rank as i32;
-            }
-        }
-        let max_vis = tok_vis.iter().copied().max().unwrap_or(0).max(1) as usize;
-        let d_iq = self.buf(iq)?;
-        let d_w = self.buf(w)?;
-        let d_tseq = self.host_input_i32(&tok_seq)?;
-        let d_tvis = self.host_input_i32(&tok_vis)?;
-        let d_trank = self.host_input_i32(&tok_rank)?;
-        let d_tables = self.graph.host_input_padded_i32(ctx.block_tables, 16384)?;
-        let pools_elems = n_tokens * keep_pools;
-        let d_packed = DeviceBuffer::alloc(pools_elems + n_tokens)?;
-        let d_out_pools = d_packed.as_mut_ptr() as *mut i32;
-        let d_out_counts = unsafe { d_out_pools.add(pools_elems) };
-        check(
-            unsafe {
-                ffi::lk_hy4_idx_paged_topk(
-                    d_iq.as_ptr(),
-                    d_w.as_ptr(),
-                    idx_layer.pool_f16.as_ptr() as *const c_void,
-                    d_tseq.as_ptr() as *const i32,
-                    d_tvis.as_ptr() as *const i32,
-                    d_tables.as_ptr() as *const i32,
-                    ctx.max_blocks_per_seq as i32,
-                    idx_layer.pools_per_block as i32,
-                    n_tokens as i32,
-                    heads as i32,
-                    idx_dim as i32,
-                    keep_pools as i32,
-                    max_vis as i32,
-                    d_out_pools,
-                    d_out_counts,
-                )
-            },
-            "hy4_idx_paged_topk",
-        )?;
-        let d_sel = DeviceBuffer::alloc(n_tokens * max_sel)?;
-        let d_nsel = DeviceBuffer::alloc(n_tokens)?;
-        check(
-            unsafe {
-                ffi::lk_hy4_idx_expand_pools_to_cells(
-                    d_out_pools as *const i32,
-                    d_out_counts as *const i32,
-                    d_tseq.as_ptr() as *const i32,
-                    d_trank.as_ptr() as *const i32,
-                    d_tables.as_ptr() as *const i32,
-                    ctx.max_blocks_per_seq as i32,
-                    idx_layer.block_size as i32,
-                    kpool as i32,
-                    keep_pools as i32,
-                    max_sel as i32,
-                    n_tokens as i32,
-                    d_sel.as_mut_ptr() as *mut i32,
-                    d_nsel.as_mut_ptr() as *mut i32,
-                )
-            },
-            "hy4_idx_expand_pools_to_cells",
-        )?;
+        };
+        let n_tokens = sel.n_rows;
         // Copy back ONLY the few rows needed for DFly2 reuse (0 bytes D2H during prefill!).
         let exported = if let Some(rows) = export_rows {
             if rows.is_empty() {
@@ -14180,7 +14622,7 @@ impl ComputeBackend for CudaBackend {
                     unsafe {
                         ffi::lk_cuda_memcpy_d2h_stream(
                             h_nsel.as_mut_ptr() as *mut c_void,
-                            d_nsel.as_ptr() as *const c_void,
+                            sel.d_nsel.as_ptr() as *const c_void,
                             n_tokens * 4,
                         )
                     },
@@ -14193,14 +14635,14 @@ impl ComputeBackend for CudaBackend {
                         out.push(Vec::new());
                         continue;
                     }
-                    let cnt = (h_nsel[ri].max(0) as usize).min(max_sel);
+                    let cnt = (h_nsel[ri].max(0) as usize).min(sel.max_sel);
                     let mut cells = vec![0i32; cnt];
                     if cnt > 0 {
                         check(
                             unsafe {
                                 ffi::lk_cuda_memcpy_d2h_stream(
                                     cells.as_mut_ptr() as *mut c_void,
-                                    (d_sel.as_ptr() as *const i32).add(ri * max_sel)
+                                    (sel.d_sel.as_ptr() as *const i32).add(ri * sel.max_sel)
                                         as *const c_void,
                                     cnt * 4,
                                 )
@@ -14215,19 +14657,107 @@ impl ComputeBackend for CudaBackend {
         } else {
             Vec::new()
         };
-        self.pending_mla_sel
-            .lock()
-            .expect("pending_mla_sel")
-            .insert(
-                layer_prefix.to_string(),
-                PendingMlaSel {
-                    d_sel,
-                    d_nsel,
-                    max_sel,
-                    n_tokens,
-                },
-            );
         Ok(Some(exported))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_indexer_paged_select_device_handle(
+        &self,
+        layer_prefix: &str,
+        iq: &TensorHandle,
+        w: &TensorHandle,
+        ctx: &ForwardContext,
+        kpool: usize,
+        heads: usize,
+        idx_dim: usize,
+        keep_pools: usize,
+        max_sel: usize,
+        export_rows: Option<&[u32]>,
+    ) -> Result<Option<Option<SparseSelectionDevice>>> {
+        let want_export = export_rows.is_some_and(|r| !r.is_empty());
+        let Some(sel_opt) = self.run_hy4_indexer_paged_select_gpu(
+            layer_prefix,
+            iq,
+            w,
+            ctx,
+            kpool,
+            heads,
+            idx_dim,
+            keep_pools,
+            max_sel,
+            want_export,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(sel) = sel_opt else {
+            return Ok(Some(None));
+        };
+        let Some(rows) = export_rows else {
+            return Ok(Some(None));
+        };
+        if rows.is_empty() {
+            return Ok(Some(None));
+        }
+        let n_tokens = sel.n_rows;
+        let is_identity =
+            rows.len() == n_tokens && rows.iter().enumerate().all(|(i, &r)| r as usize == i);
+        if is_identity {
+            // Common verify/decode path: share the already-computed GPU buffer with ZERO copy
+            // and ZERO host sync!
+            let handle = SparseSelectionDevice {
+                num_rows: sel.n_rows,
+                max_sel: sel.max_sel,
+                data: sel,
+            };
+            return Ok(Some(Some(handle)));
+        }
+        // Prefill / subset export: compact only the requested rows on GPU via async D2D
+        // (avoids retaining a 1024-row prefill table across steps, still ZERO host sync!).
+        let n_exp = rows.len();
+        let d_sel = DeviceBuffer::alloc_sparse_sel(n_exp * sel.max_sel)?;
+        let d_nsel = DeviceBuffer::alloc_sparse_sel(n_exp)?;
+        check(
+            unsafe { ffi::lk_cuda_memset_async(d_nsel.as_mut_ptr() as *mut c_void, 0, n_exp * 4) },
+            "hy4_idx_export memset nsel",
+        )?;
+        for (dst_i, &r) in rows.iter().enumerate() {
+            let ri = r as usize;
+            if ri >= n_tokens {
+                continue;
+            }
+            check(
+                unsafe {
+                    ffi::lk_cuda_memcpy_d2d_stream(
+                        (d_nsel.as_mut_ptr() as *mut i32).add(dst_i) as *mut c_void,
+                        (sel.d_nsel.as_ptr() as *const i32).add(ri) as *const c_void,
+                        4,
+                    )
+                },
+                "hy4_idx_export nsel d2d",
+            )?;
+            check(
+                unsafe {
+                    ffi::lk_cuda_memcpy_d2d_stream(
+                        (d_sel.as_mut_ptr() as *mut i32).add(dst_i * sel.max_sel) as *mut c_void,
+                        (sel.d_sel.as_ptr() as *const i32).add(ri * sel.max_sel) as *const c_void,
+                        sel.max_sel * 4,
+                    )
+                },
+                "hy4_idx_export sel d2d",
+            )?;
+        }
+        let compact = Arc::new(CudaSparseSel {
+            d_sel,
+            d_nsel,
+            max_sel: sel.max_sel,
+            n_rows: n_exp,
+        });
+        Ok(Some(Some(SparseSelectionDevice {
+            num_rows: n_exp,
+            max_sel: sel.max_sel,
+            data: compact,
+        })))
     }
 
     fn set_kv_cache_dtype(&self, dtype: engine_core::KvDtype) -> Result<()> {
@@ -17757,7 +18287,7 @@ mod tests {
                 names.push(name);
             }
             let pref: Vec<&str> = names.iter().map(String::as_str).collect();
-            for m in [1usize, 2, 4, 5, 6, 8, 9, 12, 16, 19, 32, 70] {
+            for m in [1usize, 2, 4, 5, 6, 7, 8, 9, 12, 16, 19, 32, 48, 64, 70, 160] {
                 let x = rng_vec(m * k, 700 + m as u64 + blk_bytes as u64);
                 let gx = up(&b, x.clone(), vec![m, k]);
                 let cx = cpu.host_tensor(m, k, x).unwrap();
@@ -17768,8 +18298,8 @@ mod tests {
                     .linears(&cx, &pref, KernelDispatchProfile::LowLatencySingle)
                     .unwrap();
                 let is_q8_i8_tc =
-                    dtype == QuantType::Q8_0 && (9..=32).contains(&m) && !b.no_tc_gemm;
-                let is_fp16_tc = ((dtype == QuantType::Q8_0 && m > 32)
+                    dtype == QuantType::Q8_0 && (7..=64).contains(&m) && !b.no_tc_gemm;
+                let is_fp16_tc = ((dtype == QuantType::Q8_0 && m > 64)
                     || (dtype == QuantType::Q4_0 && m >= 32))
                     && !b.no_tc_gemm;
                 for (i, (gt, ct)) in go.iter().zip(co.iter()).enumerate() {
@@ -20252,6 +20782,831 @@ mod tests {
             tracker.prefill_cpu_us_per_exp < before,
             "observe_prefill_cpu should adapt downward when CPU is faster"
         );
+    }
+
+    #[test]
+    fn hy4_optimizations_match_ref() {
+        let (b, _guard) = backend();
+        let cpu = backend_cpu::CpuBackend::default();
+
+        // 1. Multi-expert batched direct NVFP4 TC prefill (4 resident + 2 host experts)
+        {
+            let (hidden, ffn) = (256usize, 128usize);
+            let gu_bytes = ffn * (hidden / 64) * 36;
+            let dn_bytes = hidden * (ffn / 64) * 36;
+            let blob_bytes = 2 * gu_bytes + dn_bytes;
+            let n_exp = 6usize;
+            let mut rng = backend_cpu::SmallRng::new(9001);
+            let mut host_blobs: Vec<Vec<u8>> = Vec::with_capacity(n_exp);
+            let mut dev_blobs: Vec<DeviceBuffer> = Vec::with_capacity(n_exp);
+            let mut dqs: Vec<(Vec<f32>, Vec<f32>, Vec<f32>)> = Vec::with_capacity(n_exp);
+            for _ in 0..n_exp {
+                let mut raw = vec![0u8; blob_bytes];
+                for v in raw.iter_mut() {
+                    *v = rng.next_u64() as u8;
+                }
+                for chunk in raw.chunks_mut(36) {
+                    for sc in &mut chunk[..4] {
+                        *sc = ((3 + (*sc % 4)) << 3) | (*sc & 7);
+                    }
+                }
+                let wg = gguf::dequant::dequantize_weight(
+                    &WeightData::new(
+                        vec![ffn, hidden],
+                        QuantType::Nvfp4,
+                        bytes::Bytes::copy_from_slice(&raw[..gu_bytes]),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                let wu = gguf::dequant::dequantize_weight(
+                    &WeightData::new(
+                        vec![ffn, hidden],
+                        QuantType::Nvfp4,
+                        bytes::Bytes::copy_from_slice(&raw[gu_bytes..2 * gu_bytes]),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                let wd = gguf::dequant::dequantize_weight(
+                    &WeightData::new(
+                        vec![hidden, ffn],
+                        QuantType::Nvfp4,
+                        bytes::Bytes::copy_from_slice(&raw[2 * gu_bytes..]),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                dev_blobs.push(DeviceBuffer::from_bytes(&raw).unwrap());
+                host_blobs.push(raw);
+                dqs.push((wg, wu, wd));
+            }
+            let lens = [16usize, 35, 64, 19, 25, 42];
+            let is_host: [u8; 6] = [0, 0, 0, 0, 1, 1];
+            let m_total = 96usize;
+            let x = rng_vec(m_total * hidden, 9002);
+            let d_x = DeviceBuffer::from_slice(&x).unwrap();
+            let d_out = DeviceBuffer::zeroed(m_total * hidden).unwrap();
+            let mut pair_tokens: Vec<i32> = Vec::new();
+            let mut pair_weights: Vec<f32> = Vec::new();
+            let mut exp_first: Vec<i32> = Vec::new();
+            let mut exp_len: Vec<i32> = Vec::new();
+            let mut scales: Vec<f32> = Vec::new();
+            let mut blob_ptrs: Vec<*const c_void> = Vec::new();
+            let limit = 7.0f32;
+            let mut exp = vec![0f32; m_total * hidden];
+            for e in 0..n_exp {
+                let sg = 0.20 + 0.03 * e as f32;
+                let su = 0.25 + 0.02 * e as f32;
+                let sd = 0.18 + 0.02 * e as f32;
+                scales.extend_from_slice(&[sg, su, sd, 0.0]);
+                blob_ptrs.push(if is_host[e] != 0 {
+                    host_blobs[e].as_ptr() as *const c_void
+                } else {
+                    dev_blobs[e].as_ptr() as *const c_void
+                });
+                exp_first.push(pair_tokens.len() as i32);
+                exp_len.push(lens[e] as i32);
+                for pi in 0..lens[e] {
+                    let tok = (pi * 5 + e * 13) % m_total;
+                    let wt = 0.1 + 0.015 * ((pi + e) % 11) as f32;
+                    pair_tokens.push(tok as i32);
+                    pair_weights.push(wt);
+                    let (ref wg, ref wu, ref wd) = dqs[e];
+                    let mut act = vec![0f32; ffn];
+                    for j in 0..ffn {
+                        let mut g = 0f32;
+                        let mut u = 0f32;
+                        for c in 0..hidden {
+                            let xv = x[tok * hidden + c];
+                            g += xv * wg[j * hidden + c];
+                            u += xv * wu[j * hidden + c];
+                        }
+                        g = (g * sg).min(limit);
+                        u = (u * su).clamp(-limit, limit);
+                        act[j] = (g / (1.0 + (-g).exp())) * u;
+                    }
+                    for c in 0..hidden {
+                        let mut y = 0f32;
+                        for j in 0..ffn {
+                            y += act[j] * wd[c * ffn + j];
+                        }
+                        exp[tok * hidden + c] += y * sd * wt;
+                    }
+                }
+            }
+            check(
+                unsafe {
+                    ffi::lk_moe_nvfp4_tc_prefill(
+                        d_x.as_ptr(),
+                        blob_ptrs.as_ptr(),
+                        is_host.as_ptr(),
+                        scales.as_ptr(),
+                        exp_first.as_ptr(),
+                        exp_len.as_ptr(),
+                        n_exp as i32,
+                        pair_tokens.as_ptr(),
+                        pair_weights.as_ptr(),
+                        pair_tokens.len() as i32,
+                        hidden as i32,
+                        ffn as i32,
+                        limit,
+                        0,
+                        d_out.as_mut_ptr(),
+                    )
+                },
+                "batched direct nvfp4 tc prefill",
+            )
+            .unwrap();
+            let got = d_out.to_vec(m_total * hidden).unwrap();
+            let diff = maxdiff(&got, &exp);
+            let mag = exp.iter().fold(1.0f32, |a, v| a.max(v.abs()));
+            assert!(
+                diff / mag < 8e-3,
+                "batched direct NVFP4 TC prefill rel_err={:.3e} (maxdiff={diff:.3e})",
+                diff / mag
+            );
+        }
+
+        // 2. Direct Q8_0 INT8 TC MLA absorb/vproj (m = 16, 32, 64) + direct FP16 absorb into TC FlashMLA
+        {
+            let (heads, nope, kv_lora, rope, val_mla) =
+                (16usize, 192usize, 512usize, 64usize, 256usize);
+            let key_mla = nope + rope;
+            let row_len = kv_lora + rope;
+            let make_q8 = |rows: usize, cols: usize, seed: u64| -> (WeightData, Vec<f32>) {
+                let mut rng = backend_cpu::SmallRng::new(seed);
+                let nb = cols / 32;
+                let mut raw = vec![0u8; rows * nb * 34];
+                for blk in raw.as_chunks_mut::<34>().0 {
+                    // Valid positive f16 scales in [0.015625, 0.03125] (exponent 9..10)
+                    let bits: u16 = 0x2400u16 + ((rng.next_u64() % 0x0400) as u16);
+                    blk[..2].copy_from_slice(&bits.to_le_bytes());
+                    for q in &mut blk[2..] {
+                        *q = ((rng.next_u64() % 121) as i8 - 60) as u8;
+                    }
+                }
+                let wd =
+                    WeightData::new(vec![rows, cols], QuantType::Q8_0, bytes::Bytes::from(raw))
+                        .unwrap();
+                let f32s = gguf::dequant::dequantize_weight(&wd).unwrap();
+                (wd, f32s)
+            };
+            let (wk_wd, wk_f32) = make_q8(heads * kv_lora, nope, 9101);
+            let (wv_wd, wv_f32) = make_q8(heads * val_mla, kv_lora, 9102);
+            let sinks = rng_vec(heads, 9103);
+            let sinks_bytes: Vec<u8> = sinks.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let sinks_wd =
+                WeightData::new(vec![heads], QuantType::F32, bytes::Bytes::from(sinks_bytes))
+                    .unwrap();
+            b.load_weight("opt_mla.wk", wk_wd.clone()).unwrap();
+            b.load_weight("opt_mla.wv", wv_wd.clone()).unwrap();
+            b.load_weight("opt_mla.sinks", sinks_wd.clone()).unwrap();
+            for h in 0..heads {
+                let wk_h: Vec<u8> = wk_f32[h * kv_lora * nope..(h + 1) * kv_lora * nope]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                cpu.load_weight(
+                    &format!("opt_mla.wk.h{h}"),
+                    WeightData::new(
+                        vec![kv_lora, nope],
+                        QuantType::F32,
+                        bytes::Bytes::from(wk_h),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+                let wv_h: Vec<u8> = wv_f32[h * val_mla * kv_lora..(h + 1) * val_mla * kv_lora]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                cpu.load_weight(
+                    &format!("opt_mla.wv.h{h}"),
+                    WeightData::new(
+                        vec![val_mla, kv_lora],
+                        QuantType::F32,
+                        bytes::Bytes::from(wv_h),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            }
+            cpu.load_weight("opt_mla.sinks", sinks_wd).unwrap();
+            b.set_kv_cache_dtype(engine_core::KvDtype::Int8).unwrap();
+            b.allocate_kv_cache("opt_mla.kv", 16, 16, 1, row_len)
+                .unwrap();
+            cpu.allocate_kv_cache("opt_mla.kv", 16, 16, 1, row_len)
+                .unwrap();
+
+            for &t in &[16usize, 40usize] {
+                let q = rng_vec(t * heads * key_mla, 9110 + t as u64);
+                let k = rng_vec(t * row_len, 9120 + t as u64);
+                let gq = up(&b, q.clone(), vec![t, heads * key_mla]);
+                let gk = up(&b, k.clone(), vec![t, row_len]);
+                let cq = cpu.host_tensor(t, heads * key_mla, q).unwrap();
+                let ck = cpu.host_tensor(t, row_len, k).unwrap();
+                let slots: Vec<i32> = (0..t as i32).collect();
+                let bt: Vec<i32> = (0..16).collect();
+                let cu = [0i32, t as i32];
+                let sl = [t as i32];
+                let sids = [1u64];
+                let ctx_g = ForwardContext {
+                    profile: KernelDispatchProfile::HighThroughputBatched,
+                    cu_seqlens_q: &cu,
+                    slot_mapping: &slots,
+                    seq_lens: &sl,
+                    block_tables: &bt,
+                    max_blocks_per_seq: 16,
+                    max_seq_len: t,
+                    block_size: 16,
+                    backend: &b,
+                    seq_ids: &sids,
+                    history: &[],
+                };
+                let ctx_c = ForwardContext {
+                    backend: &cpu,
+                    ..ctx_g
+                };
+                let go = b
+                    .mla_block(
+                        &gq,
+                        &gk,
+                        "opt_mla.kv",
+                        "opt_mla.wk",
+                        "opt_mla.wv",
+                        &ctx_g,
+                        kv_lora,
+                        key_mla,
+                        nope,
+                        val_mla,
+                        key_mla,
+                        "opt_mla.sinks",
+                        0,
+                        None,
+                    )
+                    .unwrap();
+                let co = cpu
+                    .mla_block(
+                        &cq,
+                        &ck,
+                        "opt_mla.kv",
+                        "opt_mla.wk",
+                        "opt_mla.wv",
+                        &ctx_c,
+                        kv_lora,
+                        key_mla,
+                        nope,
+                        val_mla,
+                        key_mla,
+                        "opt_mla.sinks",
+                        0,
+                        None,
+                    )
+                    .unwrap();
+                let gv = b.get_floats(&go).unwrap();
+                let cv = cpu.get_floats(&co).unwrap();
+                let diff = maxdiff(&gv, &cv);
+                let mag = cv.iter().fold(1.0f32, |a, v| a.max(v.abs()));
+                assert!(
+                    diff / mag < 2.5e-2,
+                    "direct INT8/FP16 mla_block t={t} rel_err={:.3e} (maxdiff={diff:.3e})",
+                    diff / mag
+                );
+            }
+            b.set_kv_cache_dtype(engine_core::KvDtype::Auto).unwrap();
+        }
+
+        // 3. Screened 2-bit argmax_linear_device at m = 16 and m = 24
+        {
+            let (rows, cols) = (32768usize, 256usize);
+            let nb = cols / 32;
+            let mut rng = backend_cpu::SmallRng::new(9201);
+            let mut raw = vec![0u8; rows * nb * 34];
+            for blk in raw.as_chunks_mut::<34>().0 {
+                let bits: u16 = 0x251eu16; // ~0.02f16
+                blk[..2].copy_from_slice(&bits.to_le_bytes());
+                for q in &mut blk[2..] {
+                    *q = ((rng.next_u64() % 101) as i8 - 50) as u8;
+                }
+            }
+            let wd = WeightData::new(vec![rows, cols], QuantType::Q8_0, bytes::Bytes::from(raw))
+                .unwrap();
+            b.load_weight("opt_screen_head", wd).unwrap();
+            for &m in &[16usize, 24usize] {
+                let x = rng_vec(m * cols, 9210 + m as u64);
+                let gx = up(&b, x, vec![m, cols]);
+                let keys = b
+                    .argmax_linear_device(
+                        &gx,
+                        "opt_screen_head",
+                        KernelDispatchProfile::HighThroughputBatched,
+                    )
+                    .unwrap()
+                    .expect("screen2 should handle m <= 24");
+                let got = b.read_argmax_keys(&keys).unwrap();
+                let logits = b
+                    .linear(
+                        &gx,
+                        "opt_screen_head",
+                        KernelDispatchProfile::HighThroughputBatched,
+                    )
+                    .unwrap();
+                let exp = b.argmax(&logits).unwrap();
+                assert_eq!(got, exp, "argmax_linear_device m={m} diverged from exact");
+            }
+        }
+
+        // 4. CPU MoE Phase-1 null act_out (zero dead FP32 writes) matches non-null bit-for-bit
+        #[cfg(target_arch = "x86_64")]
+        if kernels_c::c_kernels_enabled() {
+            let (hidden, ffn) = (256usize, 128usize);
+            let gu_bytes = ffn * (hidden / 64) * 36;
+            let mut rng = backend_cpu::SmallRng::new(9301);
+            let mut gate = vec![0u8; gu_bytes];
+            let mut up_w = vec![0u8; gu_bytes];
+            for v in gate.iter_mut().chain(up_w.iter_mut()) {
+                *v = rng.next_u64() as u8;
+            }
+            for &m in &[1usize, 2, 3, 4, 7, 13] {
+                let x = rng_vec(m * hidden, 9310 + m as u64);
+                let x_stride = (hidden / 64) * kernels_c::NVFP4_Q8_BLOCK_BYTES;
+                let mut xq = vec![0u8; m * x_stride];
+                let mut xq_ptrs: Vec<*const u8> = Vec::with_capacity(m);
+                for t in 0..m {
+                    unsafe {
+                        kernels_c::nvfp4_quant_act(
+                            x.as_ptr().add(t * hidden),
+                            xq.as_mut_ptr().add(t * x_stride),
+                            hidden,
+                        );
+                        xq_ptrs.push(xq.as_ptr().add(t * x_stride));
+                    }
+                }
+                let q_row = (ffn / 64) * kernels_c::NVFP4_Q8_BLOCK_BYTES;
+                let mut act_f32 = vec![0f32; m * ffn];
+                let mut q_ref = vec![0u8; m * q_row];
+                let mut q_tile = vec![0u8; m * q_row];
+                unsafe {
+                    kernels_c::nvfp4_gate_up_rows_q8(
+                        gate.as_ptr(),
+                        up_w.as_ptr(),
+                        0.25,
+                        0.30,
+                        7.0,
+                        xq_ptrs.as_ptr(),
+                        m,
+                        hidden,
+                        ffn,
+                        0,
+                        ffn,
+                        act_f32.as_mut_ptr(),
+                        q_ref.as_mut_ptr(),
+                    );
+                    kernels_c::nvfp4_gate_up_rows_q8(
+                        gate.as_ptr(),
+                        up_w.as_ptr(),
+                        0.25,
+                        0.30,
+                        7.0,
+                        xq_ptrs.as_ptr(),
+                        m,
+                        hidden,
+                        ffn,
+                        0,
+                        ffn,
+                        std::ptr::null_mut(),
+                        q_tile.as_mut_ptr(),
+                    );
+                }
+                assert_eq!(
+                    q_tile, q_ref,
+                    "null act_out stack-tile Q8 diverged from act_buf path at m={m}"
+                );
+            }
+        }
+
+        // 5. Hy4 nope=128 MLA absorb (m=1..8 exact FP32 + m=12..32 warp-coalesced INT8 TC)
+        {
+            let (heads, nope, kv_lora, rope) = (16usize, 128usize, 512usize, 64usize);
+            let mut rng = backend_cpu::SmallRng::new(9401);
+            let nb = nope / 32;
+            let mut wkb_raw = vec![0u8; heads * kv_lora * nb * 34];
+            let d_f16 = gguf::dequant::f32_to_f16(0.02f32).to_le_bytes();
+            for blk in wkb_raw.as_chunks_mut::<34>().0 {
+                blk[0] = d_f16[0];
+                blk[1] = d_f16[1];
+                for byte in &mut blk[2..] {
+                    *byte = rng.next_u64() as u8;
+                }
+            }
+            let wkb_d = DeviceBuffer::from_bytes(&wkb_raw).unwrap();
+            let mut wkb_f32 = vec![0f32; heads * kv_lora * nope];
+            for r in 0..heads * kv_lora {
+                gguf::dequant::dequantize_into(
+                    QuantType::Q8_0,
+                    &wkb_raw[r * nb * 34..(r + 1) * nb * 34],
+                    &mut wkb_f32[r * nope..(r + 1) * nope],
+                )
+                .unwrap();
+            }
+            for &m in &[1usize, 2, 4, 6, 8, 12, 16, 32] {
+                let q = rng_vec(m * heads * (nope + rope), 9410 + m as u64);
+                let dq = DeviceBuffer::from_slice(&q).unwrap();
+                let d_abs = DeviceBuffer::alloc(m * heads * (kv_lora + rope)).unwrap();
+                assert_eq!(
+                    unsafe {
+                        ffi::lk_mla_absorb_q8(
+                            dq.as_ptr(),
+                            wkb_d.as_ptr() as *const u8,
+                            d_abs.as_mut_ptr(),
+                            m as i32,
+                            heads as i32,
+                            nope as i32,
+                            kv_lora as i32,
+                            rope as i32,
+                        )
+                    },
+                    0
+                );
+                let got = d_abs.to_vec(m * heads * (kv_lora + rope)).unwrap();
+                let mut expected = vec![0f32; m * heads * (kv_lora + rope)];
+                for t in 0..m {
+                    for h in 0..heads {
+                        let qh = &q[((t * heads + h) * (nope + rope))..];
+                        let oh = &mut expected[((t * heads + h) * (kv_lora + rope))..];
+                        for r in 0..kv_lora {
+                            let wr = &wkb_f32[(h * kv_lora + r) * nope..][..nope];
+                            oh[r] = (0..nope).map(|c| qh[c] * wr[c]).sum();
+                        }
+                        oh[kv_lora..kv_lora + rope].copy_from_slice(&qh[nope..nope + rope]);
+                    }
+                }
+                let diff = maxdiff(&got, &expected);
+                if m <= 8 {
+                    assert!(diff < 1e-4, "mla_absorb_q8_128 m={m} maxdiff={diff:.3e}");
+                } else {
+                    let scale = expected.iter().fold(1.0f32, |acc, &v| acc.max(v.abs()));
+                    assert!(
+                        diff / scale < 1e-2,
+                        "mla_absorb_q8_warp_tc m={m} rel={:.3e}",
+                        diff / scale
+                    );
+                }
+            }
+        }
+
+        // 6. Zero-sync device sparse selection (`hy4_indexer_paged_select_device_handle` +
+        //    `dfly_mla_block_device`) matches host `hy4_indexer_paged_select_device` +
+        //    `dfly_mla_block` bit-for-bit across B=1 identity, B=1 subset compact, and B=3 mixed!
+        {
+            let (heads, nope, kv_lora, rope, val_mla) =
+                (16usize, 128usize, 512usize, 64usize, 128usize);
+            let (kpool, idx_dim, idx_heads) = (4usize, 128usize, 4usize);
+            let (bs, nb) = (16usize, 32usize);
+            let lp = "opt_sparse_dfly.attn";
+            b.allocate_kv_cache(lp, nb, bs, 1, kv_lora + rope).unwrap();
+
+            let load_f32_w = |name: &str, shape: Vec<usize>, v: &[f32]| {
+                let raw: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+                let wd = WeightData::new(shape, QuantType::F32, bytes::Bytes::from(raw)).unwrap();
+                b.load_weight(name, wd).unwrap();
+            };
+            let mut rng = backend_cpu::SmallRng::new(9501);
+            let load_q8_w =
+                |name: &str, rows: usize, cols: usize, r: &mut backend_cpu::SmallRng| {
+                    let nb_q = cols / 32;
+                    let mut raw = vec![0u8; rows * nb_q * 34];
+                    let d_f16 = gguf::dequant::f32_to_f16(0.02f32).to_le_bytes();
+                    for blk in raw.as_chunks_mut::<34>().0 {
+                        blk[0] = d_f16[0];
+                        blk[1] = d_f16[1];
+                        for byte in &mut blk[2..] {
+                            *byte = r.next_u64() as u8;
+                        }
+                    }
+                    let wd =
+                        WeightData::new(vec![rows, cols], QuantType::Q8_0, bytes::Bytes::from(raw))
+                            .unwrap();
+                    b.load_weight(name, wd).unwrap();
+                };
+            load_f32_w(
+                "opt_sp_ape",
+                vec![kpool, idx_dim],
+                &rng_vec(kpool * idx_dim, 9502),
+            );
+            load_f32_w("opt_sp_norm", vec![idx_dim], &rng_vec(idx_dim, 9503));
+            load_f32_w("opt_sp_sinks", vec![heads], &vec![0.1f32; heads]);
+            load_q8_w("opt_sp_wk", heads * kv_lora, nope, &mut rng);
+            load_q8_w("opt_sp_wv", heads * val_mla, kv_lora, &mut rng);
+
+            // Populate target KV + indexer pools for 2 sequences (seq0 len=80, seq1 len=64)
+            let table0: Vec<i32> = (0..8).rev().collect(); // blocks 7..0
+            let table1: Vec<i32> = (8..16).collect();
+            let fill_seq = |sid: u64, table: &[i32], len: usize, seed: u64| {
+                let slots: Vec<i32> = (0..len)
+                    .map(|p| table[p / bs] * bs as i32 + (p % bs) as i32)
+                    .collect();
+                let pos: Vec<u32> = (0..len as u32).collect();
+                let cu = [0i32, len as i32];
+                let sl = [len as i32];
+                let sids = [sid];
+                let kv_data = up(
+                    &b,
+                    rng_vec(len * (kv_lora + rope), seed),
+                    vec![len, kv_lora + rope],
+                );
+                let vg_data = up(
+                    &b,
+                    rng_vec(len * 2 * idx_dim, seed + 1),
+                    vec![len, 2 * idx_dim],
+                );
+                let ctx = ForwardContext {
+                    profile: KernelDispatchProfile::HighThroughputBatched,
+                    cu_seqlens_q: &cu,
+                    slot_mapping: &slots,
+                    seq_lens: &sl,
+                    block_tables: table,
+                    max_blocks_per_seq: table.len(),
+                    max_seq_len: len,
+                    block_size: bs,
+                    backend: &b,
+                    seq_ids: &sids,
+                    history: &[],
+                };
+                // Write KV rows into target cache via mla_block or direct write
+                let q_dummy = up(
+                    &b,
+                    vec![0.01f32; len * heads * (nope + rope)],
+                    vec![len, heads * (nope + rope)],
+                );
+                b.mla_block(
+                    &q_dummy,
+                    &kv_data,
+                    lp,
+                    "opt_sp_wk",
+                    "opt_sp_wv",
+                    &ctx,
+                    kv_lora,
+                    nope + rope,
+                    nope,
+                    val_mla,
+                    nope + rope,
+                    "opt_sp_sinks",
+                    0,
+                    None,
+                )
+                .unwrap();
+                assert!(b
+                    .hy4_indexer_update_pools(
+                        lp,
+                        &vg_data,
+                        &pos,
+                        &ctx,
+                        "opt_sp_ape",
+                        "opt_sp_norm",
+                        kpool,
+                        idx_dim,
+                        rope,
+                        10000.0,
+                        1e-6,
+                    )
+                    .unwrap());
+            };
+            fill_seq(101, &table0, 80, 9510);
+            fill_seq(102, &table1, 64, 9520);
+
+            // Run 4-token verify query on seq0 -> test both identity export [0,1,2,3] & subset [2]
+            let iq = up(
+                &b,
+                rng_vec(4 * idx_heads * idx_dim, 9530),
+                vec![4, idx_heads * idx_dim],
+            );
+            let iw = up(&b, rng_vec(4 * idx_heads, 9531), vec![4, idx_heads]);
+            let cu4 = [0i32, 4];
+            let sl4 = [80i32];
+            let slots4 = [0i32, 1, 2, 3];
+            let ctx4 = ForwardContext {
+                profile: KernelDispatchProfile::HighThroughputBatched,
+                cu_seqlens_q: &cu4,
+                slot_mapping: &slots4,
+                seq_lens: &sl4,
+                block_tables: &table0,
+                max_blocks_per_seq: table0.len(),
+                max_seq_len: 80,
+                block_size: bs,
+                backend: &b,
+                seq_ids: &[101],
+                history: &[],
+            };
+            let keep_pools = 8usize;
+            let max_sel = (keep_pools + 1) * kpool;
+            let host_id = b
+                .hy4_indexer_paged_select_device(
+                    lp,
+                    &iq,
+                    &iw,
+                    &ctx4,
+                    kpool,
+                    idx_heads,
+                    idx_dim,
+                    keep_pools,
+                    max_sel,
+                    Some(&[0, 1, 2, 3]),
+                )
+                .unwrap()
+                .unwrap();
+            let dev_id = b
+                .hy4_indexer_paged_select_device_handle(
+                    lp,
+                    &iq,
+                    &iw,
+                    &ctx4,
+                    kpool,
+                    idx_heads,
+                    idx_dim,
+                    keep_pools,
+                    max_sel,
+                    Some(&[0, 1, 2, 3]),
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let dev_sub = b
+                .hy4_indexer_paged_select_device_handle(
+                    lp,
+                    &iq,
+                    &iw,
+                    &ctx4,
+                    kpool,
+                    idx_heads,
+                    idx_dim,
+                    keep_pools,
+                    max_sel,
+                    Some(&[2]),
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap();
+
+            // (a) B=1 identity zero-copy (row 2) AND subset compact (row 0) vs host
+            let width = 4usize;
+            let q1 = up(
+                &b,
+                rng_vec(width * heads * (nope + rope), 9540),
+                vec![width, heads * (nope + rope)],
+            );
+            let kb1 = up(
+                &b,
+                rng_vec(width * (kv_lora + rope), 9541),
+                vec![width, kv_lora + rope],
+            );
+            let ref1 = b
+                .dfly_mla_block(
+                    &q1,
+                    &kb1,
+                    lp,
+                    "opt_sp_wk",
+                    "opt_sp_wv",
+                    "opt_sp_sinks",
+                    &[80],
+                    &table0,
+                    table0.len(),
+                    bs,
+                    Some(&[host_id[2].clone()]),
+                    1,
+                    width,
+                    kv_lora,
+                    nope + rope,
+                    nope,
+                    val_mla,
+                    nope + rope,
+                )
+                .unwrap();
+            let got1_id = b
+                .dfly_mla_block_device(
+                    &q1,
+                    &kb1,
+                    lp,
+                    "opt_sp_wk",
+                    "opt_sp_wv",
+                    "opt_sp_sinks",
+                    &[80],
+                    &table0,
+                    table0.len(),
+                    bs,
+                    None,
+                    Some(&[Some((dev_id.clone(), 2))]),
+                    1,
+                    width,
+                    kv_lora,
+                    nope + rope,
+                    nope,
+                    val_mla,
+                    nope + rope,
+                )
+                .unwrap();
+            let got1_sub = b
+                .dfly_mla_block_device(
+                    &q1,
+                    &kb1,
+                    lp,
+                    "opt_sp_wk",
+                    "opt_sp_wv",
+                    "opt_sp_sinks",
+                    &[80],
+                    &table0,
+                    table0.len(),
+                    bs,
+                    None,
+                    Some(&[Some((dev_sub.clone(), 0))]),
+                    1,
+                    width,
+                    kv_lora,
+                    nope + rope,
+                    nope,
+                    val_mla,
+                    nope + rope,
+                )
+                .unwrap();
+            assert_eq!(
+                b.get_floats(&got1_id).unwrap(),
+                b.get_floats(&ref1).unwrap(),
+                "dfly_mla_block_device B=1 identity != host"
+            );
+            assert_eq!(
+                b.get_floats(&got1_sub).unwrap(),
+                b.get_floats(&ref1).unwrap(),
+                "dfly_mla_block_device B=1 subset != host"
+            );
+
+            // (b) B=3 mixed: [sparse identity row 1, dense None (seq1), sparse compacted row 0]
+            let bsz = 3usize;
+            let q3 = up(
+                &b,
+                rng_vec(bsz * width * heads * (nope + rope), 9550),
+                vec![bsz * width, heads * (nope + rope)],
+            );
+            let kb3 = up(
+                &b,
+                rng_vec(bsz * width * (kv_lora + rope), 9551),
+                vec![bsz * width, kv_lora + rope],
+            );
+            let mut bt3 = Vec::with_capacity(bsz * table0.len());
+            bt3.extend_from_slice(&table0);
+            bt3.extend_from_slice(&table1);
+            bt3.extend_from_slice(&table0);
+            let ref3 = b
+                .dfly_mla_block(
+                    &q3,
+                    &kb3,
+                    lp,
+                    "opt_sp_wk",
+                    "opt_sp_wv",
+                    "opt_sp_sinks",
+                    &[80, 64, 80],
+                    &bt3,
+                    table0.len(),
+                    bs,
+                    Some(&[host_id[1].clone(), Vec::new(), host_id[2].clone()]),
+                    bsz,
+                    width,
+                    kv_lora,
+                    nope + rope,
+                    nope,
+                    val_mla,
+                    nope + rope,
+                )
+                .unwrap();
+            let got3 = b
+                .dfly_mla_block_device(
+                    &q3,
+                    &kb3,
+                    lp,
+                    "opt_sp_wk",
+                    "opt_sp_wv",
+                    "opt_sp_sinks",
+                    &[80, 64, 80],
+                    &bt3,
+                    table0.len(),
+                    bs,
+                    None,
+                    Some(&[Some((dev_id, 1)), None, Some((dev_sub, 0))]),
+                    bsz,
+                    width,
+                    kv_lora,
+                    nope + rope,
+                    nope,
+                    val_mla,
+                    nope + rope,
+                )
+                .unwrap();
+            assert_eq!(
+                b.get_floats(&got3).unwrap(),
+                b.get_floats(&ref3).unwrap(),
+                "dfly_mla_block_device B=3 mixed != host"
+            );
+        }
     }
 }
 

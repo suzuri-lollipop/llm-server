@@ -108,10 +108,26 @@ Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NV
        * 既定 (`--decode-prefill-tokens 16 --decode-prefill-interval 1`): Stream A **5.82 → 12.45 tok/s** / ITL p95 **334.9 → 234.9 ms**（未ピン **227.1 ms**）/ Stream B **22.72 → 16.33–16.78 s**（完全無停止・低遅延最優先）。
        * バランス (`--decode-prefill-tokens 128 --decode-prefill-interval 2`): Stream B **5.96 s (214.2 tok/s)** / Stream A 窓内 **8.50 tok/s** (最大停止 576 ms、全体 **26.56 tok/s**)。
        * 高速混在 (`--decode-prefill-tokens 256 --decode-prefill-interval 4`): Stream B **4.22 s (302.7 tok/s、5.39× 高速化)** / Stream A 窓内 **10.12 tok/s** (平均 round ITL **243.7 ms**、最大 728 ms、全体 **32.52 tok/s**) — Basalt の **3.4 秒完全フリーズ (窓内 1.97 tok/s)** なしで肉薄する TTFT を両立。
+8. **Hy4-flash 単独・並列 decode / prefill 総合最適化 & 並列 OOM 根絶 (2026-12-16、実 148 GiB パック全 8 ワークロード検証済み)**:
+   * **Warp コアレス確定 Split-K Q8_0 INT8 Tensor Core GEMM & MLA INT8 TC + 厳密 FP32 `nope=128` Absorb**:
+     * 旧 `k_gemm_q8_0_i8_tc` を、136B 連続 4 ブロック行ロード・5 KB SMEM・`__syncthreads()` ゼロ・確定 Split-K (`g_i8_splitk_buf` 4 MiB 上限) の `k_gemm_q8_i8_warp_tc<MT, 4>` + `k_quant_q8_bm` + `k_i8_splitk_reduce` に置換し、`m = 7..=64`（および `m == 6 && k >= 8192`）をカバー（旧比 **1.6×–5.6×**、cuBLAS FP16 TC 比 **1.6×–3.7×** 高速化、342–609 GB/s）。
+     * `k_mla_q8_i8_tc<MT, 4, OUT_FP16>` の warp コアレス化および `g_mla_q_fp16` への直接 FP16 absorb (`lk_mla_absorb_q8_to_fp16`)、Hy4 `nope=128` 向け単一パス 16-lane half-warp 厳密 FP32 `k_mla_absorb_q8_128<M>` (`m=1..=8`)、`k_mla_vproj_q8_r2` の 2B アライン `load_u32_u16` 化、1-warp `k_dequant_q4_0_to_fp16`、`lk_q8_screen2_argmax` / `Q4_0 dp4a` の `m ≤ 32` 拡張、`lk_dfly_mla_attention` の `16 < n_tokens ≤ 32 && max_kv ≥ 1024` Split-K (`split_k=4`) を実装。
+   * **オンチップ直接 NVFP4 Tensor Core MoE Prefill + 常駐エキスパート一括起動**: `k_moe_nvfp4_tc_gate_up<BM>` / `k_moe_nvfp4_tc_down<BM>`（`cvt.rn.f16x2.e2m1x2` + `mma.sync.m16n8k16`、`LK_NO_DIRECT_NVFP4_TC=1` で比較可能）で GPU 常駐エキスパートを 2 カーネル起動へバッチ統合し、不要な cuBLAS スクラッチ (`d_xe`/`d_g`/`d_y`, ~150 MiB) をスキップ。
+   * **ゼロ同期 GPU 常駐 DFly2 スパース選択キャッシュ (`SPARSE_SEL_POOL`)**: `SparseSelectionDevice` / `hy4_indexer_paged_select_device_handle` / `dfly_mla_block_device` / `draft_dfly2_device` により、長文スパース検証ステップの D2H/H2D・`flush_pending_cpu_moe()`・ストリーム同期を撤廃。クロスステップ保持の小型ハンドルは専用 `SPARSE_SEL_POOL`（`< 1 MiB`）に分離し、`cudaMallocAsync` 256 MiB スーパースラブの固定化を防止。
+   * **並列 prefill / 並列スパース OOM の根絶 + ピーク VRAM 350+ MiB 削減**: `hy4.rs::attention` のマルチシーケンス対応 1,024 サブチャンク化、Layer-0 dense FFN の 1,024 サブチャンク化、`forward_impl` / `attention_chunk` / `hy4_ffn_fused` でのシャドーイング中間バッファ早期 `drop`（`emb` 64 MiB、`attn_in`/`attn_out`/`ffn_in` 192 MiB、`q_raw` 48 MiB、`logits`/`sh_gu`/`act_sh`/`latent` 96 MiB）により、未ピン (`T=2048`)・`--pin-experts` (`T=4096`) 双方の全 8 ワークロードで **ゼロ OOM (`ERROR=0`)** を達成。
+   * **CPU MoE・スケジューラ・投機・Engram の底上げ**: CPU MoE Phase-1 スタックタイル Q8 化（~74 MiB/層の中間書込削減）、`ExpertTier` バックグラウンド `FillWorker` の `m ≤ 64` 拡張、`route_tail_skip` 上限の `m*k ≤ 512` 統一、`B > 4` での 3-gram `SuffixDrafter` 維持、`collect_step` `gather_rows` 一括化、`scheduler` の並列 pure-prefill 均等チャンク化、`kernels_c::gather_e4m3_rows` 接続、`stage_engram_in_ram` への `POSIX_FADV_DONTNEED` 追加、`dfly2` アクティブ行コンパクション。
+   * **実測比較 (warm page cache, 262k + `--kv int8` + `--route-tail-skip 8` + `--host-experts` + `--max-seqs 8`)**:
+     * **短文 TTFT (Warmup / Solo)**: `719.2 ms` → **489.7 ms (-31.9%)** / `300.9 ms` → **272.1 ms (-9.6%)**、単体 decode `53.92` → **56.64 tok/s** (`--pin-experts`: **59.22 tok/s**)。
+     * **単独 4k prefill (4,978 tok)**: 未ピン `450.3` → **473.1 tok/s (+5.1%)**、`--pin-experts` **702.1 tok/s (+55.9%, 7.09 s)**。
+     * **並列 decode B=4**: 集計 `66.84` → **110.92 tok/s (+65.9%)**、要求ごと `18.74` → **30.93 tok/s (+65.0%)**、wall `6.45 s` → **3.89 s (-39.7%)**。
+     * **並列 decode B=8**: 集計 `105.32` → **167.26 tok/s (+58.8%)**、要求ごと `14.74` → **23.25 tok/s (+57.7%)**、wall `6.66 s` → **4.31 s (-35.3%)**。
+     * **並列 prefill 4×1k (5,624 tok)**: ベースライン OOM クラッシュ → **ゼロ OOM**、未ピン **568.6 tok/s (9.89 s)** / `--pin-experts` **748.3 tok/s (7.52 s)**。
+     * **並列スパース B=2 (2×3.7k = 7,372 tok)**: ベースライン OOM クラッシュ → **ゼロ OOM**、未ピン **576.7 tok/s prefill / 93.29 tok/s 集計 decode (47.12/req)**、`--pin-experts` **683.9 tok/s prefill / 49.88 tok/s per-req decode**。
+     * **混在 decode + 1.5k prefill**: Stream A `12.69 tok/s (p95=210.1 ms)` → **23.89 tok/s (+88.3%, p95=98.8 ms, -53.0%)**、Stream B `114.9 tok/s (13.55 s)` → **214.9 tok/s (+87.0%, 7.25 s)**（`--pin-experts`: A **26.52 tok/s** / B **237.8 tok/s, 6.55 s**）。
 
 ### 検証ゲート
 
-* `scripts/ci.sh`: fmt / clippy `-D warnings` / 全 workspace テスト (32/32 CUDA 単体テスト、4/4 `kernels-c`、2/2 `models` 含む) / `verify sched` (`0.000e0`) / `verify check` (8.345e-6) / `verify cross` (8.106e-6) — **ALL GATES PASSED**。
+* `scripts/ci.sh`: fmt / clippy `-D warnings` / 全 workspace テスト (**43/43** CUDA 単体テスト、4/4 `kernels-c`、2/2 `models`、`scheduler`、`speculative`、`review_regressions` 含む) / `verify sched` (`0.000e0`, argmax 不一致 0) / `verify cross` (`max |delta logit| = 7.629e-6`, `mean |delta| = 1.691e-6`, argmax 不一致 0) — **ALL GATES PASSED**。
 * 量子化モデル群 (`BF16`, `Q2_K`〜`Q8_0`, `Q4_0`, 合成 MoE, 合成 Qwen4) および実モデル Qwen4-35B-A3B (`1.431e-5`) の `verify cross` すべて PASS、argmax 不一致 0。
 * `peer_compute_moe_matches_local` / `tiled_moe_all_m` (`m=1..20`): `maxdiff = 0.000e0`。`half2_moe_matches_fp32` (`m=1..12`): 相対 `< 8.12e-4`。`numa_cpu_expert_matches_gpu` (`m=1..12`): 相対 RMSE `< 9.2e-3`。`hy4_fused_pre_post_and_mul_sigmoid_match_cpu` / `linears_q8_and_q4_multi_m_match_cpu` / `argmax_linear_q8_matches_exact`: 全 PASS。
 * 実パック出力は Basalt greedy と一致 ("The user is asking for the capital of France ... The capital of France is Paris")。
@@ -121,7 +137,7 @@ Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NV
 decode 窓限定で「わずかな精度と引き換えに miss エキスパートを大幅削減」する 2 つの opt-in ルーティングを実装:
 
 * `--route-tail-skip R` (`LK_ROUTE_TAIL_SKIP`): あるエキスパートが GPU 非駐留で、かつ窓内でそのエキスパートを
-  名指す全エントリがルーター重み順位 R 以下（0 始まり、top-k 中）ならスキップ（重み 0）。top-16 なら R=8〜15 が目安（`m*k ≤ 256` で decode / 投機検証に適用、prefill は厳密）。
+  名指す全エントリがルーター重み順位 R 以下（0 始まり、top-k 中）ならスキップ（重み 0）。top-16 なら R=8〜15 が目安（`m*k ≤ 512` で decode / 投機検証に適用、prefill は厳密）。
 * `--route-prior L` (`LK_ROUTE_PRIOR`): 駐留エキスパートの選択スコアに L を加算して top-k が駐留を優先
   （重みはルーター本来のまま）。`k_hy4_route_topk` で実装、decode/verify (t≤32) 限定、prefill は厳密ルーティング。
 

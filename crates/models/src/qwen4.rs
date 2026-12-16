@@ -759,6 +759,7 @@ impl CausalLM for Qwen4ForCausalLM {
             logits,
             hidden: rows_res,
             target_selections: Vec::new(),
+            target_selections_device: Vec::new(),
             mtp_all_hidden: (!all_rows).then_some(res),
             greedy_argmax_keys: None,
         })
@@ -799,6 +800,7 @@ impl CausalLM for Qwen4ForCausalLM {
                 logits: TensorHandle::matrix(0, 0, Arc::new(Vec::<f32>::new())),
                 hidden: rows_res,
                 target_selections: Vec::new(),
+                target_selections_device: Vec::new(),
                 mtp_all_hidden: (!all_rows).then_some(res),
                 greedy_argmax_keys: Some(keys),
             });
@@ -808,6 +810,7 @@ impl CausalLM for Qwen4ForCausalLM {
             logits,
             hidden: rows_res,
             target_selections: Vec::new(),
+            target_selections_device: Vec::new(),
             mtp_all_hidden: (!all_rows).then_some(res),
             greedy_argmax_keys: None,
         })

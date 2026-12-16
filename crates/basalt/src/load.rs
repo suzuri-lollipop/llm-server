@@ -319,6 +319,19 @@ impl Pack {
                     ptr: ptr as *mut u8,
                     len,
                 }));
+                if let Some(sec) = self.file.section("engram") {
+                    if let Ok(f) = std::fs::File::open(self.file.path()) {
+                        use std::os::unix::io::AsRawFd;
+                        unsafe {
+                            libc::posix_fadvise(
+                                f.as_raw_fd(),
+                                sec.offset as libc::off_t,
+                                sec.bytes as libc::off_t,
+                                libc::POSIX_FADV_DONTNEED,
+                            );
+                        }
+                    }
+                }
                 return Ok(len);
             }
         }
