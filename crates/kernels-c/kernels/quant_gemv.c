@@ -34,13 +34,41 @@ static inline float f16_to_f32(uint16_t h) {
 }
 
 static int cached_has_avx2 = -1;
+static int cached_has_f16c = -1;
 
 int lk_cpu_has_avx2(void) {
     if (cached_has_avx2 < 0) {
         __builtin_cpu_init();
         cached_has_avx2 = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+        cached_has_f16c = (cached_has_avx2 && __builtin_cpu_supports("f16c")) ? 1 : 0;
     }
     return cached_has_avx2;
+}
+
+static inline int has_f16c_fast(void) {
+    if (cached_has_f16c < 0) (void) lk_cpu_has_avx2();
+    return cached_has_f16c;
+}
+
+static inline uint16_t f32_to_f16_scalar(float f) {
+    if (f > 65504.0f) f = 65504.0f;
+    else if (f < -65504.0f) f = -65504.0f;
+    uint32_t bits;
+    __builtin_memcpy(&bits, &f, 4);
+    uint32_t sign = (bits >> 16) & 0x8000u;
+    uint32_t mag  = bits & 0x7fffffffu;
+    if (mag > 0x477fe000u) return (uint16_t) (sign | 0x7bffu);
+    if (mag < 0x38800000u) {
+        uint32_t mant = (bits & 0x7fffffu) | 0x800000u;
+        int shift = 113 - (int) (mag >> 23);
+        if (shift > 24) return (uint16_t) sign;
+        mant += (1u << (shift - 1)) - 1u + ((mant >> shift) & 1u);
+        return (uint16_t) (sign | (mant >> shift));
+    }
+    uint32_t h = (mag - 0x38000000u) >> 13;
+    uint32_t rem = (mag - 0x38000000u) & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) h++;
+    return (uint16_t) (sign | h);
 }
 
 // normal f16 (exponent 1..30) -> f32 by bit shift; the two special exponents
@@ -930,9 +958,7 @@ typedef struct __attribute__((aligned(32))) {
 } lk_q8_act64_t;
 
 __attribute__((target("avx2,fma")))
-static inline __m128i quant16_avx2(const float * src, float * out_d) {
-    __m256 v0 = _mm256_loadu_ps(src);
-    __m256 v1 = _mm256_loadu_ps(src + 8);
+static inline __m128i quant16_vecs_avx2(__m256 v0, __m256 v1, float * out_d) {
     __m256 sign_mask = _mm256_set1_ps(-0.0f);
     __m256 a = _mm256_max_ps(_mm256_andnot_ps(sign_mask, v0), _mm256_andnot_ps(sign_mask, v1));
     __m128 a128 = _mm_max_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
@@ -955,6 +981,76 @@ static inline __m128i quant16_avx2(const float * src, float * out_d) {
     __m128i s0 = _mm_packs_epi32(i0_lo, i0_hi);
     __m128i s1 = _mm_packs_epi32(i1_lo, i1_hi);
     return _mm_packs_epi16(s0, s1);
+}
+
+__attribute__((target("avx2,fma")))
+static inline __m128i quant16_avx2(const float * src, float * out_d) {
+    return quant16_vecs_avx2(_mm256_loadu_ps(src), _mm256_loadu_ps(src + 8), out_d);
+}
+
+__attribute__((target("avx2,fma,f16c")))
+static inline __m128i quant16_f16_avx2_f16c(const uint16_t * src, float * out_d) {
+    __m256 v0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) src));
+    __m256 v1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (src + 8)));
+    return quant16_vecs_avx2(v0, v1, out_d);
+}
+
+__attribute__((target("avx2,fma,f16c")))
+static void nvfp4_quant_act_f16_f16c(const uint16_t * __restrict__ src, uint8_t * __restrict__ dst_bytes, int len) {
+    lk_q8_act64_t * dst = (lk_q8_act64_t *) dst_bytes;
+    const int nb = len / 64;
+    for (int b = 0; b < nb; ++b) {
+        const uint16_t * x = src + (size_t) b * 64;
+        float d0, d1, d2, d3;
+        __m128i q0 = quant16_f16_avx2_f16c(x,      &d0);
+        __m128i q1 = quant16_f16_avx2_f16c(x + 16, &d1);
+        __m128i q2 = quant16_f16_avx2_f16c(x + 32, &d2);
+        __m128i q3 = quant16_f16_avx2_f16c(x + 48, &d3);
+        _mm_storeu_si128((__m128i *) (dst[b].qa),      q0);
+        _mm_storeu_si128((__m128i *) (dst[b].qa + 16), q2);
+        _mm_storeu_si128((__m128i *) (dst[b].qb),      q1);
+        _mm_storeu_si128((__m128i *) (dst[b].qb + 16), q3);
+        _mm_storeu_ps(dst[b].da,     _mm_set1_ps(d0));
+        _mm_storeu_ps(dst[b].da + 4, _mm_set1_ps(d2));
+        _mm_storeu_ps(dst[b].db,     _mm_set1_ps(d1));
+        _mm_storeu_ps(dst[b].db + 4, _mm_set1_ps(d3));
+    }
+}
+
+__attribute__((target("avx2,fma")))
+void lk_nvfp4_quant_act_f16(const uint16_t * __restrict__ src_f16, uint8_t * __restrict__ dst_bytes, int len) {
+    if (has_f16c_fast()) {
+        nvfp4_quant_act_f16_f16c(src_f16, dst_bytes, len);
+        return;
+    }
+    const int nb = len / 64;
+    float tmp[64];
+    for (int b = 0; b < nb; ++b) {
+        const uint16_t * s = src_f16 + (size_t) b * 64;
+        for (int i = 0; i < 64; ++i) tmp[i] = f16_to_f32_fast(s[i]);
+        lk_nvfp4_quant_act(tmp, dst_bytes + (size_t) b * 128, 64);
+    }
+}
+
+__attribute__((target("avx2,fma,f16c")))
+static void f32_to_f16_row_f16c(const float * __restrict__ src, uint16_t * __restrict__ dst_f16, int len) {
+    const __m256 vmax = _mm256_set1_ps(65504.0f);
+    const __m256 vmin = _mm256_set1_ps(-65504.0f);
+    int i = 0;
+    for (; i + 8 <= len; i += 8) {
+        __m256 v = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(src + i), vmin), vmax);
+        __m128i h = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        _mm_storeu_si128((__m128i *) (dst_f16 + i), h);
+    }
+    for (; i < len; ++i) dst_f16[i] = f32_to_f16_scalar(src[i]);
+}
+
+void lk_f32_to_f16_row(const float * __restrict__ src, uint16_t * __restrict__ dst_f16, int len) {
+    if (has_f16c_fast()) {
+        f32_to_f16_row_f16c(src, dst_f16, len);
+        return;
+    }
+    for (int i = 0; i < len; ++i) dst_f16[i] = f32_to_f16_scalar(src[i]);
 }
 
 // Quantize `len` floats (multiple of 64) into `len / 64` pre-packed `lk_q8_act64_t` blocks.
@@ -1190,6 +1286,20 @@ LK_DEF_NVFP4_Q8_2R(3)
 LK_DEF_NVFP4_Q8_2R(4)
 #undef LK_DEF_NVFP4_Q8_2R
 
+// 2-row x M-token (1 <= M <= 4) dispatch sharing Q8_0 activation loads within 24 KiB L1D.
+__attribute__((target("avx2,fma")))
+static inline void nvfp4_q8_dot_2r_mc(const uint8_t * __restrict__ s0,
+                                      const uint8_t * __restrict__ s1,
+                                      const lk_q8_act64_t * const * __restrict__ xqs,
+                                      int mc, int nb, float o0[4], float o1[4]) {
+    switch (mc) {
+        case 4: nvfp4_q8_dot_2r_m4(s0, s1, xqs, nb, o0, o1); break;
+        case 3: nvfp4_q8_dot_2r_m3(s0, s1, xqs, nb, o0, o1); break;
+        case 2: nvfp4_q8_dot_2r_m2(s0, s1, xqs[0], xqs[1], nb, o0, o1); break;
+        case 1: nvfp4_q8_dot_2r_m1(s0, s1, xqs[0], nb, &o0[0], &o1[0]); break;
+    }
+}
+
 // 1-row x M-token (compile-time M = 1..8) Q8_0 NVFP4 dot product:
 // Keeps all M accumulators strictly in YMM registers (zero stack spills) and
 // decodes each 64-weight NVFP4 block ONCE across all M tokens.
@@ -1368,14 +1478,14 @@ void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
                 }
             }
         } else {
-            // 64 rows of gate+up = 110.6 KiB (L2-resident across all 8-token chunks!)
-            // and tile[8][64] = 2 KiB (L1D-resident!) -> zero DDR4 act_buf traffic.
-            float tile[8][64];
-            float gv[8], uv[8];
+            // 64 rows of gate+up = 110.6 KiB (L2-resident), while 4-token activation
+            // slices stay strictly <= 24 KiB inside L1D and share loads across gate+up!
+            float tile[4][64];
+            float gv[4], uv[4];
             for (int jb = row_start; jb < row_end; jb += 64) {
                 const size_t q_off = (size_t) (jb / 64) * 128;
-                for (int c = 0; c < m; c += 8) {
-                    const int mc = (m - c < 8) ? (m - c) : 8;
+                for (int c = 0; c < m; c += 4) {
+                    const int mc = (m - c < 4) ? (m - c) : 4;
                     const lk_q8_act64_t * const * xsub = xqs + c;
                     for (int jj = 0; jj < 64; ++jj) {
                         const int j = jb + jj;
@@ -1385,8 +1495,7 @@ void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
                             _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
                             _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
                         }
-                        nvfp4_q8_dot_1r_m(rg, xsub, mc, nb, gv);
-                        nvfp4_q8_dot_1r_m(ru, xsub, mc, nb, uv);
+                        nvfp4_q8_dot_2r_mc(rg, ru, xsub, mc, nb, gv, uv);
                         for (int t = 0; t < mc; ++t) {
                             tile[t][jj] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
                         }
@@ -1467,7 +1576,7 @@ void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
             }
         }
     } else {
-        float gv[8], uv[8];
+        float gv[4], uv[4];
         for (int j = row_start; j < row_end; ++j) {
             const uint8_t * rg = gate + (size_t) j * stride;
             const uint8_t * ru = up + (size_t) j * stride;
@@ -1475,13 +1584,11 @@ void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
                 _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
                 _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
             }
-            // Row-outer / 8-token-inner keeps each 864-byte NVFP4 weight row
-            // 100% L1D-hot across all token chunks when m > 8 (zero RAM reloads!).
-            for (int c = 0; c < m; c += 8) {
-                int mc = (m - c < 8) ? (m - c) : 8;
+            // Row-outer / 4-token-inner keeps each 864-byte weight row + Q8_0 acts in L1D.
+            for (int c = 0; c < m; c += 4) {
+                int mc = (m - c < 4) ? (m - c) : 4;
                 const lk_q8_act64_t * const * xsub = xqs + c;
-                nvfp4_q8_dot_1r_m(rg, xsub, mc, nb, gv);
-                nvfp4_q8_dot_1r_m(ru, xsub, mc, nb, uv);
+                nvfp4_q8_dot_2r_mc(rg, ru, xsub, mc, nb, gv, uv);
                 for (int t = 0; t < mc; ++t) {
                     act_out[(size_t) (c + t) * n + j] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
                 }
@@ -1601,11 +1708,28 @@ void lk_nvfp4_down_rows_q8(const uint8_t * down, float s_down,
         return;
     }
     const lk_q8_act64_t * ptrs[8];
-    float dv[8];
-    for (int i = row_start; i < row_end; ++i) {
+    float v0[4], v1[4];
+    int i = row_start;
+    for (; i + 1 < row_end; i += 2) {
+        const uint8_t * r0 = down + (size_t) i * stride;
+        const uint8_t * r1 = r0 + stride;
+        if (i + 2 < row_end) _mm_prefetch((const char *) (r0 + 2 * stride), _MM_HINT_T0);
+        // 2-row x 4-token fusion keeps each down row pair + Q8_0 act tile L1D-resident.
+        for (int c = 0; c < m; c += 4) {
+            int mc = (m - c < 4) ? (m - c) : 4;
+            for (int t = 0; t < mc; ++t) ptrs[t] = act_base + (size_t) (c + t) * nb;
+            nvfp4_q8_dot_2r_mc(r0, r1, ptrs, mc, nb, v0, v1);
+            for (int t = 0; t < mc; ++t) {
+                const float sw = s_down * weights[c + t];
+                float * dst = out_acc + (size_t) tok_idx[c + t] * hidden;
+                dst[i]     += v0[t] * sw;
+                dst[i + 1] += v1[t] * sw;
+            }
+        }
+    }
+    if (i < row_end) {
+        float dv[8];
         const uint8_t * rd = down + (size_t) i * stride;
-        if (i + 1 < row_end) _mm_prefetch((const char *) (rd + stride), _MM_HINT_T0);
-        // Row-outer / 8-token-inner keeps each down weight row 100% L1D-hot for m > 8!
         for (int c = 0; c < m; c += 8) {
             int mc = (m - c < 8) ? (m - c) : 8;
             for (int t = 0; t < mc; ++t) ptrs[t] = act_base + (size_t) (c + t) * nb;

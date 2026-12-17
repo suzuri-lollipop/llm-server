@@ -37,9 +37,11 @@ use serde_json::Value;
 
 pub mod config;
 pub mod load;
+pub mod vision;
 
 pub use config::pack_config;
 pub use load::load_pack;
+pub use vision::{EncodedImage, Hy4VisionEncoder, Hy4VisionTokenConfig};
 
 /// Magic of every `.basalt` file.
 pub const MAGIC: &[u8; 8] = b"BASALTMF";
@@ -558,6 +560,61 @@ impl Pack {
     /// The engine configuration of the pack.
     pub fn config(&self) -> Result<EngineConfig> {
         pack_config(self)
+    }
+
+    /// True when this `.basalt` pack embeds a `vision/mmproj` projector section.
+    pub fn has_vision(&self) -> bool {
+        self.file.section("vision/mmproj").is_some()
+    }
+
+    /// Extract Hy4-flash multimodal special token IDs and M-RoPE sections from pack metadata.
+    pub fn vision_token_config(&self) -> Hy4VisionTokenConfig {
+        let mut tokens = Hy4VisionTokenConfig::default();
+        if let Some(hf) = self.meta.get("hf_config") {
+            if let Some(id) = hf.get("image_start_token_id").and_then(Value::as_u64) {
+                tokens.image_start_token_id = id as u32;
+            }
+            if let Some(id) = hf.get("image_end_token_id").and_then(Value::as_u64) {
+                tokens.image_end_token_id = id as u32;
+            }
+            if let Some(id) = hf.get("image_token_id").and_then(Value::as_u64) {
+                tokens.image_token_id = id as u32;
+            }
+            if let Some(id) = hf.get("image_newline_token_id").and_then(Value::as_u64) {
+                tokens.image_newline_token_id = id as u32;
+            }
+        }
+        if let Some(sec) = self
+            .meta
+            .get("rope")
+            .and_then(|r| r.get("mrope_section"))
+            .and_then(Value::as_array)
+        {
+            if sec.len() >= 3 {
+                if let (Some(a), Some(b), Some(c)) =
+                    (sec[0].as_u64(), sec[1].as_u64(), sec[2].as_u64())
+                {
+                    tokens.mrope_sections = [a as usize, b as usize, c as usize];
+                }
+            }
+        }
+        tokens
+    }
+
+    /// Load the embedded `vision/mmproj` encoder zero-copy from the mapped pack
+    /// (returns `Ok(None)` when the pack carries no vision section).
+    pub fn load_vision_encoder(&self) -> Result<Option<Hy4VisionEncoder>> {
+        if !self.has_vision() {
+            return Ok(None);
+        }
+        let slice = self.file.section_slice("vision/mmproj")?;
+        let gguf = gguf::GgufFile::from_bytes(
+            self.file.path().with_extension("vision-mmproj.gguf"),
+            slice,
+        )?;
+        let tokens = self.vision_token_config();
+        let enc = Hy4VisionEncoder::from_gguf(&gguf, tokens)?;
+        Ok(Some(enc))
     }
 }
 

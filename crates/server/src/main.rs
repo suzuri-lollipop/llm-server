@@ -21,6 +21,10 @@ struct Args {
     /// HF tokenizer directory (tokenizer.json); defaults to the GGUF vocabulary.
     #[arg(long)]
     tokenizer: Option<String>,
+    /// External multimodal vision projector GGUF (`mmproj`). Auto-loaded from
+    /// `.basalt` packs that embed `vision/mmproj` when omitted.
+    #[arg(long)]
+    mmproj: Option<String>,
     /// cpu or cuda.
     #[arg(long, default_value = "cpu")]
     backend: String,
@@ -626,6 +630,40 @@ fn main() -> anyhow::Result<()> {
         }
     }
 
+    let vision: Option<Arc<basalt::Hy4VisionEncoder>> = if let Some(path) = &args.mmproj {
+        let tok_cfg = basalt_pack
+            .as_ref()
+            .map(|p| p.vision_token_config())
+            .unwrap_or_default();
+        let tv = std::time::Instant::now();
+        let enc = basalt::Hy4VisionEncoder::open_mmproj_file(path, tok_cfg)
+            .with_context(|| format!("failed to load vision mmproj from {path}"))?;
+        tracing::info!(
+            path = %path,
+            secs = tv.elapsed().as_secs_f64(),
+            "vision encoder loaded (CPU AVX2, 0 B VRAM)"
+        );
+        Some(Arc::new(enc))
+    } else if let Some(pack) = basalt_pack.as_ref() {
+        if pack.has_vision() {
+            let tv = std::time::Instant::now();
+            match pack.load_vision_encoder()? {
+                Some(enc) => {
+                    tracing::info!(
+                        secs = tv.elapsed().as_secs_f64(),
+                        "embedded vision/mmproj encoder loaded (CPU AVX2, 0 B VRAM)"
+                    );
+                    Some(Arc::new(enc))
+                }
+                None => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     if let Some(pack) = basalt_pack.as_ref() {
         if args.backend == "cuda" && !experts_staged && !args.stage_engram && !args.no_warm_engram {
             pack.spawn_engram_warmer();
@@ -639,6 +677,7 @@ fn main() -> anyhow::Result<()> {
         tokenizer,
         model_id: args.model.clone(),
         next_id: std::sync::atomic::AtomicU64::new(1),
+        vision,
     });
     http::serve(state, &args.host, args.port)
 }

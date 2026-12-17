@@ -16,3 +16,4 @@ gguf.workspace = true
 libc.workspace = true
 rayon.workspace = true
 tracing.workspace = true
+image.workspace = true

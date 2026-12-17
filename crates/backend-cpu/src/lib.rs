@@ -1451,6 +1451,35 @@ impl ComputeBackend for CpuBackend {
         Ok(tokens)
     }
 
+    fn verify_speculative_tokens(
+        &self,
+        logits: &TensorHandle,
+        specs: &[engine_core::SpecVerifyRowSpec],
+    ) -> Result<Vec<engine_core::SpecVerifyRowOut>> {
+        let x = self.tensor(logits)?;
+        let (rows, cols) = logits.try_dims2("verify_speculative_tokens")?;
+        if rows != specs.len() {
+            return Err(EngineError::InvalidArgument(format!(
+                "verify_speculative_tokens: {rows} rows vs {} specs",
+                specs.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(rows);
+        for (r, spec) in specs.iter().enumerate() {
+            let mut rng = SmallRng::new(
+                spec.params
+                    .seed
+                    .unwrap_or_else(|| self.rng.lock().expect("rng").next_u64()),
+            );
+            out.push(sampling::verify_speculative_row(
+                &x[r * cols..(r + 1) * cols],
+                spec,
+                &mut rng,
+            ));
+        }
+        Ok(out)
+    }
+
     fn reshape(&self, x: &TensorHandle, rows: usize, cols: usize) -> Result<TensorHandle> {
         let v = self.tensor(x)?;
         if v.len() != rows * cols {
@@ -2128,6 +2157,10 @@ mod tests {
             seq_ids: &[1],
             history: &[],
             logit_rows: None,
+            vision_embeds: &[],
+            mrope_positions: None,
+            seq_mrope: None,
+            mrope_sections: [0, 0, 0],
         };
         let out = b
             .get_floats(&b.attention(&q, &k, &v, "l0", &ctx).unwrap())

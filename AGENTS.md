@@ -146,8 +146,10 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | `LK_CUDA_NO_MULTI` / `LK_CUDA_NO_M1` | 複数行 GEMV / m=1 Q8_0 専用パスを無効化 |
 | `LK_CUDA_REPACK` | 重みの repack を有効化 |
 | `LK_NO_TC_GEMM` / `LK_NO_TC_PREFILL` | テンソルコア GEMM (Q8_0 `m ≥ 12`, BF16 ルーター `m ≥ 9`, Q4_0 `m ≥ 32`, Q4_K/NVFP4 `m ≥ 16`) / prefill を無効化 |
-| `LK_NO_Q8_I8_TC` | Q8_0 warp コアレス確定 Split-K INT8 Tensor Core GEMM (`k_gemm_q8_i8_warp_tc`, `7 ≤ m ≤ 64`, `mma.sync.m16n8k32`) および MLA INT8 TC (`k_mla_q8_i8_tc`) を無効化して cuBLAS FP16 TC へ戻す |
-| `LK_NO_MLA_TC` | Blackwell Tensor Core FlashMLA-Prefill (`k_mla_attention_i8_tc_mh16<BQ,HG>`, `mma.sync.m16n8k16`) および TC Q16 スパースインデクサー (`k_hy4_idx_paged_score_tc_q16`) を無効化して FP32 経路へ戻す |
+| `LK_NO_Q8_I8_TC` | Q8_0 warp/CTA INT8 Tensor Core GEMM (`k_gemm_q8_i8_warp_tc`, `k_gemm_q8_i8_cta_tc`, `mma.sync.m16n8k32`) および MLA INT8 TC (`k_mla_q8_i8_tc`) を無効化して cuBLAS FP16 TC へ戻す |
+| `LK_NO_GQA_DECODE` | `--kv int8` (`StdInt8`) / `f16` (`StdF16`) の GQA 共有 Split-K デコード (`k_attention_hd_{i8,f16}_gqa`, `splits = 32`) を無効化して旧 Split-K (`splits = 8`) へ戻す |
+| `LK_NO_MLA_TC` | Blackwell Tensor Core FlashMLA-Prefill (`k_mla_attention_tc_mh16<BQ,HG>`, `mma.sync.m16n8k16`)、GQA TC FlashAttention (`k_flash_attn_prefill_tc`) および TC Q16 スパースインデクサー (`k_hy4_idx_paged_score_tc_q16` / `k_qsa_score_paged_tc_q16`) を無効化してスカラー/FP32 経路へ戻す |
+| `LK_NO_MLA_FP16_ATTN` / `LK_MLA_LEGACY_SPLITK` | `mla_block` の `g_mla_attn_fp16` 直接ハンドオフを無効化して FP32 `attn` 経由へ戻す / `MlaInt8`・`MlaF16` デコード Split-K を旧固定段数 (`max_kv >= 1024 -> 16`) へ戻す |
 | `LK_NO_CPU_PIPELINE` | CPU エキスパートティアの zero-copy + doorbell パイプラインを止め、同期 H2D 合算に戻す (切り分け用) |
 | `LK_NO_DFLY_Q4_DP4A` | DFly2 ドラフターの Q4_0 `__dp4a` GEMV (Q8_1 活性量子化) を無効化して FP32 経路へ |
 | `LK_CUDA_OPS_SYNC` | op 集計時にストリーム同期して実時間を入れる (`LK_CUDA_OPS` の下、CPU 待ちが混ざらなくなる) |
@@ -157,7 +159,7 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | `LK_CPU_FP32` | CPU エキスパートティアの AVX2 Q8_0 活性量子化パスを無効化して厳密 FP32 AVX2 へ切替 |
 | `LK_NO_C_KERNELS` | 全 C/AVX2/ASM ホストカーネル (GEMV / FP32 4-acc ASM dot / Engram E4M3 先読み LUT) を無効化して純 Rust パスへ切替 (`--no-c-kernels` と同じ) |
 | `LK_MOE_FP32` | GPU 側 grouped NVFP4 MoE (`__half2` `F2FP`) および Q4_K `__half2` MoE (`k_moe_*_h2`) を無効化して厳密 FP32 へ切替 |
-| `LK_NO_DIRECT_NVFP4_TC` | GPU 側オンチップ直接 NVFP4 Tensor Core MoE prefill (`k_moe_nvfp4_tc_{gate_up,down}`, `mma.sync.m16n8k16`) を無効化して cuBLAS FP16 逆量子化経路へ戻す |
+| `LK_NO_DIRECT_NVFP4_TC` / `LK_NO_MOE_BM64` | GPU 側オンチップ直接 NVFP4 Tensor Core MoE prefill (`k_moe_nvfp4_tc_{gate_up,down}`, `mma.sync.m16n8k16`) を無効化して cuBLAS FP16 逆量子化経路へ戻す / batched 常駐 MoE の `exp_len > 32` 時 `BM=64` タイル切替を無効化し `BM=32` 固定へ戻す |
 | `LK_KV_DTYPE` | KV ストレージ型の上書き (`auto` / `f32` / `f16` / `int8`、`--kv` / `--kv-cache-dtype` と同等) |
 | `LK_KV_F32` | KV を FP32 保持に強制 (`LK_KV_DTYPE=f32` より優先) |
 | `LK_NO_SWA_RING` / `LK_SWA_SNAPSHOTS` | SWA リング KV 無効化 / Prefix Cache 再利用用の SWA テールスナップショット保持上限 (既定 16) |
@@ -174,6 +176,9 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | `LK_SPEC_MAX_BATCH` / `LK_SPEC_FIXED_K` / `LK_SPEC_CONF_THRESH` / `LK_SPEC_TIMING` / `LK_NO_MIXED_SPEC` | 投機的デコードのバッチ上限 (既定 8、`B = 5..8` は適応 `k = 1..2`) / 固定 k / 信頼度閾値 (既定 0.25) / ラウンド計測 / decode+prefill 混在ステップでの DFly2 投機を無効化 |
 | `LK_HY4_PROFILE` / `LK_DFLY_PROFILE` | Hy4 / DFly2 の演算プロファイル出力 |
 | `LK_TRACE_DIR` / `LK_TRACE_STEPS` | `verify cross` で両バックエンドの op 列をファイルに記録 (`models/inspect/cmp_trace.py` で比較) |
+| `LK_NO_VISION_CACHE` | `Hy4VisionEncoder` の 32 エントリ画像埋め込み LRU キャッシュを無効化 |
+| `LK_NO_ENGRAM_PREFETCH` | Hy4 Engram 層間 Lookahead バックグラウンド先読み＋生 `E4M3` H2D パイプラインを無効化 |
+| `LK_NO_PCIE_FP16` | Hy4 `m > 64` プレフィルでの PCIe FP16 往復圧縮・CPU `cpu_h2d_pinned` 直接 FP16 書込を無効化 (`FP32` 経路へ戻す) |
 | `RUST_LOG` | tracing のフィルタ (既定 `info`) |
 | `VERIFY_MODEL` | `scripts/ci.sh` が使う検証モデル (既定 `models/stories260K-f32.gguf`) |
 | `SELF_IMPROVE_API_URL` / `SELF_IMPROVE_MODEL` / `SELF_IMPROVE_API_KEY` | 自己改善ループの呼び出し先 |
@@ -220,10 +225,10 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 
 ## 11. 次の一手 (優先度順)
 
-1. Prefill 特化 FlashAttention タイルカーネル (課題②③の性能要件)。
+1. Direct NVFP4 MoE のネイティブ FP4 TC (`OMMA.SF`)＋`cp.async` 化、Unabsorbed SWA FlashAttention (`D_qk=192, D_v=128`)、および `--kv fp8` 対応 (`k_flash_attn_prefill_tc` `cp.async.cg` + `o_reg` 完全レジスタ化、Qwen4 QSA TC Q16、PCIe FP16 圧縮、Engram Lookahead は実装済み)。
 2. Overlap Scheduler の placeholder 先読み (vLLM AsyncScheduler 相当)。
 3. NVFP4 checkpoint + 外部 DFlash2 (RadixArk) の直接ロード — Basalt と同じ NVFP4 帯域に届く最終形。
 4. HF Safetensors ローダ、`SupportsVision` の実モデル、HiCache 階層 KV。
-5. `bench` への 3 プロンプトセット (会話 / 文章 / 構造化) の組み込みプリセット追加 (`--prompt-text` は実装済み)。
+5. `bench serve` 並行サービング負荷サブコマンドの追加 (`--prompt-text` および `--prompt-preset conversation|prose|structured` は実装済み)。
 
 詳細は [docs/review/REVIEW.md](docs/review/REVIEW.md) §3・§5、[docs/perf.md](docs/perf.md) §3、[docs/hy4-flash.md](docs/hy4-flash.md) §7。

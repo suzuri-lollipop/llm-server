@@ -309,11 +309,11 @@ impl AsRef<[u8]> for MmapOwner {
     }
 }
 
-/// A memory-mapped GGUF file.
+/// A memory-mapped (or in-memory zero-copy) GGUF container.
 ///
 /// # Safety
-/// Like every mmap-based loader, the file must not be truncated while the
-/// file (or any `WeightData` derived from it) is alive.
+/// Like every mmap-based loader, the underlying file must not be truncated
+/// while the file (or any `WeightData` derived from it) is alive.
 #[derive(Debug)]
 pub struct GgufFile {
     pub path: PathBuf,
@@ -324,7 +324,7 @@ pub struct GgufFile {
     pub tensors: Vec<TensorInfo>,
     pub alignment: u64,
     pub data_offset: u64,
-    map: Arc<Mmap>,
+    map: Bytes,
 }
 
 impl GgufFile {
@@ -340,7 +340,21 @@ impl GgufFile {
         }
         // SAFETY: we never mutate the file while mapped; the caller owns it.
         let map = unsafe { Mmap::map(&file)? };
-        let bytes: &[u8] = &map;
+        let data = Bytes::from_owner(MmapOwner(Arc::new(map)));
+        Self::from_bytes(path, data)
+    }
+
+    /// Parse a GGUF v2/v3 container from a zero-copy shared [`Bytes`] buffer
+    /// (such as an embedded `.basalt` `vision/mmproj` section).
+    pub fn from_bytes(path: PathBuf, data: Bytes) -> Result<Self, EngineError> {
+        let len = data.len() as u64;
+        if len < 24 {
+            return Err(EngineError::Format(format!(
+                "{}: too small for a GGUF header",
+                path.display()
+            )));
+        }
+        let bytes: &[u8] = &data;
         let mut r = Reader { b: bytes, pos: 0 };
         if &bytes[0..4] != GGUF_MAGIC {
             return Err(EngineError::Format(format!(
@@ -431,7 +445,7 @@ impl GgufFile {
             tensors,
             alignment,
             data_offset,
-            map: Arc::new(map),
+            map: data,
         })
     }
 
@@ -502,7 +516,7 @@ impl GgufFile {
     /// Zero-copy `WeightData` for a tensor (logical shape, GGUF dtype).
     pub fn weight(&self, info: &TensorInfo) -> Result<WeightData, EngineError> {
         let (dtype, start, end) = self.tensor_span(info)?;
-        let data = Bytes::from_owner(MmapOwner(Arc::clone(&self.map))).slice(start..end);
+        let data = self.map.slice(start..end);
         WeightData::new(info.logical_shape(), dtype, data)
     }
 

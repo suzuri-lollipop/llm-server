@@ -89,6 +89,38 @@ impl ComputeBackend for Timed {
         }
         timed!(self, "embedding", ids, p => self.inner.embedding(ids, p))
     }
+    fn overwrite_rows_host(
+        &self,
+        x: &TensorHandle,
+        slices: &[BatchVisionSlice],
+    ) -> Result<TensorHandle> {
+        timed!(self, "overwrite_rows", x => self.inner.overwrite_rows_host(x, slices))
+    }
+    fn rope_tail_mrope(
+        &self,
+        x: &TensorHandle,
+        mrope_pos: &[[u32; 3]],
+        sections: [usize; 3],
+        heads: usize,
+        head_dim: usize,
+        rot_dim: usize,
+        theta: f32,
+    ) -> Result<TensorHandle> {
+        timed!(self, "rope_tail_mrope", x => self.inner.rope_tail_mrope(x, mrope_pos, sections, heads, head_dim, rot_dim, theta))
+    }
+    fn hy4_kv_norm_mrope(
+        &self,
+        kv_pe: &TensorHandle,
+        norm_prefix: &str,
+        mrope_pos: &[[u32; 3]],
+        sections: [usize; 3],
+        kv_lora: usize,
+        rope_dim: usize,
+        theta: f32,
+        eps: f32,
+    ) -> Result<TensorHandle> {
+        timed!(self, "hy4_kv_norm_mrope", kv_pe => self.inner.hy4_kv_norm_mrope(kv_pe, norm_prefix, mrope_pos, sections, kv_lora, rope_dim, theta, eps))
+    }
     fn linear(
         &self,
         x: &TensorHandle,
@@ -255,6 +287,60 @@ impl ComputeBackend for Timed {
         p: &[SamplingParams],
     ) -> Result<Vec<u32>> {
         timed!(self, "sample", l => self.inner.sample_next_tokens(l, n, p))
+    }
+    fn verify_speculative_tokens(
+        &self,
+        l: &TensorHandle,
+        specs: &[SpecVerifyRowSpec],
+    ) -> Result<Vec<SpecVerifyRowOut>> {
+        timed!(self, "verify_spec", l => self.inner.verify_speculative_tokens(l, specs))
+    }
+    fn sample_linear_screened(
+        &self,
+        x: &TensorHandle,
+        p: &str,
+        params: &[SamplingParams],
+        seeds: &[u64],
+        prof: KernelDispatchProfile,
+    ) -> Result<(Vec<u32>, Vec<DraftSparseDist>)> {
+        timed!(self, "sample_lin_scr", x => self.inner.sample_linear_screened(x, p, params, seeds, prof))
+    }
+    fn dfly_conf_and_sample(
+        &self,
+        c: &TensorHandle,
+        cp: &str,
+        cb: &str,
+        hp: &str,
+        params: &[SamplingParams],
+        seeds: &[u64],
+        prof: KernelDispatchProfile,
+    ) -> Result<Option<(Vec<f32>, Vec<u32>, Vec<DraftSparseDist>)>> {
+        timed!(self, "dfly_conf_samp", c => self.inner.dfly_conf_and_sample(c, cp, cb, hp, params, seeds, prof))
+    }
+    fn dfly_head_two_steps_sampled(
+        &self,
+        st: &TensorHandle,
+        se: &TensorHandle,
+        bsz: usize,
+        w: usize,
+        eps: f32,
+        ep: &str,
+        hp: &str,
+        params: &[SamplingParams],
+        s0: &[u64],
+        s1: &[u64],
+        prof: KernelDispatchProfile,
+    ) -> Result<
+        Option<(
+            Vec<f32>,
+            Vec<u32>,
+            Vec<DraftSparseDist>,
+            Vec<f32>,
+            Vec<u32>,
+            Vec<DraftSparseDist>,
+        )>,
+    > {
+        timed!(self, "dfly_2step_samp", st => self.inner.dfly_head_two_steps_sampled(st, se, bsz, w, eps, ep, hp, params, s0, s1, prof))
     }
     fn reshape(&self, x: &TensorHandle, r: usize, c: usize) -> Result<TensorHandle> {
         self.inner.reshape(x, r, c)

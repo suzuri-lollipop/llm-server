@@ -50,6 +50,8 @@ void lk_nvfp4_down_rows(const uint8_t * down, float s_down,
                         const int * tok_idx, float * out_acc);
 
 void lk_nvfp4_quant_act(const float * src, uint8_t * dst_bytes, int len);
+void lk_nvfp4_quant_act_f16(const uint16_t * src_f16, uint8_t * dst_bytes, int len);
+void lk_f32_to_f16_row(const float * src, uint16_t * dst_f16, int len);
 
 void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
                               float s_gate, float s_up, float limit,

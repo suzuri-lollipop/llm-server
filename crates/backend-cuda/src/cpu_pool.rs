@@ -85,6 +85,9 @@ struct SharedBatch {
     /// Optional external destination buffer (e.g. mapped pinned `h_out`).
     /// When non-zero, Phase 2 writes directly here instead of `out_acc`.
     out_dst_ptr: usize,
+    /// Optional external FP16 destination buffer (e.g. `cpu_h2d_pinned` for `m > 64`).
+    /// When non-zero, Phase 2 converts L1D-hot `local_out` slices straight into FP16.
+    out_dst_f16_ptr: usize,
     /// Optional mapped pinned doorbell flag (`*mut u32`) written with `doorbell_seq`
     /// by the last finishing worker right after Phase 2 completes.
     doorbell_ptr: usize,
@@ -101,6 +104,7 @@ struct SharedBatch {
     x_q8_row_bytes: usize,
     act_q8_row_bytes: usize,
     x_host_ptr: usize,
+    x_host_f16_ptr: usize,
     use_q8: bool,
     parallel_x_q8: bool,
     p1_chunks: usize,
@@ -500,6 +504,7 @@ impl NumaExpertPool {
                 act_q8_buf: AlignedBytes64::new(),
                 out_acc: Vec::new(),
                 out_dst_ptr: 0,
+                out_dst_f16_ptr: 0,
                 doorbell_ptr: 0,
                 doorbell_seq: 0,
                 dispatch_start: Instant::now(),
@@ -514,6 +519,7 @@ impl NumaExpertPool {
                 x_q8_row_bytes: 0,
                 act_q8_row_bytes: 0,
                 x_host_ptr: 0,
+                x_host_f16_ptr: 0,
                 use_q8: false,
                 parallel_x_q8: false,
                 p1_chunks: 1,
@@ -538,12 +544,14 @@ impl NumaExpertPool {
         limit: f32,
     ) -> CpuJobHandle<'a> {
         self.dispatch_internal(
-            x_host,
+            Some(x_host),
+            None,
             experts.iter().map(|&(b, s, m)| (b, s, m)),
             total_m,
             hidden,
             ffn,
             limit,
+            None,
             None,
             None,
         )
@@ -573,20 +581,67 @@ impl NumaExpertPool {
         I: Iterator<Item = (usize, [f32; 4], &'b [(usize, f32)])>,
     {
         self.dispatch_internal(
-            x_host, experts, total_m, hidden, ffn, limit, dst_out, doorbell,
+            Some(x_host),
+            None,
+            experts,
+            total_m,
+            hidden,
+            ffn,
+            limit,
+            dst_out,
+            None,
+            doorbell,
+        )
+    }
+
+    /// Non-blocking dispatch reading FP16 activations `x_host_f16` (`u16` bits)
+    /// and writing Phase-2 reductions directly as FP16 (`u16` bits) into
+    /// `dst_out_f16` (e.g. pinned H2D staging for large prefill steps).
+    ///
+    /// # Safety
+    /// `x_host_f16` must stay valid (`>= total_m * hidden` elements) and
+    /// `dst_out_f16` must be writable for `total_m * hidden` `u16`s until the
+    /// returned [`CpuJobHandle`] finishes (`wait_done` / `Drop`).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dispatch_flat_f16_io<'a, 'b, I>(
+        &'a self,
+        x_host_f16: &[u16],
+        experts: I,
+        total_m: usize,
+        hidden: usize,
+        ffn: usize,
+        limit: f32,
+        dst_out_f16: *mut u16,
+    ) -> CpuJobHandle<'a>
+    where
+        I: Iterator<Item = (usize, [f32; 4], &'b [(usize, f32)])>,
+    {
+        self.dispatch_internal(
+            None,
+            Some(x_host_f16),
+            experts,
+            total_m,
+            hidden,
+            ffn,
+            limit,
+            None,
+            Some(dst_out_f16),
+            None,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_internal<'a, 'b, I>(
         &'a self,
-        x_host: &[f32],
+        x_host: Option<&[f32]>,
+        x_host_f16: Option<&[u16]>,
         experts: I,
         total_m: usize,
         hidden: usize,
         ffn: usize,
         limit: f32,
         dst_out: Option<*mut f32>,
+        dst_out_f16: Option<*mut u16>,
         doorbell: Option<(*mut u32, u32)>,
     ) -> CpuJobHandle<'a>
     where
@@ -621,7 +676,7 @@ impl NumaExpertPool {
             && hidden.is_multiple_of(64)
             && ffn.is_multiple_of(64)
             && p1_half_ok;
-        let wrote_direct = dst_out.is_some();
+        let wrote_direct = dst_out.is_some() || dst_out_f16.is_some();
         {
             let mut batch = self.scratch.lock().expect("cpu pool scratch");
             batch.jobs.clear();
@@ -631,6 +686,7 @@ impl NumaExpertPool {
             batch.dispatch_start = Instant::now();
             batch.finish_us.store(0, Ordering::Relaxed);
             batch.out_dst_ptr = dst_out.map_or(0, |p| p as usize);
+            batch.out_dst_f16_ptr = dst_out_f16.map_or(0, |p| p as usize);
             match doorbell {
                 Some((ptr, seq)) => {
                     batch.doorbell_ptr = ptr as usize;
@@ -647,28 +703,49 @@ impl NumaExpertPool {
                 let need_xq = total_m * x_q8_stride;
                 batch.all_x_q8.ensure_bytes(need_xq);
                 // Offload `nvfp4_quant_act` to the 42 NUMA workers in Phase 0 once
-                // `total_m >= 16`. In zero-copy pipelined mode (`wrote_direct`), copy
+                // `total_m >= 16`. In zero-copy pipelined mode (`doorbell.is_some()`), copy
                 // the compact `[total_m, hidden]` activation into `batch.all_x_packed`
                 // so `x_host` can be safely reused on the engine thread immediately.
                 let par_q8 = total_m >= 16;
                 batch.parallel_x_q8 = par_q8;
-                if par_q8 {
-                    if wrote_direct {
-                        batch.all_x_packed.clear();
-                        batch.all_x_packed.extend_from_slice(&x_host[..total_elems]);
-                        batch.x_host_ptr = batch.all_x_packed.as_ptr() as usize;
+                if let Some(xf16) = x_host_f16 {
+                    if par_q8 {
+                        batch.x_host_ptr = 0;
+                        batch.x_host_f16_ptr = xf16.as_ptr() as usize;
                     } else {
-                        batch.x_host_ptr = x_host.as_ptr() as usize;
+                        batch.x_host_ptr = 0;
+                        batch.x_host_f16_ptr = 0;
+                        for t in 0..total_m {
+                            unsafe {
+                                kernels_c::nvfp4_quant_act_f16(
+                                    xf16.as_ptr().add(t * hidden),
+                                    batch.all_x_q8.as_mut_ptr().add(t * x_q8_stride),
+                                    hidden,
+                                );
+                            }
+                        }
                     }
                 } else {
-                    batch.x_host_ptr = 0;
-                    for t in 0..total_m {
-                        unsafe {
-                            kernels_c::nvfp4_quant_act(
-                                x_host.as_ptr().add(t * hidden),
-                                batch.all_x_q8.as_mut_ptr().add(t * x_q8_stride),
-                                hidden,
-                            );
+                    let xf32 = x_host.expect("x_host");
+                    batch.x_host_f16_ptr = 0;
+                    if par_q8 {
+                        if doorbell.is_some() {
+                            batch.all_x_packed.clear();
+                            batch.all_x_packed.extend_from_slice(&xf32[..total_elems]);
+                            batch.x_host_ptr = batch.all_x_packed.as_ptr() as usize;
+                        } else {
+                            batch.x_host_ptr = xf32.as_ptr() as usize;
+                        }
+                    } else {
+                        batch.x_host_ptr = 0;
+                        for t in 0..total_m {
+                            unsafe {
+                                kernels_c::nvfp4_quant_act(
+                                    xf32.as_ptr().add(t * hidden),
+                                    batch.all_x_q8.as_mut_ptr().add(t * x_q8_stride),
+                                    hidden,
+                                );
+                            }
                         }
                     }
                 }
@@ -699,7 +776,16 @@ impl NumaExpertPool {
                 batch.act_q8_buf.ensure_bytes(need_aq);
             } else {
                 batch.all_x_packed.clear();
-                batch.all_x_packed.extend_from_slice(&x_host[..total_elems]);
+                if let Some(xf16) = x_host_f16 {
+                    batch.all_x_packed.reserve(total_elems);
+                    for &h in &xf16[..total_elems] {
+                        batch.all_x_packed.push(f16_bits_to_f32(h));
+                    }
+                } else {
+                    let xf32 = x_host.expect("x_host");
+                    batch.all_x_packed.extend_from_slice(&xf32[..total_elems]);
+                }
+                let packed_len = batch.all_x_packed.len();
                 for (blob_ptr, scales, members) in experts {
                     if members.is_empty() {
                         continue;
@@ -715,9 +801,9 @@ impl NumaExpertPool {
                         for &(t, w) in members {
                             batch.all_tokens.push(t as i32);
                             batch.all_weights.push(w);
-                            batch
-                                .all_x_packed
-                                .extend_from_slice(&x_host[t * hidden..(t + 1) * hidden]);
+                            batch.all_x_packed.extend_from_within(
+                                (t * hidden)..((t + 1) * hidden).min(packed_len),
+                            );
                         }
                         off
                     };
@@ -734,6 +820,7 @@ impl NumaExpertPool {
                 batch.x_q8_row_bytes = 0;
                 batch.parallel_x_q8 = false;
                 batch.x_host_ptr = 0;
+                batch.x_host_f16_ptr = 0;
             }
             // Choose Phase-1 chunks to eliminate idle-core and 2x tail imbalance
             // on small expert counts (`n_jobs = 1..3`, 80%+ of decode layers!).
@@ -858,6 +945,24 @@ impl NumaExpertPool {
     }
 }
 
+#[inline]
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = (h >> 10) & 0x1f;
+    let frac = (h & 0x3ff) as u32;
+    if exp == 0 {
+        return f32::from_bits(sign)
+            + ((frac as f32) * 5.960_464_5e-8f32) * if sign != 0 { -1.0 } else { 1.0 };
+    }
+    let bits = if exp == 0x1f {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | (((exp as u32) + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+#[inline]
 fn row_slice(
     total_rows: usize,
     side: usize,
@@ -1027,6 +1132,7 @@ fn worker_loop(
         let gu_bytes = ffn * batch.gu_row_bytes;
         let act_base = batch.act_buf.as_ptr() as *mut f32;
         let act_q8_base = batch.act_q8_buf.as_ptr() as *mut u8;
+        let out_f16_base = batch.out_dst_f16_ptr as *mut u16;
         let out_base = if batch.out_dst_ptr != 0 {
             batch.out_dst_ptr as *mut f32
         } else {
@@ -1039,22 +1145,39 @@ fn worker_loop(
         let use_q8 = batch.use_q8;
         let act_q8_row = batch.act_q8_row_bytes;
 
-        // Optional Phase 0: parallel input activation quantization (`total_m > 32`).
+        // Optional Phase 0: parallel input activation quantization (`total_m >= 16`).
         if batch.parallel_x_q8 {
-            let x_src = batch.x_host_ptr as *const f32;
             let x_q8_dst = batch.all_x_q8.as_ptr() as *mut u8;
             let x_q8_stride = batch.x_q8_row_bytes;
-            loop {
-                let t = inner.p0_next.0.fetch_add(1, Ordering::Relaxed);
-                if t >= total_m {
-                    break;
+            if batch.x_host_f16_ptr != 0 {
+                let x_src_f16 = batch.x_host_f16_ptr as *const u16;
+                loop {
+                    let t = inner.p0_next.0.fetch_add(1, Ordering::Relaxed);
+                    if t >= total_m {
+                        break;
+                    }
+                    unsafe {
+                        kernels_c::nvfp4_quant_act_f16(
+                            x_src_f16.add(t * hidden),
+                            x_q8_dst.add(t * x_q8_stride),
+                            hidden,
+                        );
+                    }
                 }
-                unsafe {
-                    kernels_c::nvfp4_quant_act(
-                        x_src.add(t * hidden),
-                        x_q8_dst.add(t * x_q8_stride),
-                        hidden,
-                    );
+            } else {
+                let x_src = batch.x_host_ptr as *const f32;
+                loop {
+                    let t = inner.p0_next.0.fetch_add(1, Ordering::Relaxed);
+                    if t >= total_m {
+                        break;
+                    }
+                    unsafe {
+                        kernels_c::nvfp4_quant_act(
+                            x_src.add(t * hidden),
+                            x_q8_dst.add(t * x_q8_stride),
+                            hidden,
+                        );
+                    }
                 }
             }
             inner.node_p0_done[side].0.fetch_add(1, Ordering::AcqRel);
@@ -1254,13 +1377,25 @@ fn worker_loop(
                         }
                     }
                 }
-                for t in 0..total_m {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            local_ptr.add(t * chunk),
-                            out_base.add(t * hidden + r0),
-                            chunk,
-                        );
+                if !out_f16_base.is_null() {
+                    for t in 0..total_m {
+                        unsafe {
+                            kernels_c::f32_to_f16_row(
+                                local_ptr.add(t * chunk),
+                                out_f16_base.add(t * hidden + r0),
+                                chunk,
+                            );
+                        }
+                    }
+                } else {
+                    for t in 0..total_m {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                local_ptr.add(t * chunk),
+                                out_base.add(t * hidden + r0),
+                                chunk,
+                            );
+                        }
                     }
                 }
             }
@@ -1315,13 +1450,25 @@ fn worker_loop(
                         }
                     }
                 }
-                for t in 0..total_m {
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            local_ptr.add(t * span),
-                            out_base.add(t * hidden + i0),
-                            span,
-                        );
+                if !out_f16_base.is_null() {
+                    for t in 0..total_m {
+                        unsafe {
+                            kernels_c::f32_to_f16_row(
+                                local_ptr.add(t * span),
+                                out_f16_base.add(t * hidden + i0),
+                                span,
+                            );
+                        }
+                    }
+                } else {
+                    for t in 0..total_m {
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                local_ptr.add(t * span),
+                                out_base.add(t * hidden + i0),
+                                span,
+                            );
+                        }
                     }
                 }
             }

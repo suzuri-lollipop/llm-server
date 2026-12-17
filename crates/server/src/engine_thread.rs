@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
 
-use engine_core::{EngineConfig, SamplingParams, SequenceRequest, StopReason};
+use engine_core::{EngineConfig, ImageEmbeddingSpan, SamplingParams, SequenceRequest, StopReason};
 use engines::HighThroughputEngine;
 use scheduler::StepOutput;
 use tokio::sync::mpsc;
@@ -18,6 +18,9 @@ use tokio::sync::mpsc;
 /// What the HTTP layer wants generated.
 pub struct GenerationRequest {
     pub prompt_tokens: Vec<u32>,
+    pub vision_embeds: Vec<ImageEmbeddingSpan>,
+    pub prompt_mrope: Option<Arc<Vec<[u32; 3]>>>,
+    pub rope_delta: i32,
     pub params: SamplingParams,
     /// Preserve non-EOS special tokens (e.g. `</think:opensource>`,
     /// `<tool_calls:opensource>`) in decoded text so chat output parsers can
@@ -345,8 +348,11 @@ fn run(mut engine: HighThroughputEngine, rx: Receiver<GenerationRequest>, alive:
             let id = next_id;
             next_id += 1;
             let prompt_len = req.prompt_tokens.len();
-            let seq = SequenceRequest::new(id, req.prompt_tokens.clone())
+            let mut seq = SequenceRequest::new(id, req.prompt_tokens.clone())
                 .with_sampling(req.params.clone());
+            if !req.vision_embeds.is_empty() || req.prompt_mrope.is_some() || req.rope_delta != 0 {
+                seq = seq.with_vision(req.vision_embeds, req.prompt_mrope, req.rope_delta);
+            }
             match engine.enqueue(seq) {
                 Ok(()) => {
                     active.insert(

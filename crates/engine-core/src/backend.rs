@@ -33,6 +33,53 @@ pub struct SparseSelectionDevice {
     pub data: Arc<dyn Any + Send + Sync>,
 }
 
+/// Per-row input specification for [`ComputeBackend::verify_speculative_tokens`].
+#[derive(Clone, Debug)]
+pub struct SpecVerifyRowSpec {
+    /// `Some((draft_token, q_dist))` for draft verification rows `0..k`;
+    /// `None` for bonus or non-speculative emitting rows.
+    pub draft: Option<(u32, crate::model::DraftSparseDist)>,
+    pub params: SamplingParams,
+}
+
+/// Per-row outcome of [`ComputeBackend::verify_speculative_tokens`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpecVerifyRowOut {
+    /// `true` iff this draft row was accepted (`token == draft_token`).
+    pub accepted: bool,
+    /// Accepted draft token, residual sample on rejection, or bonus sample.
+    pub token: u32,
+}
+
+/// Slice of pre-encoded vision embeddings to scatter into a flattened step batch.
+#[derive(Clone, Debug)]
+pub struct BatchVisionSlice {
+    /// First row index in the current flattened batch (`0..T`).
+    pub batch_row_offset: usize,
+    /// First row index inside `data` (`0..span_rows`).
+    pub span_row_offset: usize,
+    /// Number of rows to overwrite (`batch_row_offset + num_rows <= T`).
+    pub num_rows: usize,
+    /// Embedding width (`hidden_size`).
+    pub hidden_size: usize,
+    /// Shared row-major FP32 vision embedding table (`[span_rows, hidden_size]`).
+    pub data: Arc<Vec<f32>>,
+}
+
+/// Interleaved 3D M-RoPE axis assignment for rotary pair `pair_i in 0..rot_dim/2`
+/// with `sections = [s_t, s_h, s_w]` (e.g. `[12, 10, 10]` for Hy4-flash).
+///
+/// Returns `0` (`t`), `1` (`h`), or `2` (`w`).
+#[inline]
+pub const fn mrope_axis(pair_i: usize, sections: [usize; 3]) -> usize {
+    let trip = pair_i / 3;
+    match pair_i % 3 {
+        1 if trip < sections[1] => 1,
+        2 if trip < sections[2] => 2,
+        _ => 0,
+    }
+}
+
 /// Which family of kernels a call should dispatch to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum KernelDispatchProfile {
@@ -107,6 +154,9 @@ impl<'a> AttentionMetadata<'a> {
     }
 }
 
+/// Per-sequence `(prompt_mrope, rope_delta)` metadata entry.
+pub type SeqMropeEntry = (Option<Arc<Vec<[u32; 3]>>>, i32);
+
 /// Everything a model's `forward()` is allowed to know about the step.
 ///
 /// The model receives flat `input_ids`/`positions` plus this context and
@@ -133,6 +183,16 @@ pub struct ForwardContext<'a> {
     /// token of every sequence; `Some(&[])` = non-emitting prefill chunk that
     /// may skip final-layer FFN / norm / `lm_head`).
     pub logit_rows: Option<&'a [u32]>,
+    /// Optional pre-encoded vision embedding slices overwriting synthetic prompt rows.
+    pub vision_embeds: &'a [BatchVisionSlice],
+    /// Optional per-query-token 3D M-RoPE coordinates `[t, h, w]` (length `T`).
+    pub mrope_positions: Option<&'a [[u32; 3]]>,
+    /// Optional per-sequence `(prompt_mrope, rope_delta)` metadata (length `num_seqs`),
+    /// used by sparse indexer key pooling to assign exact 3D rotary coordinates to
+    /// pooled prefix cells across chunk boundaries.
+    pub seq_mrope: Option<&'a [SeqMropeEntry]>,
+    /// 3D interleaved M-RoPE pair sections `[s_t, s_h, s_w]` (set by the model when M-RoPE is active).
+    pub mrope_sections: [usize; 3],
 }
 
 impl<'a> ForwardContext<'a> {
@@ -154,7 +214,28 @@ impl<'a> ForwardContext<'a> {
             seq_ids: &[],
             history: &[],
             logit_rows: None,
+            vision_embeds: &[],
+            mrope_positions: None,
+            seq_mrope: None,
+            mrope_sections: [0, 0, 0],
         }
+    }
+
+    /// Look up the 3D M-RoPE coordinate `[t, h, w]` for logical cell `cell` of
+    /// sequence `seq` (defaults to `[cell, cell, cell]` when M-RoPE is inactive).
+    #[inline]
+    pub fn mrope_for_seq_cell(&self, seq: usize, cell: usize) -> [u32; 3] {
+        if let Some(sm) = self.seq_mrope.and_then(|v| v.get(seq)) {
+            if let Some(pm) = &sm.0 {
+                if let Some(&pos) = pm.get(cell) {
+                    return pos;
+                }
+            }
+            let p = (cell as i64 + sm.1 as i64).max(0) as u32;
+            return [p, p, p];
+        }
+        let p = cell as u32;
+        [p, p, p]
     }
 
     pub fn attention_metadata(&self) -> AttentionMetadata<'_> {
@@ -216,6 +297,59 @@ pub trait ComputeBackend: Send + Sync {
     // -------------------------------------------------------------- primitives
     /// `embed_tokens[input_ids]` -> `[num_tokens, hidden]`.
     fn embedding(&self, input_ids: &[u32], prefix: &str) -> Result<TensorHandle>;
+
+    /// Start background host-RAM gathering for multiple upcoming E4M3 embedding
+    /// row batches (e.g. Hy4 Engram layers 1, 5, 9, 13), overlapping page faults
+    /// and gather copies with GPU layer computation. Returns a token for
+    /// [`Self::take_prefetched_e4m3_slice`] or `None` if not supported / inactive.
+    fn prefetch_e4m3_embeddings(&self, _prefix: &str, _batches: &[Vec<u32>]) -> Option<u64> {
+        None
+    }
+
+    /// Consume `[row_start .. row_start + row_count)` rows from prefetched
+    /// `batch_idx`, upload to device, and dequantize E4M3 -> FP32. Returns `None`
+    /// if no valid prefetch matches so the caller can fall back to `embedding()`.
+    fn take_prefetched_e4m3_slice(
+        &self,
+        _token: u64,
+        _batch_idx: usize,
+        _row_start: usize,
+        _row_count: usize,
+    ) -> Result<Option<TensorHandle>> {
+        Ok(None)
+    }
+
+    /// Cancel an in-flight E4M3 prefetch job on early return or error.
+    fn cancel_prefetched_e4m3(&self, _token: u64) {}
+
+    /// Overwrite selected row spans of `x` (`[T, cols]`) with host FP32 vision
+    /// embeddings from `slices`, returning the updated `[T, cols]` tensor.
+    fn overwrite_rows_host(
+        &self,
+        x: &TensorHandle,
+        slices: &[BatchVisionSlice],
+    ) -> Result<TensorHandle> {
+        if slices.is_empty() {
+            return Ok(x.clone());
+        }
+        let (rows, cols) = x.try_dims2("overwrite_rows_host")?;
+        let mut buf = self.get_floats(x)?;
+        for s in slices {
+            if s.hidden_size != cols
+                || s.batch_row_offset + s.num_rows > rows
+                || (s.span_row_offset + s.num_rows) * cols > s.data.len()
+            {
+                return Err(crate::EngineError::TensorShape(format!(
+                    "overwrite_rows_host: slice [{}..+{}) dim {} out of bounds for [{rows}, {cols}]",
+                    s.batch_row_offset, s.num_rows, s.hidden_size
+                )));
+            }
+            let src = &s.data[s.span_row_offset * cols..(s.span_row_offset + s.num_rows) * cols];
+            let dst = &mut buf[s.batch_row_offset * cols..(s.batch_row_offset + s.num_rows) * cols];
+            dst.copy_from_slice(src);
+        }
+        self.host_tensor(rows, cols, buf)
+    }
 
     /// `input @ W^T` with `W` stored under `weight_prefix` as `[out, in]`.
     fn linear(
@@ -371,6 +505,54 @@ pub trait ComputeBackend: Send + Sync {
         let rotated = self.rope(&back, &tail_pos, theta, RopeType::Norm, rot_dim, rot_dim)?;
         let both = self.concat_cols(&front, &rotated)?;
         self.reshape(&both, t, heads * head_dim)
+    }
+
+    /// 3D interleaved M-RoPE variant of [`Self::rope_tail`]: rotates the
+    /// trailing `rot_dim` channels of each `head_dim` head using per-token
+    /// 3D coordinates `mrope_pos[t] = [pos_t, pos_h, pos_w]` and `sections`.
+    #[allow(clippy::too_many_arguments)]
+    fn rope_tail_mrope(
+        &self,
+        x: &TensorHandle,
+        mrope_pos: &[[u32; 3]],
+        sections: [usize; 3],
+        heads: usize,
+        head_dim: usize,
+        rot_dim: usize,
+        theta: f32,
+    ) -> Result<TensorHandle> {
+        let (t, cols) = x.try_dims2("rope_tail_mrope")?;
+        if mrope_pos.len() != t
+            || cols != heads * head_dim
+            || !rot_dim.is_multiple_of(2)
+            || rot_dim > head_dim
+        {
+            return Err(crate::EngineError::TensorShape(format!(
+                "rope_tail_mrope: shape [{t}, {cols}], pos {}, heads {heads}, hd {head_dim}, rot {rot_dim}",
+                mrope_pos.len()
+            )));
+        }
+        let mut buf = self.get_floats(x)?;
+        let front = head_dim - rot_dim;
+        let half = rot_dim / 2;
+        let freqs: Vec<f32> = (0..half)
+            .map(|i| theta.powf(-2.0 * i as f32 / rot_dim as f32))
+            .collect();
+        let axes: Vec<usize> = (0..half).map(|i| mrope_axis(i, sections)).collect();
+        for (tok, &p3) in mrope_pos.iter().enumerate() {
+            for h in 0..heads {
+                let base = (tok * heads + h) * head_dim + front;
+                for i in 0..half {
+                    let angle = p3[axes[i]] as f32 * freqs[i];
+                    let (sv, cv) = angle.sin_cos();
+                    let a = buf[base + 2 * i];
+                    let b = buf[base + 2 * i + 1];
+                    buf[base + 2 * i] = a * cv - b * sv;
+                    buf[base + 2 * i + 1] = a * sv + b * cv;
+                }
+            }
+        }
+        self.host_tensor(t, cols, buf)
     }
 
     /// Gated DeltaNet log decay per head: `a_log * softplus(alpha + dt_bias)`
@@ -929,6 +1111,34 @@ pub trait ComputeBackend: Send + Sync {
         params: &[SamplingParams],
     ) -> Result<Vec<u32>>;
 
+    /// Lossless Leviathan-Chen speculative rejection verification (and bonus
+    /// row sampling) over `logits` `[specs.len(), vocab]`.
+    ///
+    /// For each row `r`:
+    /// - `specs[r].draft == None`: samples `y ~ P_r` (`accepted = false`).
+    /// - `specs[r].draft == Some((d, Q))`: accepts `d` with probability
+    ///   `min(1, P_r(d) / Q(d))`, otherwise draws `y ~ norm(max(0, P_r - Q))`.
+    fn verify_speculative_tokens(
+        &self,
+        logits: &TensorHandle,
+        specs: &[SpecVerifyRowSpec],
+    ) -> Result<Vec<SpecVerifyRowOut>> {
+        let (rows, cols) = logits.try_dims2("verify_speculative_tokens")?;
+        if rows != specs.len() {
+            return Err(crate::EngineError::InvalidArgument(format!(
+                "verify_speculative_tokens: {rows} rows vs {} specs",
+                specs.len()
+            )));
+        }
+        let all_logits = self.get_floats(logits)?;
+        let mut out = Vec::with_capacity(rows);
+        for (r, spec) in specs.iter().enumerate() {
+            let row = &all_logits[r * cols..(r + 1) * cols];
+            out.push(verify_speculative_row_default(row, spec));
+        }
+        Ok(out)
+    }
+
     // --------------------------------------------------------- grouped ops
     /// Reinterpret a tensor's elements as `[rows, cols]` (no data movement).
     fn reshape(&self, x: &TensorHandle, rows: usize, cols: usize) -> Result<TensorHandle>;
@@ -1185,6 +1395,59 @@ pub trait ComputeBackend: Send + Sync {
         ))
     }
 
+    /// Sample draft tokens and compact sparse draft distributions `Q` (at most
+    /// [`crate::model::MAX_DRAFT_SUPP`] support) from `input @ W^T` using
+    /// per-row `params` and `seeds`. Backends with 2-bit screening override
+    /// this to sample directly on the screened Q8_0 rescored candidates.
+    fn sample_linear_screened(
+        &self,
+        input: &TensorHandle,
+        prefix: &str,
+        params: &[SamplingParams],
+        seeds: &[u64],
+        profile: KernelDispatchProfile,
+    ) -> Result<(Vec<u32>, Vec<crate::model::DraftSparseDist>)> {
+        let logits = self.linear(input, prefix, profile)?;
+        let (rows, cols) = logits.try_dims2("sample_linear_screened")?;
+        if rows != params.len() || rows != seeds.len() {
+            return Err(crate::EngineError::InvalidArgument(format!(
+                "sample_linear_screened: {rows} rows vs {} params / {} seeds",
+                params.len(),
+                seeds.len()
+            )));
+        }
+        let data = self.get_floats(&logits)?;
+        let mut ids = Vec::with_capacity(rows);
+        let mut dists = Vec::with_capacity(rows);
+        for r in 0..rows {
+            let (tok, dist) = sample_sparse_draft_from_row(
+                &data[r * cols..(r + 1) * cols],
+                &params[r],
+                seeds[r],
+                crate::model::MAX_DRAFT_SUPP,
+            );
+            ids.push(tok);
+            dists.push(dist);
+        }
+        Ok((ids, dists))
+    }
+
+    /// Fused DFly2 confidence-head + screened stochastic sampling in one stream sync.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    fn dfly_conf_and_sample(
+        &self,
+        _corrected: &TensorHandle,
+        _conf_proj_prefix: &str,
+        _conf_bias_prefix: &str,
+        _head_prefix: &str,
+        _params: &[SamplingParams],
+        _seeds: &[u64],
+        _profile: KernelDispatchProfile,
+    ) -> Result<Option<(Vec<f32>, Vec<u32>, Vec<crate::model::DraftSparseDist>)>> {
+        Ok(None)
+    }
+
     /// Assemble a DFly2 input block `[bsz * width, hidden]` where row `b * width`
     /// comes from `slot0[b]` and rows `b * width + 1 .. (b + 1) * width` come from
     /// `mask_emb[0]`.
@@ -1284,6 +1547,38 @@ pub trait ComputeBackend: Send + Sync {
         _head_prefix: &str,
         _profile: KernelDispatchProfile,
     ) -> Result<Option<(Vec<f32>, Vec<u32>, Vec<f32>, Vec<u32>)>> {
+        Ok(None)
+    }
+
+    /// Probabilistic counterpart of [`Self::dfly_head_two_steps`]: executes
+    /// steps 0 and 1 back-to-back on device using stochastic screened draft
+    /// sampling (`d_0 ~ Q_0`, GPU Q8_0 embed lookup for `d_0`, `d_1 ~ Q_1`)
+    /// with a single stream synchronization.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    fn dfly_head_two_steps_sampled(
+        &self,
+        _state: &TensorHandle,
+        _seed_emb: &TensorHandle,
+        _bsz: usize,
+        _width: usize,
+        _eps: f32,
+        _embd_prefix: &str,
+        _head_prefix: &str,
+        _params: &[SamplingParams],
+        _seeds_step0: &[u64],
+        _seeds_step1: &[u64],
+        _profile: KernelDispatchProfile,
+    ) -> Result<
+        Option<(
+            Vec<f32>,
+            Vec<u32>,
+            Vec<crate::model::DraftSparseDist>,
+            Vec<f32>,
+            Vec<u32>,
+            Vec<crate::model::DraftSparseDist>,
+        )>,
+    > {
         Ok(None)
     }
 
@@ -1403,6 +1698,26 @@ pub trait ComputeBackend: Send + Sync {
         let (c_kv, k_pe) = self.split_cols(kv_pe, kv_lora)?;
         let c_kv = self.rmsnorm(&c_kv, norm_prefix, eps)?;
         let k_pe = self.rope(&k_pe, positions, theta, RopeType::Norm, rope_dim, rope_dim)?;
+        self.concat_cols(&c_kv, &k_pe)
+    }
+
+    /// 3D interleaved M-RoPE variant of [`Self::hy4_kv_norm_rope`].
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_kv_norm_mrope(
+        &self,
+        kv_pe: &TensorHandle,
+        norm_prefix: &str,
+        mrope_pos: &[[u32; 3]],
+        sections: [usize; 3],
+        kv_lora: usize,
+        rope_dim: usize,
+        theta: f32,
+        eps: f32,
+    ) -> Result<TensorHandle> {
+        let (c_kv, k_pe) = self.split_cols(kv_pe, kv_lora)?;
+        let c_kv = self.rmsnorm(&c_kv, norm_prefix, eps)?;
+        let k_pe =
+            self.rope_tail_mrope(&k_pe, mrope_pos, sections, 1, rope_dim, rope_dim, theta)?;
         self.concat_cols(&c_kv, &k_pe)
     }
 
@@ -1810,4 +2125,260 @@ fn concat_parts<B: ComputeBackend + ?Sized>(
         acc = be.concat_cols(&acc, p)?;
     }
     Ok(acc)
+}
+
+#[inline]
+fn xorshift64_star(state: &mut u64) -> u64 {
+    let mut x = (*state).max(1);
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *state = x;
+    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+}
+
+#[inline]
+fn rng_f64(state: &mut u64) -> f64 {
+    (xorshift64_star(state) >> 11) as f64 * (1.0 / (1u64 << 53) as f64)
+}
+
+#[inline]
+fn argmax_row_default(row: &[f32]) -> u32 {
+    let mut best = 0usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &v) in row.iter().enumerate() {
+        if v > best_v {
+            best_v = v;
+            best = i;
+        }
+    }
+    best as u32
+}
+
+/// Build the normalized target distribution `P` matching `top_k -> temp -> top_p`
+/// with `(logit DESC, id ASC)` tie-breaks, returning `(id, prob)` pairs.
+fn target_probs_default(row: &[f32], params: &SamplingParams) -> Vec<(u32, f64)> {
+    let temp = params.temperature.max(1e-6);
+    let inv_t = 1.0f32 / temp;
+    let mut cands: Vec<(usize, f32)> = row
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, v)| v.is_finite())
+        .collect();
+    if cands.is_empty() {
+        return vec![(0, 1.0)];
+    }
+    if params.top_k > 0 && params.top_k < cands.len() {
+        cands.select_nth_unstable_by(params.top_k - 1, |a, b| {
+            b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+        });
+        cands.truncate(params.top_k);
+    }
+    if params.top_p < 1.0 {
+        cands.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let max = cands[0].1;
+        let weights: Vec<f64> = cands
+            .iter()
+            .map(|&(_, v)| {
+                let dz = (max - v) * inv_t;
+                if dz < 80.0 {
+                    (-dz).exp() as f64
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let total: f64 = weights.iter().sum();
+        if !total.is_finite() || total <= 0.0 {
+            return vec![(cands[0].0 as u32, 1.0)];
+        }
+        let mut cum = 0.0f64;
+        let mut keep = cands.len();
+        for (i, &w) in weights.iter().enumerate() {
+            cum += w;
+            if cum / total > params.top_p as f64 {
+                keep = i + 1;
+                break;
+            }
+        }
+        let inv = 1.0 / cum;
+        return cands[..keep]
+            .iter()
+            .zip(&weights[..keep])
+            .map(|(&(idx, _), &w)| (idx as u32, w * inv))
+            .collect();
+    }
+    let max = cands
+        .iter()
+        .map(|&(_, v)| v)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let weights: Vec<f64> = cands
+        .iter()
+        .map(|&(_, v)| {
+            let dz = (max - v) * inv_t;
+            if dz < 80.0 {
+                (-dz).exp() as f64
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let sum: f64 = weights.iter().sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return vec![(cands[0].0 as u32, 1.0)];
+    }
+    let inv = 1.0 / sum;
+    cands
+        .iter()
+        .zip(&weights)
+        .map(|(&(idx, _), &w)| (idx as u32, w * inv))
+        .collect()
+}
+
+fn sample_sparse_draft_from_row(
+    row: &[f32],
+    params: &SamplingParams,
+    seed: u64,
+    max_supp: usize,
+) -> (u32, crate::model::DraftSparseDist) {
+    if row.is_empty() {
+        return (0, crate::model::DraftSparseDist::deterministic(0));
+    }
+    if params.is_greedy() || params.top_k == 1 {
+        let best = argmax_row_default(row);
+        return (best, crate::model::DraftSparseDist::deterministic(best));
+    }
+    let mut probs = target_probs_default(row, params);
+    probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    probs.truncate(max_supp.max(1));
+    let sum: f64 = probs.iter().map(|&(_, p)| p).sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        let best = argmax_row_default(row);
+        return (best, crate::model::DraftSparseDist::deterministic(best));
+    }
+    let mut pairs: Vec<(u32, f32)> = probs
+        .into_iter()
+        .map(|(id, p)| (id, (p / sum) as f32))
+        .filter(|&(_, p)| p > 0.0)
+        .collect();
+    if pairs.is_empty() {
+        let best = argmax_row_default(row);
+        return (best, crate::model::DraftSparseDist::deterministic(best));
+    }
+    let p_sum: f64 = pairs.iter().map(|&(_, p)| p as f64).sum();
+    let mut rng = seed.max(1);
+    let r = rng_f64(&mut rng) * p_sum;
+    let mut acc = 0.0f64;
+    let mut chosen = pairs.last().unwrap().0;
+    for &(id, p) in &pairs {
+        acc += p as f64;
+        if acc >= r {
+            chosen = id;
+            break;
+        }
+    }
+    // Renormalize in f32 if rounding drifted slightly, then sort ascending by id.
+    if (p_sum - 1.0).abs() > 1e-6 {
+        for (_, p) in &mut pairs {
+            *p = ((*p as f64) / p_sum) as f32;
+        }
+    }
+    pairs.sort_by_key(|&(id, _)| id);
+    let mut ids = Vec::with_capacity(pairs.len());
+    let mut out_probs = Vec::with_capacity(pairs.len());
+    let mut drafted_prob = 0.0f32;
+    for (id, p) in pairs {
+        if id == chosen {
+            drafted_prob = p;
+        }
+        ids.push(id);
+        out_probs.push(p);
+    }
+    (
+        chosen,
+        crate::model::DraftSparseDist {
+            ids,
+            probs: out_probs,
+            drafted_prob,
+        },
+    )
+}
+
+fn verify_speculative_row_default(row: &[f32], spec: &SpecVerifyRowSpec) -> SpecVerifyRowOut {
+    let mut rng = spec.params.seed.unwrap_or(1).max(1);
+    if row.is_empty() {
+        return SpecVerifyRowOut {
+            accepted: false,
+            token: 0,
+        };
+    }
+    if spec.params.is_greedy() || spec.params.top_k == 1 {
+        let y = argmax_row_default(row);
+        let accepted = spec.draft.as_ref().is_some_and(|(d, _)| *d == y);
+        return SpecVerifyRowOut { accepted, token: y };
+    }
+    let p_dist = target_probs_default(row, &spec.params);
+    let Some((draft_tok, q_dist)) = &spec.draft else {
+        let r = rng_f64(&mut rng);
+        let mut acc = 0.0f64;
+        for &(id, p) in &p_dist {
+            acc += p;
+            if acc >= r {
+                return SpecVerifyRowOut {
+                    accepted: false,
+                    token: id,
+                };
+            }
+        }
+        return SpecVerifyRowOut {
+            accepted: false,
+            token: p_dist.last().map(|&(id, _)| id).unwrap_or(0),
+        };
+    };
+    let u_acc = rng_f64(&mut rng);
+    let u_res = rng_f64(&mut rng);
+    let p_d = p_dist
+        .iter()
+        .find(|&&(id, _)| id == *draft_tok)
+        .map(|&(_, p)| p)
+        .unwrap_or(0.0);
+    let q_d = q_dist.prob_of(*draft_tok) as f64;
+    if q_d > 0.0 && (p_d >= q_d || u_acc * q_d < p_d) {
+        return SpecVerifyRowOut {
+            accepted: true,
+            token: *draft_tok,
+        };
+    }
+    let mut r_sum = 0.0f64;
+    let mut res: Vec<(u32, f64)> = Vec::with_capacity(p_dist.len());
+    for &(id, p) in &p_dist {
+        let q = q_dist.prob_of(id) as f64;
+        let diff = (p - q).max(0.0);
+        if diff > 0.0 {
+            r_sum += diff;
+            res.push((id, diff));
+        }
+    }
+    if r_sum <= 0.0 || res.is_empty() {
+        return SpecVerifyRowOut {
+            accepted: false,
+            token: p_dist.first().map(|&(id, _)| id).unwrap_or(*draft_tok),
+        };
+    }
+    let target = u_res * r_sum;
+    let mut acc = 0.0f64;
+    for &(id, w) in &res {
+        acc += w;
+        if acc >= target {
+            return SpecVerifyRowOut {
+                accepted: false,
+                token: id,
+            };
+        }
+    }
+    SpecVerifyRowOut {
+        accepted: false,
+        token: res.last().unwrap().0,
+    }
 }

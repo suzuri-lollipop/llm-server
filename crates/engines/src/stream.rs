@@ -10,7 +10,10 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use engine_core::{ComputeBackend, EngineError, Result, SamplingParams, TensorHandle};
+use engine_core::{
+    BatchVisionSlice, ComputeBackend, EngineError, Result, SamplingParams, SeqMropeEntry,
+    SpecVerifyRowOut, SpecVerifyRowSpec, TensorHandle,
+};
 
 /// Owned attention metadata that can cross the thread boundary.
 #[derive(Debug, Clone, Default)]
@@ -29,6 +32,12 @@ pub struct OwnedAttentionMetadata {
     /// Optional explicit emitting row indices (`None` = last token per sequence;
     /// `Some(vec![])` = non-emitting prefill chunk).
     pub logit_rows: Option<Vec<u32>>,
+    /// Multimodal vision embedding slices covering rows in this batch.
+    pub vision_embeds: Vec<BatchVisionSlice>,
+    /// Optional 3D M-RoPE `[T, H, W]` positions per flattened batch token.
+    pub mrope_positions: Option<Vec<[u32; 3]>>,
+    /// Per-sequence `(prompt_mrope, rope_delta)` metadata aligned with `seq_ids`.
+    pub seq_mrope: Option<Vec<SeqMropeEntry>>,
 }
 
 impl OwnedAttentionMetadata {
@@ -54,6 +63,10 @@ impl OwnedAttentionMetadata {
             seq_ids: &self.seq_ids,
             history: &self.history,
             logit_rows: self.logit_rows.as_deref(),
+            vision_embeds: &self.vision_embeds,
+            mrope_positions: self.mrope_positions.as_deref(),
+            seq_mrope: self.seq_mrope.as_deref(),
+            mrope_sections: [0, 0, 0],
         }
     }
 }
@@ -238,8 +251,9 @@ impl ForwardStream {
     }
 
     /// Queue an export/verify forward + post-`end_step()` sampling/`read_argmax_keys`
-    /// in a single stream round-trip.
+    /// or Leviathan-Chen stochastic speculative verification in a single stream round-trip.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
     pub fn submit_forward_export_sampled(
         &self,
         model: Arc<dyn engine_core::CausalLM>,
@@ -251,9 +265,14 @@ impl ForwardStream {
         greedy_export: bool,
         all_greedy_emit: bool,
         row_params: Vec<SamplingParams>,
+        verify_specs: Option<Vec<SpecVerifyRowSpec>>,
         spec_verify_ids: Vec<u64>,
         graph_tag: Option<(u64, u32)>,
-    ) -> StreamTicket<(engine_core::VerifyForwardOutput, Vec<u32>)> {
+    ) -> StreamTicket<(
+        engine_core::VerifyForwardOutput,
+        Vec<u32>,
+        Option<Vec<SpecVerifyRowOut>>,
+    )> {
         self.submit(move |b| {
             for &id in &spec_verify_ids {
                 b.begin_recurrent_spec_verify(id)?;
@@ -275,6 +294,15 @@ impl ForwardStream {
             } else {
                 out?
             };
+            if let Some(specs) = verify_specs {
+                let n_rows = export.logits.shape().first().copied().unwrap_or(0);
+                let verified = if n_rows == 0 || specs.is_empty() {
+                    Vec::new()
+                } else {
+                    b.verify_speculative_tokens(&export.logits, &specs)?
+                };
+                return Ok((export, Vec::new(), Some(verified)));
+            }
             let sampled = if logit_rows.is_empty() {
                 Vec::new()
             } else if let Some(ref keys) = export.greedy_argmax_keys {
@@ -289,7 +317,7 @@ impl ForwardStream {
                     b.sample_next_tokens(&export.logits, n_rows, &row_params)?
                 }
             };
-            Ok((export, sampled))
+            Ok((export, sampled, None))
         })
     }
 

@@ -4,28 +4,36 @@
 //! reasoning + tool-call output parsing.
 
 use std::convert::Infallible;
+use std::io::Read as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::engine_thread::{EngineHandle, GenerationRequest, StreamEvent};
 use crate::output_parser::{extract_tool_schemas, OutputEvent, OutputParser, ParsedToolCall};
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use engine_core::{SamplingParams, StopReason};
+use base64::Engine as _;
+use engine_core::{ImageEmbeddingSpan, SamplingParams, StopReason};
 use llm_tokenizer::ChatTemplateOptions;
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+
+const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IMAGES_PER_REQUEST: usize = 32;
+const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 
 pub struct AppState {
     pub engine: EngineHandle,
     pub tokenizer: Arc<llm_tokenizer::Tokenizer>,
     pub model_id: String,
     pub next_id: AtomicU64,
+    pub vision: Option<Arc<basalt::Hy4VisionEncoder>>,
 }
 
 pub fn serve(state: Arc<AppState>, host: &str, port: u16) -> anyhow::Result<()> {
@@ -36,6 +44,7 @@ pub fn serve(state: Arc<AppState>, host: &str, port: u16) -> anyhow::Result<()> 
         .route("/v1/completions", post(completions))
         .route("/v1/messages", post(anthropic_messages))
         .route("/metrics", get(metrics))
+        .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
         .with_state(state.clone());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -70,6 +79,7 @@ async fn metrics(State(s): State<Arc<AppState>>) -> Json<serde_json::Value> {
         "block_size": m.block_size,
         "num_kv_blocks": m.num_kv_blocks,
         "model": s.model_id,
+        "vision": s.vision.is_some(),
     }))
 }
 
@@ -80,6 +90,7 @@ async fn list_models(State(s): State<Arc<AppState>>) -> Json<serde_json::Value> 
         "object": "model",
         "owned_by": "llm-server",
         "context_length": s.engine.config.scheduler.context_len,
+        "vision": s.vision.is_some(),
     });
     if let Some(efforts) = s.tokenizer.supported_reasoning_efforts() {
         entry["supported_reasoning_efforts"] = serde_json::json!(efforts);
@@ -264,12 +275,35 @@ fn start(
     params: SamplingParams,
     preserve_special: bool,
 ) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
+    start_with_vision(
+        state,
+        prompt_tokens,
+        Vec::new(),
+        None,
+        0,
+        params,
+        preserve_special,
+    )
+}
+
+fn start_with_vision(
+    state: &AppState,
+    prompt_tokens: Vec<u32>,
+    vision_embeds: Vec<ImageEmbeddingSpan>,
+    prompt_mrope: Option<Arc<Vec<[u32; 3]>>>,
+    rope_delta: i32,
+    params: SamplingParams,
+    preserve_special: bool,
+) -> anyhow::Result<mpsc::Receiver<StreamEvent>> {
     if prompt_tokens.is_empty() {
         anyhow::bail!("prompt produced no tokens");
     }
     let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
     state.engine.submit(GenerationRequest {
         prompt_tokens,
+        vision_embeds,
+        prompt_mrope,
+        rope_delta,
         params,
         preserve_special,
         reply: tx,
@@ -277,10 +311,262 @@ fn start(
     Ok(rx)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImageSource {
+    Bytes(Vec<u8>),
+    Url(String),
+}
+
+fn decode_base64_image(raw: &str) -> Result<Vec<u8>, (StatusCode, String)> {
+    let clean: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if clean.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty base64 image payload".into()));
+    }
+    if (clean.len() / 4).saturating_mul(3) > MAX_IMAGE_BYTES + 3 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("image payload exceeds maximum size ({MAX_IMAGE_BYTES} bytes)"),
+        ));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&clean)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&clean))
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("invalid base64 image: {e}"),
+            )
+        })?;
+    if bytes.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "empty image payload".into()));
+    }
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "image payload ({} bytes) exceeds maximum ({MAX_IMAGE_BYTES})",
+                bytes.len()
+            ),
+        ));
+    }
+    Ok(bytes)
+}
+
+fn parse_image_url_or_data(raw: &str) -> Result<ImageSource, (StatusCode, String)> {
+    let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("data:").or_else(|| {
+        if s.len() >= 5 && s[..5].eq_ignore_ascii_case("data:") {
+            Some(&s[5..])
+        } else {
+            None
+        }
+    }) {
+        let Some((header, payload)) = rest.split_once(',') else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "malformed data URI: missing comma separator".into(),
+            ));
+        };
+        let header_lower = header.to_ascii_lowercase();
+        if !header_lower.starts_with("image/") || !header_lower.contains(";base64") {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("unsupported data URI header '{header}': expected image/*;base64"),
+            ));
+        }
+        return decode_base64_image(payload).map(ImageSource::Bytes);
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return Ok(ImageSource::Url(s.to_string()));
+    }
+    Err((
+        StatusCode::BAD_REQUEST,
+        "unsupported image URL: expected data:image/...;base64,... or http(s)://...".into(),
+    ))
+}
+
+fn extract_openai_image_str<'a>(
+    pobj: &'a serde_json::Map<String, serde_json::Value>,
+    kind: &str,
+) -> Option<&'a str> {
+    let field = match kind {
+        "image_url" => pobj.get("image_url"),
+        "input_image" => pobj.get("image_url").or_else(|| pobj.get("url")),
+        _ => pobj
+            .get("image")
+            .or_else(|| pobj.get("image_url"))
+            .or_else(|| pobj.get("url")),
+    }?;
+    match field {
+        serde_json::Value::String(s) => Some(s.as_str()),
+        serde_json::Value::Object(m) => m.get("url").and_then(|v| v.as_str()),
+        _ => None,
+    }
+}
+
+#[inline]
+fn mix64(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+#[allow(clippy::type_complexity)]
+async fn prepare_multimodal_prompt(
+    state: &Arc<AppState>,
+    ids: Vec<u32>,
+    images: Vec<ImageSource>,
+) -> Result<
+    (
+        Vec<u32>,
+        Vec<ImageEmbeddingSpan>,
+        Option<Arc<Vec<[u32; 3]>>>,
+        i32,
+    ),
+    (StatusCode, String),
+> {
+    if images.is_empty() {
+        return Ok((ids, Vec::new(), None, 0));
+    }
+    let Some(vision) = state.vision.as_ref().map(Arc::clone) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "multimodal image inputs are not supported by this model (no vision/mmproj loaded)"
+                .into(),
+        ));
+    };
+    let image_token_id = vision.tokens.image_token_id;
+    let placeholder_count = ids.iter().filter(|&&t| t == image_token_id).count();
+    if placeholder_count != images.len() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "chat template produced {placeholder_count} image placeholder(s), but request attached {} image(s)",
+                images.len()
+            ),
+        ));
+    }
+
+    let encoded = tokio::task::spawn_blocking(move || -> Result<Vec<basalt::EncodedImage>, (StatusCode, String)> {
+        let mut agent: Option<ureq::Agent> = None;
+        let mut out = Vec::with_capacity(images.len());
+        for src in images {
+            let bytes = match src {
+                ImageSource::Bytes(b) => b,
+                ImageSource::Url(url) => {
+                    let ag = agent.get_or_insert_with(|| {
+                        ureq::AgentBuilder::new()
+                            .timeout_connect(Duration::from_secs(10))
+                            .timeout_read(Duration::from_secs(15))
+                            .timeout(Duration::from_secs(20))
+                            .build()
+                    });
+                    let resp = ag.get(&url).call().map_err(|e| {
+                        (
+                            StatusCode::BAD_REQUEST,
+                            format!("failed to fetch image URL '{url}': {e}"),
+                        )
+                    })?;
+                    let mut buf = Vec::new();
+                    resp.into_reader()
+                        .take((MAX_IMAGE_BYTES + 1) as u64)
+                        .read_to_end(&mut buf)
+                        .map_err(|e| {
+                            (
+                                StatusCode::BAD_REQUEST,
+                                format!("failed to read image URL '{url}': {e}"),
+                            )
+                        })?;
+                    if buf.is_empty() {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            format!("image URL '{url}' returned an empty body"),
+                        ));
+                    }
+                    if buf.len() > MAX_IMAGE_BYTES {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "image URL '{url}' exceeds maximum supported size ({MAX_IMAGE_BYTES} bytes)"
+                            ),
+                        ));
+                    }
+                    buf
+                }
+            };
+            let img = vision
+                .encode_image_bytes(&bytes)
+                .map_err(|e| (StatusCode::BAD_REQUEST, format!("image encoding failed: {e}")))?;
+            out.push(img);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("vision worker panicked: {e}"),
+        )
+    })??;
+
+    let total_vision_tokens: usize = encoded.iter().map(|e| e.num_rows).sum();
+    let total_len = ids.len() - encoded.len() + total_vision_tokens;
+    let mut expanded_ids = Vec::with_capacity(total_len);
+    let mut mrope: Vec<[u32; 3]> = Vec::with_capacity(total_len);
+    let mut vision_embeds: Vec<ImageEmbeddingSpan> = Vec::with_capacity(encoded.len());
+    let mut cursor: u32 = 0;
+    let mut img_idx = 0usize;
+
+    for tok in ids {
+        if tok == image_token_id {
+            let img = &encoded[img_idx];
+            img_idx += 1;
+            let start_offset = expanded_ids.len();
+            let s = cursor;
+            let nx = (img.ow + 1) as u32;
+            let ny = img.oh as u32;
+            for j in 0..img.num_rows {
+                let h = mix64(img.image_hash ^ (j as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                let syn_id = 0x8000_0000u32 | ((h as u32) & 0x7fff_ffff);
+                expanded_ids.push(syn_id);
+                let ju = j as u32;
+                mrope.push([s, s + ju / nx, s + ju % nx]);
+            }
+            cursor = s + ny.max(nx);
+            vision_embeds.push(ImageEmbeddingSpan {
+                start_token_idx: start_offset,
+                num_rows: img.num_rows,
+                hidden_size: img.hidden_size,
+                data: Arc::clone(&img.rows),
+            });
+        } else {
+            expanded_ids.push(tok);
+            mrope.push([cursor, cursor, cursor]);
+            cursor += 1;
+        }
+    }
+    let rope_delta = cursor as i32 - expanded_ids.len() as i32;
+    Ok((
+        expanded_ids,
+        vision_embeds,
+        Some(Arc::new(mrope)),
+        rope_delta,
+    ))
+}
+
+#[allow(dead_code)]
 pub(crate) fn normalize_openai_messages(
     raw: &[serde_json::Value],
 ) -> Result<Vec<serde_json::Value>, (StatusCode, String)> {
+    normalize_openai_messages_with_vision(raw, false).map(|(m, _)| m)
+}
+
+pub(crate) fn normalize_openai_messages_with_vision(
+    raw: &[serde_json::Value],
+    allow_vision: bool,
+) -> Result<(Vec<serde_json::Value>, Vec<ImageSource>), (StatusCode, String)> {
     let mut out = Vec::with_capacity(raw.len());
+    let mut images: Vec<ImageSource> = Vec::new();
     for msg in raw {
         let Some(obj) = msg.as_object() else {
             return Err((
@@ -288,6 +574,7 @@ pub(crate) fn normalize_openai_messages(
                 "each message must be a JSON object".into(),
             ));
         };
+        let role = obj.get("role").and_then(|v| v.as_str()).unwrap_or("");
         let mut copy = obj.clone();
         match obj.get("content") {
             None | Some(serde_json::Value::Null) => {
@@ -296,6 +583,8 @@ pub(crate) fn normalize_openai_messages(
             Some(serde_json::Value::String(_)) => {}
             Some(serde_json::Value::Array(parts)) => {
                 let mut joined = String::new();
+                let mut parts_out: Vec<serde_json::Value> = Vec::with_capacity(parts.len());
+                let mut has_image = false;
                 for part in parts {
                     let Some(pobj) = part.as_object() else {
                         return Err((
@@ -304,7 +593,7 @@ pub(crate) fn normalize_openai_messages(
                         ));
                     };
                     let kind = pobj.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if kind == "text" {
+                    if kind == "text" || kind == "input_text" {
                         let Some(txt) = pobj.get("text").and_then(|v| v.as_str()) else {
                             return Err((
                                 StatusCode::BAD_REQUEST,
@@ -312,6 +601,39 @@ pub(crate) fn normalize_openai_messages(
                             ));
                         };
                         joined.push_str(txt);
+                        parts_out.push(serde_json::json!({ "type": "text", "text": txt }));
+                    } else if matches!(kind, "image_url" | "image" | "input_image") {
+                        if !allow_vision {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                format!(
+                                    "unsupported content part type '{kind}': multimodal inputs are not supported"
+                                ),
+                            ));
+                        }
+                        if role == "system" || role == "assistant" {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                format!("{role} message cannot contain images"),
+                            ));
+                        }
+                        if images.len() >= MAX_IMAGES_PER_REQUEST {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                format!(
+                                    "too many images in request (max {MAX_IMAGES_PER_REQUEST})"
+                                ),
+                            ));
+                        }
+                        let Some(raw_url) = extract_openai_image_str(pobj, kind) else {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                format!("image content part '{kind}' missing URL string"),
+                            ));
+                        };
+                        images.push(parse_image_url_or_data(raw_url)?);
+                        has_image = true;
+                        parts_out.push(serde_json::json!({ "type": "image" }));
                     } else {
                         return Err((
                             StatusCode::BAD_REQUEST,
@@ -321,18 +643,22 @@ pub(crate) fn normalize_openai_messages(
                         ));
                     }
                 }
-                copy.insert("content".into(), serde_json::Value::String(joined));
+                if has_image {
+                    copy.insert("content".into(), serde_json::Value::Array(parts_out));
+                } else {
+                    copy.insert("content".into(), serde_json::Value::String(joined));
+                }
             }
             Some(_) => {
                 return Err((
                     StatusCode::BAD_REQUEST,
-                    "message content must be a string, array of text parts, or null".into(),
+                    "message content must be a string, array of content parts, or null".into(),
                 ));
             }
         }
         out.push(serde_json::Value::Object(copy));
     }
-    Ok(out)
+    Ok((out, images))
 }
 
 fn to_openai_tool_call(tc: ParsedToolCall, index: Option<usize>) -> ToolCallOut {
@@ -592,10 +918,11 @@ async fn chat_completions(
                 .into_response();
         }
     }
-    let normalized_messages = match normalize_openai_messages(&req.messages) {
-        Ok(m) => m,
-        Err((code, msg)) => return (code, msg).into_response(),
-    };
+    let (normalized_messages, images) =
+        match normalize_openai_messages_with_vision(&req.messages, s.vision.is_some()) {
+            Ok(v) => v,
+            Err((code, msg)) => return (code, msg).into_response(),
+        };
     let tool_choice_none = req
         .tool_choice
         .as_ref()
@@ -631,13 +958,26 @@ async fn chat_completions(
         Ok(ids) => ids,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
+    let (ids, vision_embeds, prompt_mrope, rope_delta) =
+        match prepare_multimodal_prompt(&s, ids, images).await {
+            Ok(v) => v,
+            Err((code, msg)) => return (code, msg).into_response(),
+        };
     if let Err((code, msg)) = validate_prompt_len(&s, ids.len()) {
         return (code, msg).into_response();
     }
     let params = sampling(&req);
     let seq_num = s.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("chatcmpl-{seq_num}");
-    let mut rx = match start(&s, ids, params, true) {
+    let mut rx = match start_with_vision(
+        &s,
+        ids,
+        vision_embeds,
+        prompt_mrope,
+        rope_delta,
+        params,
+        true,
+    ) {
         Ok(rx) => rx,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
@@ -916,11 +1256,72 @@ fn convert_anthropic_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Value
         .collect()
 }
 
+fn parse_anthropic_image_block(b: &serde_json::Value) -> Result<ImageSource, (StatusCode, String)> {
+    let Some(src) = b.get("source").and_then(|v| v.as_object()) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Anthropic image block missing 'source' object".into(),
+        ));
+    };
+    let stype = src.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match stype {
+        "base64" => {
+            let Some(data) = src.get("data").and_then(|v| v.as_str()) else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Anthropic base64 image source missing 'data' string".into(),
+                ));
+            };
+            decode_base64_image(data).map(ImageSource::Bytes)
+        }
+        "url" => {
+            let Some(url) = src.get("url").and_then(|v| v.as_str()) else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Anthropic url image source missing 'url' string".into(),
+                ));
+            };
+            let trimmed = url.trim();
+            if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+                Ok(ImageSource::Url(trimmed.to_string()))
+            } else {
+                Err((
+                    StatusCode::BAD_REQUEST,
+                    "Anthropic url image source must start with http:// or https://".into(),
+                ))
+            }
+        }
+        other => Err((
+            StatusCode::BAD_REQUEST,
+            format!("unsupported Anthropic image source type '{other}'"),
+        )),
+    }
+}
+
+#[allow(dead_code)]
 fn convert_anthropic_messages(
     req: &AnthropicRequest,
 ) -> Result<Vec<serde_json::Value>, (StatusCode, String)> {
+    convert_anthropic_messages_with_vision(req, false).map(|(m, _)| m)
+}
+
+fn convert_anthropic_messages_with_vision(
+    req: &AnthropicRequest,
+    allow_vision: bool,
+) -> Result<(Vec<serde_json::Value>, Vec<ImageSource>), (StatusCode, String)> {
     let mut messages: Vec<serde_json::Value> = Vec::new();
+    let mut images: Vec<ImageSource> = Vec::new();
     if let Some(sys) = &req.system {
+        if let serde_json::Value::Array(a) = sys {
+            if a.iter()
+                .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("image"))
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "system message cannot contain images".into(),
+                ));
+            }
+        }
         let text = match sys {
             serde_json::Value::String(t) => t.clone(),
             serde_json::Value::Array(a) => a
@@ -996,33 +1397,133 @@ fn convert_anthropic_messages(
                     }
                     messages.push(serde_json::Value::Object(obj));
                 } else {
-                    let mut user_text = Vec::new();
+                    let mut user_text: Vec<&str> = Vec::new();
+                    let mut user_parts: Vec<serde_json::Value> = Vec::new();
+                    let mut has_image = false;
                     for b in blocks {
                         let kind = b.get("type").and_then(|v| v.as_str()).unwrap_or("");
                         match kind {
                             "tool_result" => {
+                                if has_image {
+                                    messages.push(serde_json::json!({
+                                        "role": m.role,
+                                        "content": std::mem::take(&mut user_parts)
+                                    }));
+                                    user_text.clear();
+                                    has_image = false;
+                                } else if !user_text.is_empty() {
+                                    messages.push(serde_json::json!({
+                                        "role": m.role,
+                                        "content": user_text.join("")
+                                    }));
+                                    user_text.clear();
+                                    user_parts.clear();
+                                }
                                 let cid =
                                     b.get("tool_use_id").and_then(|v| v.as_str()).unwrap_or("");
-                                let content = match b.get("content") {
-                                    Some(serde_json::Value::String(s)) => s.clone(),
-                                    Some(serde_json::Value::Array(arr)) => arr
-                                        .iter()
-                                        .filter_map(|x| x.get("text").and_then(|t| t.as_str()))
-                                        .collect::<Vec<_>>()
-                                        .join("\n"),
-                                    Some(other) => other.to_string(),
-                                    None => String::new(),
+                                let content_val = match b.get("content") {
+                                    Some(serde_json::Value::String(s)) => {
+                                        serde_json::Value::String(s.clone())
+                                    }
+                                    Some(serde_json::Value::Array(arr)) => {
+                                        let mut tparts: Vec<serde_json::Value> = Vec::new();
+                                        let mut ttexts: Vec<&str> = Vec::new();
+                                        let mut t_has_img = false;
+                                        for x in arr {
+                                            match x
+                                                .get("type")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("")
+                                            {
+                                                "text" => {
+                                                    if let Some(t) =
+                                                        x.get("text").and_then(|v| v.as_str())
+                                                    {
+                                                        ttexts.push(t);
+                                                        tparts.push(serde_json::json!({
+                                                            "type": "text",
+                                                            "text": t
+                                                        }));
+                                                    }
+                                                }
+                                                "image" if allow_vision => {
+                                                    if images.len() >= MAX_IMAGES_PER_REQUEST {
+                                                        return Err((
+                                                            StatusCode::BAD_REQUEST,
+                                                            format!("too many images in request (max {MAX_IMAGES_PER_REQUEST})"),
+                                                        ));
+                                                    }
+                                                    images.push(parse_anthropic_image_block(x)?);
+                                                    t_has_img = true;
+                                                    tparts.push(
+                                                        serde_json::json!({ "type": "image" }),
+                                                    );
+                                                }
+                                                "image" => {
+                                                    return Err((
+                                                        StatusCode::BAD_REQUEST,
+                                                        "unsupported content block type 'image': multimodal inputs are not supported".into(),
+                                                    ));
+                                                }
+                                                _ => {
+                                                    if let Some(t) =
+                                                        x.get("text").and_then(|v| v.as_str())
+                                                    {
+                                                        ttexts.push(t);
+                                                        tparts.push(serde_json::json!({
+                                                            "type": "text",
+                                                            "text": t
+                                                        }));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if t_has_img {
+                                            serde_json::Value::Array(tparts)
+                                        } else {
+                                            serde_json::Value::String(ttexts.join("\n"))
+                                        }
+                                    }
+                                    Some(other) => serde_json::Value::String(other.to_string()),
+                                    None => serde_json::Value::String(String::new()),
                                 };
                                 messages.push(serde_json::json!({
                                     "role": "tool",
                                     "tool_call_id": cid,
-                                    "content": content
+                                    "content": content_val
                                 }));
                             }
                             "text" => {
                                 if let Some(t) = b.get("text").and_then(|v| v.as_str()) {
                                     user_text.push(t);
+                                    user_parts
+                                        .push(serde_json::json!({ "type": "text", "text": t }));
                                 }
+                            }
+                            "image" => {
+                                if !allow_vision {
+                                    return Err((
+                                        StatusCode::BAD_REQUEST,
+                                        "unsupported content block type 'image': multimodal inputs are not supported".into(),
+                                    ));
+                                }
+                                if m.role == "system" {
+                                    return Err((
+                                        StatusCode::BAD_REQUEST,
+                                        "system message cannot contain images".into(),
+                                    ));
+                                }
+                                if images.len() >= MAX_IMAGES_PER_REQUEST {
+                                    return Err((
+                                        StatusCode::BAD_REQUEST,
+                                        format!(
+                                            "too many images in request (max {MAX_IMAGES_PER_REQUEST})"
+                                        ),
+                                    ));
+                                }
+                                images.push(parse_anthropic_image_block(b)?);
+                                has_image = true;
+                                user_parts.push(serde_json::json!({ "type": "image" }));
                             }
                             other => {
                                 return Err((
@@ -1034,7 +1535,12 @@ fn convert_anthropic_messages(
                             }
                         }
                     }
-                    if !user_text.is_empty() {
+                    if has_image {
+                        messages.push(serde_json::json!({
+                            "role": m.role,
+                            "content": user_parts
+                        }));
+                    } else if !user_text.is_empty() {
                         messages.push(serde_json::json!({
                             "role": m.role,
                             "content": user_text.join("")
@@ -1047,7 +1553,7 @@ fn convert_anthropic_messages(
             }
         }
     }
-    Ok(messages)
+    Ok((messages, images))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1064,8 +1570,9 @@ async fn anthropic_messages(
     if req.max_tokens == 0 {
         return (StatusCode::BAD_REQUEST, "max_tokens must be >= 1").into_response();
     }
-    let messages = match convert_anthropic_messages(&req) {
-        Ok(m) => m,
+    let (messages, images) = match convert_anthropic_messages_with_vision(&req, s.vision.is_some())
+    {
+        Ok(v) => v,
         Err((code, msg)) => return (code, msg).into_response(),
     };
     let tool_choice_none = req
@@ -1111,6 +1618,11 @@ async fn anthropic_messages(
         Ok(ids) => ids,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
+    let (ids, vision_embeds, prompt_mrope, rope_delta) =
+        match prepare_multimodal_prompt(&s, ids, images).await {
+            Ok(v) => v,
+            Err((code, msg)) => return (code, msg).into_response(),
+        };
     if let Err((code, msg)) = validate_prompt_len(&s, ids.len()) {
         return (code, msg).into_response();
     }
@@ -1125,7 +1637,15 @@ async fn anthropic_messages(
     };
     let seq_num = s.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("msg_{seq_num}");
-    let mut rx = match start(&s, ids, params, true) {
+    let mut rx = match start_with_vision(
+        &s,
+        ids,
+        vision_embeds,
+        prompt_mrope,
+        rope_delta,
+        params,
+        true,
+    ) {
         Ok(rx) => rx,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
@@ -1498,5 +2018,124 @@ mod tests {
         })];
         let err = normalize_openai_messages(&bad).unwrap_err();
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn multimodal_openai_and_anthropic_message_parsing_tests() {
+        let tiny_b64 = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\ntest");
+        let data_uri = format!("data:image/png;base64,{tiny_b64}");
+
+        // OpenAI: vision enabled accepts data URI + https URL and preserves array parts
+        let openai_msgs = vec![serde_json::json!({
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Describe:"},
+                {"type": "image_url", "image_url": {"url": data_uri}},
+                {"type": "image_url", "image_url": {"url": "https://example.com/img.jpg"}}
+            ]
+        })];
+        let (norm, imgs) =
+            normalize_openai_messages_with_vision(&openai_msgs, true).expect("vision ok");
+        assert_eq!(imgs.len(), 2);
+        assert!(matches!(imgs[0], ImageSource::Bytes(_)));
+        assert_eq!(
+            imgs[1],
+            ImageSource::Url("https://example.com/img.jpg".into())
+        );
+        assert_eq!(
+            norm[0]["content"],
+            serde_json::json!([
+                {"type": "text", "text": "Describe:"},
+                {"type": "image"},
+                {"type": "image"}
+            ])
+        );
+
+        // OpenAI: file:// scheme rejected
+        let file_uri = vec![serde_json::json!({
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "file:///etc/passwd"}}]
+        })];
+        assert_eq!(
+            normalize_openai_messages_with_vision(&file_uri, true)
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // OpenAI: system message cannot contain images
+        let sys_img = vec![serde_json::json!({
+            "role": "system",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]
+        })];
+        assert_eq!(
+            normalize_openai_messages_with_vision(&sys_img, true)
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Anthropic: base64 + url when vision enabled, rejected when disabled
+        let anth_req = AnthropicRequest {
+            model: None,
+            system: None,
+            messages: vec![AnthropicMessage {
+                role: "user".into(),
+                content: serde_json::json!([
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": tiny_b64}},
+                    {"type": "image", "source": {"type": "url", "url": "https://example.com/b.png"}},
+                    {"type": "text", "text": "What is this?"}
+                ]),
+            }],
+            max_tokens: 32,
+            temperature: None,
+            top_p: None,
+            top_k: None,
+            stop_sequences: None,
+            tools: None,
+            tool_choice: None,
+            thinking: None,
+            reasoning_effort: None,
+            stream: false,
+        };
+        assert_eq!(
+            convert_anthropic_messages_with_vision(&anth_req, false)
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let (a_msgs, a_imgs) =
+            convert_anthropic_messages_with_vision(&anth_req, true).expect("anthropic vision ok");
+        assert_eq!(a_imgs.len(), 2);
+        assert!(matches!(a_imgs[0], ImageSource::Bytes(_)));
+        assert_eq!(
+            a_imgs[1],
+            ImageSource::Url("https://example.com/b.png".into())
+        );
+        assert_eq!(
+            a_msgs[0]["content"],
+            serde_json::json!([
+                {"type": "image"},
+                {"type": "image"},
+                {"type": "text", "text": "What is this?"}
+            ])
+        );
+
+        // Anthropic: file:// url rejected
+        let anth_bad_url = AnthropicRequest {
+            messages: vec![AnthropicMessage {
+                role: "user".into(),
+                content: serde_json::json!([
+                    {"type": "image", "source": {"type": "url", "url": "file:///tmp/x.png"}}
+                ]),
+            }],
+            ..anth_req
+        };
+        assert_eq!(
+            convert_anthropic_messages_with_vision(&anth_bad_url, true)
+                .unwrap_err()
+                .0,
+            StatusCode::BAD_REQUEST
+        );
     }
 }

@@ -298,6 +298,9 @@ pub struct Hy4Config {
     pub dense_layers: usize,
     /// Checkpoint-native DFly2 speculative drafter (`meta.dfly2`), if present in the pack.
     pub dfly2: Option<Dfly2Config>,
+    /// 3D interleaved M-RoPE pair sections `[t, h, w]` (e.g. `[12, 10, 10]` for Hy4-flash
+    /// multimodal prompts; `[0, 0, 0]` disables 3D M-RoPE).
+    pub mrope_sections: [usize; 3],
 }
 
 /// Checkpoint-native DFly2 block drafter configuration (Hy4-flash).

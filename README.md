@@ -222,7 +222,7 @@ SSE ストリーミングは両方の形式で動作します。既定で `127.0
 ## ベンチマークとプロファイル
 
 ```bash
-./target/release/bench run --model model.gguf --backend cuda --context-len 262144 --kv int8 --spec 5 --verify-spec --prompt-tokens 512 --decode-tokens 256 [--prompt-text "..."] [--json]
+./target/release/bench run --model model.gguf --backend cuda --context-len 262144 --kv int8 --spec 5 --verify-spec --prompt-tokens 512 --decode-tokens 256 [--prompt-text "..." | --prompt-preset conversation|prose|structured] [--json]
 ./target/release/bench compare --model model.gguf --backend cuda --runs 7   # A/B インターリーブ + Welch t 検定
 cargo run --release -p verify --example profile -- model.gguf 8 4           # 演算別内訳 (実モデル)
 cargo run --release -p backend-cpu --example gbench -- 8192 2048 20 44      # GEMV マイクロベンチ
