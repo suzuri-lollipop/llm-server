@@ -46,7 +46,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/jso
     --expert-profile refs/basalt/data/profiles/hy4flash-42x512.prof --port 8080 --max-seqs 8
 
 # DeepSeek-V4.1-Flash (GGUF 分割シャード / Basalt v5・v8 STQ パック、3 階層オフロード + .prof 記録)
-./target/release/llm-server --model models/DeepSeek-V4.1-Flash-1214-2.50bpw.basalt --backend cuda --host-experts \
+./target/release/llm-server --model models/DeepSeek-V4.1-Flash-1214-STQ-2.7bpw.basalt --backend cuda --host-experts \
     --ram-reserve-mib 4096 --record-expert-profile data/profiles/deepseek41-1214.prof --port 8080
 
 # 数値検証ゲート

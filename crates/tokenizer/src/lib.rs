@@ -351,9 +351,31 @@ impl Tokenizer {
             return Ok(out);
         };
         let mut env = minijinja::Environment::new();
-        let tpl_rewritten = rewrite_format_calls(&rewrite_get_calls(&rewrite_generation_tags(tpl)));
+        let tpl_rewritten = rewrite_dict_unpack(&rewrite_format_calls(&rewrite_get_calls(
+            &rewrite_generation_tags(tpl),
+        )));
         env.add_template("chat", &tpl_rewritten)
             .map_err(|e| TokenizerError::Template(e.to_string()))?;
+        // Python-compatible `dict([base, extra_map, ...], **kwargs)` for HF templates
+        // (e.g. DeepSeek-V4.1 `dict(prev, content_blocks=...)` and `dict(d, **{k: v})`).
+        env.add_function(
+            "dict",
+            |args: minijinja::value::Rest<minijinja::Value>| -> minijinja::Value {
+                let mut map = std::collections::BTreeMap::<String, minijinja::Value>::new();
+                for arg in args.0 {
+                    if let Ok(iter) = arg.try_iter() {
+                        for k in iter {
+                            if let Some(ks) = k.as_str() {
+                                if let Ok(v) = arg.get_item(&k) {
+                                    map.insert(ks.to_string(), v);
+                                }
+                            }
+                        }
+                    }
+                }
+                minijinja::Value::from(map)
+            },
+        );
         // `map.get(key[, default])` of HF templates, rewritten to a call
         env.add_function(
             "get",
@@ -506,8 +528,14 @@ impl Tokenizer {
                             Ok(Value::from(matched))
                         }
                         "split" => {
+                            let maxsplit = args.get(1).and_then(|a| a.as_i64());
                             let parts: Vec<String> = match args.first().and_then(|a| a.as_str()) {
-                                Some(sep) => s.split(sep).map(str::to_string).collect(),
+                                Some(sep) => match maxsplit {
+                                    Some(n) if n >= 0 => {
+                                        s.splitn(n as usize + 1, sep).map(str::to_string).collect()
+                                    }
+                                    _ => s.split(sep).map(str::to_string).collect(),
+                                },
                                 None => s.split_whitespace().map(str::to_string).collect(),
                             };
                             Ok(Value::from(parts))
@@ -637,6 +665,7 @@ impl Tokenizer {
             }
             ChatDialect::Standard => {
                 let qwen4_efforts = tpl.contains("'xhigh'") && tpl.contains("'off'");
+                let dsv41_efforts = tpl.contains("｜DSML｜") && tpl.contains("effort_map");
                 if let Some(en) = eff_enable_thinking {
                     ctx_map.insert("enable_thinking".into(), serde_json::Value::Bool(en));
                     normalized_thinking_from_extra = true;
@@ -658,6 +687,14 @@ impl Tokenizer {
                             "low" | "minimal" => "low".to_string(),
                             "medium" | "high" | "on" | "enabled" | "true" => "high".to_string(),
                             _ => trimmed.to_string(),
+                        }
+                    } else if dsv41_efforts {
+                        match lower.as_str() {
+                            "none" | "off" | "no_think" | "disabled" | "false" => {
+                                "none".to_string()
+                            }
+                            "on" | "enabled" | "true" => "high".to_string(),
+                            _ => lower,
                         }
                     } else {
                         trimmed.to_string()
@@ -781,26 +818,30 @@ fn escape_json_non_ascii(s: &str) -> String {
 /// Rewrite `expr.get(a, b)` into `get(expr, a, b)`: minijinja maps have no
 /// `get` method while HF templates rely on it. The receiver is scanned back
 /// over postfix tokens (names, `.name`, `[...]`, `(...)`); anything else ends
-/// it, so `a.b.c.get(x)` and `(a + b).get(x)` both rewrite.
+/// it, so `a.b.c.get(x)`, `(a + b).get(x)`, and chained `a.get(x).get(y)` all
+/// rewrite cleanly without panicking.
 fn rewrite_get_calls(tpl: &str) -> String {
-    let b = tpl.as_bytes();
-    let mut out = String::with_capacity(tpl.len());
-    let mut i = 0;
-    while let Some(p) = tpl[i..].find(".get(") {
-        let at = i + p;
-        let Some(start) = postfix_start(b, at) else {
-            out.push_str(&tpl[i..at + 5]);
-            i = at + 5;
+    let mut cur = tpl.to_string();
+    let mut search_from = 0usize;
+    while let Some(p) = cur[search_from..].find(".get(") {
+        let at = search_from + p;
+        let Some(start) = postfix_start(cur.as_bytes(), at) else {
+            search_from = at + 5;
             continue;
         };
-        out.push_str(&tpl[i..start]);
-        out.push_str("get(");
-        out.push_str(&tpl[start..at]);
-        out.push(',');
-        i = at + 5;
+        let recv = cur[start..at].to_string();
+        let replacement = format!("get({recv},");
+        cur.replace_range(start..at + 5, &replacement);
+        search_from = start + replacement.len();
     }
-    out.push_str(&tpl[i..]);
-    out
+    cur
+}
+
+/// Rewrite Python `dict(base, **{expr})` kwargs-unpacking into `dict(base, {expr})`
+/// since minijinja's Jinja2 parser does not accept `**` splats in call arguments,
+/// and our `dict(...)` function merges all positional mapping arguments left-to-right.
+fn rewrite_dict_unpack(tpl: &str) -> String {
+    tpl.replace(", **", ", ")
 }
 
 /// `'a{}b'.format(X)` -> `'a' ~ X ~ 'b'` (Hunyuan's templates build their
@@ -981,9 +1022,9 @@ fn pre_regexes(pre: Option<&str>) -> Option<&'static [&'static str]> {
         "llama-bpe" | "deepseek-llama" => &[
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         ],
-        // Hunyuan Hy4 (llama.cpp LLAMA_VOCAB_PRE_TYPE_HY_V4): numbers up to
-        // three digits, CJK runs, then the DeepSeek-V3 pattern
-        "hy_v4" => {
+        // Hunyuan Hy4 (LLAMA_VOCAB_PRE_TYPE_HY_V4) & DeepSeek-V4.1 (LLAMA_VOCAB_PRE_TYPE_JOYAI_LLM):
+        // numbers up to three digits, CJK runs, then the DeepSeek-V3 pattern
+        "hy_v4" | "joyai-llm" | "deepseek-v3" => {
             return Some(&[
                 r"\p{N}{1,3}",
                 r"[一-龥぀-ゟ゠-ヿ]+",

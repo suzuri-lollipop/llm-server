@@ -528,6 +528,22 @@ impl Pack {
             let w = self.tensor(name)?;
             report.bytes_mapped += w.data.len() as u64;
             if self.arch == "deepseek41" {
+                // Real DeepSeek-V4.1-Flash checkpoints store `blk.{l}.attn_output_a.weight`
+                // as a 2-D `[G * r_o, d_g]` matrix (`[8192, 4096]` row-major). Split it into
+                // `G` contiguous `[r_o, d_g]` group views `blk.{l}.attn_output_a.g{g}`.
+                if kind == "attn_output_a" && w.shape.len() == 2 {
+                    let n_grp = self
+                        .kv("deepseek41.attention.output_group_count")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(8) as usize;
+                    let r_o = w.shape[0] / n_grp.max(1);
+                    for g in 0..n_grp {
+                        let part = w.rows(g * r_o, (g + 1) * r_o)?;
+                        backend.load_weight(&format!("{stem}.g{g}"), part)?;
+                        report.tensors += 1;
+                    }
+                    continue;
+                }
                 let force_f32 = kind == "engram_gate"
                     || kind == "hc_attn_base"
                     || kind == "hc_attn_scale"

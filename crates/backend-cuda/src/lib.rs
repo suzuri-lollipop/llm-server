@@ -5985,11 +5985,9 @@ impl CudaBackend {
         let is_mla = layer_prefix.ends_with(".attn") && num_kv_heads == 1;
         let dt = self.effective_kv_dtype();
         if is_dsv41_aux {
-            return if dt != engine_core::KvDtype::F32 && head_dim.is_multiple_of(2) {
-                KvStorage::F16
-            } else {
-                KvStorage::F32
-            };
+            // `blk.{l}.comp` and `blk.{l}.comp_pending` are read/written via FP32
+            // `kv_write_rows` / `kv_read_rows`; keep them FP32 (only 4 source layers).
+            return KvStorage::F32;
         }
         if is_mla {
             let is_dsv41 = head_dim == 512
@@ -6850,8 +6848,10 @@ impl CudaBackend {
         }
         let mut guard = self.peer_scratch.lock().expect("scratch");
         if guard.is_none() {
-            let slots = 64usize;
             let sb = tier.slot_bytes;
+            // Cap peer staging scratch at ~256 MiB so large DeepSeek-V4.1 experts
+            // (10-16 MiB/slot) don't consume 1+ GiB out of --vram-reserve-mib.
+            let slots = ((256usize << 20) / sb.max(1)).clamp(4, 64);
             *guard = Some(PeerScratch {
                 buf: DeviceBuffer::alloc((sb * slots).div_ceil(4))?,
                 slot_bytes: sb,
@@ -13053,6 +13053,12 @@ impl ComputeBackend for CudaBackend {
                 layer.head_dim * layer.num_kv_heads
             )));
         }
+        if layer.storage != KvStorage::F32 {
+            return Err(EngineError::Backend(format!(
+                "kv_write_rows: {layer_prefix} has {:?} storage, expected F32",
+                layer.storage
+            )));
+        }
         let rb = self.buf(rows)?;
         let d_slots = self.host_input_i32(slots)?;
         check(
@@ -13079,6 +13085,12 @@ impl ComputeBackend for CudaBackend {
             .ok_or_else(|| {
                 EngineError::Backend(format!("kv_read_rows: no KV cache for {layer_prefix}"))
             })?;
+        if layer.storage != KvStorage::F32 {
+            return Err(EngineError::Backend(format!(
+                "kv_read_rows: {layer_prefix} has {:?} storage, expected F32",
+                layer.storage
+            )));
+        }
         let cols = layer.head_dim * layer.num_kv_heads;
         let out = DeviceBuffer::alloc(slots.len() * cols)?;
         let d_slots = self.host_input_i32(slots)?;

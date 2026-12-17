@@ -43,8 +43,9 @@ pub use load::load_pack;
 
 /// Magic of every `.basalt` file.
 pub const MAGIC: &[u8; 8] = b"BASALTMF";
-/// The reader's (and the current writers') version.
+/// Supported `.basalt` container format versions (v2 single-file and v3 multi-part-capable).
 pub const VERSION: u32 = 2;
+pub const MAX_VERSION: u32 = 3;
 /// Every section starts at a multiple of this, so it can be mapped.
 pub const SECTION_ALIGN: u64 = 2 << 20;
 /// Size of the header including the section table.
@@ -104,9 +105,9 @@ impl BasaltFile {
             )));
         }
         let version = u32::from_le_bytes(map[8..12].try_into().unwrap());
-        if version != VERSION {
+        if !(VERSION..=MAX_VERSION).contains(&version) {
             return Err(EngineError::Format(format!(
-                "{}: .basalt version {version}, this reader reads version {VERSION}",
+                "{}: .basalt version {version}, this reader reads versions {VERSION}..={MAX_VERSION}",
                 path.display()
             )));
         }
@@ -553,11 +554,12 @@ impl Pack {
         } else {
             t.row_major_shape()
         };
-        // F32 tensors widened into the dense pool are stored as F32 even when
-        // the source type says F16/BF16 (index kinds 2 and 5 keep their type)
+        // F32 tensors widened into the dense pool are stored as F32 (kind 2);
+        // BF16 tensors in the dense pool are kind 4; kinds 0 and 5 keep their source type.
         let dtype = if let Some(row) = self.dense_index.get(name) {
             match row.kind {
                 2 => QuantType::F32,
+                4 => QuantType::Bf16,
                 _ => dtype,
             }
         } else {
