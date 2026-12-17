@@ -93,7 +93,7 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 5. 同一入力を持つ射影は `Backend::linears` で融合、共有エキスパートは `moe_with_shared`、hc ミキサーは `hc_mix` に寄せる (既存の融合パターンを壊さない)。
 
 ### 4.4 スケジューラ / KV キャッシュに触る
-* 予算は 3 値分離のまま (`max_num_batched_tokens` / `max_prefill_tokens` / `per_request_chunk_cap`)。1 値に統合しないこと — バッチが 1 に潰れる既知の落とし穴。
+* 予算は 3 値分離のまま (`max_num_batched_tokens` / `max_prefill_tokens` / `per_request_chunk_cap`) に加え、decode 共存時専用の `decode_prefill_tokens` (`--decode-prefill-tokens`) / `decode_prefill_interval` (`--decode-prefill-interval`) で Tail ITL を分離制御する。1 値に統合しないこと — バッチが 1 に潰れる既知の落とし穴。
 * decode は常に最優先。「prefill を待つ」変更は Tail ITL の回帰テストを落とす。
 * KV / リカレント状態のデータ操作は**必ず ForwardStream 経由** (`engines/src/stream.rs`)。素のスレッドで `copy_block` しない。
 * プリエンプションは `PreemptionMode::Recompute` が既定。`Swap` は予約枠なので実装せずに挙動を変えない。
@@ -117,6 +117,8 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 * `ComputeBackend` はデバイス抽象。`crates/models` から `cuda` / `cpu` を直接見ない (FFI は `kernels-c` / `backend-cuda` の内側)。
 * CUDA⇄CPU は**同じ重み・同じ op 列**で比較できること。op 分解を怠ると「別の計算を比較して一致した」ことになる (`LK_TRACE_DIR` で確認)。
 * 出力の正しさは greedy トークン列の argmax 一致で判定する (logit 差だけでは足りない)。
+* サンプリングは **GPU/CPU で同じ順序** (`top_k` → 温度 → `top_p` → 多項抽出) と同じタイブレーク (同スコアは token id 昇順) を守る。`backend-cpu::sample` と CUDA `k_sample_rows` は物差し側と被験側なので、片方だけ変えると `verify cross` の stochastic 経路が黙ってズレる。
+* CPU エキスパートティアの **doorbell 未完成ジョブは、ブロッキングな stream sync・graph capture・pinned staging 再利用の前に必ず `flush_pending_cpu_moe()` を呼ぶ**。リング slot と pinned RAM が同時に recycled されるため、忘れると decode が進行しなくなる (切り分けは `LK_NO_CPU_PIPELINE=1`)。
 * 新規クレート追加時は `[workspace.package]` を継承する: `version.workspace = true` / `edition.workspace = true` / `license.workspace = true`、依存は `[workspace.dependencies]` に集約。
 
 ## 6. はまりどころ (実機で踏んだもの)
@@ -143,19 +145,33 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | `LK_CUDA_NO_GRAPHS` | CUDA Graph を使わない (launch-bound の切り分け) |
 | `LK_CUDA_NO_MULTI` / `LK_CUDA_NO_M1` | 複数行 GEMV / m=1 Q8_0 専用パスを無効化 |
 | `LK_CUDA_REPACK` | 重みの repack を有効化 |
-| `LK_NO_TC_GEMM` / `LK_NO_TC_PREFILL` | テンソルコア GEMM (Q8_0 `m ≥ 24`, Q4_0 `m ≥ 32`, Q4_K/NVFP4 `m ≥ 16`) / prefill を無効化 |
+| `LK_NO_TC_GEMM` / `LK_NO_TC_PREFILL` | テンソルコア GEMM (Q8_0 `m ≥ 12`, BF16 ルーター `m ≥ 9`, Q4_0 `m ≥ 32`, Q4_K/NVFP4 `m ≥ 16`) / prefill を無効化 |
+| `LK_NO_Q8_I8_TC` | Q8_0 warp コアレス確定 Split-K INT8 Tensor Core GEMM (`k_gemm_q8_i8_warp_tc`, `7 ≤ m ≤ 64`, `mma.sync.m16n8k32`) および MLA INT8 TC (`k_mla_q8_i8_tc`) を無効化して cuBLAS FP16 TC へ戻す |
+| `LK_NO_MLA_TC` | Blackwell Tensor Core FlashMLA-Prefill (`k_mla_attention_i8_tc_mh16<BQ,HG>`, `mma.sync.m16n8k16`) および TC Q16 スパースインデクサー (`k_hy4_idx_paged_score_tc_q16`) を無効化して FP32 経路へ戻す |
+| `LK_NO_CPU_PIPELINE` | CPU エキスパートティアの zero-copy + doorbell パイプラインを止め、同期 H2D 合算に戻す (切り分け用) |
+| `LK_NO_DFLY_Q4_DP4A` | DFly2 ドラフターの Q4_0 `__dp4a` GEMV (Q8_1 活性量子化) を無効化して FP32 経路へ |
+| `LK_CUDA_OPS_SYNC` | op 集計時にストリーム同期して実時間を入れる (`LK_CUDA_OPS` の下、CPU 待ちが混ざらなくなる) |
 | `LK_NO_Q8_HEAD` | int8 出力ヘッドを無効化して FP32 ヘッドに |
-| `LK_NO_SCREEN_HEAD` | DFly2 ドラフタ用 2-bit スクリーニング `argmax_linear` を無効化して厳密全行 `linear + argmax` に |
+| `LK_NO_SCREEN_HEAD` | 2-bit スクリーニング `argmax_linear` (DFly2 / Qwen4 `lm_head`・MTP) を無効化して厳密全行 `linear + argmax` に |
 | `LK_NO_L2_PREFETCH` | GPU0 L2 キャッシュ先読み (`cp.async.bulk.prefetch.L2.global`) を無効化 |
 | `LK_CPU_FP32` | CPU エキスパートティアの AVX2 Q8_0 活性量子化パスを無効化して厳密 FP32 AVX2 へ切替 |
-| `LK_MOE_FP32` | GPU 側 grouped NVFP4 MoE の `__half2` `F2FP` パスを無効化して厳密 FP32 へ切替 |
-| `LK_KV_F32` | KV を FP32 保持 (既定は int8 パス) |
+| `LK_NO_C_KERNELS` | 全 C/AVX2/ASM ホストカーネル (GEMV / FP32 4-acc ASM dot / Engram E4M3 先読み LUT) を無効化して純 Rust パスへ切替 (`--no-c-kernels` と同じ) |
+| `LK_MOE_FP32` | GPU 側 grouped NVFP4 MoE (`__half2` `F2FP`) および Q4_K `__half2` MoE (`k_moe_*_h2`) を無効化して厳密 FP32 へ切替 |
+| `LK_NO_DIRECT_NVFP4_TC` | GPU 側オンチップ直接 NVFP4 Tensor Core MoE prefill (`k_moe_nvfp4_tc_{gate_up,down}`, `mma.sync.m16n8k16`) を無効化して cuBLAS FP16 逆量子化経路へ戻す |
+| `LK_KV_DTYPE` | KV ストレージ型の上書き (`auto` / `f32` / `f16` / `int8`、`--kv` / `--kv-cache-dtype` と同等) |
+| `LK_KV_F32` | KV を FP32 保持に強制 (`LK_KV_DTYPE=f32` より優先) |
+| `LK_NO_SWA_RING` / `LK_SWA_SNAPSHOTS` | SWA リング KV 無効化 / Prefix Cache 再利用用の SWA テールスナップショット保持上限 (既定 16) |
+| `LK_NO_BF16_ROUTER` / `LK_GPU_EMBD` | exact-BF16 ルーター圧縮を無効化 / `token_embd`・`model.embed_tokens` を GPU 常駐に |
+| `LK_HY4_NO_DOORBELL` | GPU→CPU ルーティング待機を mapped pinned doorbell から `cudaEventSynchronize` へ戻す |
+| `LK_NO_DECODE_PCIE_SPLIT` / `LK_DECODE_PCIE_SHARE` / `LK_UNPINNED_PEER_SPLIT` | decode 時 CPU+PCIe ハイブリッド miss 分散を無効化 (`--no-decode-pcie-split`) / 分散比率の手動上書き / 未 pin 環境での GPU1 単独オフロードを有効化 (opt-in、既定 off) |
+| `LK_DFLY_GRAPH` / `LK_NO_DFLY_GRAPH` | DFly2 区分 CUDA Graph の有効化 (opt-in、既定 off、1 エントリ上限＋大 prefill 時に自動退避) / 無効化 |
+| `LK_NO_SUFFIX_DRAFT` / `LK_HOST_SAMPLE` | 3-gram `SuffixDrafter` を無効化 (`--no-suffix-draft`) / GPU バッチサンプラを CPU 参照へ切替 |
 | `LK_RPW` / `LK_WARPS` | GEMV の rows-per-warp / warp 数の手動指定 |
 | `LK_CPU_THREADS` | CPU エキスパートティアのスレッド上限 |
 | `LK_NO_PEER` / `LK_PEER_SLOTS` / `LK_PEER_DIRECT` | 2 GPU の compute peer を無効 / スロット上限 / バルクコピーせず直接読み (docs/p2p.md) |
 | `LK_FREEZE_TIER` | エキスパートティアの非同期充填を止める (再現性) |
 | `LK_ROUTE_TAIL_SKIP` / `LK_ROUTE_PRIOR` | 損失的 decode ルーティング (`--route-tail-skip` / `--route-prior` と同じ) |
-| `LK_SPEC_MAX_BATCH` / `LK_SPEC_FIXED_K` / `LK_SPEC_CONF_THRESH` / `LK_SPEC_TIMING` | 投機的デコードのバッチ上限 / 固定 k / 信頼度閾値 (既定 0.25) / ラウンド計測 |
+| `LK_SPEC_MAX_BATCH` / `LK_SPEC_FIXED_K` / `LK_SPEC_CONF_THRESH` / `LK_SPEC_TIMING` / `LK_NO_MIXED_SPEC` | 投機的デコードのバッチ上限 (既定 8、`B = 5..8` は適応 `k = 1..2`) / 固定 k / 信頼度閾値 (既定 0.25) / ラウンド計測 / decode+prefill 混在ステップでの DFly2 投機を無効化 |
 | `LK_HY4_PROFILE` / `LK_DFLY_PROFILE` | Hy4 / DFly2 の演算プロファイル出力 |
 | `LK_TRACE_DIR` / `LK_TRACE_STEPS` | `verify cross` で両バックエンドの op 列をファイルに記録 (`models/inspect/cmp_trace.py` で比較) |
 | `RUST_LOG` | tracing のフィルタ (既定 `info`) |
@@ -176,6 +192,7 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | 逆量子化 (ggml 照合対象) | [crates/gguf/src/dequant.rs](crates/gguf/src/dequant.rs) |
 | モデル登録 | [crates/models/src/lib.rs](crates/models/src/lib.rs) (`register_all`) |
 | HTTP / SSE | [crates/server/src/http.rs](crates/server/src/http.rs), [engine_thread.rs](crates/server/src/engine_thread.rs) |
+| 思考 / ツール呼び出しの増分パース | [crates/server/src/output_parser.rs](crates/server/src/output_parser.rs) (dialect は `llm-tokenizer` の `chat_dialect()`) |
 | 検証ハーネスの本体関数 | [crates/verify/src/lib.rs](crates/verify/src/lib.rs) (`compare_logits`, `low_latency_logits`, `throughput_logits`) |
 | オラクル C / Python | `tools/oracle/`、`./target/release/verify build-oracle` |
 | 自己改善ループ | `tools/self-improve/self_improve.py` |
@@ -205,8 +222,8 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 
 1. Prefill 特化 FlashAttention タイルカーネル (課題②③の性能要件)。
 2. Overlap Scheduler の placeholder 先読み (vLLM AsyncScheduler 相当)。
-3. NVFP4 checkpoint (RadixArk) の直接ロード — Basalt と同じ帯域に届く最終形。
-4. HF Safetensors ローダ、`SupportsVision` の実モデル、HiCache 階層 KV、Qwen4 in-file MTP の実ドラフト。
-5. `bench` への 3 プロンプトセット (会話 / 文章 / 構造化) 追加 (Basalt と同じ土俵で比較するため)。
+3. NVFP4 checkpoint + 外部 DFlash2 (RadixArk) の直接ロード — Basalt と同じ NVFP4 帯域に届く最終形。
+4. HF Safetensors ローダ、`SupportsVision` の実モデル、HiCache 階層 KV。
+5. `bench` への 3 プロンプトセット (会話 / 文章 / 構造化) の組み込みプリセット追加 (`--prompt-text` は実装済み)。
 
 詳細は [docs/review/REVIEW.md](docs/review/REVIEW.md) §3・§5、[docs/perf.md](docs/perf.md) §3、[docs/hy4-flash.md](docs/hy4-flash.md) §7。

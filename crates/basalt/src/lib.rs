@@ -445,7 +445,7 @@ impl Pack {
         let end = at + bytes as usize;
         if end > (sec.offset + sec.bytes) as usize {
             return Err(EngineError::Format(format!(
-                "tensor {name}: [{{offset}}, +{bytes}) leaves section {section}"
+                "tensor {name}: [{offset}, +{bytes}) leaves section {section}"
             )));
         }
         self.file
@@ -530,12 +530,11 @@ impl Pack {
         let e = self.engram.as_ref().ok_or_else(|| {
             EngineError::UnsupportedArchitecture("the pack has no Engram table".into())
         })?;
-        let sec = self
-            .file
-            .section(&e.section)
-            .ok_or_else(|| EngineError::Format(format!("no {} section", e.section)))?;
-        let base = sec.offset as usize;
-        let bytes = self.file.section_bytes(&e.section)?;
+        let bytes: &[u8] = if let Some(ram) = self.engram_ram.as_ref() {
+            ram.as_ref()
+        } else {
+            self.file.section_bytes(&e.section)?
+        };
         let mut out = vec![0u8; rows.len() * e.row_bytes];
         for (i, &r) in rows.iter().enumerate() {
             if r as u64 >= e.rows {
@@ -548,7 +547,6 @@ impl Pack {
             out[i * e.row_bytes..(i + 1) * e.row_bytes]
                 .copy_from_slice(&bytes[at..at + e.row_bytes]);
         }
-        let _ = base;
         Ok(out)
     }
 

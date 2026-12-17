@@ -11,15 +11,9 @@ use engine_core::{
 
 use crate::file::{GgufFile, GgufValue};
 
-/// Read the `qwen4exp` hyper-parameters.
-///
-/// QSA sparse attention (`attention.compress_ratios` with a nonzero entry)
-/// is accepted and recorded as `qsa_top_k`: the engine runs those layers
-/// densely, which the reference also does while every sequence has at most
-/// `top_k` attention cells (every pool is then selected). Longer sequences
-/// are refused at forward time. A nonzero ratio without a budget is a format
-/// error.
-fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> {
+/// Read the `qwen4exp` hyper-parameters across all GGUF shards.
+fn read_qwen4_config(shards: &[GgufFile], num_layers: usize) -> Result<Qwen4Config> {
+    let file = &shards[0];
     let ak = |name: &str| file.arch_key(name);
     let u = |name: &str| -> Result<usize> {
         ak(name)
@@ -34,7 +28,14 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
             .unwrap_or_default()
     };
     let compress: Vec<u64> = u64s("attention.compress_ratios");
-    let qsa_top_k = if compress.iter().any(|&c| c > 0) {
+    let qsa_compress_ratios: Vec<usize> = compress.iter().map(|&c| c as usize).collect();
+    let qsa_idx_heads = ak("attention.indexer.head_count")
+        .and_then(GgufValue::as_u64)
+        .unwrap_or(0) as usize;
+    let qsa_idx_dim = ak("attention.indexer.key_length")
+        .and_then(GgufValue::as_u64)
+        .unwrap_or(0) as usize;
+    let qsa_top_k = if qsa_compress_ratios.iter().any(|&c| c > 0) {
         let top_k = ak("attention.indexer.top_k")
             .and_then(GgufValue::as_u64)
             .ok_or_else(|| {
@@ -46,6 +47,18 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
             return Err(EngineError::Format(
                 "qwen4exp: attention.indexer.top_k must be nonzero for sparse attention".into(),
             ));
+        }
+        if qsa_idx_heads == 0 || qsa_idx_dim == 0 {
+            return Err(EngineError::Format(
+                "qwen4exp: sparse attention requires nonzero attention.indexer.head_count and key_length".into(),
+            ));
+        }
+        for &r in &qsa_compress_ratios {
+            if r == 1 || (r > 1 && !top_k.is_multiple_of(r)) {
+                return Err(EngineError::Format(format!(
+                    "qwen4exp: invalid QSA compress_ratio {r} for top_k {top_k}"
+                )));
+            }
         }
         Some(top_k)
     } else {
@@ -71,9 +84,9 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
     let nextn = ak("nextn_predict_layers")
         .and_then(GgufValue::as_u64)
         .unwrap_or(0) as usize;
-    let n_all = file
-        .tensors
+    let n_all = shards
         .iter()
+        .flat_map(|s| &s.tensors)
         .filter(|t| t.name.starts_with("blk."))
         .filter_map(|t| t.name[4..].split('.').next())
         .filter_map(|d| d.parse::<usize>().ok())
@@ -125,19 +138,35 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
         ple,
         mtp_block,
         qsa_top_k,
+        qsa_compress_ratios,
+        qsa_idx_heads,
+        qsa_idx_dim,
     })
 }
 
-/// Tensors of blocks beyond the trunk (the qwen4exp MTP block): the trunk
-/// never reads them, so they are not uploaded.
+/// Tensors of blocks beyond the trunk (the qwen4exp MTP block): loaded when
+/// `qwen4.mtp_block` is set (unless `LK_NO_MTP=1`); any blocks beyond the
+/// single MTP layer are skipped, as are unused indexer weights on the MTP block
+/// (which runs dense attention over a compact local ring).
 fn is_trunk_excluded(name: &str, cfg: &EngineConfig) -> bool {
-    if cfg.model.qwen4.is_none() {
+    let Some(q4) = cfg.model.qwen4.as_ref() else {
         return false;
+    };
+    let load_mtp = q4.mtp_block && std::env::var_os("LK_NO_MTP").is_none();
+    let limit = cfg.model.num_layers + usize::from(load_mtp);
+    let Some(rest) = name.strip_prefix("blk.") else {
+        return false;
+    };
+    let Some((layer_s, tail)) = rest.split_once('.') else {
+        return false;
+    };
+    let Ok(l) = layer_s.parse::<usize>() else {
+        return false;
+    };
+    if l >= limit {
+        return true;
     }
-    name.strip_prefix("blk.")
-        .and_then(|r| r.split('.').next())
-        .and_then(|l| l.parse::<usize>().ok())
-        .is_some_and(|l| l >= cfg.model.num_layers)
+    load_mtp && l == cfg.model.num_layers && tail.starts_with("indexer.")
 }
 
 /// Trunk layer count of a `qwen4exp` file: `block_count` counts the in-file
@@ -185,8 +214,9 @@ fn split_qwen4_tensor(
     let Ok(layer) = layer_s.parse::<usize>() else {
         return Ok(None);
     };
-    if layer >= cfg.model.num_layers {
-        return Ok(None); // handled by the caller: MTP block tensors are not loaded
+    let max_layer = cfg.model.num_layers + usize::from(q4.mtp_block);
+    if layer >= max_layer {
+        return Ok(None);
     }
     let lp = format!("model.layers.{layer}");
     // Some converters write `ple_conv1d` as 3-D `[kernel, 1, hc_dim]` in
@@ -330,8 +360,16 @@ pub struct GgufModelInfo {
     pub num_expert_tensors_split: usize,
 }
 
-/// Read the model hyper-parameters of a GGUF file.
+/// Read the model hyper-parameters of a single GGUF file.
 pub fn read_model_config(file: &GgufFile) -> Result<ModelConfig> {
+    read_model_config_shards(std::slice::from_ref(file))
+}
+
+/// Read the model hyper-parameters across all shards of a (possibly split) GGUF.
+pub fn read_model_config_shards(shards: &[GgufFile]) -> Result<ModelConfig> {
+    let file = shards
+        .first()
+        .ok_or_else(|| EngineError::Format("empty GGUF shard list".into()))?;
     let arch = file
         .arch()
         .ok_or_else(|| EngineError::Format("missing general.architecture".into()))?
@@ -403,11 +441,13 @@ pub fn read_model_config(file: &GgufFile) -> Result<ModelConfig> {
     // Qwen4 (`qwen4exp`): hyper-connections, hybrid linear/full attention,
     // PLE n-gram embeddings, optional in-file MTP block.
     let qwen4 = if arch == "qwen4exp" {
-        Some(read_qwen4_config(file, num_layers)?)
+        Some(read_qwen4_config(shards, num_layers)?)
     } else {
         None
     };
-    let has_output = file.tensor("output").is_some();
+    let has_output = shards
+        .iter()
+        .any(|s| s.tensor("output.weight").is_some() || s.tensor("output").is_some());
     // HF `norm_topk_prob`: false for Qwen2-MoE, true for the rest; an explicit
     // `{arch}.expert_weights_norm` key wins when present.
     let normalize_expert_weights = ak("expert_weights_norm")
@@ -597,6 +637,16 @@ pub fn map_tensor_name(arch: &str, gguf_name: &str, num_experts: usize) -> Optio
             "ple_norm_query" => Some(MappedTensor::Simple(format!("{p}.ple.norm_query"))),
             "ple_norm_conv" => Some(MappedTensor::Simple(format!("{p}.ple.norm_conv"))),
             "ple_conv1d" => Some(MappedTensor::Simple(format!("{p}.ple.conv1d"))),
+            "indexer.q_proj" => name("self_attn.indexer.q_proj"),
+            "indexer.k_proj" => name("self_attn.indexer.k_proj"),
+            "indexer.q_norm" => name("self_attn.indexer.q_norm"),
+            "indexer.k_norm" => name("self_attn.indexer.k_norm"),
+            "nextn.eh_proj" => name("nextn.eh_proj"),
+            "nextn.enorm" => name("nextn.enorm"),
+            "nextn.hnorm" => name("nextn.hnorm"),
+            "nextn.hc_head_norm" => name("nextn.hc_head.norm"),
+            "nextn.hc_head_down" => name("nextn.hc_head.down"),
+            "nextn.hc_head_up" => name("nextn.hc_head.up"),
             _ => None,
         };
     }
@@ -639,14 +689,14 @@ impl GgufLoader {
     pub fn inspect(&self) -> Result<GgufModelInfo> {
         let shards = crate::file::open_shards(&self.path)?;
         let file = &shards[0];
-        let model = read_model_config(file)?;
+        let model = read_model_config_shards(&shards)?;
         let arch = model.architecture.clone();
         if arch == crate::hy4::ARCH {
-            return inspect_hy4(file);
+            return inspect_hy4(&self.path, &shards);
         }
         let scheduler = default_scheduler_config(&model);
         let mut config = EngineConfig::new(model, scheduler);
-        config.kv_cache_dtype = "f32".into();
+        config.kv_cache_dtype = "auto".into();
         let tokenizer = read_tokenizer_meta(file);
         let mut weights = HashMap::new();
         let mut split = 0usize;
@@ -793,31 +843,34 @@ fn _weight_data_shape(w: &WeightData) -> Vec<usize> {
     w.shape.clone()
 }
 
-/// `inspect` for a `hy_v4_flash` file: the configuration and the weight
-/// names (every tensor maps 1:1 or per head / per expert).
-fn inspect_hy4(file: &GgufFile) -> Result<GgufModelInfo> {
+/// `inspect` for a `hy_v4_flash` file (single or multi-shard): the configuration
+/// and the weight names across all shards.
+fn inspect_hy4(passed_path: &Path, shards: &[GgufFile]) -> Result<GgufModelInfo> {
+    let file = &shards[0];
     let config = crate::hy4::read_config(file)?;
     let tokenizer = read_tokenizer_meta(file);
     let mut weights = HashMap::new();
     let mut split = 0usize;
-    for t in &file.tensors {
-        let qt = t.quant_type().ok_or_else(|| {
-            EngineError::Format(format!(
-                "{}: unsupported tensor type {}",
-                t.name,
-                t.ggml_type.name()
-            ))
-        })?;
-        for (name, _) in crate::hy4::weight_names(t, &config.model)? {
-            weights.insert(name, (t.name.clone(), qt));
-        }
-        if t.name.ends_with("_exps.weight") {
-            split += 1;
+    for shard in shards {
+        for t in &shard.tensors {
+            let qt = t.quant_type().ok_or_else(|| {
+                EngineError::Format(format!(
+                    "{}: unsupported tensor type {}",
+                    t.name,
+                    t.ggml_type.name()
+                ))
+            })?;
+            for (name, _) in crate::hy4::weight_names(t, &config.model)? {
+                weights.insert(name, (t.name.clone(), qt));
+            }
+            if t.name.ends_with("_exps.weight") {
+                split += 1;
+            }
         }
     }
     Ok(GgufModelInfo {
-        path: file.path.clone(),
-        shard_paths: vec![file.path.clone()],
+        path: passed_path.to_path_buf(),
+        shard_paths: shards.iter().map(|s| s.path.clone()).collect(),
         arch: crate::hy4::ARCH.to_string(),
         config,
         tokenizer,

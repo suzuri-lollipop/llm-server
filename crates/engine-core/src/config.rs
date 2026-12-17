@@ -193,10 +193,13 @@ pub struct Qwen4Config {
     pub mtp_block: bool,
     /// QSA sparse attention: the per-token selection budget (`attention.
     /// indexer.top_k`) when any `attention.compress_ratios` entry is nonzero.
-    /// The engine runs those layers densely, which is exact while every
-    /// sequence has at most `qsa_top_k` attention cells; longer sequences
-    /// are refused.
     pub qsa_top_k: Option<usize>,
+    /// Per-layer QSA pool size (`attention.compress_ratios`, `0` = dense).
+    pub qsa_compress_ratios: Vec<usize>,
+    /// QSA indexer query heads (`attention.indexer.head_count`).
+    pub qsa_idx_heads: usize,
+    /// QSA indexer key/query head width (`attention.indexer.key_length`).
+    pub qsa_idx_dim: usize,
 }
 
 /// PLE ("per-layer embedding") n-gram hash embeddings.
@@ -234,6 +237,11 @@ impl Qwen4Config {
             .as_ref()
             .map(|p| (p.ngram_size - 1) * p.heads_per_ngram)
             .unwrap_or(0)
+    }
+
+    /// QSA pooling factor (`compress_ratios[layer]`), or `0` for dense attention.
+    pub fn qsa_compress(&self, layer: usize) -> usize {
+        self.qsa_compress_ratios.get(layer).copied().unwrap_or(0)
     }
 }
 
@@ -363,14 +371,14 @@ impl EngramConfig {
         (self.ngram_size - 1) * self.heads_per_ngram
     }
 
-    /// Row ids of the `ngram_size - 1` hashed n-grams ending at `token`,
-    /// whose `ngram_size - 1` predecessors are `prev` (oldest first, padded
-    /// with the pad id when the history is short). `None` for a token that
-    /// cannot be hashed (an image position).
-    pub fn hash(&self, module: usize, token: u32, prev: &[u32]) -> (Vec<u32>, bool) {
+    /// Write the `num_heads()` hashed n-gram row ids ending at `token` into
+    /// `out_rows[..num_heads()]` with zero heap allocations, returning `true`
+    /// when `token` is hashable (non-image token).
+    pub fn hash_into(&self, module: usize, token: u32, prev: &[u32], out_rows: &mut [u32]) -> bool {
         let n_gram = self.ngram_size;
         let n_head = self.heads_per_ngram;
         let cols = self.num_heads();
+        debug_assert!(out_rows.len() >= cols);
         let mult = &self.layer_multipliers[module * n_gram..(module + 1) * n_gram];
         let offs = &self.head_offsets[module * cols..(module + 1) * cols];
         let sizes = &self.head_vocab_sizes[module * cols..(module + 1) * cols];
@@ -382,7 +390,14 @@ impl EngramConfig {
                 .filter(|&c| c >= 0)
         };
         let pad = cid(self.pad_token_id).unwrap_or(0) as u64;
-        let mut toks = vec![0u64; n_gram];
+        let mut stack_toks = [0u64; 16];
+        let mut heap_toks: Vec<u64> = Vec::new();
+        let toks: &mut [u64] = if n_gram <= stack_toks.len() {
+            &mut stack_toks[..n_gram]
+        } else {
+            heap_toks.resize(n_gram, 0);
+            &mut heap_toks[..n_gram]
+        };
         let valid = match cid(token) {
             Some(c) => {
                 toks[0] = c as u64;
@@ -402,15 +417,24 @@ impl EngramConfig {
                 cid(prev[idx as usize]).map(|c| c as u64).unwrap_or(pad)
             };
         }
-        let mut rows = Vec::with_capacity(cols);
         let mut rolling = toks[0].wrapping_mul(mult[0]);
         for o in 1..n_gram {
             rolling ^= toks[o].wrapping_mul(mult[o]);
             for h in 0..n_head {
                 let col = (o - 1) * n_head + h;
-                rows.push((rolling % sizes[col] + offs[col]) as u32);
+                out_rows[col] = (rolling % sizes[col] + offs[col]) as u32;
             }
         }
+        valid
+    }
+
+    /// Row ids of the `ngram_size - 1` hashed n-grams ending at `token`,
+    /// whose `ngram_size - 1` predecessors are `prev` (oldest first, padded
+    /// with the pad id when the history is short). `false` for a token that
+    /// cannot be hashed (an image position).
+    pub fn hash(&self, module: usize, token: u32, prev: &[u32]) -> (Vec<u32>, bool) {
+        let mut rows = vec![0u32; self.num_heads()];
+        let valid = self.hash_into(module, token, prev, &mut rows);
         (rows, valid)
     }
 }
@@ -502,6 +526,16 @@ pub struct SchedulerConfig {
     pub max_prefill_tokens: usize,
     /// Upper bound of prompt tokens scheduled for one request in one step.
     pub per_request_chunk_cap: usize,
+    /// Maximum prefill tokens piggybacked onto a step that already has active
+    /// decoding sequences (`0` = no extra cap beyond `max_prefill_tokens`).
+    /// Standalone prefill steps still use the full `max_prefill_tokens` /
+    /// `per_request_chunk_cap` budgets.
+    pub decode_prefill_tokens: usize,
+    /// While active decode sequences are running, piggyback prefill chunks once
+    /// every `decode_prefill_interval` steps (`1` = every step; `>= 2` reserves
+    /// intervening steps for decode-only execution so speculative drafting and
+    /// decode tail-skip stay active).
+    pub decode_prefill_interval: usize,
     pub max_num_seqs: usize,
     /// Tokens per KV block (page).
     pub block_size: usize,
@@ -519,6 +553,8 @@ impl SchedulerConfig {
             max_num_batched_tokens: 4096,
             max_prefill_tokens: 3072,
             per_request_chunk_cap: 1024,
+            decode_prefill_tokens: 256,
+            decode_prefill_interval: 1,
             max_num_seqs: 32,
             block_size: 16,
             num_kv_blocks: 1024,
@@ -551,7 +587,7 @@ impl EngineConfig {
             model,
             scheduler,
             layer_quant_policy: HashMap::new(),
-            kv_cache_dtype: "f32".to_string(),
+            kv_cache_dtype: "auto".to_string(),
         }
     }
 
@@ -684,6 +720,47 @@ mod hy4_tests {
         let (rows, _) = e.hash(0, 4, &[9]);
         let r1 = (4u64 * 3) ^ (9 * 5);
         assert_eq!(rows[0], (r1 % 1000 + 10) as u32);
+    }
+}
+
+/// Numeric storage format for the paged KV cache.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum KvDtype {
+    /// Backend default (FP32 for standard attention, FP16 for MLA unless overridden
+    /// via `LK_KV_DTYPE` / `LK_KV_F32`).
+    #[default]
+    Auto,
+    /// Full-precision FP32 KV cache (exact reference).
+    F32,
+    /// Half-precision FP16 KV cache.
+    F16,
+    /// Grouped-64 symmetric INT8 KV cache (+ FP16 RoPE tail for MLA).
+    Int8,
+}
+
+impl KvDtype {
+    /// Parse a CLI or config string (`"auto"`, `"f32"`, `"f16"`, `"int8"`).
+    pub fn parse(s: &str) -> crate::Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "f32" | "fp32" | "float32" => Ok(Self::F32),
+            "f16" | "fp16" | "float16" => Ok(Self::F16),
+            "int8" | "i8" | "q8" | "q8_0" => Ok(Self::Int8),
+            other => Err(crate::EngineError::InvalidArgument(format!(
+                "unsupported kv cache dtype '{other}' (expected auto, f32, f16, or int8)"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for KvDtype {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::F32 => f.write_str("f32"),
+            Self::F16 => f.write_str("f16"),
+            Self::Int8 => f.write_str("int8"),
+        }
     }
 }
 

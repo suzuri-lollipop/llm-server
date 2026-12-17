@@ -4,7 +4,7 @@
 //! recurrent state, multi-token prediction - is an optional trait that a model
 //! implements on top, so new capabilities never widen the base signature.
 
-use crate::backend::{ComputeBackend, ForwardContext};
+use crate::backend::{ComputeBackend, ForwardContext, SparseSelectionDevice};
 use crate::config::ModelConfig;
 use crate::tensor::TensorHandle;
 use crate::Result;
@@ -47,6 +47,30 @@ pub trait CausalLM: Send + Sync {
         true
     }
 
+    /// True when the model keeps recurrent state (DeltaNet / SSM / PLE conv)
+    /// that cannot be arbitrarily resumed from a paged KV prefix cache.
+    fn has_recurrent_state(&self) -> bool {
+        (0..self.num_layers()).any(|l| !self.layer_needs_kv_cache(l))
+    }
+
+    /// Sliding-window capacity (in tokens) for layer `layer`, or `0` when the
+    /// layer retains full context. Backends use this to size SWA layers as
+    /// compact per-sequence ring buffers instead of full-context page pools.
+    fn layer_kv_window(&self, _layer: usize) -> usize {
+        0
+    }
+
+    /// Pre-allocate any auxiliary paged KV caches required by the model (such as
+    /// Hy4 sparse-attention indexer pools) alongside the main attention KV cache.
+    fn allocate_aux_kv_caches(
+        &self,
+        _backend: &dyn ComputeBackend,
+        _num_blocks: usize,
+        _block_size: usize,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn num_layers(&self) -> usize {
         self.config().num_layers
     }
@@ -69,6 +93,46 @@ pub trait CausalLM: Send + Sync {
         0
     }
 
+    /// Extra KV cache layer prefixes beyond `0..num_layers()` that engines must
+    /// allocate when present (e.g., Qwen4's in-file MTP block `blk.40`).
+    fn extra_kv_cache_layers(&self, _backend: &dyn ComputeBackend) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// True when the model has a checkpoint-native in-file MTP drafter loaded
+    /// (e.g., Qwen4 `blk.40`) that maintains its own KV cache and drafts
+    /// autoregressively from trunk residuals.
+    fn supports_mtp(&self, _backend: &dyn ComputeBackend) -> bool {
+        false
+    }
+
+    /// Maximum number of autoregressive MTP draft tokens per round (0 if unsupported).
+    fn mtp_max_draft_tokens(&self) -> usize {
+        0
+    }
+
+    /// Run the in-file MTP block to sync KV for `sync_tokens` + `sync_hiddens`
+    /// (and optionally draft up to `max_k` tokens starting from `seed_token` +
+    /// `seed_hidden` at `start_pos + sync_tokens.len()`).
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_sync_and_draft(
+        &self,
+        _backend: &dyn ComputeBackend,
+        _request_id: u64,
+        _sync_tokens: &[u32],
+        _sync_hiddens: Option<&TensorHandle>,
+        _seed_token: Option<u32>,
+        _seed_hidden: Option<&TensorHandle>,
+        _start_pos: u32,
+        _block_table: &[i32],
+        _block_size: usize,
+        _max_k: usize,
+    ) -> Result<Vec<u32>> {
+        Err(crate::EngineError::UnsupportedArchitecture(
+            "this model does not support in-file MTP drafting".into(),
+        ))
+    }
+
     /// Forward pass returning logits, post-final-norm hidden states, and target
     /// sparse selections for `logit_rows` (indices into the flattened batch).
     /// Used for DFly2 speculative decoding (both prefill-end export and
@@ -83,6 +147,19 @@ pub trait CausalLM: Send + Sync {
         Err(crate::EngineError::UnsupportedArchitecture(
             "this model does not support export/verify forward".into(),
         ))
+    }
+
+    /// Greedy-only variant of [`CausalLM::forward_export`]: may skip full
+    /// vocabulary logit materialization when the backend provides an exact
+    /// device argmax screening kernel (`argmax_linear_device`).
+    fn forward_export_greedy(
+        &self,
+        input_ids: &[u32],
+        positions: &[u32],
+        ctx: &ForwardContext,
+        logit_rows: &[u32],
+    ) -> Result<VerifyForwardOutput> {
+        self.forward_export(input_ids, positions, ctx, logit_rows)
     }
 
     /// Run one DFly2 block draft pass for a batch of `B = seeds.len()` decoding
@@ -111,6 +188,41 @@ pub trait CausalLM: Send + Sync {
             "this model does not support DFly2 drafting".into(),
         ))
     }
+
+    /// Zero-sync variant of [`Self::draft_dfly2`] accepting device-resident
+    /// sparse selections per DFly2 target index layer (`[layer][b] = Some((handle, row))`).
+    #[allow(clippy::too_many_arguments)]
+    fn draft_dfly2_device(
+        &self,
+        backend: &dyn ComputeBackend,
+        seeds: &[u32],
+        positions: &[u32],
+        target_hidden: &TensorHandle,
+        prefix_lens: &[i32],
+        block_tables: &[i32],
+        max_blocks_per_seq: usize,
+        block_size: usize,
+        target_selections: &[Vec<Vec<i32>>],
+        _target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
+        max_k: usize,
+        conf_threshold: f32,
+        early_stop: Option<DraftEarlyStop<'_>>,
+    ) -> Result<DraftProposal> {
+        self.draft_dfly2(
+            backend,
+            seeds,
+            positions,
+            target_hidden,
+            prefix_lens,
+            block_tables,
+            max_blocks_per_seq,
+            block_size,
+            target_selections,
+            max_k,
+            conf_threshold,
+            early_stop,
+        )
+    }
 }
 
 /// Optional per-step early-stop predicate for single-stream DFly2 drafting:
@@ -128,6 +240,15 @@ pub struct VerifyForwardOutput {
     /// Per DFly2 target index layer, per requested row: selected physical KV slots
     /// (empty inner `Vec` means dense: attend all prefix positions `0..=pos`).
     pub target_selections: Vec<Vec<Vec<i32>>>,
+    /// Zero-sync device-resident counterpart to `target_selections`:
+    /// `[layer][row] = Some((device_handle, row_idx_in_handle))`.
+    pub target_selections_device: Vec<Vec<Option<(SparseSelectionDevice, usize)>>>,
+    /// Optional full-batch trunk pre-head hidden states `[T, hc * hidden]` for
+    /// in-file MTP KV synchronization during prefill (when `logit_rows.len() < T`).
+    pub mtp_all_hidden: Option<TensorHandle>,
+    /// Optional device-side exact greedy argmax keys from `argmax_linear_device`
+    /// (skips full `[rows, vocab]` logit projection during greedy verify).
+    pub greedy_argmax_keys: Option<TensorHandle>,
 }
 
 /// Draft tokens and confidence scores produced by one DFly2 block pass.

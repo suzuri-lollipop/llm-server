@@ -6,42 +6,58 @@
 //! which is what makes the backend usable as the *reference* in the logit
 //! equivalence tests.
 
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
-/// Dot product `a . b` with runtime AVX2/FMA dispatch.
+/// Dot product `a . b` with runtime C/ASM AVX2+FMA (4-acc) and Rust AVX2 dispatch.
 pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
+    #[cfg(target_arch = "x86_64")]
+    if n >= 256 && kernels_c::c_kernels_enabled() {
+        // SAFETY: `c_kernels_enabled()` checks AVX2+FMA via CPUID.
+        return unsafe { kernels_c::dot_f32_avx2(a, b) };
+    }
+    #[cfg(target_arch = "x86_64")]
     if n >= 8 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
         // SAFETY: feature checked above; slices are valid for n elements.
-        unsafe { dot_avx2(a, b) }
-    } else {
-        dot_scalar(a, b)
+        return unsafe { dot_avx2(a, b) };
     }
+    dot_scalar(a, b)
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
-    let n = a.len() / 8 * 8;
-    let mut acc = _mm256_setzero_ps();
+    let len = a.len();
+    let mut acc0 = _mm256_setzero_ps();
+    let mut acc1 = _mm256_setzero_ps();
     let mut i = 0;
-    while i < n {
+    while i + 16 <= len {
+        let x0 = _mm256_loadu_ps(a.as_ptr().add(i));
+        let y0 = _mm256_loadu_ps(b.as_ptr().add(i));
+        let x1 = _mm256_loadu_ps(a.as_ptr().add(i + 8));
+        let y1 = _mm256_loadu_ps(b.as_ptr().add(i + 8));
+        acc0 = _mm256_fmadd_ps(x0, y0, acc0);
+        acc1 = _mm256_fmadd_ps(x1, y1, acc1);
+        i += 16;
+    }
+    if i + 8 <= len {
         let x = _mm256_loadu_ps(a.as_ptr().add(i));
         let y = _mm256_loadu_ps(b.as_ptr().add(i));
-        acc = _mm256_fmadd_ps(x, y, acc);
+        acc0 = _mm256_fmadd_ps(x, y, acc0);
         i += 8;
     }
-    // scalar tail (< 8 elements), accumulated in a fixed order
-    let mut j = n;
+    let acc = _mm256_add_ps(acc0, acc1);
     let mut lo = _mm256_castps256_ps128(acc);
     let hi = _mm256_extractf128_ps(acc, 1);
     lo = _mm_add_ps(lo, hi);
     let mut sums = _mm_hadd_ps(lo, lo);
     sums = _mm_hadd_ps(sums, sums);
     let mut sum = _mm_cvtss_f32(sums);
-    while j < a.len() {
-        sum += *a.get_unchecked(j) * *b.get_unchecked(j);
-        j += 1;
+    while i < len {
+        sum += *a.get_unchecked(i) * *b.get_unchecked(i);
+        i += 1;
     }
     sum
 }

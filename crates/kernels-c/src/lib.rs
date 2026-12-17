@@ -5,10 +5,42 @@
 //! callers dispatch on [`has_kernel`] (runtime CPUID + type support) with the
 //! pure Rust path as the fallback.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use engine_core::QuantType;
 
+static FORCE_DISABLE: AtomicBool = AtomicBool::new(false);
+
+/// Globally disable all C/AVX2/ASM kernels (used by `--no-c-kernels`).
+pub fn set_c_kernels_disabled(disabled: bool) {
+    FORCE_DISABLE.store(disabled, Ordering::Release);
+}
+
+/// True when C/AVX2/ASM kernels are both supported on this CPU and enabled
+/// (not disabled via [`set_c_kernels_disabled`] or `LK_NO_C_KERNELS=1`).
+pub fn c_kernels_enabled() -> bool {
+    if FORCE_DISABLE.load(Ordering::Acquire) {
+        return false;
+    }
+    static ENV_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENV_DISABLED.get_or_init(|| std::env::var_os("LK_NO_C_KERNELS").is_some()) {
+        return false;
+    }
+    cpu_supported()
+}
+
+#[cfg(target_arch = "x86_64")]
 extern "C" {
     fn lk_cpu_has_avx2() -> i32;
+    fn lk_dot_f32_avx2(a: *const f32, b: *const f32, n: i32) -> f32;
+    fn lk_gather_e4m3_rows(src: *const u8, ids: *const u32, n_rows: i32, cols: i32, dst: *mut f32);
+    fn lk_f32_reduce_add_strided(
+        dst: *mut f32,
+        base: *const f32,
+        worker_stride: usize,
+        n_workers: i32,
+        len: i32,
+    );
     fn lk_gemv_q8_0(src: *const u8, x: *const f32, k: i32) -> f32;
     fn lk_gemv_q4_0(src: *const u8, x: *const f32, k: i32) -> f32;
     fn lk_gemv_q4_k(src: *const u8, x: *const f32, k: i32) -> f32;
@@ -82,9 +114,52 @@ fn cpu_supported() -> bool {
     false
 }
 
-/// True when a C/AVX2 kernel exists for `dtype` on this CPU.
+/// True when a C/AVX2/ASM kernel exists for `dtype` on this CPU and is enabled.
 pub fn has_kernel(dtype: QuantType) -> bool {
-    cpu_supported() && matches!(dtype, QuantType::Q8_0 | QuantType::Q4_0 | QuantType::Q4K)
+    c_kernels_enabled() && matches!(dtype, QuantType::Q8_0 | QuantType::Q4_0 | QuantType::Q4K)
+}
+
+/// FP32 dot product via x86_64 AVX2+FMA 4-accumulator inline assembly.
+///
+/// # Safety
+/// Caller must ensure `c_kernels_enabled()` (AVX2+FMA available).
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn dot_f32_avx2(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    lk_dot_f32_avx2(a.as_ptr(), b.as_ptr(), n as i32)
+}
+
+/// Single-threaded OCP E4M3 -> FP32 table row gather with software prefetching.
+///
+/// # Safety
+/// Every `id` in `ids` must satisfy `(id as usize + 1) * cols <= src.len()`,
+/// `dst.len() >= ids.len() * cols`, and `c_kernels_enabled()` must hold.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn gather_e4m3_rows(src: &[u8], ids: &[u32], cols: usize, dst: &mut [f32]) {
+    debug_assert!(dst.len() >= ids.len() * cols);
+    lk_gather_e4m3_rows(
+        src.as_ptr(),
+        ids.as_ptr(),
+        ids.len() as i32,
+        cols as i32,
+        dst.as_mut_ptr(),
+    );
+}
+
+/// AVX2 4-way unrolled strided reduction across `n_workers` buffers into `dst`.
+///
+/// # Safety
+/// `dst` must hold `len` floats, `base` must hold
+/// `(n_workers - 1) * worker_stride + len` floats, and `c_kernels_enabled()` must hold.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn f32_reduce_add_strided(
+    dst: *mut f32,
+    base: *const f32,
+    worker_stride: usize,
+    n_workers: usize,
+    len: usize,
+) {
+    lk_f32_reduce_add_strided(dst, base, worker_stride, n_workers as i32, len as i32);
 }
 
 /// Dispatch table exposed for the benchmark tool.
@@ -102,14 +177,30 @@ fn check(src: &[u8], x: &[f32], bpb: usize) -> (usize, usize) {
 /// `src` must hold one packed Q8_0 row of `x.len()` weights.
 pub unsafe fn gemv_q8_0_avx2(src: &[u8], x: &[f32]) -> f32 {
     let (k, _) = check(src, x, 34);
-    lk_gemv_q8_0(src.as_ptr(), x.as_ptr(), k as i32)
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_gemv_q8_0(src.as_ptr(), x.as_ptr(), k as i32)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, x, k);
+        unreachable!("x86_64 C kernel called on non-x86_64")
+    }
 }
 
 /// # Safety
 /// `src` must hold one packed Q4_0 row of `x.len()` weights.
 pub unsafe fn gemv_q4_0_avx2(src: &[u8], x: &[f32]) -> f32 {
     let (k, _) = check(src, x, 18);
-    lk_gemv_q4_0(src.as_ptr(), x.as_ptr(), k as i32)
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_gemv_q4_0(src.as_ptr(), x.as_ptr(), k as i32)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, x, k);
+        unreachable!("x86_64 C kernel called on non-x86_64")
+    }
 }
 
 /// # Safety
@@ -117,7 +208,15 @@ pub unsafe fn gemv_q4_0_avx2(src: &[u8], x: &[f32]) -> f32 {
 pub unsafe fn gemv_q4_k_avx2(src: &[u8], x: &[f32]) -> f32 {
     let (k, _) = check(src, x, 18); // 144 bytes per 256 weights = 18 per 32
     assert_eq!(src.len(), k / 256 * 144);
-    lk_gemv_q4_k(src.as_ptr(), x.as_ptr(), k as i32)
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_gemv_q4_k(src.as_ptr(), x.as_ptr(), k as i32)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, x, k);
+        unreachable!("x86_64 C kernel called on non-x86_64")
+    }
 }
 
 #[cfg(test)]
@@ -193,10 +292,44 @@ mod tests {
     }
 }
 
-/// Dot of one NVFP4 row (`k` values, `k / 64` 36-byte blocks) with `x` (AVX2+FMA).
-///
-/// # Safety
-/// The caller guarantees AVX2+FMA (see [`has_kernel`]) and `k % 64 == 0`.
+const NVFP4_CODES: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+#[inline]
+fn ue4m3_to_f32(v: u8) -> f32 {
+    if v == 0 || v == 0x7f {
+        return 0.0;
+    }
+    let exp = (v >> 3) & 0xf;
+    let man = (v & 7) as f32;
+    let raw = if exp == 0 {
+        man * 2.0f32.powi(-9)
+    } else {
+        (1.0 + man / 8.0) * 2.0f32.powi(exp as i32 - 7)
+    };
+    raw * 0.5
+}
+
+fn gemv_nvfp4_scalar(src: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (b, blk) in src.as_chunks::<36>().0.iter().enumerate() {
+        let xb = &x[b * 64..(b + 1) * 64];
+        for s in 0..4 {
+            let d = ue4m3_to_f32(blk[s]);
+            let qs = &blk[4 + s * 8..4 + (s + 1) * 8];
+            let mut acc = 0.0f32;
+            for j in 0..8 {
+                let q = qs[j];
+                acc += NVFP4_CODES[(q & 0xf) as usize] as f32 * xb[s * 16 + j]
+                    + NVFP4_CODES[(q >> 4) as usize] as f32 * xb[s * 16 + j + 8];
+            }
+            sum += d * acc;
+        }
+    }
+    sum
+}
+
+/// Dot of one NVFP4 row (`k` values, `k / 64` 36-byte blocks) with `x` (AVX2+FMA
+/// when available and enabled, otherwise pure Rust fallback).
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn gemv_nvfp4_avx2(src: &[u8], x: &[f32]) -> f32 {
     assert!(
@@ -204,17 +337,27 @@ pub fn gemv_nvfp4_avx2(src: &[u8], x: &[f32]) -> f32 {
         "row length must be a multiple of 64"
     );
     assert_eq!(src.len(), x.len() / 64 * 36, "nvfp4 row has the wrong size");
-    unsafe { lk_gemv_nvfp4(src.as_ptr(), x.as_ptr(), x.len() as i32) }
+    #[cfg(target_arch = "x86_64")]
+    if c_kernels_enabled() {
+        return unsafe { lk_gemv_nvfp4(src.as_ptr(), x.as_ptr(), x.len() as i32) };
+    }
+    gemv_nvfp4_scalar(src, x)
 }
 
 /// Dot of one NVFP4 row through a raw pointer (the CPU expert tier reads
 /// page-locked host memory in place).
 ///
 /// # Safety
-/// `src` must hold `k / 64 * 36` readable bytes and `x` `k` floats; AVX2+FMA.
+/// `src` must hold `k / 64 * 36` readable bytes and `x` `k` floats; `k % 64 == 0`.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub unsafe fn gemv_nvfp4_ptr(src: *const u8, x: *const f32, k: usize) -> f32 {
-    lk_gemv_nvfp4(src, x, k as i32)
+    #[cfg(target_arch = "x86_64")]
+    if c_kernels_enabled() {
+        return lk_gemv_nvfp4(src, x, k as i32);
+    }
+    let src_s = std::slice::from_raw_parts(src, k / 64 * 36);
+    let x_s = std::slice::from_raw_parts(x, k);
+    gemv_nvfp4_scalar(src_s, x_s)
 }
 
 /// Batched NVFP4 gate+up+SwiGLU over row range `[row_start..row_end)` for `m`
@@ -238,20 +381,30 @@ pub unsafe fn nvfp4_gate_up_rows(
     row_end: usize,
     act_out: *mut f32,
 ) {
-    lk_nvfp4_gate_up_rows(
-        gate,
-        up,
-        s_gate,
-        s_up,
-        limit,
-        x_mat,
-        m as i32,
-        k as i32,
-        n as i32,
-        row_start as i32,
-        row_end as i32,
-        act_out,
-    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_nvfp4_gate_up_rows(
+            gate,
+            up,
+            s_gate,
+            s_up,
+            limit,
+            x_mat,
+            m as i32,
+            k as i32,
+            n as i32,
+            row_start as i32,
+            row_end as i32,
+            act_out,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (
+            gate, up, s_gate, s_up, limit, x_mat, m, k, n, row_start, row_end, act_out,
+        );
+        unreachable!("x86_64 C kernel called on non-x86_64");
+    }
 }
 
 /// Batched NVFP4 down projection + weighted accumulation over row range
@@ -275,19 +428,29 @@ pub unsafe fn nvfp4_down_rows(
     tok_idx: *const i32,
     out_acc: *mut f32,
 ) {
-    lk_nvfp4_down_rows(
-        down,
-        s_down,
-        weights,
-        act_mat,
-        m as i32,
-        n as i32,
-        hidden as i32,
-        row_start as i32,
-        row_end as i32,
-        tok_idx,
-        out_acc,
-    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_nvfp4_down_rows(
+            down,
+            s_down,
+            weights,
+            act_mat,
+            m as i32,
+            n as i32,
+            hidden as i32,
+            row_start as i32,
+            row_end as i32,
+            tok_idx,
+            out_acc,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (
+            down, s_down, weights, act_mat, m, n, hidden, row_start, row_end, tok_idx, out_acc,
+        );
+        unreachable!("x86_64 C kernel called on non-x86_64");
+    }
 }
 /// Pre-packed Q8_0 activation block size: 128 bytes per 64 floats.
 pub const NVFP4_Q8_BLOCK_BYTES: usize = 128;
@@ -298,7 +461,15 @@ pub const NVFP4_Q8_BLOCK_BYTES: usize = 128;
 /// # Safety
 /// `src` must hold `len` floats, `dst` `(len / 64) * 128` writable bytes, `len % 64 == 0`, AVX2+FMA.
 pub unsafe fn nvfp4_quant_act(src: *const f32, dst: *mut u8, len: usize) {
-    lk_nvfp4_quant_act(src, dst, len as i32);
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_nvfp4_quant_act(src, dst, len as i32);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, dst, len);
+        unreachable!("x86_64 C kernel called on non-x86_64");
+    }
 }
 
 /// Batched Q8_0-activation AVX2 NVFP4 gate+up+SwiGLU (`vpmaddubsw` + `vpmaddwd`).
@@ -323,21 +494,32 @@ pub unsafe fn nvfp4_gate_up_rows_q8(
     act_out: *mut f32,
     act_q8_out: *mut u8,
 ) {
-    lk_nvfp4_gate_up_rows_q8(
-        gate,
-        up,
-        s_gate,
-        s_up,
-        limit,
-        x_q8_ptrs,
-        m as i32,
-        k as i32,
-        n as i32,
-        row_start as i32,
-        row_end as i32,
-        act_out,
-        act_q8_out,
-    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_nvfp4_gate_up_rows_q8(
+            gate,
+            up,
+            s_gate,
+            s_up,
+            limit,
+            x_q8_ptrs,
+            m as i32,
+            k as i32,
+            n as i32,
+            row_start as i32,
+            row_end as i32,
+            act_out,
+            act_q8_out,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (
+            gate, up, s_gate, s_up, limit, x_q8_ptrs, m, k, n, row_start, row_end, act_out,
+            act_q8_out,
+        );
+        unreachable!("x86_64 C kernel called on non-x86_64");
+    }
 }
 
 /// Batched Q8_0-activation AVX2 NVFP4 down projection + weighted accumulation.
@@ -358,19 +540,29 @@ pub unsafe fn nvfp4_down_rows_q8(
     tok_idx: *const i32,
     out_acc: *mut f32,
 ) {
-    lk_nvfp4_down_rows_q8(
-        down,
-        s_down,
-        weights,
-        act_q8,
-        m as i32,
-        n as i32,
-        hidden as i32,
-        row_start as i32,
-        row_end as i32,
-        tok_idx,
-        out_acc,
-    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_nvfp4_down_rows_q8(
+            down,
+            s_down,
+            weights,
+            act_q8,
+            m as i32,
+            n as i32,
+            hidden as i32,
+            row_start as i32,
+            row_end as i32,
+            tok_idx,
+            out_acc,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (
+            down, s_down, weights, act_q8, m, n, hidden, row_start, row_end, tok_idx, out_acc,
+        );
+        unreachable!("x86_64 C kernel called on non-x86_64");
+    }
 }
 
 #[cfg(test)]
@@ -545,6 +737,116 @@ mod nvfp4_tests {
                 rel < 0.02,
                 "m={m}: Q8_0 NVFP4 diverged from FP32: max_diff={max_diff} max_ref={max_ref} rel={rel}"
             );
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn dot_f32_asm_matches_scalar() {
+        if !cpu_supported() {
+            return;
+        }
+        for n in [0usize, 1, 7, 8, 15, 31, 32, 33, 63, 64, 100, 1536, 4096] {
+            let a: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.013 - 0.5).sin()).collect();
+            let b: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.029 + 0.2).cos()).collect();
+            let expected: f32 = a.iter().zip(&b).map(|(x, y)| x * y).sum();
+            let got = unsafe { dot_f32_avx2(&a, &b) };
+            let tol = 1e-4 * expected.abs().max(1.0);
+            assert!(
+                (got - expected).abs() < tol,
+                "n={n}: got={got} expected={expected}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn gather_e4m3_matches_dequant_bit_exact() {
+        if !cpu_supported() {
+            return;
+        }
+        // Exhaustively verify all 256 byte codes plus multi-row Engram-shaped (96-col) gathers.
+        let all_bytes: Vec<u8> = (0u8..=255u8).collect();
+        let mut ref_all = vec![0.0f32; 256];
+        gguf::dequant::dequantize_into(QuantType::E4M3, &all_bytes, &mut ref_all).unwrap();
+        let mut got_all = vec![0.0f32; 256];
+        unsafe { gather_e4m3_rows(&all_bytes, &[0], 256, &mut got_all) };
+        for i in 0..256 {
+            if ref_all[i].is_nan() {
+                assert!(got_all[i].is_nan(), "code {i:#x} expected NaN");
+            } else {
+                assert_eq!(
+                    got_all[i].to_bits(),
+                    ref_all[i].to_bits(),
+                    "code {i:#x}: got {} vs ref {}",
+                    got_all[i],
+                    ref_all[i]
+                );
+            }
+        }
+        // Multi-row gather (64 rows of 96 cols = Hy4 Engram shape)
+        let cols = 96usize;
+        let table_rows = 128usize;
+        let mut table = vec![0u8; table_rows * cols];
+        let mut rng = 0x517cc1b727220a95u64;
+        for b in &mut table {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut v = (rng >> 33) as u8;
+            if (v & 0x7f) == 0x7f {
+                v = 0x38;
+            }
+            *b = v;
+        }
+        let ids: Vec<u32> = (0..64)
+            .map(|i| ((i * 37 + 11) % table_rows) as u32)
+            .collect();
+        let mut got = vec![0.0f32; ids.len() * cols];
+        unsafe { gather_e4m3_rows(&table, &ids, cols, &mut got) };
+        let mut expected = vec![0.0f32; cols];
+        for (r, &id) in ids.iter().enumerate() {
+            let off = id as usize * cols;
+            gguf::dequant::dequantize_into(QuantType::E4M3, &table[off..off + cols], &mut expected)
+                .unwrap();
+            for c in 0..cols {
+                assert_eq!(
+                    got[r * cols + c].to_bits(),
+                    expected[c].to_bits(),
+                    "row {r} col {c}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn f32_reduce_add_strided_matches_scalar() {
+        if !cpu_supported() {
+            return;
+        }
+        for n_workers in [1usize, 2, 4, 5, 7, 20] {
+            for len in [1usize, 7, 8, 15, 32, 768] {
+                let stride = len + 13;
+                let base: Vec<f32> = (0..n_workers * stride)
+                    .map(|i| ((i as f32) * 0.019 - 0.3).sin())
+                    .collect();
+                let mut got = vec![0.0f32; len];
+                unsafe {
+                    f32_reduce_add_strided(got.as_mut_ptr(), base.as_ptr(), stride, n_workers, len);
+                }
+                for c in 0..len {
+                    let mut exp = 0.0f32;
+                    for w in 0..n_workers {
+                        exp += base[w * stride + c];
+                    }
+                    assert!(
+                        (got[c] - exp).abs() < 1e-5 * exp.abs().max(1.0),
+                        "w={n_workers} len={len} c={c}: got={} exp={exp}",
+                        got[c]
+                    );
+                }
+            }
         }
     }
 }
