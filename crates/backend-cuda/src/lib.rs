@@ -664,9 +664,28 @@ impl CudaBackend {
                         KvStorage::F32
                     }
                 }
+                engine_core::KvDtype::Fp8 => {
+                    if head_dim == 576 {
+                        KvStorage::MlaFp8 {
+                            kv_lora: 512,
+                            rope: 64,
+                        }
+                    } else if head_dim > 64 && (head_dim - 64).is_multiple_of(16) {
+                        KvStorage::MlaFp8 {
+                            kv_lora: head_dim - 64,
+                            rope: 64,
+                        }
+                    } else if head_dim.is_multiple_of(2) {
+                        KvStorage::F16
+                    } else {
+                        KvStorage::F32
+                    }
+                }
             }
         } else if dt == engine_core::KvDtype::Int8 && head_dim.is_multiple_of(64) {
             KvStorage::StdInt8
+        } else if dt == engine_core::KvDtype::Fp8 && head_dim.is_multiple_of(16) {
+            KvStorage::StdFp8
         } else if dt == engine_core::KvDtype::F16
             && layer_prefix.ends_with(".self_attn")
             && (32..=256).contains(&head_dim)
@@ -703,6 +722,21 @@ impl CudaBackend {
                     )
                 },
                 "kv_write_i8",
+            ),
+            KvStorage::StdFp8 => check(
+                unsafe {
+                    ffi::lk_kv_write_fp8(
+                        k_ptr,
+                        v_src,
+                        layer.k.as_mut_ptr() as *mut c_void,
+                        v_ptr as *mut c_void,
+                        slots_ptr,
+                        n_tokens as i32,
+                        row_len as i32,
+                        layer.storage.row_bytes(row_len) as i32,
+                    )
+                },
+                "kv_write_fp8",
             ),
             KvStorage::F16 => check(
                 unsafe {
@@ -762,7 +796,10 @@ impl CudaBackend {
         };
         let splits = if allow_gqa_decode
             && n_tokens <= 2
-            && matches!(layer.storage, KvStorage::StdInt8 | KvStorage::F16)
+            && matches!(
+                layer.storage,
+                KvStorage::StdInt8 | KvStorage::StdFp8 | KvStorage::F16
+            )
             && n_kv <= 4
             && matches!(gqa, 4 | 8)
         {
@@ -803,6 +840,32 @@ impl CudaBackend {
                     )
                 },
                 "attention_hd_i8",
+            ),
+            KvStorage::StdFp8 => check(
+                unsafe {
+                    ffi::lk_attention_hd_fp8(
+                        q_ptr,
+                        layer.k.as_ptr() as *const c_void,
+                        v_ptr as *const c_void,
+                        d_cu,
+                        d_lens,
+                        d_tables,
+                        sel_ptr,
+                        nsel_ptr,
+                        max_sel as i32,
+                        max_blocks as i32,
+                        layer.block_size as i32,
+                        n_heads as i32,
+                        n_kv as i32,
+                        hd as i32,
+                        layer.storage.row_bytes(row_len) as i32,
+                        n_tokens as i32,
+                        split_ptr,
+                        splits as i32,
+                        out_ptr,
+                    )
+                },
+                "attention_hd_fp8",
             ),
             KvStorage::F16 => check(
                 unsafe {
@@ -1725,11 +1788,15 @@ impl CudaBackend {
         if let KvStorage::MlaInt8 {
             kv_lora: l_kv_lora,
             rope: l_rope,
+        }
+        | KvStorage::MlaFp8 {
+            kv_lora: l_kv_lora,
+            rope: l_rope,
         } = layer.storage
         {
             if kv_lora != l_kv_lora || (row_len - kv_lora) != l_rope {
                 return Err(EngineError::Backend(format!(
-                    "mla_attention: MlaInt8 cache {layer_prefix} is ({l_kv_lora}+{l_rope}), got ({kv_lora}+{})",
+                    "mla_attention: quantized MLA cache {layer_prefix} is ({l_kv_lora}+{l_rope}), got ({kv_lora}+{})",
                     row_len - kv_lora
                 )));
             }
@@ -1850,6 +1917,21 @@ impl CudaBackend {
                     "mla kv_write i8",
                 )?;
             }
+            KvStorage::MlaFp8 { .. } => {
+                check(
+                    unsafe {
+                        ffi::lk_kv_write_single_fp8_mla(
+                            kb.as_ptr(),
+                            kc_ptr_mut as *mut c_void,
+                            write_slots_dev.as_ptr() as *const i32,
+                            n_tokens as i32,
+                            kv_lora as i32,
+                            (row_len - kv_lora) as i32,
+                        )
+                    },
+                    "mla kv_write fp8",
+                )?;
+            }
             KvStorage::F16 => {
                 check(
                     unsafe {
@@ -1864,10 +1946,10 @@ impl CudaBackend {
                     "mla kv_write f16",
                 )?;
             }
-            KvStorage::StdInt8 => {
+            KvStorage::StdInt8 | KvStorage::StdFp8 => {
                 drop(ring_guard);
                 return Err(EngineError::Backend(format!(
-                    "mla_attention: StdInt8 KV storage invalid for MLA layer {layer_prefix}"
+                    "mla_attention: std quantized KV storage invalid for MLA layer {layer_prefix}"
                 )));
             }
             KvStorage::F32 => {
@@ -1894,7 +1976,12 @@ impl CudaBackend {
             }
             m
         };
-        if out_to_fp16 && !matches!(layer.storage, KvStorage::MlaInt8 { .. } | KvStorage::F16) {
+        if out_to_fp16
+            && !matches!(
+                layer.storage,
+                KvStorage::MlaInt8 { .. } | KvStorage::MlaFp8 { .. } | KvStorage::F16
+            )
+        {
             drop(ring_guard);
             return Err(EngineError::Backend(format!(
                 "mla_attention: direct FP16 output unsupported for {:?}",
@@ -1913,6 +2000,31 @@ impl CudaBackend {
         let rc = match layer.storage {
             KvStorage::MlaInt8 { .. } => unsafe {
                 ffi::lk_mla_attention_i8(
+                    q_ptr,
+                    kc_ptr_mut as *const c_void,
+                    sinks.as_ptr(),
+                    d_cu.as_ptr() as *const i32,
+                    d_lens.as_ptr() as *const i32,
+                    d_tables.as_ptr() as *const i32,
+                    ctx.max_blocks_per_seq as i32,
+                    layer.block_size as i32,
+                    n_heads as i32,
+                    kv_lora as i32,
+                    (row_len - kv_lora) as i32,
+                    1.0 / (scale_dim as f32).sqrt(),
+                    window as i32,
+                    sel_ptr,
+                    nsel_ptr,
+                    max_sel,
+                    ring_bases_ptr,
+                    ring_cap_i32,
+                    max_kv,
+                    n_tokens as i32,
+                    out_ptr,
+                )
+            },
+            KvStorage::MlaFp8 { .. } => unsafe {
+                ffi::lk_mla_attention_fp8(
                     q_ptr,
                     kc_ptr_mut as *const c_void,
                     sinks.as_ptr(),
@@ -1961,10 +2073,10 @@ impl CudaBackend {
                     out_ptr,
                 )
             },
-            KvStorage::StdInt8 => {
+            KvStorage::StdInt8 | KvStorage::StdFp8 => {
                 drop(ring_guard);
                 return Err(EngineError::Backend(format!(
-                    "mla_attention: StdInt8 KV storage invalid for MLA layer {layer_prefix}"
+                    "mla_attention: standard quantized KV storage invalid for MLA layer {layer_prefix}"
                 )));
             }
             KvStorage::F32 => {
@@ -5825,7 +5937,8 @@ impl ComputeBackend for CudaBackend {
                 KvStorage::F32 => Some(0),
                 KvStorage::F16 => Some(1),
                 KvStorage::StdInt8 => hd.is_multiple_of(64).then_some(2),
-                KvStorage::MlaInt8 { .. } => None,
+                KvStorage::StdFp8 => hd.is_multiple_of(16).then_some(3),
+                KvStorage::MlaInt8 { .. } | KvStorage::MlaFp8 { .. } => None,
             };
             if let Some(kv_mode) = kv_mode {
                 let row_bytes = layer.storage.row_bytes(row_len);
@@ -5856,7 +5969,10 @@ impl ComputeBackend for CudaBackend {
                 }
             }
         }
-        if matches!(layer.storage, KvStorage::StdInt8 | KvStorage::F16) {
+        if matches!(
+            layer.storage,
+            KvStorage::StdInt8 | KvStorage::StdFp8 | KvStorage::F16
+        ) {
             let mut sc = self.qsa_scratch.lock().expect("qsa scratch");
             Self::std_split_attention(
                 &mut sc,
@@ -6174,7 +6290,10 @@ impl ComputeBackend for CudaBackend {
             t_base += q_chunk;
         }
         // 4) Attend over selected cells (or dense when n_sel[t] < 0)
-        if matches!(layer.storage, KvStorage::StdInt8 | KvStorage::F16) {
+        if matches!(
+            layer.storage,
+            KvStorage::StdInt8 | KvStorage::StdFp8 | KvStorage::F16
+        ) {
             Self::std_split_attention(
                 &mut sc,
                 &layer,
@@ -6584,7 +6703,12 @@ impl ComputeBackend for CudaBackend {
                         .expect("kv")
                         .get(layer_prefix)
                         .is_some_and(|l| {
-                            matches!(l.storage, KvStorage::MlaInt8 { .. } | KvStorage::F16)
+                            matches!(
+                                l.storage,
+                                KvStorage::MlaInt8 { .. }
+                                    | KvStorage::MlaFp8 { .. }
+                                    | KvStorage::F16
+                            )
                         })
                     && {
                         let max_kv_est = if let Some(lists) = selected.filter(|l| !l.is_empty()) {
@@ -8752,9 +8876,9 @@ impl ComputeBackend for CudaBackend {
                 "dfly_mla_block: SWA ring KV not supported for {target_layer_prefix}"
             )));
         }
-        if matches!(layer.storage, KvStorage::StdInt8) {
+        if matches!(layer.storage, KvStorage::StdInt8 | KvStorage::StdFp8) {
             return Err(EngineError::Backend(format!(
-                "dfly_mla_block: StdInt8 KV storage invalid for MLA layer {target_layer_prefix}"
+                "dfly_mla_block: std quantized KV storage invalid for MLA layer {target_layer_prefix}"
             )));
         }
         let sinks = self.weight(sinks_prefix)?;

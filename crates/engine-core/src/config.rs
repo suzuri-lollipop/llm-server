@@ -739,18 +739,21 @@ pub enum KvDtype {
     F16,
     /// Grouped-64 symmetric INT8 KV cache (+ FP16 RoPE tail for MLA).
     Int8,
+    /// Native FP8 (E4M3) KV cache (+ FP16 RoPE tail for MLA).
+    Fp8,
 }
 
 impl KvDtype {
-    /// Parse a CLI or config string (`"auto"`, `"f32"`, `"f16"`, `"int8"`).
+    /// Parse a CLI or config string (`"auto"`, `"f32"`, `"f16"`, `"int8"`, `"fp8"`).
     pub fn parse(s: &str) -> crate::Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Ok(Self::Auto),
             "f32" | "fp32" | "float32" => Ok(Self::F32),
             "f16" | "fp16" | "float16" => Ok(Self::F16),
             "int8" | "i8" | "q8" | "q8_0" => Ok(Self::Int8),
+            "fp8" | "e4m3" | "f8" | "fp8_e4m3" => Ok(Self::Fp8),
             other => Err(crate::EngineError::InvalidArgument(format!(
-                "unsupported kv cache dtype '{other}' (expected auto, f32, f16, or int8)"
+                "unsupported kv cache dtype '{other}' (expected auto, f32, f16, int8, or fp8)"
             ))),
         }
     }
@@ -763,6 +766,7 @@ impl std::fmt::Display for KvDtype {
             Self::F32 => f.write_str("f32"),
             Self::F16 => f.write_str("f16"),
             Self::Int8 => f.write_str("int8"),
+            Self::Fp8 => f.write_str("fp8"),
         }
     }
 }

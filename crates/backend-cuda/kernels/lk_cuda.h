@@ -125,12 +125,17 @@ int lk_peer_moe_tc_prefill_exec_f16(int main_dev, int peer_dev, int m, int hidde
 /* FP16 & Grouped-64 INT8 MLA KV cache write & attention (paged or SWA ring) */
 int lk_kv_write_single_f16(const float * k, void * kc_f16, const int * slots, int n_tokens, int row_len);
 int lk_kv_write_single_i8_mla(const float * k, void * kc_i8, const int * slots, int n_tokens, int kv_lora, int rope);
+int lk_kv_write_single_fp8_mla(const float * k, void * kc_fp8, const int * slots, int n_tokens, int kv_lora, int rope);
 int lk_mla_attention_f16(const float * q, const void * kc_f16, const float * sinks, const int * cu_seqlens, const int * seq_lens,
                          const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
                          const int * selected, const int * n_sel, int max_sel, const int * ring_bases, int ring_cap, int max_kv, int n_tokens, float * out);
 int lk_mla_attention_i8(const float * q, const void * kc_i8, const float * sinks, const int * cu_seqlens, const int * seq_lens,
                         const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
                         const int * selected, const int * n_sel, int max_sel, const int * ring_bases, int ring_cap, int max_kv, int n_tokens, float * out);
+int lk_mla_attention_fp8(const float * q, const void * kc_fp8, const float * sinks, const int * cu_seqlens, const int * seq_lens,
+                         const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
+                         const int * selected, const int * n_sel, int max_sel, const int * ring_bases, int ring_cap, int max_kv, int n_tokens, float * out);
+int lk_test_e4m3_roundtrip(const float * in, float * out, int n);
 /* GPU-side Hy4 sparse indexer pooling & exact top-K selection */
 int lk_hy4_indexer_pool(const float * kc, const int * pool_slots, const float * ape,
                         int n_pool, int kpool, int idx_dim, float * pooled_out);
@@ -303,11 +308,19 @@ int lk_attention_hd_i8(const float * q, const void * kc_i8, const void * vc_i8,
 /* FP16 standard KV write/decode & GQA-shared Tensor Core Prefill FlashAttention */
 int lk_kv_write_f16(const float * k, const float * v, void * kc_f16, void * vc_f16,
                     const int * slots, int n_tokens, int row_len);
+int lk_kv_write_fp8(const float * k, const float * v, void * kc_fp8, void * vc_fp8,
+                    const int * slots, int n_tokens, int row_len, int row_bytes);
 int lk_attention_hd_f16(const float * q, const void * kc_f16, const void * vc_f16,
                         const int * cu_seqlens, const int * seq_lens, const int * tables,
                         const int * sel_slots, const int * n_sel, int max_sel,
                         int max_blocks, int block_size, int n_heads, int n_kv_heads,
                         int head_dim, int n_tokens,
+                        float * split_scratch, int splits, float * out);
+int lk_attention_hd_fp8(const float * q, const void * kc_fp8, const void * vc_fp8,
+                        const int * cu_seqlens, const int * seq_lens, const int * tables,
+                        const int * sel_slots, const int * n_sel, int max_sel,
+                        int max_blocks, int block_size, int n_heads, int n_kv_heads,
+                        int head_dim, int row_bytes, int n_tokens,
                         float * split_scratch, int splits, float * out);
 int lk_flash_attention_prefill(const float * q, const void * kc, const void * vc,
                                const int * cu_seqlens, const int * seq_lens, const int * tables,

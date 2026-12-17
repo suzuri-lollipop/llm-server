@@ -15,8 +15,12 @@ pub(crate) enum KvStorage {
     F16,
     /// Grouped-64 symmetric INT8 MLA rows: `[kv_lora i8 | (kv_lora/64) f32 | rope f16]`.
     MlaInt8 { kv_lora: usize, rope: usize },
+    /// Native FP8 E4M3 MLA rows: `[kv_lora e4m3 | rope f16]` (640 B for 512+64).
+    MlaFp8 { kv_lora: usize, rope: usize },
     /// Grouped-64 symmetric INT8 standard K/V rows: `[row_len i8 | (row_len/64) f32]`, 16B aligned.
     StdInt8,
+    /// Native FP8 E4M3 standard K/V rows: `[row_len e4m3]`, 16B aligned.
+    StdFp8,
 }
 
 impl KvStorage {
@@ -25,7 +29,9 @@ impl KvStorage {
             KvStorage::F32 => row_len * 4,
             KvStorage::F16 => row_len * 2,
             KvStorage::MlaInt8 { kv_lora, rope } => kv_lora + (kv_lora / 64) * 4 + rope * 2,
+            KvStorage::MlaFp8 { kv_lora, rope } => kv_lora + rope * 2,
             KvStorage::StdInt8 => (row_len + (row_len / 64) * 2).div_ceil(16) * 16,
+            KvStorage::StdFp8 => row_len.div_ceil(16) * 16,
         }
     }
 
@@ -38,7 +44,8 @@ impl KvStorage {
             KvStorage::F32 => 0,
             KvStorage::F16 => 1,
             KvStorage::MlaInt8 { .. } => 2,
-            KvStorage::StdInt8 => 0,
+            KvStorage::MlaFp8 { .. } => 3,
+            KvStorage::StdInt8 | KvStorage::StdFp8 => 0,
         }
     }
 }

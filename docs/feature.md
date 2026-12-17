@@ -81,6 +81,15 @@
 | **P-1a / P-1b / P-1d** | **`m > 64` PCIe FP16 圧縮・CPU `cpu_h2d_pinned` 直書込・ペア数考慮 TC 較正** | `lk_nvfp4_quant_act_f16` (`AVX2+F16C`)＋`lk_f32_to_f16_row`＋`NumaExpertPool::dispatch_flat_f16_io`（24 MiB `memcpy` 解消）＋`lk_peer_moe_{tc_prefill_prep_f16,tc_prefill_exec_f16,launch_prepared_f16,join_f16}` (`LK_NO_PCIE_FP16=1` で切替可)＋`DecodeSplitTracker` ペア数 (`res_tc_us_per_pair`) 較正 | `Hy4-flash` 定常 (`--kv int8`, `--pin-experts`): `1k` `634.0`, `5k` `990.4`, `11k` **`1,046.4 tok/s`** (`decode-64`: `65.1 tok/s`)；**unpinned** 既定構成: `1k` `633.2`, `5k` `990.6`, `11k` **`1,045.0 tok/s`** (`decode-64`: **`79.4 tok/s`**, Wave 4 `354.7/538.3/566.6 tok/s` 比 **最大 +84%**) |
 | **P-7 (FA 強化)** | **`k_flash_attn_prefill_tc` `cp.async.cg` 2 段ダブルバッファ＋`o_reg` 完全レジスタ化** | `F16` (`MAX_DT <= 8`) 2 段 `sm_kv[2]`＋`StdInt8` `alignas(16) sm_raw_q[32][MAX_DT*16]` 先行非同期 DMA＋`o_reg` `#pragma unroll` (`ptxas`: `<2,16>/<2,8>/<1,8>` すべて `0 stack / 0 spill`, `<1,8>` `124 regs`) | `wave3_int8_ab_speed StdInt8 T=2048`: `16:2 hd=256` `3.516→1.637 ms/L` (**2.15x**)、`32:8 hd=128` `3.599→1.819 ms/L` (**1.98x**) |
 
+### 0.8 Wave 6 追加実装済み（ネイティブ FP8 `E4M3` KV `--kv fp8`・NVFP4/cuBLAS 自動クロスオーバー・DFly2 `mh16` バグ修正）
+
+> RTX PRO 4000 Blackwell (`sm_120`) ×2 + Dual Xeon 環境でビット一致・数値パリティ（`fp8_e4m3_roundtrip_matches_cpu_exact` 0-bit diff、`mla_fp8_and_dfly_fp8_match_cpu` `< 5e-3`、`std_kv_fp8_prefill_and_gqa_decode_match_cpu` `< 5e-3`、`nvfp4_tc_hybrid_crossover_matches_cpu` `< 5e-2`）および `wave6_fp8_and_moe_ab_speed` 実測で検証済み。
+
+| ID | 領域 | 実装概要・主要シンボル | 実測効果 (`wave6_fp8_and_moe_ab_speed`) |
+| :--- | :--- | :--- | :--- |
+| **D-4a / P-6c / P-7** | **ネイティブ FP8 (`E4M3`) KV キャッシュ (`--kv fp8` / `LK_KV_DTYPE=fp8`)** | `KvDtype::Fp8`、CPU 参照 `f32_to_e4m3_sat`/`e4m3_to_f32`、CUDA `KvStorage::MlaFp8` (640 B/row) & `StdFp8` (16B 整列 E4M3)、`lk_kv_write_single_fp8_mla` / `lk_mla_attention_fp8` (TC FlashMLA `<2>`・2 段 `cp.async.cg` デコード/mq2・DFly2 `kc_mode=3`)、`lk_kv_write_fp8` / `lk_attention_hd_fp8` (GQA 共有 Split-K)・`k_flash_attn_prefill_tc<3>` (`cp.async.cg` prefill) | `MlaFp8` (`seq=32k, H=32`): decode `0.455→0.372 ms/L` (**1.22x vs Int8** / vs `F16` `0.391 ms/L`)、prefill `T=2048` `185.621→178.976 ms/L` (**-3.6%**); `StdFp8` (`seq=32k, 16:2 hd=256`): decode **`0.308 ms/L`** (`F16` `0.370 ms/L` 比 **1.20x**, `StdInt8` 同等＋グループスケール不要) |
+| **P-2 (ハイブリッド)** | **Direct-NVFP4-TC × `cuBLAS-FP16` 自動クロスオーバー + `k_dfly_mla_attention_mh16` 修正** | `LK_MOE_CUBLAS_MIN_ME` (既定 `96`, `0` で Direct-only) による重量エキスパート (`exp_len >= 96`) の自動 `cuBLAS-FP16` 切替 (`k_gather_fp16_rows` で FP16 直接入力対応・GPU0/GPU1 両対応＋遅延 `cublas` 確保)、および `k_dfly_mla_attention_mh16` の `width=1` 負スクラッチタグスキップ不具合 (`s_slots[j] < 0` → `== (-0x7fffffff - 1)`) を修正 | `NVFP4 resident MoE prefill` (`T=2048, 3072×1536`): uniform `m_e=256` `17.960→10.641 ms/L` (**1.69x**, `-40.8%`)、skewed `m_e=16..512` `17.788→10.274 ms/L` (**1.73x**, `-42.2%`) |
+
 ---
 
 ## 1. 未実装・未最適化項目：デコード (Decode)
@@ -150,12 +159,11 @@
 
 #### D-4a. ネイティブ FP8 (`E4M3`, `--kv fp8`) および 4-bit `NVFP4` KV キャッシュ
 * **現状の実装箇所と制約**:
-  * `KvDtype` (`crates/engine-core/src/config.rs:731`) と `select_kv_storage` (`crates/backend-cuda/src/lib.rs:6945-6986`) が対応するのは `Auto | F32 | F16 | Int8` (`MlaInt8`, `StdInt8`) のみ。
-  * Basalt の既定に相当する `--kv fp8` (`E4M3`, `docs/hy4-flash.md:192`) が未実装であり、64 要素ごとのスケール付与や INT8 量子化計算が不要な FP8 経路や、262k 以上をさらに圧縮する 4-bit KV が無い。
+  * **Wave 6 実装済み (`--kv fp8` / `LK_KV_DTYPE=fp8`)**: `KvDtype::Fp8` (`crates/engine-core/src/config.rs`)、CPU OCP E4M3fn 参照 (`backend-cpu/src/lib.rs`, `hy4.rs`)、CUDA `KvStorage::MlaFp8` (640 B/row = 512d E4M3 + 64d FP16 RoPE) および `KvStorage::StdFp8` (16B 整列 E4M3) を実装し、MLA (`0.372 ms/L` at `32k`, vs `MlaInt8` `1.22x`)・標準 GQA (`0.308 ms/L` at `32k`, vs `F16` `1.20x`)・DFly2 (`kc_mode=3`) の全経路で動作済み。
+  * **未実装の残り**: 262k 以上でさらにメモリを半減する 4-bit グループ量子化 KV（`NVFP4` / `Q4_0` KV）オプションのみ。
 * **未実装・改善内容**:
-  * `KvDtype::Fp8` (`E4M3`、MLA 用 512d+FP16 RoPE 64d / 標準 GQA 用 `E4M3`) の書き込み・Attention 読み出しカーネルおよび Tensor Core `f16x2↔e4m3x2` 変換実装。
   * さらなる VRAM 節約が必要な構成向けの 4-bit グループ量子化 KV（`NVFP4` / `Q4_0` KV）オプション。
-* **期待効果 / 対象環境**: 24 GB × 2 構成での KV メモリ削減・同時並列バッチ数上限拡大、および KV 読み出し帯域の高速化。
+* **期待効果 / 対象環境**: 超長文 (262k+) 構成での KV メモリ半減・同時並列バッチ数上限拡大。
 
 #### D-4b. 標準 GQA/MHA (`Qwen4` / `Llama` / `Qwen3` / `Mixtral`) の残課題 (`F32`/`F16` デコード GQA 共有・既定 `--kv auto` 切替)
 * **現状の実装箇所と制約**:
@@ -233,13 +241,13 @@
 
 ### P-2. Blackwell ネイティブ NVFP4 Tensor Core (`OMMA.SF`) & `k_moe_nvfp4_tc_*` 高度化
 * **現状の実装箇所と制約**:
-  * **Wave 4・5 実装済み (`1.80x` 累計改善)**: Wave 4 の `ldmatrix` + `BM=64` (`33.018→25.325 ms/L`) に加え、Wave 5 で 32-bit 合体ワープ読込 (`decode_nvfp4_u32_to_h2`)・1 ブロック先行レジスタパイプライニング・FP16 `x` 直読 (`lk_moe_nvfp4_tc_prefill_f16`)・`red.relaxed.gpu.global.add.f32` を実装し `Direct-NVFP4-TC(BM=64+ldmatrix)` は **`18.343 ms/L`** (**Wave 4 比 1.38x / BM=32 比 1.80x**) に高速化済み。
-  * ただし依然として SMEM/レジスタ上で FP16 展開＋`mma.sync.m16n8k16` を実行しており、同条件 (`T=2048, 64exp×256tok`) の `cuBLAS-FP16` 経路には未達。主な残ボトルネック：
+  * **Wave 4・5・6 実装済み (`cuBLAS` 混在で最大 1.73x 追加短縮)**: Wave 4 (`ldmatrix` + `BM=64`)・Wave 5 (`decode_nvfp4_u32_to_h2` + レジスタ先読み + FP16 `x` + `red_add_f32` → `18.343 ms/L`) に加え、Wave 6 で **`LK_MOE_CUBLAS_MIN_ME` (既定 `96`, `0` で無効)** による軽量/重量エキスパート自動ハイブリッド切替 (`k_gather_fp16_rows`＋GPU0/GPU1 両対応 `dev_direct` / `dev_cublas`) を実装し、`T=2048` での実測は uniform `m_e=256` で **`10.641 ms/L` (1.69x)**・skewed `m_e=16..512` で **`10.274 ms/L` (1.73x)** まで短縮済み。
+  * 主な残ボトルネックは、`Direct-NVFP4-TC` 単体側で SMEM/レジスタ上 FP16 展開＋`mma.sync.m16n8k16` を行っている点：
     1. Blackwell ネイティブ `OMMA.SF` (`m16n8k64` `NVFP4`, UE4M3 スケール命令内適用) 未使用（理論 FLOPs 2 倍の余地）。
-    2. `cp.async` 多段パイプライン（非同期グローバル→SMEM 転送重複）と大きな `exp_len` での `cuBLAS-FP16` 自動クロスオーバー切替が未対応。
+    2. `cp.async` 多段パイプライン（非同期グローバル→SMEM 転送重複）および段階還元化。
 * **未実装・改善内容**:
   * `sm_120a` ネイティブ FP4 `mma.sync.aligned.m16n8k64...kind::mxf4nvf4.block_scale` へのカーネル刷新。
-  * `cp.async` 2〜3 段パイプラインと `m_e` クロスオーバー閾値（大きな `m_e` は `cuBLAS-FP16` 側へ逃がす判定含む）の最適化、および段階還元化。
+  * `cp.async` 2〜3 段パイプラインと段階還元化（`cuBLAS-FP16` 自動クロスオーバー自体は実装済み）。
 * **期待効果 / 対象環境**: 全 CUDA 環境（特に 96 GB 単一 GPU プレフィルの主要計算カーネル、および `2×24 GB` での GPU0/GPU1 常駐分エキスパート演算）で **MoE 演算 2 倍超の高速化余地**。
 
 ### P-3. 大容量単一 GPU (`96 GB` Full-VRAM) での `m > 32` ゼロ同期デバイス完結 MoE プレフィル
@@ -281,17 +289,16 @@
 * **未実装・改善内容**:
   * `cudaFuncAttributeMaxDynamicSharedMemorySize` を用いた `cp.async` 2 段ダブルバッファリング。
 
-#### P-6c. `--kv fp8` 等その他の KV 型向け Tensor Core FlashMLA-Prefill
+#### P-6c. `--kv fp8` 等その他の KV 型向け Tensor Core FlashMLA-Prefill（完了）
 * **現状の実装箇所と制約**:
-  * **Wave 1 実装済み**: `KvStorage::F16` (`--kv auto` / `f16`) 用の `k_mla_attention_tc_mh16<false>` および `lk_mla_absorb_q8_to_fp16` 直接吸収パスを実装し、`--kv int8` と同等の Tensor Core FlashMLA-Prefill を既定運用でも利用可能とした。
-  * 将来 `--kv fp8` (`E4M3`, **D-4a**) を追加する際の専用 TC 展開パスのみ未着手。
+  * **Wave 1・6 実装済み（完了）**: Wave 1 の `KvStorage::F16` (`k_mla_attention_tc_mh16<1>`) に加え、Wave 6 で `KvStorage::MlaFp8` (`--kv fp8`, `k_mla_attention_tc_mh16<2>`)・DFly2 `kc_mode=3`・および `k_dfly_mla_attention_mh16` `width=1` スクラッチスロット修正を実装済み。
 
-### P-7. 非 MLA プレフィル残課題 (`--kv fp8` & `BQ=64` タイル拡大)
+### P-7. 非 MLA プレフィル残課題 (`BQ=64` タイル拡大、`--kv fp8` は済み)
 * **現状の実装箇所と制約**:
-  * **Wave 1・3・4・5 実装済み**: `k_flash_attn_prefill_tc<0|1|2>` に対して、Wave 5 で `F16` (`MAX_DT <= 8`) の 2 段 `cp.async.cg` ダブルバッファおよび `StdInt8` の `alignas(16) sm_raw_q` 先行 `cp.async.cg`＋`o_reg` `#pragma unroll` 完全レジスタ化 (`0 stack / 0 spill`) を実装し、`StdInt8 T=2048` は **`1.637 ms/L` (16:2 hd=256, 2.15x)**・**`1.819 ms/L` (32:8 hd=128, 1.98x)** へ高速化済み。
-  * 残る点として、`BQ=64` タイル拡大および `--kv fp8` 対応 (`kv_mode=3`) が未着手。
+  * **Wave 1・3・4・5・6 実装済み**: `k_flash_attn_prefill_tc<0|1|2|3>` に対して、Wave 5 の `F16`/`StdInt8` `cp.async.cg` + `o_reg` 完全レジスタ化 (`0 stack / 0 spill`) に続き、Wave 6 で `StdFp8` (`KV_MODE=3`, `cp.async.cg` 経由 `e4m3x2_to_h2` 展開) を実装済み。
+  * 残る点は大バッチ向け `BQ=64` タイル拡大の検討のみ。
 * **未実装・改善内容**:
-  * `k_flash_attn_prefill_tc` の `Fp8` (`E4M3`) KV モード拡張および大タイル `BQ=64` 検討。
+  * `k_flash_attn_prefill_tc` の大タイル `BQ=64` 検討。
 
 ### P-8. Qwen4 Gated DeltaNet (30/40 層) のチャンク並列 (WY 表現 Tensor Core) プレフィル
 * **現状の実装箇所と制約**:
@@ -413,15 +420,15 @@
 
 | 優先度 | ID | 対象領域・項目 | 主な変更対象ファイル・シンボル | 期待効果 | 必須検証ゲート (`AGENTS.md` §3) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **P0** | **P-7 (残)** | `k_flash_attn_prefill_tc` `--kv fp8`・`BQ=64` 化 (`cp.async.cg` + `o_reg` 済み) | `crates/backend-cuda/kernels/lk_cuda.cu` (`k_flash_attn_prefill_tc`) | Qwen4/Llama FP8 長文プレフィル対応 | `bash scripts/ci.sh`, `verify cross --tolerance 1e-2`, `bench compare --runs 7` |
+| **P0** | **P-7 (残)** | `k_flash_attn_prefill_tc` `BQ=64` 化 (`cp.async.cg` + `o_reg` + `--kv fp8` 済み) | `crates/backend-cuda/kernels/lk_cuda.cu` (`k_flash_attn_prefill_tc`) | Qwen4/Llama 大バッチプレフィル短縮 | `bash scripts/ci.sh`, `verify cross --tolerance 1e-2`, `bench compare --runs 7` |
 | **P0** | **P-1c / P-1b(残)** | Hy4 `run_tc_prefill_pipeline` Micro-Batch 化・`m > 64` 完全非同期リング (`FP16 PCIe` + `h2d_pinned` 直書込は済み) | `backend-cuda/src/lib.rs` (`hy4_ffn_fused`), `lk_cuda.cu` (`run_tc_prefill_pipeline`) | `2×24 GB` Hy4-flash TTFT のさらなる短縮 | `verify cross`, `verify sched`, `bench run/compare --backend cuda` |
-| **P0** | **P-2 (残) / D-1** | Blackwell ネイティブ FP4 TC (`OMMA.SF`)＋`cp.async` (`BM=64` + 32b 読込 + FP16 `x` + `red_add_f32` 済み) | `lk_cuda.cu` (`k_moe_nvfp4_tc_*`, `lk_gpu_local_moe_nvfp4`) | 全環境 NVFP4 MoE 演算大幅高速化 | `verify cross --tolerance 1e-2`, `bench compare --runs 7` |
+| **P0** | **P-2 (残) / D-1** | Blackwell ネイティブ FP4 TC (`OMMA.SF`)＋`cp.async` (`BM=64` + 32b 読込 + FP16 `x` + `red_add_f32` + `cuBLAS` 自動切替済み) | `lk_cuda.cu` (`k_moe_nvfp4_tc_*`, `lk_gpu_local_moe_nvfp4`) | 全環境 Direct NVFP4 MoE 高速化 | `verify cross --tolerance 1e-2`, `bench compare --runs 7` |
 | **P0** | **P-3 / D-2** | 96 GB Full-VRAM `m > 32` ゼロ同期 MoE＋Hy4/並列 CUDA Graph 拡大 | `lk_cuda.cu` (`k_pack_local_moe_groups`), `engines/src/high_throughput.rs`, `backend-cuda/src/graph.rs` | 96 GB GPU でのホスト同期ゼロ化・ITL 向上 | `verify sched`, `verify cross`, `bench run` |
-| **P0** | **P-6a / P-6b(残)** | Unabsorbed FlashAttention (SWA/短距離)＋FlashMLA `cp.async` (`P-6c` `--kv f16` TC・FP16出力直結は済み) | `models/src/hy4.rs`, `lk_cuda.cu` (`k_mla_attention_*`), `backend-cuda/src/lib.rs` | Hy4 Attention FLOPs 約 2 倍削減 | `verify cross`, `cargo test -p verify --test hy4_oracle` |
+| **P0** | **P-6a / P-6b(残)** | Unabsorbed FlashAttention (SWA/短距離)＋FlashMLA `cp.async` (`P-6c` `--kv f16/fp8` TC・FP16出力直結は済み) | `models/src/hy4.rs`, `lk_cuda.cu` (`k_mla_attention_*`), `backend-cuda/src/lib.rs` | Hy4 Attention FLOPs 約 2 倍削減 | `verify cross`, `cargo test -p verify --test hy4_oracle` |
 | **P1** | **P-4 (完了/残)** | Direct Copy Stream Pinned Ring 最適化 (Lookahead + 生 `E4M3` + GPU 展開は実装済み) | `models/src/hy4.rs`, `backend-cuda/src/lib.rs` | 残余 H2D コピー重複 | `verify cross`, `verify --example profile` |
 | **P1** | **S-1** | Placeholder 先読み型 Async Overlap Scheduler | `scheduler/src/lib.rs`, `engines/src/high_throughput.rs`, `server/src/engine_thread.rs` | ステップ間 GPU-CPU バブル解消 | `verify sched` (**bit-identical**), `cargo test -p verify --test speculative` |
 | **P1** | **P-8** | Qwen4 Gated DeltaNet チャンク並列 (WY 表現 TC) プレフィル | `lk_cuda.cu` (`k_gdn_rows*`), `backend-cuda/src/lib.rs` | Qwen4 30/40 層の TC 活用による高速化 | `verify cross`, `cargo test -p verify --test qwen4_bisect -- --ignored` |
-| **P1** | **D-4a/b (残)** | `--kv fp8` (`E4M3`)＋`F32` GQA 共有デコード (`StdInt8` / `StdF16` GQA 共有済み) | `engine-core/src/config.rs`, `backend-cuda/src/lib.rs` (`select_kv_storage`), `lk_cuda.cu` | VRAM 節約・長文並列度拡大・ITL 改善 | `verify cross`, `verify check` |
+| **P1** | **D-4a/b (残)** | 4-bit `NVFP4`/`Q4` KV＋`F32` GQA 共有デコード (`--kv fp8` / `StdInt8` / `StdF16` GQA 共有済み) | `engine-core/src/config.rs`, `backend-cuda/src/lib.rs` (`select_kv_storage`), `lk_cuda.cu` | 262k+ 超長文 VRAM 節約 | `verify cross`, `verify check` |
 | **P1** | **P-9 / P-5 (残)** | Dense `Q8_0` `m > 512` `cp.async` INT8 TC＋CPU `down` 局所集約 (`CTA TC` / `fp16_tc_multi` 融合済み) | `lk_cuda.cu` (`lk_gemm_quant_fp16_tc`), `kernels-c/kernels/quant_gemv.c` | 大チャンク投影 & CPU MoE 高速化 | `verify cross`, `cargo test -p verify`, `bench compare` |
 | **P1** | **D-3a..d** | Qwen4 MTP 確率対応・`B>1` DraftPolicy・Tree Spec・外部 DFlash2 | `engines/src/high_throughput.rs`, `models/src/{qwen4,dfly2}.rs` | 投機的デコード採択率・適用範囲拡大 | `cargo test -p verify --test speculative`, greedy bit-exact 確認 |
 | **P2** | **S-2 / S-3 / S-4** | HiCache / `Swap` プリエンプション / Qwen4 状態スナップショット / 3 階層 NVMe Direct I/O | `kv-cache/src/radix.rs`, `scheduler/src/lib.rs`, `backend-cuda/src/lib.rs`, `basalt/` | プリフィックス再利用・メモリ容量制約突破 | `verify sched`, 40 step boundary replay テスト |

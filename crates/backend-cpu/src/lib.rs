@@ -183,6 +183,73 @@ pub(crate) fn roundtrip_f16_slice(slice: &mut [f32]) {
     }
 }
 
+/// Convert `f32` to OCP FP8 `E4M3fn` with saturation (matching CUDA `__nv_cvt_float2_to_fp8x2(..., __NV_SATFINITE, __NV_E4M3)`).
+#[inline]
+pub fn f32_to_e4m3_sat(x: f32) -> u8 {
+    if x.is_nan() {
+        return 0x7f;
+    }
+    let bits = x.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let abs_bits = bits & 0x7fff_ffff;
+    if abs_bits >= 0x43e0_0000 {
+        return sign | 0x7e;
+    }
+    if abs_bits < 0x3c80_0000 {
+        let scaled = f32::from_bits(abs_bits) * 512.0;
+        let q = scaled.round_ties_even() as u8;
+        return sign | q;
+    }
+    let exp_unbiased = ((abs_bits >> 23) as i32) - 127;
+    let exp_f8 = (exp_unbiased + 7) as u32;
+    let m_full = abs_bits & 0x007f_ffff;
+    let mant_3 = m_full >> 20;
+    let rem = m_full & 0x000f_ffff;
+    let half = 0x0008_0000;
+    let mut base = (exp_f8 << 3) | mant_3;
+    if rem > half || (rem == half && (base & 1) != 0) {
+        base += 1;
+    }
+    if base >= 0x7f {
+        base = 0x7e;
+    }
+    sign | (base as u8)
+}
+
+/// Decode OCP FP8 `E4M3fn` byte to `f32`.
+#[inline]
+pub fn e4m3_to_f32(b: u8) -> f32 {
+    let exp = (b >> 3) & 0x0f;
+    let mant = b & 0x07;
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    if exp == 15 && mant == 7 {
+        return f32::NAN;
+    }
+    if exp == 0 {
+        return sign * (mant as f32) * (1.0f32 / 512.0f32);
+    }
+    let scale = ((1u32 << (exp - 1)) as f32) * (1.0f32 / 64.0f32);
+    sign * (1.0f32 + (mant as f32) * 0.125f32) * scale
+}
+
+/// Round-trip a slice through OCP FP8 `E4M3fn` (matching CUDA `StdFp8` / `MlaFp8`).
+pub(crate) fn roundtrip_e4m3_slice(slice: &mut [f32]) {
+    for v in slice.iter_mut() {
+        *v = e4m3_to_f32(f32_to_e4m3_sat(*v));
+    }
+}
+
+#[inline]
+fn roundtrip_std_kv_row(row: &mut [f32], kv_dtype: engine_core::KvDtype, hd: usize) {
+    if kv_dtype == engine_core::KvDtype::Int8 && hd.is_multiple_of(64) {
+        quantize_group64_i8_f16scale_roundtrip(row);
+    } else if kv_dtype == engine_core::KvDtype::Fp8 && hd.is_multiple_of(16) {
+        roundtrip_e4m3_slice(row);
+    } else if kv_dtype == engine_core::KvDtype::F16 {
+        roundtrip_f16_slice(row);
+    }
+}
+
 #[inline]
 fn f32_to_f16_rn(x: f32) -> u16 {
     let bits = x.to_bits();
@@ -782,13 +849,8 @@ impl ComputeBackend for CpuBackend {
                 let vd = &mut vbuf[r];
                 kd.copy_from_slice(&kv[t * row_len..(t + 1) * row_len]);
                 vd.copy_from_slice(&vv[t * row_len..(t + 1) * row_len]);
-                if kv_dtype == engine_core::KvDtype::Int8 && hd.is_multiple_of(64) {
-                    quantize_group64_i8_f16scale_roundtrip(kd);
-                    quantize_group64_i8_f16scale_roundtrip(vd);
-                } else if kv_dtype == engine_core::KvDtype::F16 {
-                    roundtrip_f16_slice(kd);
-                    roundtrip_f16_slice(vd);
-                }
+                roundtrip_std_kv_row(kd, kv_dtype, hd);
+                roundtrip_std_kv_row(vd, kv_dtype, hd);
             }
         }
         // 2) attend (fast path for n_tokens == 1 avoids Rayon overhead on small contexts
@@ -1025,13 +1087,8 @@ impl ComputeBackend for CpuBackend {
                     t => {
                         kd.copy_from_slice(&kv[t * row_len..(t + 1) * row_len]);
                         vd.copy_from_slice(&vv[t * row_len..(t + 1) * row_len]);
-                        if kv_dtype == engine_core::KvDtype::Int8 && hd.is_multiple_of(64) {
-                            quantize_group64_i8_f16scale_roundtrip(kd);
-                            quantize_group64_i8_f16scale_roundtrip(vd);
-                        } else if kv_dtype == engine_core::KvDtype::F16 {
-                            roundtrip_f16_slice(kd);
-                            roundtrip_f16_slice(vd);
-                        }
+                        roundtrip_std_kv_row(kd, kv_dtype, hd);
+                        roundtrip_std_kv_row(vd, kv_dtype, hd);
                     }
                 });
         }

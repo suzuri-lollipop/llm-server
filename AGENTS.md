@@ -159,8 +159,8 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | `LK_CPU_FP32` | CPU エキスパートティアの AVX2 Q8_0 活性量子化パスを無効化して厳密 FP32 AVX2 へ切替 |
 | `LK_NO_C_KERNELS` | 全 C/AVX2/ASM ホストカーネル (GEMV / FP32 4-acc ASM dot / Engram E4M3 先読み LUT) を無効化して純 Rust パスへ切替 (`--no-c-kernels` と同じ) |
 | `LK_MOE_FP32` | GPU 側 grouped NVFP4 MoE (`__half2` `F2FP`) および Q4_K `__half2` MoE (`k_moe_*_h2`) を無効化して厳密 FP32 へ切替 |
-| `LK_NO_DIRECT_NVFP4_TC` / `LK_NO_MOE_BM64` | GPU 側オンチップ直接 NVFP4 Tensor Core MoE prefill (`k_moe_nvfp4_tc_{gate_up,down}`, `mma.sync.m16n8k16`) を無効化して cuBLAS FP16 逆量子化経路へ戻す / batched 常駐 MoE の `exp_len > 32` 時 `BM=64` タイル切替を無効化し `BM=32` 固定へ戻す |
-| `LK_KV_DTYPE` | KV ストレージ型の上書き (`auto` / `f32` / `f16` / `int8`、`--kv` / `--kv-cache-dtype` と同等) |
+| `LK_NO_DIRECT_NVFP4_TC` / `LK_NO_MOE_BM64` / `LK_MOE_CUBLAS_MIN_ME` | GPU 側オンチップ直接 NVFP4 Tensor Core MoE prefill (`k_moe_nvfp4_tc_{gate_up,down}`, `mma.sync.m16n8k16`) を無効化して cuBLAS FP16 逆量子化経路へ戻す / batched 常駐 MoE の `exp_len > 32` 時 `BM=64` タイル切替を無効化し `BM=32` 固定へ戻す / 重量エキスパート (`exp_len >= min_me`) を `cuBLAS-FP16` へ自動切替する閾値 (既定 `96`, `0` で Direct-only 無効化) |
+| `LK_KV_DTYPE` | KV ストレージ型の上書き (`auto` / `f32` / `f16` / `int8` / `fp8`、`--kv` / `--kv-cache-dtype` と同等) |
 | `LK_KV_F32` | KV を FP32 保持に強制 (`LK_KV_DTYPE=f32` より優先) |
 | `LK_NO_SWA_RING` / `LK_SWA_SNAPSHOTS` | SWA リング KV 無効化 / Prefix Cache 再利用用の SWA テールスナップショット保持上限 (既定 16) |
 | `LK_NO_BF16_ROUTER` / `LK_GPU_EMBD` | exact-BF16 ルーター圧縮を無効化 / `token_embd`・`model.embed_tokens` を GPU 常駐に |
@@ -225,7 +225,7 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 
 ## 11. 次の一手 (優先度順)
 
-1. Direct NVFP4 MoE のネイティブ FP4 TC (`OMMA.SF`)＋`cp.async` 化、Unabsorbed SWA FlashAttention (`D_qk=192, D_v=128`)、および `--kv fp8` 対応 (`k_flash_attn_prefill_tc` `cp.async.cg` + `o_reg` 完全レジスタ化、Qwen4 QSA TC Q16、PCIe FP16 圧縮、Engram Lookahead は実装済み)。
+1. Direct NVFP4 MoE のネイティブ FP4 TC (`OMMA.SF`)＋`cp.async` 化、Unabsorbed SWA FlashAttention (`D_qk=192, D_v=128`) (`--kv fp8`、`P-2` cuBLAS 自動クロスオーバー、`k_flash_attn_prefill_tc` `cp.async.cg` + `o_reg` 完全レジスタ化、Qwen4 QSA TC Q16、PCIe FP16 圧縮、Engram Lookahead は実装済み)。
 2. Overlap Scheduler の placeholder 先読み (vLLM AsyncScheduler 相当)。
 3. NVFP4 checkpoint + 外部 DFlash2 (RadixArk) の直接ロード — Basalt と同じ NVFP4 帯域に届く最終形。
 4. HF Safetensors ローダ、`SupportsVision` の実モデル、HiCache 階層 KV。

@@ -380,6 +380,16 @@ mod inner {
             n_tokens: i32,
             row_len: i32,
         ) -> i32;
+        pub fn lk_kv_write_fp8(
+            k: *const f32,
+            v: *const f32,
+            kc_fp8: *mut c_void,
+            vc_fp8: *mut c_void,
+            slots: *const i32,
+            n_tokens: i32,
+            row_len: i32,
+            row_bytes: i32,
+        ) -> i32;
         pub fn lk_attention_hd_f16(
             q: *const f32,
             kc_f16: *const c_void,
@@ -395,6 +405,27 @@ mod inner {
             n_heads: i32,
             n_kv_heads: i32,
             head_dim: i32,
+            n_tokens: i32,
+            split_scratch: *mut f32,
+            splits: i32,
+            out: *mut f32,
+        ) -> i32;
+        pub fn lk_attention_hd_fp8(
+            q: *const f32,
+            kc_fp8: *const c_void,
+            vc_fp8: *const c_void,
+            cu_seqlens: *const i32,
+            seq_lens: *const i32,
+            tables: *const i32,
+            sel_slots: *const i32,
+            n_sel: *const i32,
+            max_sel: i32,
+            max_blocks: i32,
+            block_size: i32,
+            n_heads: i32,
+            n_kv_heads: i32,
+            head_dim: i32,
+            row_bytes: i32,
             n_tokens: i32,
             split_scratch: *mut f32,
             splits: i32,
@@ -1503,6 +1534,16 @@ mod inner {
             kv_lora: i32,
             rope: i32,
         ) -> i32;
+        pub fn lk_kv_write_single_fp8_mla(
+            k: *const f32,
+            kc_fp8: *mut c_void,
+            slots: *const i32,
+            n_tokens: i32,
+            kv_lora: i32,
+            rope: i32,
+        ) -> i32;
+        #[allow(dead_code)]
+        pub fn lk_test_e4m3_roundtrip(input: *const f32, out: *mut f32, n: i32) -> i32;
         pub fn lk_mla_attention_f16(
             q: *const f32,
             kc_f16: *const c_void,
@@ -1529,6 +1570,29 @@ mod inner {
         pub fn lk_mla_attention_i8(
             q: *const f32,
             kc_i8: *const c_void,
+            sinks: *const f32,
+            cu_seqlens: *const i32,
+            seq_lens: *const i32,
+            tables: *const i32,
+            max_blocks: i32,
+            block_size: i32,
+            n_heads: i32,
+            kv_lora: i32,
+            rope: i32,
+            scale: f32,
+            window: i32,
+            selected: *const i32,
+            n_sel: *const i32,
+            max_sel: i32,
+            ring_bases: *const i32,
+            ring_cap: i32,
+            max_kv: i32,
+            n_tokens: i32,
+            out: *mut f32,
+        ) -> i32;
+        pub fn lk_mla_attention_fp8(
+            q: *const f32,
+            kc_fp8: *const c_void,
             sinks: *const f32,
             cu_seqlens: *const i32,
             seq_lens: *const i32,
@@ -2278,6 +2342,19 @@ mod inner {
         -1
     }
     #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_kv_write_fp8(
+        _: *const f32,
+        _: *const f32,
+        _: *mut c_void,
+        _: *mut c_void,
+        _: *const i32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn lk_attention_hd_f16(
         _: *const f32,
         _: *const c_void,
@@ -2287,6 +2364,30 @@ mod inner {
         _: *const i32,
         _: *const i32,
         _: *const i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: *mut f32,
+        _: i32,
+        _: *mut f32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_attention_hd_fp8(
+        _: *const f32,
+        _: *const c_void,
+        _: *const c_void,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
         _: i32,
         _: i32,
         _: i32,
@@ -3598,6 +3699,46 @@ mod inner {
         _: i32,
         _: i32,
         _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_kv_write_single_fp8_mla(
+        _: *const f32,
+        _: *mut c_void,
+        _: *const i32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(dead_code)]
+    pub unsafe fn lk_test_e4m3_roundtrip(_: *const f32, _: *mut f32, _: i32) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_mla_attention_fp8(
+        _: *const f32,
+        _: *const c_void,
+        _: *const f32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: i32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: *const i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: *mut f32,
     ) -> i32 {
         -1
     }
