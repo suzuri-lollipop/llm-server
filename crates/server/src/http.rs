@@ -123,10 +123,9 @@ struct ChatRequest {
     enable_thinking: Option<bool>,
     #[serde(default)]
     chat_template_kwargs: Option<serde_json::Map<String, serde_json::Value>>,
-    /// Set the number of responses (only n=1 is served per call; the engine
-    /// batches across calls).
-    #[serde(default)]
-    _n: Option<usize>,
+    /// Number of responses requested (only n=1 is served per call).
+    #[serde(default, rename = "n")]
+    n: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -256,6 +255,8 @@ fn validate_prompt_len(state: &AppState, n_tokens: usize) -> Result<(), (StatusC
     Ok(())
 }
 
+const STREAM_CHANNEL_CAP: usize = 4096;
+
 /// Start a generation and return the event stream.
 fn start(
     state: &AppState,
@@ -266,7 +267,7 @@ fn start(
     if prompt_tokens.is_empty() {
         anyhow::bail!("prompt produced no tokens");
     }
-    let (tx, rx) = mpsc::channel(64);
+    let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
     state.engine.submit(GenerationRequest {
         prompt_tokens,
         params,
@@ -274,6 +275,64 @@ fn start(
         reply: tx,
     })?;
     Ok(rx)
+}
+
+pub(crate) fn normalize_openai_messages(
+    raw: &[serde_json::Value],
+) -> Result<Vec<serde_json::Value>, (StatusCode, String)> {
+    let mut out = Vec::with_capacity(raw.len());
+    for msg in raw {
+        let Some(obj) = msg.as_object() else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "each message must be a JSON object".into(),
+            ));
+        };
+        let mut copy = obj.clone();
+        match obj.get("content") {
+            None | Some(serde_json::Value::Null) => {
+                copy.insert("content".into(), serde_json::Value::String(String::new()));
+            }
+            Some(serde_json::Value::String(_)) => {}
+            Some(serde_json::Value::Array(parts)) => {
+                let mut joined = String::new();
+                for part in parts {
+                    let Some(pobj) = part.as_object() else {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "content array items must be JSON objects".into(),
+                        ));
+                    };
+                    let kind = pobj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if kind == "text" {
+                        let Some(txt) = pobj.get("text").and_then(|v| v.as_str()) else {
+                            return Err((
+                                StatusCode::BAD_REQUEST,
+                                "text content part missing string 'text' field".into(),
+                            ));
+                        };
+                        joined.push_str(txt);
+                    } else {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "unsupported content part type '{kind}': multimodal inputs are not supported"
+                            ),
+                        ));
+                    }
+                }
+                copy.insert("content".into(), serde_json::Value::String(joined));
+            }
+            Some(_) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "message content must be a string, array of text parts, or null".into(),
+                ));
+            }
+        }
+        out.push(serde_json::Value::Object(copy));
+    }
+    Ok(out)
 }
 
 fn to_openai_tool_call(tc: ParsedToolCall, index: Option<usize>) -> ToolCallOut {
@@ -524,6 +583,19 @@ async fn chat_completions(
     State(s): State<Arc<AppState>>,
     Json(req): Json<ChatRequest>,
 ) -> Response {
+    if let Some(n) = req.n {
+        if n != 1 {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("only n=1 is supported (got n={n})"),
+            )
+                .into_response();
+        }
+    }
+    let normalized_messages = match normalize_openai_messages(&req.messages) {
+        Ok(m) => m,
+        Err((code, msg)) => return (code, msg).into_response(),
+    };
     let tool_choice_none = req
         .tool_choice
         .as_ref()
@@ -544,7 +616,7 @@ async fn chat_completions(
     };
     let prompt = match s
         .tokenizer
-        .apply_chat_template_with_options(&req.messages, &tpl_opts)
+        .apply_chat_template_with_options(&normalized_messages, &tpl_opts)
     {
         Ok(p) => p,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
@@ -565,109 +637,86 @@ async fn chat_completions(
     let params = sampling(&req);
     let seq_num = s.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("chatcmpl-{seq_num}");
-    let rx = match start(&s, ids, params, true) {
+    let mut rx = match start(&s, ids, params, true) {
         Ok(rx) => rx,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let parser = OutputParser::new(dialect, starts_in_thinking, schemas, seq_num.to_string());
+    let mut parser = OutputParser::new(dialect, starts_in_thinking, schemas, seq_num.to_string());
     if req.stream {
         return openai_chat_sse(rx, id, s.model_id.clone(), parser);
     }
-    // non-streaming: collect parsed reasoning, content, and tool calls
-    let model = Arc::new(s.model_id.clone());
-    let id = Arc::new(id);
-    let body = Body::from_stream(futures::stream::unfold(
-        (rx, parser, false),
-        move |(mut rx, mut parser, done)| {
-            let (id, model) = (Arc::clone(&id), Arc::clone(&model));
-            async move {
-                if done {
-                    return None;
-                }
-                let mut reasoning = String::new();
-                let mut content = String::new();
-                let mut tool_calls: Vec<ToolCallOut> = Vec::new();
-                loop {
-                    match rx.recv().await {
-                        Some(StreamEvent::Delta(d)) => {
-                            for ev in parser.feed(&d) {
-                                match ev {
-                                    OutputEvent::Reasoning(r) => reasoning.push_str(&r),
-                                    OutputEvent::Content(c) => content.push_str(&c),
-                                    OutputEvent::ToolCall(tc) => {
-                                        tool_calls.push(to_openai_tool_call(tc, None));
-                                    }
-                                }
-                            }
+    // Non-streaming: await completion directly before sending HTTP status headers
+    // so admission/forward errors return proper 4xx/5xx status codes.
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut tool_calls: Vec<ToolCallOut> = Vec::new();
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            StreamEvent::Delta(d) => {
+                for ev in parser.feed(&d) {
+                    match ev {
+                        OutputEvent::Reasoning(r) => reasoning.push_str(&r),
+                        OutputEvent::Content(c) => content.push_str(&c),
+                        OutputEvent::ToolCall(tc) => {
+                            tool_calls.push(to_openai_tool_call(tc, None));
                         }
-                        Some(StreamEvent::Done {
-                            reason,
-                            text: done_text,
-                            prompt_tokens,
-                            completion_tokens,
-                        }) => {
-                            for ev in parser.finish() {
-                                match ev {
-                                    OutputEvent::Reasoning(r) => reasoning.push_str(&r),
-                                    OutputEvent::Content(c) => content.push_str(&c),
-                                    OutputEvent::ToolCall(tc) => {
-                                        tool_calls.push(to_openai_tool_call(tc, None));
-                                    }
-                                }
-                            }
-                            if reason == StopReason::Cancelled
-                                && content.is_empty()
-                                && completion_tokens == 0
-                                && !done_text.is_empty()
-                            {
-                                content = done_text;
-                            }
-                            let has_tools = !tool_calls.is_empty();
-                            let msg = ChatMessageOut {
-                                role: Some("assistant"),
-                                content: if !content.is_empty() || !has_tools {
-                                    Some(content)
-                                } else {
-                                    None
-                                },
-                                reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
-                                tool_calls: has_tools.then_some(tool_calls),
-                            };
-                            let out = ChatChunk {
-                                id: (*id).clone(),
-                                object: "chat.completion",
-                                created: now(),
-                                model: (*model).clone(),
-                                choices: vec![ChatChoice {
-                                    index: 0,
-                                    message: Some(msg),
-                                    delta: None,
-                                    finish_reason: Some(finish_reason(reason, has_tools)),
-                                }],
-                                usage: Some(Usage {
-                                    prompt_tokens,
-                                    completion_tokens,
-                                    total_tokens: prompt_tokens + completion_tokens,
-                                }),
-                            };
-                            return Some((
-                                Ok::<_, Infallible>(bytes::Bytes::from(
-                                    serde_json::to_vec(&out).unwrap(),
-                                )),
-                                (rx, parser, true),
-                            ));
-                        }
-                        None => return None,
                     }
                 }
             }
-        },
-    ));
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .unwrap()
+            StreamEvent::Done {
+                reason,
+                error,
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } => {
+                if let Some((code, msg)) = error {
+                    let status =
+                        StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                    return (status, msg).into_response();
+                }
+                for ev in parser.finish() {
+                    match ev {
+                        OutputEvent::Reasoning(r) => reasoning.push_str(&r),
+                        OutputEvent::Content(c) => content.push_str(&c),
+                        OutputEvent::ToolCall(tc) => {
+                            tool_calls.push(to_openai_tool_call(tc, None));
+                        }
+                    }
+                }
+                let has_tools = !tool_calls.is_empty();
+                let msg = ChatMessageOut {
+                    role: Some("assistant"),
+                    content: if !content.is_empty() || !has_tools {
+                        Some(content)
+                    } else {
+                        None
+                    },
+                    reasoning_content: (!reasoning.is_empty()).then_some(reasoning),
+                    tool_calls: has_tools.then_some(tool_calls),
+                };
+                let out = ChatChunk {
+                    id,
+                    object: "chat.completion",
+                    created: now(),
+                    model: s.model_id.clone(),
+                    choices: vec![ChatChoice {
+                        index: 0,
+                        message: Some(msg),
+                        delta: None,
+                        finish_reason: Some(finish_reason(reason, has_tools)),
+                    }],
+                    usage: Some(Usage {
+                        prompt_tokens,
+                        completion_tokens,
+                        total_tokens: prompt_tokens + completion_tokens,
+                    }),
+                };
+                return (StatusCode::OK, Json(out)).into_response();
+            }
+        }
+    }
+    (StatusCode::SERVICE_UNAVAILABLE, "engine thread stopped").into_response()
 }
 
 #[derive(Deserialize)]
@@ -690,6 +739,8 @@ struct CompletionRequest {
     stream: bool,
     #[serde(default)]
     seed: Option<u64>,
+    #[serde(default, rename = "n")]
+    n: Option<usize>,
 }
 
 #[derive(Serialize, Clone)]
@@ -714,6 +765,15 @@ async fn completions(
     State(s): State<Arc<AppState>>,
     Json(req): Json<CompletionRequest>,
 ) -> Response {
+    if let Some(n) = req.n {
+        if n != 1 {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("only n=1 is supported (got n={n})"),
+            )
+                .into_response();
+        }
+    }
     let texts: Vec<String> = match &req.prompt {
         serde_json::Value::String(t) => vec![t.clone()],
         serde_json::Value::Array(a) => a
@@ -747,66 +807,50 @@ async fn completions(
         ..SamplingParams::default()
     };
     let id = format!("cmpl-{}", s.next_id.fetch_add(1, Ordering::Relaxed));
-    let rx = match start(&s, ids, params, false) {
+    let mut rx = match start(&s, ids, params, false) {
         Ok(rx) => rx,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
     if req.stream {
         return raw_completion_sse(rx, id, s.model_id.clone());
     }
-    let model = Arc::new(s.model_id.clone());
-    let id = Arc::new(id);
-    let body = Body::from_stream(futures::stream::unfold(
-        (rx, false),
-        move |(mut rx, done)| {
-            let (id, model) = (Arc::clone(&id), Arc::clone(&model));
-            async move {
-                if done {
-                    return None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            StreamEvent::Delta(_) => {}
+            StreamEvent::Done {
+                reason,
+                error,
+                text,
+                prompt_tokens,
+                completion_tokens,
+                ..
+            } => {
+                if let Some((code, msg)) = error {
+                    let status =
+                        StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                    return (status, msg).into_response();
                 }
-                loop {
-                    match rx.recv().await {
-                        Some(StreamEvent::Delta(_)) => {}
-                        Some(StreamEvent::Done {
-                            reason,
-                            text,
-                            prompt_tokens,
-                            completion_tokens,
-                        }) => {
-                            let out = CompletionResponse {
-                                id: (*id).clone(),
-                                object: "text_completion",
-                                created: now(),
-                                model: (*model).clone(),
-                                choices: vec![TextChoice {
-                                    index: 0,
-                                    text,
-                                    finish_reason: finish_reason(reason, false),
-                                }],
-                                usage: Usage {
-                                    prompt_tokens,
-                                    completion_tokens,
-                                    total_tokens: prompt_tokens + completion_tokens,
-                                },
-                            };
-                            return Some((
-                                Ok::<_, Infallible>(bytes::Bytes::from(
-                                    serde_json::to_vec(&out).unwrap(),
-                                )),
-                                (rx, true),
-                            ));
-                        }
-                        None => return None,
-                    }
-                }
+                let out = CompletionResponse {
+                    id,
+                    object: "text_completion",
+                    created: now(),
+                    model: s.model_id.clone(),
+                    choices: vec![TextChoice {
+                        index: 0,
+                        text,
+                        finish_reason: finish_reason(reason, false),
+                    }],
+                    usage: Usage {
+                        prompt_tokens,
+                        completion_tokens,
+                        total_tokens: prompt_tokens + completion_tokens,
+                    },
+                };
+                return (StatusCode::OK, Json(out)).into_response();
             }
-        },
-    ));
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(body)
-        .unwrap()
+        }
+    }
+    (StatusCode::SERVICE_UNAVAILABLE, "engine thread stopped").into_response()
 }
 
 // ------------------------------------------------------------ Anthropic types
@@ -872,7 +916,9 @@ fn convert_anthropic_tools(tools: &[serde_json::Value]) -> Vec<serde_json::Value
         .collect()
 }
 
-fn convert_anthropic_messages(req: &AnthropicRequest) -> Vec<serde_json::Value> {
+fn convert_anthropic_messages(
+    req: &AnthropicRequest,
+) -> Result<Vec<serde_json::Value>, (StatusCode, String)> {
     let mut messages: Vec<serde_json::Value> = Vec::new();
     if let Some(sys) = &req.system {
         let text = match sys {
@@ -911,6 +957,7 @@ fn convert_anthropic_messages(req: &AnthropicRequest) -> Vec<serde_json::Value> 
                                     thinking_parts.push(t);
                                 }
                             }
+                            "redacted_thinking" => {}
                             "tool_use" => {
                                 let cid = b.get("id").and_then(|v| v.as_str()).unwrap_or("");
                                 let name = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -924,7 +971,12 @@ fn convert_anthropic_messages(req: &AnthropicRequest) -> Vec<serde_json::Value> 
                                     "function": { "name": name, "arguments": input }
                                 }));
                             }
-                            _ => {}
+                            other => {
+                                return Err((
+                                    StatusCode::BAD_REQUEST,
+                                    format!("unsupported assistant content block type '{other}'"),
+                                ));
+                            }
                         }
                     }
                     let mut obj = serde_json::Map::new();
@@ -972,7 +1024,14 @@ fn convert_anthropic_messages(req: &AnthropicRequest) -> Vec<serde_json::Value> 
                                     user_text.push(t);
                                 }
                             }
-                            _ => {}
+                            other => {
+                                return Err((
+                                    StatusCode::BAD_REQUEST,
+                                    format!(
+                                        "unsupported content block type '{other}': multimodal inputs are not supported"
+                                    ),
+                                ));
+                            }
                         }
                     }
                     if !user_text.is_empty() {
@@ -988,7 +1047,7 @@ fn convert_anthropic_messages(req: &AnthropicRequest) -> Vec<serde_json::Value> 
             }
         }
     }
-    messages
+    Ok(messages)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1002,7 +1061,13 @@ async fn anthropic_messages(
     State(s): State<Arc<AppState>>,
     Json(req): Json<AnthropicRequest>,
 ) -> Response {
-    let messages = convert_anthropic_messages(&req);
+    if req.max_tokens == 0 {
+        return (StatusCode::BAD_REQUEST, "max_tokens must be >= 1").into_response();
+    }
+    let messages = match convert_anthropic_messages(&req) {
+        Ok(m) => m,
+        Err((code, msg)) => return (code, msg).into_response(),
+    };
     let tool_choice_none = req
         .tool_choice
         .as_ref()
@@ -1060,117 +1125,100 @@ async fn anthropic_messages(
     };
     let seq_num = s.next_id.fetch_add(1, Ordering::Relaxed);
     let id = format!("msg_{seq_num}");
-    let rx = match start(&s, ids, params, true) {
+    let mut rx = match start(&s, ids, params, true) {
         Ok(rx) => rx,
         Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let parser = OutputParser::new(dialect, starts_in_thinking, schemas, seq_num.to_string());
-    let model = Arc::new(s.model_id.clone());
-    let id = Arc::new(id);
+    let mut parser = OutputParser::new(dialect, starts_in_thinking, schemas, seq_num.to_string());
     if !req.stream {
-        let body = Body::from_stream(futures::stream::unfold(
-            (rx, parser, false),
-            move |(mut rx, mut parser, done)| {
-                let (id, model) = (Arc::clone(&id), Arc::clone(&model));
-                async move {
-                    if done {
-                        return None;
-                    }
-                    let mut reasoning = String::new();
-                    let mut content = String::new();
-                    let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
-                    loop {
-                        match rx.recv().await {
-                            Some(StreamEvent::Delta(d)) => {
-                                for ev in parser.feed(&d) {
-                                    match ev {
-                                        OutputEvent::Reasoning(r) => reasoning.push_str(&r),
-                                        OutputEvent::Content(c) => content.push_str(&c),
-                                        OutputEvent::ToolCall(tc) => tool_calls.push(tc),
-                                    }
-                                }
-                            }
-                            Some(StreamEvent::Done {
-                                reason,
-                                text: done_text,
-                                prompt_tokens,
-                                completion_tokens,
-                            }) => {
-                                for ev in parser.finish() {
-                                    match ev {
-                                        OutputEvent::Reasoning(r) => reasoning.push_str(&r),
-                                        OutputEvent::Content(c) => content.push_str(&c),
-                                        OutputEvent::ToolCall(tc) => tool_calls.push(tc),
-                                    }
-                                }
-                                if reason == StopReason::Cancelled
-                                    && content.is_empty()
-                                    && completion_tokens == 0
-                                    && !done_text.is_empty()
-                                {
-                                    content = done_text;
-                                }
-                                let mut blocks = Vec::new();
-                                if !reasoning.is_empty() {
-                                    blocks.push(serde_json::json!({
-                                        "type": "thinking",
-                                        "thinking": reasoning
-                                    }));
-                                }
-                                if !content.is_empty()
-                                    || (blocks.is_empty() && tool_calls.is_empty())
-                                {
-                                    blocks.push(serde_json::json!({
-                                        "type": "text",
-                                        "text": content
-                                    }));
-                                }
-                                let has_tools = !tool_calls.is_empty();
-                                for tc in tool_calls {
-                                    blocks.push(serde_json::json!({
-                                        "type": "tool_use",
-                                        "id": tc.id,
-                                        "name": tc.name,
-                                        "input": tc.arguments
-                                    }));
-                                }
-                                let stop_reason = match reason {
-                                    StopReason::Length => "max_tokens",
-                                    _ if has_tools => "tool_use",
-                                    _ => "end_turn",
-                                };
-                                let out = serde_json::json!({
-                                    "id": id.as_ref(),
-                                    "type": "message",
-                                    "role": "assistant",
-                                    "model": model.as_ref(),
-                                    "content": blocks,
-                                    "stop_reason": stop_reason,
-                                    "stop_sequence": serde_json::Value::Null,
-                                    "usage": {
-                                        "input_tokens": prompt_tokens,
-                                        "output_tokens": completion_tokens
-                                    }
-                                });
-                                return Some((
-                                    Ok::<_, Infallible>(bytes::Bytes::from(
-                                        serde_json::to_vec(&out).unwrap(),
-                                    )),
-                                    (rx, parser, true),
-                                ));
-                            }
-                            None => return None,
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let mut tool_calls: Vec<ParsedToolCall> = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::Delta(d) => {
+                    for ev in parser.feed(&d) {
+                        match ev {
+                            OutputEvent::Reasoning(r) => reasoning.push_str(&r),
+                            OutputEvent::Content(c) => content.push_str(&c),
+                            OutputEvent::ToolCall(tc) => tool_calls.push(tc),
                         }
                     }
                 }
-            },
-        ));
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(body)
-            .unwrap();
+                StreamEvent::Done {
+                    reason,
+                    stop_sequence,
+                    error,
+                    prompt_tokens,
+                    completion_tokens,
+                    ..
+                } => {
+                    if let Some((code, msg)) = error {
+                        let status =
+                            StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                        return (status, msg).into_response();
+                    }
+                    for ev in parser.finish() {
+                        match ev {
+                            OutputEvent::Reasoning(r) => reasoning.push_str(&r),
+                            OutputEvent::Content(c) => content.push_str(&c),
+                            OutputEvent::ToolCall(tc) => tool_calls.push(tc),
+                        }
+                    }
+                    let mut blocks = Vec::new();
+                    if !reasoning.is_empty() {
+                        blocks.push(serde_json::json!({
+                            "type": "thinking",
+                            "thinking": reasoning
+                        }));
+                    }
+                    if !content.is_empty() || (blocks.is_empty() && tool_calls.is_empty()) {
+                        blocks.push(serde_json::json!({
+                            "type": "text",
+                            "text": content
+                        }));
+                    }
+                    let has_tools = !tool_calls.is_empty();
+                    for tc in tool_calls {
+                        blocks.push(serde_json::json!({
+                            "type": "tool_use",
+                            "id": tc.id,
+                            "name": tc.name,
+                            "input": tc.arguments
+                        }));
+                    }
+                    let (stop_reason, stop_seq_val) = match reason {
+                        StopReason::StopString => (
+                            "stop_sequence",
+                            stop_sequence
+                                .map(serde_json::Value::String)
+                                .unwrap_or(serde_json::Value::Null),
+                        ),
+                        StopReason::Length => ("max_tokens", serde_json::Value::Null),
+                        _ if has_tools => ("tool_use", serde_json::Value::Null),
+                        _ => ("end_turn", serde_json::Value::Null),
+                    };
+                    let out = serde_json::json!({
+                        "id": id,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": s.model_id,
+                        "content": blocks,
+                        "stop_reason": stop_reason,
+                        "stop_sequence": stop_seq_val,
+                        "usage": {
+                            "input_tokens": prompt_tokens,
+                            "output_tokens": completion_tokens
+                        }
+                    });
+                    return (StatusCode::OK, Json(out)).into_response();
+                }
+            }
+        }
+        return (StatusCode::SERVICE_UNAVAILABLE, "engine thread stopped").into_response();
     }
+    let model = Arc::new(s.model_id.clone());
+    let id = Arc::new(id);
 
     struct AnthropicStreamState {
         rx: mpsc::Receiver<StreamEvent>,
@@ -1344,6 +1392,7 @@ async fn anthropic_messages(
                     }
                     Some(StreamEvent::Done {
                         reason,
+                        stop_sequence,
                         prompt_tokens,
                         completion_tokens,
                         ..
@@ -1379,10 +1428,16 @@ async fn anthropic_messages(
                                 serde_json::json!({ "type": "content_block_stop", "index": prev }),
                             ));
                         }
-                        let stop_reason = match reason {
-                            StopReason::Length => "max_tokens",
-                            _ if st.saw_tool_calls => "tool_use",
-                            _ => "end_turn",
+                        let (stop_reason, stop_seq_val) = match reason {
+                            StopReason::StopString => (
+                                "stop_sequence",
+                                stop_sequence
+                                    .map(serde_json::Value::String)
+                                    .unwrap_or(serde_json::Value::Null),
+                            ),
+                            StopReason::Length => ("max_tokens", serde_json::Value::Null),
+                            _ if st.saw_tool_calls => ("tool_use", serde_json::Value::Null),
+                            _ => ("end_turn", serde_json::Value::Null),
                         };
                         out.push_str(&anthropic_event(
                             "message_delta",
@@ -1390,7 +1445,7 @@ async fn anthropic_messages(
                                 "type": "message_delta",
                                 "delta": {
                                     "stop_reason": stop_reason,
-                                    "stop_sequence": serde_json::Value::Null
+                                    "stop_sequence": stop_seq_val
                                 },
                                 "usage": { "output_tokens": completion_tokens }
                             }),
@@ -1416,3 +1471,32 @@ async fn anthropic_messages(
 
 #[allow(dead_code)]
 fn _unused(_: Path<String>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_openai_messages_handles_text_arrays_and_rejects_images() {
+        let msgs = vec![
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Hello, "},
+                    {"type": "text", "text": "world!"}
+                ]
+            }),
+            serde_json::json!({"role": "assistant", "content": null}),
+        ];
+        let norm = normalize_openai_messages(&msgs).expect("text array should normalize");
+        assert_eq!(norm[0]["content"], serde_json::json!("Hello, world!"));
+        assert_eq!(norm[1]["content"], serde_json::json!(""));
+
+        let bad = vec![serde_json::json!({
+            "role": "user",
+            "content": [{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]
+        })];
+        let err = normalize_openai_messages(&bad).unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+    }
+}

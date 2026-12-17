@@ -14,19 +14,36 @@
 
 use engine_core::{
     ComputeBackend, Dfly2Config, DraftEarlyStop, DraftProposal, Hy4Config, KernelDispatchProfile,
-    Result, TensorHandle,
+    Result, SparseSelectionDevice, TensorHandle,
 };
 
+fn parse_env_bool(val: &str) -> Option<bool> {
+    match val.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" | "" => Some(false),
+        _ => None,
+    }
+}
+
+fn env_bool(name: &str, default: bool) -> bool {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| parse_env_bool(&v))
+        .unwrap_or(default)
+}
+
+static ALL_EXPERTS_GPU_RESIDENT_HINT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Hint to `DraftPolicy` that 100% of routed MoE experts reside in GPU VRAM
+/// (overridden when `LK_DRAFT_GPU_COST` is explicitly set in the environment).
+pub fn set_gpu_resident_cost_hint(resident: bool) {
+    ALL_EXPERTS_GPU_RESIDENT_HINT.store(resident, std::sync::atomic::Ordering::Release);
+}
+
 /// Run one DFly2 block draft pass for a batch of `B = seeds.len()` decoding
-/// sequences.
-///
-/// * `seeds[b]` is the last sampled/accepted token (placed at slot 0, position `positions[b]`).
-/// * `target_hidden` has shape `[B, hidden]` (target post-`output_norm` state at `positions[b] - 1`).
-/// * `prefix_lens[b]` is the number of committed target KV tokens (`== positions[b]`).
-/// * `target_selections[layer_i][b]` holds the target sparse indexer slots for
-///   `dfly.target_index_layers[layer_i]` (empty means dense prefix `0..prefix_lens[b]`).
+/// sequences (host sparse selections).
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::needless_range_loop)]
 pub fn propose_dfly2(
     be: &dyn ComputeBackend,
     hy4: &Hy4Config,
@@ -43,6 +60,100 @@ pub fn propose_dfly2(
     max_k: usize,
     conf_threshold: f32,
     early_stop: Option<DraftEarlyStop<'_>>,
+) -> Result<DraftProposal> {
+    propose_dfly2_device_with_mask(
+        be,
+        hy4,
+        dfly,
+        eps,
+        seeds,
+        positions,
+        target_hidden,
+        prefix_lens,
+        block_tables,
+        max_blocks_per_seq,
+        block_size,
+        target_selections,
+        &[],
+        max_k,
+        conf_threshold,
+        early_stop,
+        None,
+    )
+}
+
+/// Run one DFly2 block draft pass for a batch of `B = seeds.len()` decoding
+/// sequences with optional zero-sync device-resident sparse selections.
+///
+/// * `seeds[b]` is the last sampled/accepted token (placed at slot 0, position `positions[b]`).
+/// * `target_hidden` has shape `[B, hidden]` (target post-`output_norm` state at `positions[b] - 1`).
+/// * `prefix_lens[b]` is the number of committed target KV tokens (`== positions[b]`).
+/// * `target_selections[layer_i][b]` / `target_selections_device[layer_i][b]` holds
+///   the target sparse indexer slots for `dfly.target_index_layers[layer_i]`
+///   (empty / `None` means dense prefix `0..prefix_lens[b]`).
+#[allow(clippy::too_many_arguments)]
+pub fn propose_dfly2_device(
+    be: &dyn ComputeBackend,
+    hy4: &Hy4Config,
+    dfly: &Dfly2Config,
+    eps: f32,
+    seeds: &[u32],
+    positions: &[u32],
+    target_hidden: &TensorHandle,
+    prefix_lens: &[i32],
+    block_tables: &[i32],
+    max_blocks_per_seq: usize,
+    block_size: usize,
+    target_selections: &[Vec<Vec<i32>>],
+    target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
+    max_k: usize,
+    conf_threshold: f32,
+    early_stop: Option<DraftEarlyStop<'_>>,
+) -> Result<DraftProposal> {
+    propose_dfly2_device_with_mask(
+        be,
+        hy4,
+        dfly,
+        eps,
+        seeds,
+        positions,
+        target_hidden,
+        prefix_lens,
+        block_tables,
+        max_blocks_per_seq,
+        block_size,
+        target_selections,
+        target_selections_device,
+        max_k,
+        conf_threshold,
+        early_stop,
+        None,
+    )
+}
+
+/// Like [`propose_dfly2_device`], optionally reusing a cached `[1, hidden]`
+/// `mask_token_id` embedding tensor so host-resident `token_embd` is not
+/// re-gathered and re-uploaded on every draft round.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::needless_range_loop)]
+pub fn propose_dfly2_device_with_mask(
+    be: &dyn ComputeBackend,
+    hy4: &Hy4Config,
+    dfly: &Dfly2Config,
+    eps: f32,
+    seeds: &[u32],
+    positions: &[u32],
+    target_hidden: &TensorHandle,
+    prefix_lens: &[i32],
+    block_tables: &[i32],
+    max_blocks_per_seq: usize,
+    block_size: usize,
+    target_selections: &[Vec<Vec<i32>>],
+    target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
+    max_k: usize,
+    conf_threshold: f32,
+    early_stop: Option<DraftEarlyStop<'_>>,
+    mask_emb_cached: Option<&TensorHandle>,
 ) -> Result<DraftProposal> {
     let bsz = seeds.len();
     if bsz == 0 || max_k == 0 {
@@ -67,18 +178,86 @@ pub fn propose_dfly2(
     let heads = hy4.heads(dfly.target_kv_layers[0]);
     let theta = hy4.rope_theta;
 
-    // 1. Embeddings + slot-0 MTP fusion
-    let seed_emb = be.embedding(seeds, "token_embd")?; // [B, H]
-    let mask_emb = be.embedding(&[dfly.mask_token_id], "token_embd")?; // [1, H]
-    let e_norm = be.rmsnorm(&seed_emb, "dfly.mtp_fusion.enorm", eps)?;
-    let h_norm = be.rmsnorm(target_hidden, "dfly.mtp_fusion.hnorm", eps)?;
-    // Order is strictly [enorm(seed), hnorm(target_hidden)]!
-    let eh_in = be.concat_cols(&e_norm, &h_norm)?; // [B, 2H]
-    let fused = be.linear(&eh_in, "dfly.mtp_fusion.eh_proj", p)?; // [B, H]
-    let gate_ids = vec![0u32; bsz];
-    let gate = be.embedding(&gate_ids, "dfly.mtp_fusion.gate")?; // [B, H]
-    let slot0 = be.add(&seed_emb, &be.mul(&fused, &gate)?)?; // [B, H]
-    let mut x = be.dfly_build_block(&slot0, &mask_emb, width)?; // [B * W, H]
+    // 1 + 2. Embeddings, slot-0 MTP fusion, and 5 dense MLA + SwiGLU layers.
+    //        Piecewise CUDA Graph capture/replay is opt-in (`LK_DFLY_GRAPH=1`) because
+    //        `cudaGraphInstantiate` (~180-220 ms) only amortizes over long constant-shape
+    //        decodes; `dfly_head_two_steps` (zero-copy mapped host embd) remains active by default.
+    let has_any_sparse_host = target_selections
+        .iter()
+        .any(|layer| layer.iter().take(bsz).any(|v| !v.is_empty()));
+    let mut sparse_mask: u32 = 0;
+    let mut uniform_sparse_dev = true;
+    for i in 0..dfly.num_layers {
+        if let Some(layer) = target_selections_device.get(i) {
+            let mut n_some = 0usize;
+            let mut layer_max_sel = 0usize;
+            for (h, _) in layer.iter().take(bsz).flatten() {
+                if h.max_sel == 0 {
+                    uniform_sparse_dev = false;
+                    break;
+                }
+                if n_some == 0 {
+                    layer_max_sel = h.max_sel;
+                } else if h.max_sel != layer_max_sel {
+                    uniform_sparse_dev = false;
+                    break;
+                }
+                n_some += 1;
+            }
+            if !uniform_sparse_dev || (n_some != 0 && n_some != bsz) {
+                uniform_sparse_dev = false;
+                break;
+            }
+            if n_some == bsz && i < 5 {
+                sparse_mask |= 1u32 << i;
+            }
+        }
+    }
+    static DFLY_GRAPH_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let dfly_graph_on = *DFLY_GRAPH_ENV.get_or_init(|| env_bool("LK_DFLY_GRAPH", false));
+    let graph_ok = dfly_graph_on
+        && !has_any_sparse_host
+        && uniform_sparse_dev
+        && bsz <= 8
+        && width <= 8
+        && max_blocks_per_seq <= 4096;
+    let (eff_tables_vec, eff_max_blocks): (Vec<i32>, usize) = if graph_ok {
+        let cap = max_blocks_per_seq.max(1).next_power_of_two().max(64);
+        let mut padded = vec![0i32; bsz * cap];
+        for b in 0..bsz {
+            let src_start = b * max_blocks_per_seq;
+            let copy_len = max_blocks_per_seq.min(block_tables.len().saturating_sub(src_start));
+            if copy_len > 0 {
+                padded[b * cap..b * cap + copy_len]
+                    .copy_from_slice(&block_tables[src_start..src_start + copy_len]);
+            }
+        }
+        (padded, cap)
+    } else {
+        (Vec::new(), max_blocks_per_seq)
+    };
+    let eff_tables: &[i32] = if graph_ok {
+        &eff_tables_vec
+    } else {
+        block_tables
+    };
+    let max_kv_est = prefix_lens.iter().copied().max().unwrap_or(0).max(0) as usize + width;
+    let split_k_tier: u32 = if max_kv_est < 64 {
+        0
+    } else if max_kv_est < 128 {
+        1
+    } else if max_kv_est < 256 {
+        2
+    } else if max_kv_est < 1024 {
+        3
+    } else {
+        4
+    };
+    let graph_tag: u32 = ((sparse_mask & 0x1f) << 24)
+        | ((bsz as u32) << 20)
+        | ((width as u32) << 16)
+        | (eff_max_blocks.trailing_zeros() << 8)
+        | split_k_tier;
 
     // Positions for every row in the flattened [B, W] block
     let mut block_pos = Vec::with_capacity(bsz * width);
@@ -87,121 +266,224 @@ pub fn propose_dfly2(
             block_pos.push(anchor + r as u32);
         }
     }
-    let t_fus = if prof { t0.elapsed().as_micros() } else { 0 };
+    let gate_ids = vec![0u32; bsz];
 
-    // 2. Five dense MLA + SwiGLU layers reading target KV read-only
-    let tl0 = std::time::Instant::now();
-    for i in 0..dfly.num_layers {
-        let lp = format!("dfly.{i}");
-        let target_layer = dfly.target_kv_layers[i];
-        let target_kv = format!("blk.{target_layer}.attn");
-        let h_in = be.rmsnorm(&x, &format!("{lp}.input_layernorm"), eps)?;
+    let (graph_hidden, graph_sparse_dev) = be.dfly_graph_begin_sparse(
+        graph_tag,
+        bsz * width,
+        target_hidden,
+        target_selections_device,
+        graph_ok,
+    )?;
+    let eff_sel_dev: &[Vec<Option<(SparseSelectionDevice, usize)>>] = graph_sparse_dev
+        .as_deref()
+        .unwrap_or(target_selections_device);
+    let trunk_res: Result<(TensorHandle, TensorHandle, u128, u128)> = (|| {
+        let seed_emb = be.embedding(seeds, "token_embd")?; // [B, H]
+        let mask_emb = match mask_emb_cached {
+            Some(m) => m.clone(),
+            None => be.embedding(&[dfly.mask_token_id], "token_embd")?, // [1, H]
+        };
+        let e_norm = be.rmsnorm(&seed_emb, "dfly.mtp_fusion.enorm", eps)?;
+        let h_norm = be.rmsnorm(&graph_hidden, "dfly.mtp_fusion.hnorm", eps)?;
+        // Order is strictly [enorm(seed), hnorm(target_hidden)]!
+        let eh_in = be.concat_cols(&e_norm, &h_norm)?; // [B, 2H]
+        let fused = be.linear(&eh_in, "dfly.mtp_fusion.eh_proj", p)?; // [B, H]
+        let gate = be.embedding(&gate_ids, "dfly.mtp_fusion.gate")?; // [B, H]
+        let slot0 = be.add(&seed_emb, &be.mul(&fused, &gate)?)?; // [B, H]
+        let mut x = be.dfly_build_block(&slot0, &mask_emb, width)?; // [B * W, H]
+        let t_fus = if prof { t0.elapsed().as_micros() } else { 0 };
 
-        // Attention projections: fuse Q8_0 (q_a + kv_a) separately from Q4_0 (attn_gate)
-        // so both hit their respective fused Q8_1 __dp4a paths on CUDA!
-        let q_a_name = format!("{lp}.q_a");
-        let kv_a_name = format!("{lp}.kv_a");
-        let gate_name = format!("{lp}.attn_gate");
-        let mut proj = be.linears(&h_in, &[&q_a_name, &kv_a_name], p)?;
-        let kv_a = proj.pop().unwrap();
-        let q_a = proj.pop().unwrap();
-        let gate_raw = be.linear(&h_in, &gate_name, p)?;
+        // 2. Five dense MLA + SwiGLU layers reading target KV read-only
+        let tl0 = std::time::Instant::now();
+        for i in 0..dfly.num_layers {
+            let lp = format!("dfly.{i}");
+            let target_layer = dfly.target_kv_layers[i];
+            let target_kv = format!("blk.{target_layer}.attn");
+            let h_in = be.rmsnorm(&x, &format!("{lp}.input_layernorm"), eps)?;
 
-        let qr = be.rmsnorm(&q_a, &format!("{lp}.q_a_norm"), eps)?;
-        let q = be.linear(&qr, &format!("{lp}.q_b"), p)?;
-        let q = be.rope_tail(&q, &block_pos, heads, key_mla, rope, theta)?;
+            // Attention projections: fuse Q8_0 (q_a + kv_a) separately from Q4_0 (attn_gate)
+            // so both hit their respective fused Q8_1 __dp4a paths on CUDA!
+            let q_a_name = format!("{lp}.q_a");
+            let kv_a_name = format!("{lp}.kv_a");
+            let gate_name = format!("{lp}.attn_gate");
+            let mut proj = be.linears(&h_in, &[&q_a_name, &kv_a_name], p)?;
+            let kv_a = proj.pop().unwrap();
+            let q_a = proj.pop().unwrap();
+            let gate_raw = be.linear(&h_in, &gate_name, p)?;
 
-        let k_block = be.hy4_kv_norm_rope(
-            &kv_a,
-            &format!("{lp}.kv_a_norm"),
-            &block_pos,
-            kv_lora,
-            rope,
-            theta,
-            eps,
-        )?; // [B*W, 576]
+            let qr = be.rmsnorm(&q_a, &format!("{lp}.q_a_norm"), eps)?;
+            let q = be.linear(&qr, &format!("{lp}.q_b"), p)?;
+            let q = be.rope_tail(&q, &block_pos, heads, key_mla, rope, theta)?;
 
-        let sel_slice = target_selections.get(i).map(|v| v.as_slice());
-        let attn = be.dfly_mla_block(
-            &q,
-            &k_block,
-            &target_kv,
-            &format!("{lp}.attn_k_b"),
-            &format!("{lp}.attn_v_b"),
-            &format!("{lp}.attn_sinks"),
-            prefix_lens,
-            block_tables,
-            max_blocks_per_seq,
-            block_size,
-            sel_slice,
-            bsz,
-            width,
-            kv_lora,
-            key_mla,
-            nope,
-            val_mla,
-            key_mla,
-        )?;
-        let attn = be.mul_sigmoid(&attn, &gate_raw)?;
-        let o = be.linear(&attn, &format!("{lp}.attn_output"), p)?;
-        let o = be.rmsnorm(&o, &format!("{lp}.post_proj_norm"), eps)?;
-        x = be.add(&x, &o)?;
+            let k_block = be.hy4_kv_norm_rope(
+                &kv_a,
+                &format!("{lp}.kv_a_norm"),
+                &block_pos,
+                kv_lora,
+                rope,
+                theta,
+                eps,
+            )?; // [B*W, 576]
 
-        // Dense SwiGLU MLP (no post_ffw_norm in DFly2)
-        let mh = be.rmsnorm(&x, &format!("{lp}.post_attention_layernorm"), eps)?;
-        let mg_name = format!("{lp}.mlp_gate");
-        let mu_name = format!("{lp}.mlp_up");
-        let mut mlp = be.linears(&mh, &[&mg_name, &mu_name], p)?;
-        let mu = mlp.pop().unwrap();
-        let mg = mlp.pop().unwrap();
-        let mo = be.linear(&be.silu_mul(&mg, &mu)?, &format!("{lp}.mlp_down"), p)?;
-        x = be.add(&x, &mo)?;
-    }
-    let state = be.rmsnorm(&x, "dfly.final_norm", eps)?; // [B * W, H]
-    let t_layers = if prof { tl0.elapsed().as_micros() } else { 0 };
+            let sel_slice = target_selections.get(i).map(|v| v.as_slice());
+            let sel_dev_slice = eff_sel_dev.get(i).map(|v| v.as_slice());
+            let attn = be.dfly_mla_block_device(
+                &q,
+                &k_block,
+                &target_kv,
+                &format!("{lp}.attn_k_b"),
+                &format!("{lp}.attn_v_b"),
+                &format!("{lp}.attn_sinks"),
+                prefix_lens,
+                eff_tables,
+                eff_max_blocks,
+                block_size,
+                sel_slice,
+                sel_dev_slice,
+                bsz,
+                width,
+                kv_lora,
+                key_mla,
+                nope,
+                val_mla,
+                key_mla,
+            )?;
+            let attn = be.mul_sigmoid(&attn, &gate_raw)?;
+            let o = be.linear(&attn, &format!("{lp}.attn_output"), p)?;
+            let o = be.rmsnorm(&o, &format!("{lp}.post_proj_norm"), eps)?;
+            x = be.add(&x, &o)?;
 
-    // 3. Sequential hidden_correction + confidence_head + target lm_head over slots 1..=max_k
+            // Dense SwiGLU MLP (no post_ffw_norm in DFly2)
+            let mh = be.rmsnorm(&x, &format!("{lp}.post_attention_layernorm"), eps)?;
+            let mg_name = format!("{lp}.mlp_gate");
+            let mu_name = format!("{lp}.mlp_up");
+            let mut mlp = be.linears(&mh, &[&mg_name, &mu_name], p)?;
+            let mu = mlp.pop().unwrap();
+            let mg = mlp.pop().unwrap();
+            let mo = be.linear(&be.silu_mul(&mg, &mu)?, &format!("{lp}.mlp_down"), p)?;
+            x = be.add(&x, &mo)?;
+        }
+        let state = be.rmsnorm(&x, "dfly.final_norm", eps)?; // [B * W, H]
+        let t_layers = if prof { tl0.elapsed().as_micros() } else { 0 };
+        Ok((seed_emb, state, t_fus, t_layers))
+    })();
+    be.dfly_graph_end(trunk_res.is_ok())?;
+    let (seed_emb, state, t_fus, t_layers) = trunk_res?;
+
+    // 3. Sequential hidden_correction + confidence_head + target lm_head over slots 1..=max_k.
+    //    Compact active sequences after each confidence gate so stopped sequences
+    //    do not waste hc / confidence / 120k-vocab lm_head work on later draft slots.
     let th0 = std::time::Instant::now();
     let has_conf = be.has_weight("dfly.conf.proj") && be.has_weight("dfly.conf.bias");
     let mut prev_emb = seed_emb;
     let mut tokens: Vec<Vec<u32>> = vec![Vec::with_capacity(max_k); bsz];
     let mut confidences: Vec<Vec<f32>> = vec![Vec::with_capacity(max_k); bsz];
-    let mut active = vec![true; bsz];
+    let mut active_idx: Vec<usize> = (0..bsz).collect();
     let mut cum_prob = vec![1.0f32; bsz];
+    let mut start_step = 0usize;
 
-    for step in 0..max_k {
-        let rows: Vec<u32> = (0..bsz).map(|b| (b * width + step + 1) as u32).collect();
-        let slot_state = be.gather_rows(&state, &rows)?; // [B, H]
+    // Fast batched 2-step GPU head (steps 0 and 1 back-to-back with device-side
+    // Q8_0 embedding lookup from step-0 argmax keys, 1 single stream sync total!).
+    if max_k >= 2 && has_conf {
+        if let Some((probs0, ids0, probs1, ids1)) = be.dfly_head_two_steps(
+            &state,
+            &prev_emb,
+            bsz,
+            width,
+            eps,
+            "token_embd",
+            "output",
+            p,
+        )? {
+            let mut next_active_0 = Vec::with_capacity(bsz);
+            for b in 0..bsz {
+                let prob = probs0[b];
+                cum_prob[b] *= prob;
+                let min_p = conf_threshold * 0.5;
+                let policy_stop =
+                    bsz == 1 && b == 0 && early_stop.is_some_and(|f| f(&confidences[0], prob));
+                if !(policy_stop || (conf_threshold > 0.0 && prob < min_p)) {
+                    tokens[b].push(ids0[b]);
+                    confidences[b].push(prob);
+                    next_active_0.push(b);
+                }
+            }
+            let mut next_active_1 = Vec::with_capacity(next_active_0.len());
+            let mut step1_ids = Vec::with_capacity(next_active_0.len());
+            for &b in &next_active_0 {
+                let prob = probs1[b];
+                cum_prob[b] *= prob;
+                let policy_stop =
+                    bsz == 1 && b == 0 && early_stop.is_some_and(|f| f(&confidences[0], prob));
+                if !(policy_stop
+                    || (conf_threshold > 0.0 && (prob < conf_threshold || cum_prob[b] < 0.08)))
+                {
+                    tokens[b].push(ids1[b]);
+                    confidences[b].push(prob);
+                    next_active_1.push(b);
+                    step1_ids.push(ids1[b]);
+                }
+            }
+            active_idx = next_active_1;
+            start_step = 2;
+            if start_step < max_k && !active_idx.is_empty() {
+                prev_emb = be.embedding(&step1_ids, "token_embd")?;
+            }
+        }
+    }
+
+    for step in start_step..max_k {
+        let n_act = active_idx.len();
+        if n_act == 0 {
+            break;
+        }
+        let rows: Vec<u32> = active_idx
+            .iter()
+            .map(|&b| (b * width + step + 1) as u32)
+            .collect();
+        let slot_state = be.gather_rows(&state, &rows)?; // [n_act, H]
                                                          // Order is strictly [hidden_norm(slot_state), embed_norm(prev_emb)]!
         let c = be.concat_cols(
             &be.rmsnorm(&slot_state, "dfly.hc.hidden_norm", eps)?,
             &be.rmsnorm(&prev_emb, "dfly.hc.embed_norm", eps)?,
-        )?; // [B, 2H]
+        )?; // [n_act, 2H]
         let mut hc_gu = be.linears(&c, &["dfly.hc.gate", "dfly.hc.up"], p)?;
         let hu = hc_gu.pop().unwrap();
         let hg = hc_gu.pop().unwrap();
         let hd = be.linear(&be.silu_mul(&hg, &hu)?, "dfly.hc.down", p)?;
-        let corrected = be.add(&slot_state, &hd)?; // [B, H]
+        let corrected = be.add(&slot_state, &hd)?; // [n_act, H]
 
-        // Evaluate confidence BEFORE the expensive lm_head so hopeless tail
-        // drafts stop without running the vocabulary projection.
-        let probs: Vec<f32> = if has_conf {
-            let clog = be.linear(&corrected, "dfly.conf.proj", p)?;
-            let clog = be.add_bias(&clog, "dfly.conf.bias")?;
-            be.get_floats(&clog)?
-                .into_iter()
-                .map(|v| 1.0 / (1.0 + (-v).exp()))
-                .collect()
+        // Evaluate confidence + vocabulary argmax:
+        // On high-acceptance early steps (`step <= 1`) and all parallel batches (`n_act >= 2`),
+        // fuse `conf` + screened `output` argmax into ONE stream sync (eliminating 1 sync/step).
+        // On solo tail steps (`n_act == 1 && step >= 2`), keep confidence-first so hopeless tail
+        // drafts still skip the 104 MB vocabulary projection.
+        let fused_head = if has_conf && (step <= 1 || n_act >= 2) {
+            be.dfly_conf_and_argmax(&corrected, "dfly.conf.proj", "dfly.conf.bias", "output", p)?
         } else {
-            vec![1.0f32; bsz]
+            None
+        };
+        let (probs, prefetched_ids): (Vec<f32>, Option<Vec<u32>>) = match fused_head {
+            Some((probs, ids)) => (probs, Some(ids)),
+            None if has_conf => {
+                let clog = be.linear(&corrected, "dfly.conf.proj", p)?;
+                let clog = be.add_bias(&clog, "dfly.conf.bias")?;
+                let probs = be
+                    .get_floats(&clog)?
+                    .into_iter()
+                    .map(|v| 1.0 / (1.0 + (-v).exp()))
+                    .collect();
+                (probs, None)
+            }
+            None => (vec![1.0f32; n_act], None),
         };
 
-        let mut any_active = false;
-        for b in 0..bsz {
-            if !active[b] {
-                continue;
-            }
-            let prob = probs[b];
+        let mut next_active: Vec<usize> = Vec::with_capacity(n_act);
+        let mut kept_local: Vec<u32> = Vec::with_capacity(n_act);
+        let mut kept_probs: Vec<f32> = Vec::with_capacity(n_act);
+        for (local_i, &b) in active_idx.iter().enumerate() {
+            let prob = probs[local_i];
             cum_prob[b] *= prob;
             // For step 0 use a gentler floor (0.5 * threshold) so we still draft
             // 1 token on borderline steps; for later steps cut when per-token
@@ -213,25 +495,35 @@ pub fn propose_dfly2(
             };
             let policy_stop =
                 bsz == 1 && b == 0 && early_stop.is_some_and(|f| f(&confidences[0], prob));
-            if policy_stop
-                || (conf_threshold > 0.0 && (prob < min_p || (step > 0 && cum_prob[b] < 0.08)))
+            if !(policy_stop
+                || (conf_threshold > 0.0 && (prob < min_p || (step > 0 && cum_prob[b] < 0.08))))
             {
-                active[b] = false;
-            } else {
-                any_active = true;
+                next_active.push(b);
+                kept_local.push(local_i as u32);
+                kept_probs.push(prob);
             }
         }
-        if !any_active {
+        if next_active.is_empty() {
             break;
         }
-
-        let step_ids = be.argmax_linear(&corrected, "output", p)?; // [B]
-        for b in 0..bsz {
-            if active[b] {
-                tokens[b].push(step_ids[b]);
-                confidences[b].push(probs[b]);
-            }
+        let step_ids = if let Some(all_ids) = prefetched_ids {
+            kept_local
+                .iter()
+                .map(|&li| all_ids[li as usize])
+                .collect::<Vec<u32>>()
+        } else {
+            let corrected_kept = if kept_local.len() == n_act {
+                corrected
+            } else {
+                be.gather_rows(&corrected, &kept_local)?
+            };
+            be.argmax_linear(&corrected_kept, "output", p)? // [kept]
+        };
+        for (k, &b) in next_active.iter().enumerate() {
+            tokens[b].push(step_ids[k]);
+            confidences[b].push(kept_probs[k]);
         }
+        active_idx = next_active;
         if step + 1 < max_k {
             prev_emb = be.embedding(&step_ids, "token_embd")?;
         }
@@ -281,6 +573,11 @@ pub struct DraftPolicy {
     last_seen_round: [u64; 9],
     /// Total observed verification rounds.
     rounds: u64,
+    /// Optional explicit override for GPU-resident MoE cost curve (`LK_DRAFT_GPU_COST` or tests);
+    /// when `None`, dynamically tracks `ALL_EXPERTS_GPU_RESIDENT_HINT`.
+    gpu_resident_override: Option<bool>,
+    /// Curve mode currently baked into unseen entries of `cost_ms`.
+    applied_gpu_resident: bool,
 }
 
 impl Default for DraftPolicy {
@@ -297,6 +594,9 @@ impl DraftPolicy {
     /// Calibrated prior round-cost multiplier shape for dual-GPU + NUMA-CPU Hy4-flash
     /// (includes DFly2 draft + target verify for window `w = 1..=8`).
     const PRIOR_SHAPE: [f64; 9] = [1.0, 1.0, 1.14, 1.24, 1.36, 1.46, 1.56, 1.68, 1.80];
+    /// Calibrated prior round-cost multiplier shape when 100% of routed MoE experts
+    /// reside in local/peer GPU VRAM (zero CPU MoE / PCIe expert misses).
+    const PRIOR_SHAPE_GPU_RESIDENT: [f64; 9] = [1.0, 1.0, 1.04, 1.08, 1.12, 1.16, 1.20, 1.25, 1.30];
 
     pub fn new() -> Self {
         let mut bin_ok = [0.0; 9];
@@ -304,9 +604,20 @@ impl DraftPolicy {
         for i in 0..9 {
             bin_ok[i] = Self::BIN_CENTERS[i] * bin_n[i];
         }
+        let gpu_resident_override = std::env::var("LK_DRAFT_GPU_COST")
+            .ok()
+            .and_then(|v| parse_env_bool(&v));
+        let use_gpu = gpu_resident_override.unwrap_or_else(|| {
+            ALL_EXPERTS_GPU_RESIDENT_HINT.load(std::sync::atomic::Ordering::Acquire)
+        });
+        let shape = if use_gpu {
+            &Self::PRIOR_SHAPE_GPU_RESIDENT
+        } else {
+            &Self::PRIOR_SHAPE
+        };
         let base_ms = 32.0;
         let mut cost_ms = [base_ms; 9];
-        for (c, &s) in cost_ms.iter_mut().zip(Self::PRIOR_SHAPE.iter()).skip(1) {
+        for (c, &s) in cost_ms.iter_mut().zip(shape.iter()).skip(1) {
             *c = base_ms * s;
         }
         Self {
@@ -318,6 +629,56 @@ impl DraftPolicy {
             cost_seen: [0; 9],
             last_seen_round: [0; 9],
             rounds: 0,
+            gpu_resident_override,
+            applied_gpu_resident: use_gpu,
+        }
+    }
+
+    #[inline]
+    fn is_gpu_resident(&self) -> bool {
+        self.gpu_resident_override.unwrap_or_else(|| {
+            ALL_EXPERTS_GPU_RESIDENT_HINT.load(std::sync::atomic::Ordering::Acquire)
+        })
+    }
+
+    #[inline]
+    fn prior_shape(&self) -> &[f64; 9] {
+        if self.is_gpu_resident() {
+            &Self::PRIOR_SHAPE_GPU_RESIDENT
+        } else {
+            &Self::PRIOR_SHAPE
+        }
+    }
+
+    #[inline]
+    fn effective_cost_ms(&self, w: usize) -> f64 {
+        if self.cost_seen[w] == 0 && self.is_gpu_resident() != self.applied_gpu_resident {
+            self.anchor_base_ms() * self.prior_shape()[w]
+        } else {
+            self.cost_ms[w]
+        }
+    }
+
+    /// Switch the round-cost prior curve between CPU-offload and 100% GPU-resident MoE.
+    pub fn set_all_experts_gpu_resident(&mut self, resident: bool) {
+        self.gpu_resident_override = Some(resident);
+        self.applied_gpu_resident = resident;
+        let base = self.anchor_base_ms();
+        let shape = *self.prior_shape();
+        for w in 1..=8 {
+            if self.cost_seen[w] == 0 {
+                self.cost_ms[w] = base * shape[w];
+            }
+        }
+        if resident {
+            for j in 2..=8 {
+                if self.cost_seen[j - 1] > 0 {
+                    let cap = self.cost_ms[j - 1] * (shape[j] / shape[j - 1]) * 1.22;
+                    if self.cost_ms[j] > cap {
+                        self.cost_ms[j] = cap;
+                    }
+                }
+            }
         }
     }
 
@@ -361,7 +722,7 @@ impl DraftPolicy {
         let total = (dfly_confs.len() + lookup_len).min(7);
         let lrate = self.lookup_rate(lookup_match_len);
         let mut best_k = 0usize;
-        let mut best_tps = 1.0 / self.cost_ms[1].max(1.0);
+        let mut best_tps = 1.0 / self.effective_cost_ms(1).max(1.0);
         let mut exp_tok = 1.0;
         let mut prod = 1.0;
         for i in 0..total {
@@ -373,7 +734,7 @@ impl DraftPolicy {
             prod *= p;
             exp_tok += prod;
             let w = i + 2;
-            let tps = exp_tok / self.cost_ms[w].max(1.0);
+            let tps = exp_tok / self.effective_cost_ms(w).max(1.0);
             if tps > best_tps {
                 best_tps = tps;
                 best_k = i + 1;
@@ -405,14 +766,14 @@ impl DraftPolicy {
         // Use high-but-realistic confidence (0.95) rather than 0.999 so stochastic
         // workloads with lower empirical top-bin acceptance shrink DFly2 width promptly.
         let high_rate = self.empirical_rate(0.95);
-        let mut best_tps = 1.0 / self.cost_ms[1].max(1.0);
+        let mut best_tps = 1.0 / self.effective_cost_ms(1).max(1.0);
         let mut exp_tok = 1.0;
         let mut prod = 1.0;
         let mut max_useful = 1usize;
         for k in 1..=cap {
             prod *= high_rate;
             exp_tok += prod;
-            let tps = exp_tok / self.cost_ms[k + 1].max(1.0);
+            let tps = exp_tok / self.effective_cost_ms(k + 1).max(1.0);
             if tps >= best_tps * 0.97 {
                 max_useful = k;
                 if tps > best_tps {
@@ -436,13 +797,13 @@ impl DraftPolicy {
         if cur_k >= cap {
             return false;
         }
-        let mut best_tps = 1.0 / self.cost_ms[1].max(1.0);
+        let mut best_tps = 1.0 / self.effective_cost_ms(1).max(1.0);
         let mut exp_tok = 1.0;
         let mut prod = 1.0;
         for (i, &c) in prev_confs.iter().enumerate() {
             prod *= self.empirical_rate(c);
             exp_tok += prod;
-            let tps = exp_tok / self.cost_ms[i + 2].max(1.0);
+            let tps = exp_tok / self.effective_cost_ms(i + 2).max(1.0);
             if tps > best_tps {
                 best_tps = tps;
             }
@@ -451,13 +812,13 @@ impl DraftPolicy {
         let max_rate = self.empirical_rate(0.999);
         let mut opt_prod = prod * self.empirical_rate(next_conf);
         let mut opt_exp = exp_tok + opt_prod;
-        if opt_exp / self.cost_ms[cur_k + 2].max(1.0) > best_tps {
+        if opt_exp / self.effective_cost_ms(cur_k + 2).max(1.0) > best_tps {
             return true;
         }
         for j in (cur_k + 1)..cap {
             opt_prod *= max_rate;
             opt_exp += opt_prod;
-            if opt_exp / self.cost_ms[j + 2].max(1.0) > best_tps {
+            if opt_exp / self.effective_cost_ms(j + 2).max(1.0) > best_tps {
                 return true;
             }
         }
@@ -469,14 +830,14 @@ impl DraftPolicy {
     pub fn choose_k(&self, confs: &[f32]) -> usize {
         let max_k = confs.len().min(7);
         let mut best_k = 0usize;
-        let mut best_tps = 1.0 / self.cost_ms[1].max(1.0);
+        let mut best_tps = 1.0 / self.effective_cost_ms(1).max(1.0);
         let mut exp_tok = 1.0;
         let mut prod = 1.0;
         for (i, &c) in confs.iter().enumerate().take(max_k) {
             prod *= self.empirical_rate(c);
             exp_tok += prod;
             let w = i + 2; // window = 1 + (i + 1)
-            let tps = exp_tok / self.cost_ms[w].max(1.0);
+            let tps = exp_tok / self.effective_cost_ms(w).max(1.0);
             if tps > best_tps {
                 best_tps = tps;
                 best_k = i + 1;
@@ -485,19 +846,31 @@ impl DraftPolicy {
         best_k
     }
 
-    /// Estimate the baseline `T=1` cost anchored to our best observed windows.
+    /// Estimate the baseline `T=1` cost anchored to our most recently observed windows.
+    /// Prefers fresh windows (`<= 24` rounds old) so stale cold-cache observations on
+    /// larger windows never drag the baseline upward after warmup.
     fn anchor_base_ms(&self) -> f64 {
-        let mut sum = 0.0;
-        let mut wt = 0.0;
+        let shape = self.prior_shape();
+        let mut fresh_sum = 0.0;
+        let mut fresh_wt = 0.0;
+        let mut all_sum = 0.0;
+        let mut all_wt = 0.0;
         for w in 1..=8 {
             if self.cost_seen[w] > 0 {
                 let weight = (self.cost_seen[w].min(8)) as f64;
-                sum += (self.cost_ms[w] / Self::PRIOR_SHAPE[w]) * weight;
-                wt += weight;
+                let norm = self.cost_ms[w] / shape[w];
+                all_sum += norm * weight;
+                all_wt += weight;
+                if self.rounds.saturating_sub(self.last_seen_round[w]) <= 24 {
+                    fresh_sum += norm * weight;
+                    fresh_wt += weight;
+                }
             }
         }
-        if wt > 0.0 {
-            sum / wt
+        if fresh_wt > 0.0 {
+            fresh_sum / fresh_wt
+        } else if all_wt > 0.0 {
+            all_sum / all_wt
         } else {
             self.cost_ms[1]
         }
@@ -514,11 +887,12 @@ impl DraftPolicy {
         }
         let w = (1 + confs.len()).min(8);
         if round_ms > 0.5 && round_ms < 5000.0 {
+            let shape = *self.prior_shape();
             if self.cost_seen[w] == 0 {
                 // Cold-spike protection: if the very first sample for window `w`
                 // is an extreme cold-cache outlier (> 1.8x anchor prior), blend
                 // gently instead of poisoning `cost_ms[w]` permanently.
-                let prior_w = self.anchor_base_ms() * Self::PRIOR_SHAPE[w];
+                let prior_w = self.anchor_base_ms() * shape[w];
                 if round_ms > prior_w * 1.8 {
                     self.cost_ms[w] = prior_w * 0.75 + (prior_w * 1.8) * 0.25;
                 } else {
@@ -532,12 +906,33 @@ impl DraftPolicy {
             self.cost_seen[w] = self.cost_seen[w].saturating_add(1);
             self.last_seen_round[w] = self.rounds;
 
+            // Common-mode upward baseline drift tracking (e.g. context growing past
+            // sparse-indexer activation): when a larger window `w` has at least two
+            // observations showing a >18% higher normalized baseline than older
+            // smaller windows `j < w`, gently pull stale lower windows upward so
+            // periodic probes do not artificially inflate `cost_ms[w] / cost_ms[2]`.
+            if self.cost_seen[w] >= 2 {
+                let obs_norm = self.cost_ms[w] / shape[w];
+                for j in 1..w {
+                    if self.cost_seen[j] > 0
+                        && self.rounds.saturating_sub(self.last_seen_round[j]) >= 6
+                    {
+                        let norm_j = self.cost_ms[j] / shape[j];
+                        if obs_norm > norm_j * 1.18 {
+                            let target_j = obs_norm * shape[j];
+                            self.cost_ms[j] = self.cost_ms[j] * 0.80 + target_j * 0.20;
+                        }
+                    }
+                }
+            }
+
             // Keep unobserved windows aligned with the live hardware scale and
             // gently decay stale windows (> 24 rounds unused) back toward the
             // anchor curve so a transient spike can never permanently lock out a window.
             let base = self.anchor_base_ms();
+            self.applied_gpu_resident = self.is_gpu_resident();
             for j in 1..=8 {
-                let target = base * Self::PRIOR_SHAPE[j];
+                let target = base * shape[j];
                 if self.cost_seen[j] == 0 {
                     self.cost_ms[j] = target;
                 } else if j != w && self.rounds.saturating_sub(self.last_seen_round[j]) > 24 {
@@ -548,6 +943,25 @@ impl DraftPolicy {
             for j in 2..=8 {
                 if self.cost_ms[j] < self.cost_ms[j - 1] {
                     self.cost_ms[j] = self.cost_ms[j - 1];
+                }
+            }
+            // Prevent cold-start / transient I/O / baseline-drift lock-out: never let
+            // `cost_ms[j]` remain stranded far above physical marginal scaling relative
+            // to `j - 1`, which would otherwise cause `can_beat_prefix` to cut off
+            // DFly2 at `k = 1` forever.
+            let stale_slack = if self.is_gpu_resident() { 1.08 } else { 1.16 };
+            let live_slack = if self.is_gpu_resident() { 1.22 } else { 1.28 };
+            for j in 2..=8 {
+                if self.last_seen_round[j] < self.last_seen_round[j - 1] {
+                    let cap = self.cost_ms[j - 1] * (shape[j] / shape[j - 1]) * stale_slack;
+                    if self.cost_ms[j] > cap {
+                        self.cost_ms[j] = cap;
+                    }
+                } else if self.cost_seen[j - 1] > 0 {
+                    let cap = self.cost_ms[j - 1] * (shape[j] / shape[j - 1]) * live_slack;
+                    if self.cost_ms[j] > cap {
+                        self.cost_ms[j] = cap;
+                    }
                 }
             }
         }
@@ -588,5 +1002,93 @@ mod tests {
         p.rounds = 17; // non-probe round
         let eff = p.effective_max_k(5);
         assert!(eff <= 3, "expected effective_max_k <= 3, got {eff}");
+    }
+
+    #[test]
+    fn draft_policy_recovers_from_cold_engram_lockout() {
+        let mut p = DraftPolicy::new();
+        // Simulate 12 cold-Engram rounds across w = 3..=6 at 70 ms/round.
+        for _ in 0..3 {
+            p.observe(&[0.60, 0.58], 1, 70.0);
+            p.observe(&[0.60, 0.58, 0.55], 2, 70.0);
+            p.observe(&[0.60, 0.58, 0.55, 0.52], 2, 70.0);
+            p.observe(&[0.60, 0.58, 0.55, 0.52, 0.51], 3, 70.0);
+        }
+        // Now Engram warms up and w = 2 runs at 21.4 ms/round.
+        for _ in 0..15 {
+            p.observe(&[0.60], 1, 21.4);
+        }
+        assert!(
+            p.can_beat_prefix(&[0.58], 0.56, 5),
+            "warm w=2 must not lock out w>=3 via stale cold-Engram costs (cost_ms={:?})",
+            p.cost_ms
+        );
+        let pick = p.choose_k(&[0.60, 0.58, 0.55, 0.52]);
+        assert!(
+            pick >= 2,
+            "expected pick >= 2 after warmup recovery, got {pick} (cost_ms={:?})",
+            p.cost_ms
+        );
+    }
+
+    #[test]
+    fn draft_policy_gpu_resident_sustains_multi_draft_in_think_prose() {
+        let mut gpu_p = DraftPolicy::new();
+        gpu_p.set_all_experts_gpu_resident(true);
+        let mut cpu_p = DraftPolicy::new();
+
+        // Calibrate moderate Think-phase acceptance (~52%) in bin [0.50, 0.70)
+        // with warm GPU-resident vs CPU-offload window latencies.
+        for i in 0..12 {
+            let acc1 = usize::from(i % 2 == 0);
+            gpu_p.observe(&[0.62], acc1, 21.4);
+            cpu_p.observe(&[0.62], acc1, 21.4);
+        }
+        for _ in 0..6 {
+            gpu_p.observe(&[0.62, 0.58, 0.55], 1, 23.0);
+            cpu_p.observe(&[0.62, 0.58, 0.55], 1, 27.0);
+        }
+
+        let think_confs = [0.62, 0.58, 0.55, 0.52];
+        let gpu_k = gpu_p.choose_k(&think_confs);
+        let cpu_k = cpu_p.choose_k(&think_confs);
+        assert!(
+            gpu_k >= 3,
+            "full-VRAM DraftPolicy should sustain >=3 drafts in Think prose, got {gpu_k} (cost_ms={:?})",
+            gpu_p.cost_ms
+        );
+        assert!(
+            cpu_k <= 2,
+            "CPU-offload DraftPolicy should stay conservative at <=2 drafts, got {cpu_k} (cost_ms={:?})",
+            cpu_p.cost_ms
+        );
+    }
+
+    #[test]
+    fn draft_policy_tracks_context_growth_baseline_drift() {
+        let mut p = DraftPolicy::new();
+        // Short-context phase: w=2 trained at 33.0 ms/round with high-confidence prose.
+        for _ in 0..16 {
+            p.observe(&[0.85], 1, 33.0);
+        }
+        // Context grows past sparse-indexer boundary (~44-48 ms baseline); periodic
+        // full-width probes observe w=5 while w=2 still reflects short-context latency.
+        p.rounds = 24;
+        p.observe(&[0.85, 0.82, 0.78, 0.75], 3, 48.0);
+        p.rounds = 40;
+        p.observe(&[0.85, 0.82, 0.78, 0.75], 3, 46.0);
+        p.rounds = 41; // non-probe round
+        let pick = p.choose_k(&[0.92, 0.88, 0.84, 0.80]);
+        assert!(
+            pick >= 3,
+            "context-growth probe must not lock out w>=4, got pick={pick} (cost_ms={:?})",
+            p.cost_ms
+        );
+        let eff = p.effective_max_k(5);
+        assert!(
+            eff >= 3,
+            "context-growth probe must not collapse effective_max_k, got eff={eff} (cost_ms={:?})",
+            p.cost_ms
+        );
     }
 }

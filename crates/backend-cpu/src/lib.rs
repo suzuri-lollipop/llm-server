@@ -288,17 +288,22 @@ impl CpuBackend {
     }
 
     pub(crate) fn effective_kv_dtype(&self) -> engine_core::KvDtype {
-        if std::env::var_os("LK_KV_F32").is_some() {
+        static ENV_KV_F32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ENV_KV_F32.get_or_init(|| std::env::var_os("LK_KV_F32").is_some()) {
             return engine_core::KvDtype::F32;
         }
         let configured = *self.kv_dtype.read().expect("kv_dtype");
         if configured != engine_core::KvDtype::Auto {
             return configured;
         }
-        if let Ok(v) = std::env::var("LK_KV_DTYPE") {
-            if let Ok(dt) = engine_core::KvDtype::parse(&v) {
-                return dt;
-            }
+        static ENV_KV_DTYPE: std::sync::OnceLock<Option<engine_core::KvDtype>> =
+            std::sync::OnceLock::new();
+        if let Some(dt) = *ENV_KV_DTYPE.get_or_init(|| {
+            std::env::var("LK_KV_DTYPE")
+                .ok()
+                .and_then(|v| engine_core::KvDtype::parse(&v).ok())
+        }) {
+            return dt;
         }
         engine_core::KvDtype::Auto
     }
@@ -413,7 +418,10 @@ impl ComputeBackend for CpuBackend {
 
     fn device_description(&self) -> String {
         let threads = rayon::current_num_threads();
+        #[cfg(target_arch = "x86_64")]
         let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        #[cfg(not(target_arch = "x86_64"))]
+        let avx2 = false;
         format!(
             "cpu (rayon threads={threads}, avx2={avx2}, c_kernels={})",
             self.options.use_c_kernels
@@ -760,6 +768,99 @@ impl ComputeBackend for CpuBackend {
                 attn.slot_mapping.len()
             )));
         }
+        let row_len = n_kv_heads * hd;
+        let kv_dtype = self.effective_kv_dtype();
+        // 1) write new K/V directly into their target slots (O(n_tokens) instead of scanning entire pool)
+        {
+            let total_slots = layer.num_blocks * bs;
+            let KvLayer {
+                k: kbuf, v: vbuf, ..
+            } = &mut *layer;
+            for (t, &slot) in attn.slot_mapping.iter().enumerate() {
+                if slot < 0 || (slot as usize) >= total_slots {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "attention: slot {slot} out of range ({total_slots})"
+                    )));
+                }
+                let s = slot as usize;
+                let r = s * row_len..(s + 1) * row_len;
+                let kd = &mut kbuf[r.clone()];
+                let vd = &mut vbuf[r];
+                kd.copy_from_slice(&kv[t * row_len..(t + 1) * row_len]);
+                vd.copy_from_slice(&vv[t * row_len..(t + 1) * row_len]);
+                if kv_dtype == engine_core::KvDtype::Int8 && hd.is_multiple_of(64) {
+                    quantize_group64_i8_f16scale_roundtrip(kd);
+                    quantize_group64_i8_f16scale_roundtrip(vd);
+                } else if kv_dtype == engine_core::KvDtype::F16 {
+                    roundtrip_f16_slice(kd);
+                    roundtrip_f16_slice(vd);
+                }
+            }
+        }
+        // 2) attend (fast path for n_tokens == 1 avoids Rayon overhead on small contexts
+        //    and parallelizes across heads on long contexts; exact same p=0..=pos sum order)
+        let mut out = vec![0f32; n_tokens * q_cols];
+        let scale = 1.0 / (hd as f32).sqrt();
+        let group = n_heads / n_kv_heads;
+        if n_tokens == 1 {
+            let seq = (0..attn.num_seqs())
+                .find(|&s| (attn.cu_seqlens_q[s] as usize) < (attn.cu_seqlens_q[s + 1] as usize))
+                .unwrap_or(0);
+            let q_start = attn.cu_seqlens_q[seq] as usize;
+            let kv_len = attn.seq_lens[seq] as usize;
+            let n_new = attn.cu_seqlens_q[seq + 1] as usize - q_start;
+            let pos = kv_len - n_new;
+            let table = &attn.block_tables[seq * attn.max_blocks_per_seq..];
+            let slot_of = |p: usize| -> usize { (table[p / bs] as usize) * bs + p % bs };
+            let work = n_heads * (pos + 1) * hd;
+            if work < kernels::SERIAL_ELEMS {
+                let mut scores = vec![0f32; pos + 1];
+                for h in 0..n_heads {
+                    let kvh = h / group;
+                    let qrow = &qv[h * hd..(h + 1) * hd];
+                    for (p, sc) in scores.iter_mut().enumerate() {
+                        let r = layer.row(slot_of(p));
+                        let kr = &layer.k[r.start + kvh * hd..r.start + (kvh + 1) * hd];
+                        *sc = kernels::dot_f32(qrow, kr) * scale;
+                    }
+                    kernels::softmax_in_place(&mut scores);
+                    let o = &mut out[h * hd..(h + 1) * hd];
+                    for (p, &prob) in scores.iter().enumerate() {
+                        if prob == 0.0 {
+                            continue;
+                        }
+                        let r = layer.row(slot_of(p));
+                        let vr = &layer.v[r.start + kvh * hd..r.start + (kvh + 1) * hd];
+                        for d in 0..hd {
+                            o[d] += prob * vr[d];
+                        }
+                    }
+                }
+            } else {
+                out.par_chunks_exact_mut(hd).enumerate().for_each(|(h, o)| {
+                    let kvh = h / group;
+                    let qrow = &qv[h * hd..(h + 1) * hd];
+                    let mut scores = vec![0f32; pos + 1];
+                    for (p, sc) in scores.iter_mut().enumerate() {
+                        let r = layer.row(slot_of(p));
+                        let kr = &layer.k[r.start + kvh * hd..r.start + (kvh + 1) * hd];
+                        *sc = kernels::dot_f32(qrow, kr) * scale;
+                    }
+                    kernels::softmax_in_place(&mut scores);
+                    for (p, &prob) in scores.iter().enumerate() {
+                        if prob == 0.0 {
+                            continue;
+                        }
+                        let r = layer.row(slot_of(p));
+                        let vr = &layer.v[r.start + kvh * hd..r.start + (kvh + 1) * hd];
+                        for d in 0..hd {
+                            o[d] += prob * vr[d];
+                        }
+                    }
+                });
+            }
+            return Ok(TensorHandle::matrix(n_tokens, q_cols, Arc::new(out)));
+        }
         // Token -> (sequence, index within the sequence's new tokens).
         let mut tok_seq: Vec<(usize, usize)> = vec![(0, 0); n_tokens];
         for seq in 0..attn.num_seqs() {
@@ -773,41 +874,6 @@ impl ComputeBackend for CpuBackend {
                 }
             }
         }
-        let row_len = n_kv_heads * hd;
-        let kv_dtype = self.effective_kv_dtype();
-        // 1) write new K/V into their slots (inverse map keeps the closure `Fn`)
-        {
-            let mut token_at_slot = vec![usize::MAX; layer.num_blocks * bs];
-            for (t, &slot) in attn.slot_mapping.iter().enumerate() {
-                token_at_slot[slot as usize] = t;
-            }
-            let kv = &kv[..];
-            let vv = &vv[..];
-            let KvLayer {
-                k: kbuf, v: vbuf, ..
-            } = &mut *layer;
-            kbuf.par_chunks_exact_mut(row_len)
-                .zip(vbuf.par_chunks_exact_mut(row_len))
-                .enumerate()
-                .for_each(|(slot, (kd, vd))| match token_at_slot[slot] {
-                    usize::MAX => {}
-                    t => {
-                        kd.copy_from_slice(&kv[t * row_len..(t + 1) * row_len]);
-                        vd.copy_from_slice(&vv[t * row_len..(t + 1) * row_len]);
-                        if kv_dtype == engine_core::KvDtype::Int8 && hd.is_multiple_of(64) {
-                            quantize_group64_i8_f16scale_roundtrip(kd);
-                            quantize_group64_i8_f16scale_roundtrip(vd);
-                        } else if kv_dtype == engine_core::KvDtype::F16 {
-                            roundtrip_f16_slice(kd);
-                            roundtrip_f16_slice(vd);
-                        }
-                    }
-                });
-        }
-        // 2) attend (one rayon task per query token; read-only on the cache)
-        let mut out = vec![0f32; n_tokens * q_cols];
-        let scale = 1.0 / (hd as f32).sqrt();
-        let group = n_heads / n_kv_heads;
         let max_seq = attn.max_seq_len.max(1);
         out.par_chunks_exact_mut(q_cols)
             .zip(&tok_seq)
@@ -2094,6 +2160,7 @@ mod tests {
             backend: &b,
             seq_ids: &[1],
             history: &[],
+            logit_rows: None,
         };
         let out = b
             .get_floats(&b.attention(&q, &k, &v, "l0", &ctx).unwrap())

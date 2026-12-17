@@ -38,6 +38,10 @@ pub struct Tokenizer {
     pub add_bos: bool,
     pub chat_template: Option<String>,
     pub model_name: String,
+    compiled_chat: Option<(
+        String,
+        std::result::Result<minijinja::Environment<'static>, String>,
+    )>,
 }
 
 /// A chat message in the OpenAI / Anthropic sense.
@@ -117,6 +121,9 @@ impl Tokenizer {
                 .or_else(|| vocab.get("<|endoftext|>"))
                 .copied();
         }
+        let compiled_chat = chat_template
+            .as_deref()
+            .map(|tpl| (tpl.to_string(), compile_chat_env(tpl)));
         Ok(Self {
             inner,
             bos_token_id: bos,
@@ -128,6 +135,7 @@ impl Tokenizer {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "model".into()),
+            compiled_chat,
         })
     }
 
@@ -225,6 +233,10 @@ impl Tokenizer {
             }
         };
         inner.with_padding(None);
+        let compiled_chat = meta
+            .chat_template
+            .as_deref()
+            .map(|tpl| (tpl.to_string(), compile_chat_env(tpl)));
         Ok(Self {
             inner: inner.into(),
             bos_token_id: meta.bos_token_id,
@@ -233,7 +245,14 @@ impl Tokenizer {
             add_bos: meta.add_bos,
             chat_template: meta.chat_template.clone(),
             model_name: model_name.to_string(),
+            compiled_chat,
         })
+    }
+
+    /// Replace the chat template and precompile its Jinja environment.
+    pub fn set_chat_template(&mut self, tpl: Option<String>) {
+        self.compiled_chat = tpl.as_deref().map(|s| (s.to_string(), compile_chat_env(s)));
+        self.chat_template = tpl;
     }
 
     /// Tokenize text for the engine (optionally adding BOS).
@@ -350,224 +369,17 @@ impl Tokenizer {
             }
             return Ok(out);
         };
-        let mut env = minijinja::Environment::new();
-        let tpl_rewritten = rewrite_dict_unpack(&rewrite_format_calls(&rewrite_get_calls(
-            &rewrite_generation_tags(tpl),
-        )));
-        env.add_template("chat", &tpl_rewritten)
-            .map_err(|e| TokenizerError::Template(e.to_string()))?;
-        // Python-compatible `dict([base, extra_map, ...], **kwargs)` for HF templates
-        // (e.g. DeepSeek-V4.1 `dict(prev, content_blocks=...)` and `dict(d, **{k: v})`).
-        env.add_function(
-            "dict",
-            |args: minijinja::value::Rest<minijinja::Value>| -> minijinja::Value {
-                let mut map = std::collections::BTreeMap::<String, minijinja::Value>::new();
-                for arg in args.0 {
-                    if let Ok(iter) = arg.try_iter() {
-                        for k in iter {
-                            if let Some(ks) = k.as_str() {
-                                if let Ok(v) = arg.get_item(&k) {
-                                    map.insert(ks.to_string(), v);
-                                }
-                            }
-                        }
-                    }
-                }
-                minijinja::Value::from(map)
-            },
-        );
-        // `map.get(key[, default])` of HF templates, rewritten to a call
-        env.add_function(
-            "get",
-            |v: minijinja::Value, k: minijinja::Value, default: Option<minijinja::Value>| {
-                let found = k
-                    .as_str()
-                    .and_then(|name| v.get_attr(name).ok())
-                    .filter(|x| !x.is_undefined())
-                    .or_else(|| v.get_item(&k).ok().filter(|x| !x.is_undefined()));
-                found
-                    .or(default)
-                    .unwrap_or_else(|| minijinja::Value::from(()))
-            },
-        );
-        env.add_function(
-            "raise_exception",
-            |msg: String| -> Result<String, minijinja::Error> {
-                Err(minijinja::Error::new(
-                    minijinja::ErrorKind::InvalidOperation,
-                    msg,
-                ))
-            },
-        );
-        env.add_function("strftime_now", |fmt: String| -> String {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let _ = fmt;
-            now.to_string()
-        });
-        // Override `tojson` so HF templates using `tojson(ensure_ascii=False)` or
-        // `tojson(indent=2)` render cleanly instead of failing on unknown kwargs.
-        env.add_filter(
-            "tojson",
-            |val: minijinja::Value,
-             kwargs: minijinja::value::Kwargs|
-             -> Result<String, minijinja::Error> {
-                let ensure_ascii: Option<bool> = kwargs.get("ensure_ascii").ok().flatten();
-                let indent: Option<minijinja::Value> = kwargs.get("indent").ok().flatten();
-                let json_val = serde_json::to_value(&val).map_err(|e| {
-                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
-                })?;
-                let pretty = match indent {
-                    Some(v) if v.is_true() => true,
-                    Some(v) if v.as_i64().is_some_and(|n| n > 0) => true,
-                    _ => false,
-                };
-                let mut s = if pretty {
-                    serde_json::to_string_pretty(&json_val)
-                } else {
-                    serde_json::to_string(&json_val)
-                }
-                .map_err(|e| {
-                    minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
-                })?;
-                if ensure_ascii == Some(true) {
-                    s = escape_json_non_ascii(&s);
-                }
-                Ok(s)
-            },
-        );
-        // Python dict & string method compatibility for Jinja2 HF templates.
-        env.set_unknown_method_callback(|_state, value, method, args| {
-            use minijinja::{Error, ErrorKind, Value};
-            match value.kind() {
-                minijinja::value::ValueKind::Map => match method {
-                    "items" => {
-                        let mut out = Vec::new();
-                        if let Ok(iter) = value.try_iter() {
-                            for k in iter {
-                                let v = value.get_item(&k).unwrap_or(Value::UNDEFINED);
-                                out.push(Value::from(vec![k, v]));
-                            }
-                        }
-                        Ok(Value::from(out))
-                    }
-                    "keys" => {
-                        let out: Vec<Value> =
-                            value.try_iter().map(|it| it.collect()).unwrap_or_default();
-                        Ok(Value::from(out))
-                    }
-                    "values" => {
-                        let mut out = Vec::new();
-                        if let Ok(iter) = value.try_iter() {
-                            for k in iter {
-                                out.push(value.get_item(&k).unwrap_or(Value::UNDEFINED));
-                            }
-                        }
-                        Ok(Value::from(out))
-                    }
-                    "get" => {
-                        let k = args.first().cloned().unwrap_or(Value::UNDEFINED);
-                        let default = args.get(1).cloned().unwrap_or_else(|| Value::from(()));
-                        let found = k
-                            .as_str()
-                            .and_then(|name| value.get_attr(name).ok())
-                            .filter(|x| !x.is_undefined())
-                            .or_else(|| value.get_item(&k).ok().filter(|x| !x.is_undefined()));
-                        Ok(found.unwrap_or(default))
-                    }
-                    _ => Err(Error::from(ErrorKind::UnknownMethod)),
-                },
-                minijinja::value::ValueKind::String => {
-                    let s = value.as_str().unwrap_or("");
-                    match method {
-                        "strip" => {
-                            let res = match args.first().and_then(|a| a.as_str()) {
-                                Some(chars) => s.trim_matches(|c| chars.contains(c)),
-                                None => s.trim(),
-                            };
-                            Ok(Value::from(res))
-                        }
-                        "lstrip" => {
-                            let res = match args.first().and_then(|a| a.as_str()) {
-                                Some(chars) => s.trim_start_matches(|c| chars.contains(c)),
-                                None => s.trim_start(),
-                            };
-                            Ok(Value::from(res))
-                        }
-                        "rstrip" => {
-                            let res = match args.first().and_then(|a| a.as_str()) {
-                                Some(chars) => s.trim_end_matches(|c| chars.contains(c)),
-                                None => s.trim_end(),
-                            };
-                            Ok(Value::from(res))
-                        }
-                        "startswith" => {
-                            let pat = args.first().cloned().unwrap_or(Value::UNDEFINED);
-                            let matched = if let Some(p) = pat.as_str() {
-                                s.starts_with(p)
-                            } else if let Ok(iter) = pat.try_iter() {
-                                iter.filter_map(|x| x.as_str().map(str::to_string))
-                                    .any(|p| s.starts_with(&p))
-                            } else {
-                                false
-                            };
-                            Ok(Value::from(matched))
-                        }
-                        "endswith" => {
-                            let pat = args.first().cloned().unwrap_or(Value::UNDEFINED);
-                            let matched = if let Some(p) = pat.as_str() {
-                                s.ends_with(p)
-                            } else if let Ok(iter) = pat.try_iter() {
-                                iter.filter_map(|x| x.as_str().map(str::to_string))
-                                    .any(|p| s.ends_with(&p))
-                            } else {
-                                false
-                            };
-                            Ok(Value::from(matched))
-                        }
-                        "split" => {
-                            let maxsplit = args.get(1).and_then(|a| a.as_i64());
-                            let parts: Vec<String> = match args.first().and_then(|a| a.as_str()) {
-                                Some(sep) => match maxsplit {
-                                    Some(n) if n >= 0 => {
-                                        s.splitn(n as usize + 1, sep).map(str::to_string).collect()
-                                    }
-                                    _ => s.split(sep).map(str::to_string).collect(),
-                                },
-                                None => s.split_whitespace().map(str::to_string).collect(),
-                            };
-                            Ok(Value::from(parts))
-                        }
-                        "replace" => {
-                            let from = args.first().and_then(|a| a.as_str()).unwrap_or("");
-                            let to = args.get(1).and_then(|a| a.as_str()).unwrap_or("");
-                            Ok(Value::from(s.replace(from, to)))
-                        }
-                        "lower" => Ok(Value::from(s.to_lowercase())),
-                        "upper" => Ok(Value::from(s.to_uppercase())),
-                        "format" => {
-                            let mut out = String::with_capacity(s.len());
-                            let mut rest = s;
-                            let mut idx = 0usize;
-                            while let Some(pos) = rest.find("{}") {
-                                out.push_str(&rest[..pos]);
-                                if let Some(arg) = args.get(idx) {
-                                    out.push_str(&arg.to_string());
-                                }
-                                idx += 1;
-                                rest = &rest[pos + 2..];
-                            }
-                            out.push_str(rest);
-                            Ok(Value::from(out))
-                        }
-                        _ => Err(Error::from(ErrorKind::UnknownMethod)),
-                    }
-                }
-                _ => Err(Error::from(ErrorKind::UnknownMethod)),
+        let fallback_env;
+        let env: &minijinja::Environment<'static> = match &self.compiled_chat {
+            Some((src, Ok(e))) if src == tpl => e,
+            Some((src, Err(err))) if src == tpl => {
+                return Err(TokenizerError::Template(err.clone()));
             }
-        });
+            _ => {
+                fallback_env = compile_chat_env(tpl).map_err(TokenizerError::Template)?;
+                &fallback_env
+            }
+        };
 
         let normalized_messages: Vec<serde_json::Value> =
             messages.iter().map(normalize_template_message).collect();
@@ -738,6 +550,228 @@ impl Tokenizer {
     }
 }
 
+fn compile_chat_env(tpl: &str) -> std::result::Result<minijinja::Environment<'static>, String> {
+    let mut env = minijinja::Environment::new();
+    let tpl_rewritten = rewrite_dict_unpack(&rewrite_format_calls(&rewrite_get_calls(
+        &rewrite_generation_tags(tpl),
+    )));
+    env.add_template_owned("chat".to_string(), tpl_rewritten)
+        .map_err(|e| e.to_string())?;
+    // Python-compatible `dict([base, extra_map, ...], **kwargs)` for HF templates
+    // (e.g. DeepSeek-V4.1 `dict(prev, content_blocks=...)` and `dict(d, **{k: v})`).
+    env.add_function(
+        "dict",
+        |args: minijinja::value::Rest<minijinja::Value>| -> minijinja::Value {
+            let mut map = std::collections::BTreeMap::<String, minijinja::Value>::new();
+            for arg in args.0 {
+                if let Ok(iter) = arg.try_iter() {
+                    for k in iter {
+                        if let Some(ks) = k.as_str() {
+                            if let Ok(v) = arg.get_item(&k) {
+                                map.insert(ks.to_string(), v);
+                            }
+                        }
+                    }
+                }
+            }
+            minijinja::Value::from(map)
+        },
+    );
+    // `map.get(key[, default])` of HF templates, rewritten to a call
+    env.add_function(
+        "get",
+        |v: minijinja::Value, k: minijinja::Value, default: Option<minijinja::Value>| {
+            let found = k
+                .as_str()
+                .and_then(|name| v.get_attr(name).ok())
+                .filter(|x| !x.is_undefined())
+                .or_else(|| v.get_item(&k).ok().filter(|x| !x.is_undefined()));
+            found
+                .or(default)
+                .unwrap_or_else(|| minijinja::Value::from(()))
+        },
+    );
+    env.add_function(
+        "raise_exception",
+        |msg: String| -> Result<String, minijinja::Error> {
+            Err(minijinja::Error::new(
+                minijinja::ErrorKind::InvalidOperation,
+                msg,
+            ))
+        },
+    );
+    env.add_function("strftime_now", |fmt: String| -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let _ = fmt;
+        now.to_string()
+    });
+    // Override `tojson` so HF templates using `tojson(ensure_ascii=False)` or
+    // `tojson(indent=2)` render cleanly instead of failing on unknown kwargs.
+    env.add_filter(
+        "tojson",
+        |val: minijinja::Value,
+         kwargs: minijinja::value::Kwargs|
+         -> Result<String, minijinja::Error> {
+            let ensure_ascii: Option<bool> = kwargs.get("ensure_ascii").ok().flatten();
+            let indent: Option<minijinja::Value> = kwargs.get("indent").ok().flatten();
+            let json_val = serde_json::to_value(&val).map_err(|e| {
+                minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+            })?;
+            let pretty = match indent {
+                Some(v) if v.is_true() => true,
+                Some(v) if v.as_i64().is_some_and(|n| n > 0) => true,
+                _ => false,
+            };
+            let mut s = if pretty {
+                serde_json::to_string_pretty(&json_val)
+            } else {
+                serde_json::to_string(&json_val)
+            }
+            .map_err(|e| {
+                minijinja::Error::new(minijinja::ErrorKind::InvalidOperation, e.to_string())
+            })?;
+            if ensure_ascii == Some(true) {
+                s = escape_json_non_ascii(&s);
+            }
+            Ok(s)
+        },
+    );
+    // Python dict & string method compatibility for Jinja2 HF templates.
+    env.set_unknown_method_callback(|_state, value, method, args| {
+        use minijinja::{Error, ErrorKind, Value};
+        match value.kind() {
+            minijinja::value::ValueKind::Map => match method {
+                "items" => {
+                    let mut out = Vec::new();
+                    if let Ok(iter) = value.try_iter() {
+                        for k in iter {
+                            let v = value.get_item(&k).unwrap_or(Value::UNDEFINED);
+                            out.push(Value::from(vec![k, v]));
+                        }
+                    }
+                    Ok(Value::from(out))
+                }
+                "keys" => {
+                    let out: Vec<Value> =
+                        value.try_iter().map(|it| it.collect()).unwrap_or_default();
+                    Ok(Value::from(out))
+                }
+                "values" => {
+                    let mut out = Vec::new();
+                    if let Ok(iter) = value.try_iter() {
+                        for k in iter {
+                            out.push(value.get_item(&k).unwrap_or(Value::UNDEFINED));
+                        }
+                    }
+                    Ok(Value::from(out))
+                }
+                "get" => {
+                    let k = args.first().cloned().unwrap_or(Value::UNDEFINED);
+                    let default = args.get(1).cloned().unwrap_or_else(|| Value::from(()));
+                    let found = k
+                        .as_str()
+                        .and_then(|name| value.get_attr(name).ok())
+                        .filter(|x| !x.is_undefined())
+                        .or_else(|| value.get_item(&k).ok().filter(|x| !x.is_undefined()));
+                    Ok(found.unwrap_or(default))
+                }
+                _ => Err(Error::from(ErrorKind::UnknownMethod)),
+            },
+            minijinja::value::ValueKind::String => {
+                let s = value.as_str().unwrap_or("");
+                match method {
+                    "strip" => {
+                        let res = match args.first().and_then(|a| a.as_str()) {
+                            Some(chars) => s.trim_matches(|c| chars.contains(c)),
+                            None => s.trim(),
+                        };
+                        Ok(Value::from(res))
+                    }
+                    "lstrip" => {
+                        let res = match args.first().and_then(|a| a.as_str()) {
+                            Some(chars) => s.trim_start_matches(|c| chars.contains(c)),
+                            None => s.trim_start(),
+                        };
+                        Ok(Value::from(res))
+                    }
+                    "rstrip" => {
+                        let res = match args.first().and_then(|a| a.as_str()) {
+                            Some(chars) => s.trim_end_matches(|c| chars.contains(c)),
+                            None => s.trim_end(),
+                        };
+                        Ok(Value::from(res))
+                    }
+                    "startswith" => {
+                        let pat = args.first().cloned().unwrap_or(Value::UNDEFINED);
+                        let matched = if let Some(p) = pat.as_str() {
+                            s.starts_with(p)
+                        } else if let Ok(iter) = pat.try_iter() {
+                            iter.filter_map(|x| x.as_str().map(str::to_string))
+                                .any(|p| s.starts_with(&p))
+                        } else {
+                            false
+                        };
+                        Ok(Value::from(matched))
+                    }
+                    "endswith" => {
+                        let pat = args.first().cloned().unwrap_or(Value::UNDEFINED);
+                        let matched = if let Some(p) = pat.as_str() {
+                            s.ends_with(p)
+                        } else if let Ok(iter) = pat.try_iter() {
+                            iter.filter_map(|x| x.as_str().map(str::to_string))
+                                .any(|p| s.ends_with(&p))
+                        } else {
+                            false
+                        };
+                        Ok(Value::from(matched))
+                    }
+                    "split" => {
+                        let maxsplit = args.get(1).and_then(|a| a.as_i64());
+                        let parts: Vec<String> = match args.first().and_then(|a| a.as_str()) {
+                            Some(sep) => match maxsplit {
+                                Some(n) if n >= 0 => {
+                                    s.splitn(n as usize + 1, sep).map(str::to_string).collect()
+                                }
+                                _ => s.split(sep).map(str::to_string).collect(),
+                            },
+                            None => s.split_whitespace().map(str::to_string).collect(),
+                        };
+                        Ok(Value::from(parts))
+                    }
+                    "replace" => {
+                        let from = args.first().and_then(|a| a.as_str()).unwrap_or("");
+                        let to = args.get(1).and_then(|a| a.as_str()).unwrap_or("");
+                        Ok(Value::from(s.replace(from, to)))
+                    }
+                    "lower" => Ok(Value::from(s.to_lowercase())),
+                    "upper" => Ok(Value::from(s.to_uppercase())),
+                    "format" => {
+                        let mut out = String::with_capacity(s.len());
+                        let mut rest = s;
+                        let mut idx = 0usize;
+                        while let Some(pos) = rest.find("{}") {
+                            out.push_str(&rest[..pos]);
+                            if let Some(arg) = args.get(idx) {
+                                out.push_str(&arg.to_string());
+                            }
+                            idx += 1;
+                            rest = &rest[pos + 2..];
+                        }
+                        out.push_str(rest);
+                        Ok(Value::from(out))
+                    }
+                    _ => Err(Error::from(ErrorKind::UnknownMethod)),
+                }
+            }
+            _ => Err(Error::from(ErrorKind::UnknownMethod)),
+        }
+    });
+    Ok(env)
+}
+
 /// Extract Hy4-flash's `HYTK` token suffix from `{%- set HYTK = ':opensource' %}`.
 fn extract_hy4_suffix(tpl: &str) -> Option<String> {
     let idx = tpl.find("set HYTK")?;
@@ -852,12 +886,18 @@ fn rewrite_format_calls(tpl: &str) -> String {
     let mut rest = tpl;
     while let Some(i) = rest.find(".format(") {
         let head = &rest[..i];
-        // the literal closes right before `.format(`; find both quotes
-        let Some(close_q) = head.rfind('\'') else {
-            break;
-        };
+        // the literal closes right before `.format(`; verify adjacency before finding open quote
+        let trimmed_head = head.trim_end_matches(|c: char| c.is_ascii_whitespace());
+        if !trimmed_head.ends_with('\'') {
+            out.push_str(&rest[..i + ".format(".len()]);
+            rest = &rest[i + ".format(".len()..];
+            continue;
+        }
+        let close_q = trimmed_head.len() - 1;
         let Some(open) = head[..close_q].rfind('\'') else {
-            break;
+            out.push_str(&rest[..i + ".format(".len()]);
+            rest = &rest[i + ".format(".len()..];
+            continue;
         };
         let inner = &head[open + 1..close_q];
         if inner.contains('\'') || !inner.contains("{}") {
@@ -1007,7 +1047,7 @@ fn id_of(tok: &HfTokenizer, t: &serde_json::Value) -> Option<u32> {
 /// Pre-tokenizer regex for the known `tokenizer.ggml.pre` values.
 /// The regexes of a pre-tokenizer, applied to the pieces in turn.
 fn pre_regexes(pre: Option<&str>) -> Option<&'static [&'static str]> {
-    Some(match pre? {
+    Some(match pre.unwrap_or("default") {
         "qwen2" | "qwen" => &[
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         ],
@@ -1016,8 +1056,8 @@ fn pre_regexes(pre: Option<&str>) -> Option<&'static [&'static str]> {
         "qwen35" | "qwen4" => &[
             r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
         ],
-        "gpt-2" | "default" => {
-            &[r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?'\S)|\s+"]
+        "gpt-2" | "gpt2" | "default" => {
+            &[r"'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"]
         }
         "llama-bpe" | "deepseek-llama" => &[
             r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
@@ -1125,15 +1165,18 @@ mod format_rewrite_tests {
             .unk_token("<unk>".into())
             .build()
             .unwrap();
-        Tokenizer {
+        let mut tok = Tokenizer {
             inner: HfTokenizer::new(ModelWrapper::BPE(bpe)),
             bos_token_id: None,
             eos_token_id: None,
             pad_token_id: None,
             add_bos: false,
-            chat_template,
+            chat_template: None,
             model_name: "test".into(),
-        }
+            compiled_chat: None,
+        };
+        tok.set_chat_template(chat_template);
+        tok
     }
 
     #[test]
@@ -1470,5 +1513,44 @@ mod format_rewrite_tests {
             .unwrap();
         assert!(!std_tok.prompt_opens_thinking(&p_off));
         assert!(!std_tok.prompt_opens_thinking("user:<think> assistant:"));
+    }
+
+    #[test]
+    fn gpt2_and_default_pretokenizer_keep_trailing_space_and_format_rewrite_checks_adjacency() {
+        use tokenizers::{NormalizedString, PreTokenizedString, PreTokenizer};
+        let pats_gpt2 = pre_regexes(Some("gpt-2")).expect("gpt-2 regexes");
+        let pats_none = pre_regexes(None).expect("default regexes");
+        assert_eq!(pats_gpt2, pats_none);
+        assert!(pats_gpt2[0].contains(r"\s+(?!\S)"), "{pats_gpt2:?}");
+        let split = Split::new(
+            SplitPattern::Regex(pats_gpt2[0].to_string()),
+            SplitDelimiterBehavior::Isolated,
+            false,
+        )
+        .expect("compile gpt-2 Split");
+        let mut pts = PreTokenizedString::from(NormalizedString::from("hello  world "));
+        split.pre_tokenize(&mut pts).expect("pre_tokenize");
+        let pieces: Vec<&str> = pts
+            .get_splits(
+                tokenizers::OffsetReferential::Original,
+                tokenizers::OffsetType::Byte,
+            )
+            .into_iter()
+            .map(|(s, _, _)| s)
+            .collect();
+        assert_eq!(pieces, vec!["hello", " ", " world", " "]);
+
+        // `rewrite_format_calls` must NOT rewrite `.format(` when not directly
+        // preceded by a single-quoted literal, and must keep scanning later valid calls.
+        let tpl = "{{ 'ignored' + x.format(y) }} {{ '<tag{}>'.format(HYTK) }}";
+        let rewritten = rewrite_format_calls(tpl);
+        assert!(
+            rewritten.contains("'ignored' + x.format(y)"),
+            "corrupted non-literal receiver: {rewritten}"
+        );
+        assert!(
+            rewritten.contains("'<tag' ~ HYTK ~ '>'"),
+            "missed later valid literal format call: {rewritten}"
+        );
     }
 }

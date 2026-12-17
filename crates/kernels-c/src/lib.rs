@@ -22,12 +22,14 @@ pub fn c_kernels_enabled() -> bool {
     if FORCE_DISABLE.load(Ordering::Acquire) {
         return false;
     }
-    if std::env::var_os("LK_NO_C_KERNELS").is_some() {
+    static ENV_DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENV_DISABLED.get_or_init(|| std::env::var_os("LK_NO_C_KERNELS").is_some()) {
         return false;
     }
     cpu_supported()
 }
 
+#[cfg(target_arch = "x86_64")]
 extern "C" {
     fn lk_cpu_has_avx2() -> i32;
     fn lk_dot_f32_avx2(a: *const f32, b: *const f32, n: i32) -> f32;
@@ -238,14 +240,30 @@ fn check(src: &[u8], x: &[f32], bpb: usize) -> (usize, usize) {
 /// `src` must hold one packed Q8_0 row of `x.len()` weights.
 pub unsafe fn gemv_q8_0_avx2(src: &[u8], x: &[f32]) -> f32 {
     let (k, _) = check(src, x, 34);
-    lk_gemv_q8_0(src.as_ptr(), x.as_ptr(), k as i32)
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_gemv_q8_0(src.as_ptr(), x.as_ptr(), k as i32)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, x, k);
+        unreachable!("x86_64 C kernel called on non-x86_64")
+    }
 }
 
 /// # Safety
 /// `src` must hold one packed Q4_0 row of `x.len()` weights.
 pub unsafe fn gemv_q4_0_avx2(src: &[u8], x: &[f32]) -> f32 {
     let (k, _) = check(src, x, 18);
-    lk_gemv_q4_0(src.as_ptr(), x.as_ptr(), k as i32)
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_gemv_q4_0(src.as_ptr(), x.as_ptr(), k as i32)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, x, k);
+        unreachable!("x86_64 C kernel called on non-x86_64")
+    }
 }
 
 /// # Safety
@@ -253,7 +271,15 @@ pub unsafe fn gemv_q4_0_avx2(src: &[u8], x: &[f32]) -> f32 {
 pub unsafe fn gemv_q4_k_avx2(src: &[u8], x: &[f32]) -> f32 {
     let (k, _) = check(src, x, 18); // 144 bytes per 256 weights = 18 per 32
     assert_eq!(src.len(), k / 256 * 144);
-    lk_gemv_q4_k(src.as_ptr(), x.as_ptr(), k as i32)
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_gemv_q4_k(src.as_ptr(), x.as_ptr(), k as i32)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, x, k);
+        unreachable!("x86_64 C kernel called on non-x86_64")
+    }
 }
 
 /// # Safety
@@ -612,10 +638,44 @@ mod tests {
     }
 }
 
-/// Dot of one NVFP4 row (`k` values, `k / 64` 36-byte blocks) with `x` (AVX2+FMA).
-///
-/// # Safety
-/// The caller guarantees AVX2+FMA (see [`has_kernel`]) and `k % 64 == 0`.
+const NVFP4_CODES: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+#[inline]
+fn ue4m3_to_f32(v: u8) -> f32 {
+    if v == 0 || v == 0x7f {
+        return 0.0;
+    }
+    let exp = (v >> 3) & 0xf;
+    let man = (v & 7) as f32;
+    let raw = if exp == 0 {
+        man * 2.0f32.powi(-9)
+    } else {
+        (1.0 + man / 8.0) * 2.0f32.powi(exp as i32 - 7)
+    };
+    raw * 0.5
+}
+
+fn gemv_nvfp4_scalar(src: &[u8], x: &[f32]) -> f32 {
+    let mut sum = 0.0f32;
+    for (b, blk) in src.as_chunks::<36>().0.iter().enumerate() {
+        let xb = &x[b * 64..(b + 1) * 64];
+        for s in 0..4 {
+            let d = ue4m3_to_f32(blk[s]);
+            let qs = &blk[4 + s * 8..4 + (s + 1) * 8];
+            let mut acc = 0.0f32;
+            for j in 0..8 {
+                let q = qs[j];
+                acc += NVFP4_CODES[(q & 0xf) as usize] as f32 * xb[s * 16 + j]
+                    + NVFP4_CODES[(q >> 4) as usize] as f32 * xb[s * 16 + j + 8];
+            }
+            sum += d * acc;
+        }
+    }
+    sum
+}
+
+/// Dot of one NVFP4 row (`k` values, `k / 64` 36-byte blocks) with `x` (AVX2+FMA
+/// when available and enabled, otherwise pure Rust fallback).
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub fn gemv_nvfp4_avx2(src: &[u8], x: &[f32]) -> f32 {
     assert!(
@@ -623,17 +683,27 @@ pub fn gemv_nvfp4_avx2(src: &[u8], x: &[f32]) -> f32 {
         "row length must be a multiple of 64"
     );
     assert_eq!(src.len(), x.len() / 64 * 36, "nvfp4 row has the wrong size");
-    unsafe { lk_gemv_nvfp4(src.as_ptr(), x.as_ptr(), x.len() as i32) }
+    #[cfg(target_arch = "x86_64")]
+    if c_kernels_enabled() {
+        return unsafe { lk_gemv_nvfp4(src.as_ptr(), x.as_ptr(), x.len() as i32) };
+    }
+    gemv_nvfp4_scalar(src, x)
 }
 
 /// Dot of one NVFP4 row through a raw pointer (the CPU expert tier reads
 /// page-locked host memory in place).
 ///
 /// # Safety
-/// `src` must hold `k / 64 * 36` readable bytes and `x` `k` floats; AVX2+FMA.
+/// `src` must hold `k / 64 * 36` readable bytes and `x` `k` floats; `k % 64 == 0`.
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub unsafe fn gemv_nvfp4_ptr(src: *const u8, x: *const f32, k: usize) -> f32 {
-    lk_gemv_nvfp4(src, x, k as i32)
+    #[cfg(target_arch = "x86_64")]
+    if c_kernels_enabled() {
+        return lk_gemv_nvfp4(src, x, k as i32);
+    }
+    let src_s = std::slice::from_raw_parts(src, k / 64 * 36);
+    let x_s = std::slice::from_raw_parts(x, k);
+    gemv_nvfp4_scalar(src_s, x_s)
 }
 
 /// Batched NVFP4 gate+up+SwiGLU over row range `[row_start..row_end)` for `m`
@@ -657,20 +727,30 @@ pub unsafe fn nvfp4_gate_up_rows(
     row_end: usize,
     act_out: *mut f32,
 ) {
-    lk_nvfp4_gate_up_rows(
-        gate,
-        up,
-        s_gate,
-        s_up,
-        limit,
-        x_mat,
-        m as i32,
-        k as i32,
-        n as i32,
-        row_start as i32,
-        row_end as i32,
-        act_out,
-    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_nvfp4_gate_up_rows(
+            gate,
+            up,
+            s_gate,
+            s_up,
+            limit,
+            x_mat,
+            m as i32,
+            k as i32,
+            n as i32,
+            row_start as i32,
+            row_end as i32,
+            act_out,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (
+            gate, up, s_gate, s_up, limit, x_mat, m, k, n, row_start, row_end, act_out,
+        );
+        unreachable!("x86_64 C kernel called on non-x86_64");
+    }
 }
 
 /// Batched NVFP4 down projection + weighted accumulation over row range
@@ -694,19 +774,29 @@ pub unsafe fn nvfp4_down_rows(
     tok_idx: *const i32,
     out_acc: *mut f32,
 ) {
-    lk_nvfp4_down_rows(
-        down,
-        s_down,
-        weights,
-        act_mat,
-        m as i32,
-        n as i32,
-        hidden as i32,
-        row_start as i32,
-        row_end as i32,
-        tok_idx,
-        out_acc,
-    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_nvfp4_down_rows(
+            down,
+            s_down,
+            weights,
+            act_mat,
+            m as i32,
+            n as i32,
+            hidden as i32,
+            row_start as i32,
+            row_end as i32,
+            tok_idx,
+            out_acc,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (
+            down, s_down, weights, act_mat, m, n, hidden, row_start, row_end, tok_idx, out_acc,
+        );
+        unreachable!("x86_64 C kernel called on non-x86_64");
+    }
 }
 /// Pre-packed Q8_0 activation block size: 128 bytes per 64 floats.
 pub const NVFP4_Q8_BLOCK_BYTES: usize = 128;
@@ -717,7 +807,15 @@ pub const NVFP4_Q8_BLOCK_BYTES: usize = 128;
 /// # Safety
 /// `src` must hold `len` floats, `dst` `(len / 64) * 128` writable bytes, `len % 64 == 0`, AVX2+FMA.
 pub unsafe fn nvfp4_quant_act(src: *const f32, dst: *mut u8, len: usize) {
-    lk_nvfp4_quant_act(src, dst, len as i32);
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_nvfp4_quant_act(src, dst, len as i32);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src, dst, len);
+        unreachable!("x86_64 C kernel called on non-x86_64");
+    }
 }
 
 /// Batched Q8_0-activation AVX2 NVFP4 gate+up+SwiGLU (`vpmaddubsw` + `vpmaddwd`).
@@ -742,21 +840,32 @@ pub unsafe fn nvfp4_gate_up_rows_q8(
     act_out: *mut f32,
     act_q8_out: *mut u8,
 ) {
-    lk_nvfp4_gate_up_rows_q8(
-        gate,
-        up,
-        s_gate,
-        s_up,
-        limit,
-        x_q8_ptrs,
-        m as i32,
-        k as i32,
-        n as i32,
-        row_start as i32,
-        row_end as i32,
-        act_out,
-        act_q8_out,
-    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_nvfp4_gate_up_rows_q8(
+            gate,
+            up,
+            s_gate,
+            s_up,
+            limit,
+            x_q8_ptrs,
+            m as i32,
+            k as i32,
+            n as i32,
+            row_start as i32,
+            row_end as i32,
+            act_out,
+            act_q8_out,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (
+            gate, up, s_gate, s_up, limit, x_q8_ptrs, m, k, n, row_start, row_end, act_out,
+            act_q8_out,
+        );
+        unreachable!("x86_64 C kernel called on non-x86_64");
+    }
 }
 
 /// Batched Q8_0-activation AVX2 NVFP4 down projection + weighted accumulation.
@@ -777,19 +886,29 @@ pub unsafe fn nvfp4_down_rows_q8(
     tok_idx: *const i32,
     out_acc: *mut f32,
 ) {
-    lk_nvfp4_down_rows_q8(
-        down,
-        s_down,
-        weights,
-        act_q8,
-        m as i32,
-        n as i32,
-        hidden as i32,
-        row_start as i32,
-        row_end as i32,
-        tok_idx,
-        out_acc,
-    );
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_nvfp4_down_rows_q8(
+            down,
+            s_down,
+            weights,
+            act_q8,
+            m as i32,
+            n as i32,
+            hidden as i32,
+            row_start as i32,
+            row_end as i32,
+            tok_idx,
+            out_acc,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (
+            down, s_down, weights, act_q8, m, n, hidden, row_start, row_end, tok_idx, out_acc,
+        );
+        unreachable!("x86_64 C kernel called on non-x86_64");
+    }
 }
 
 #[cfg(test)]

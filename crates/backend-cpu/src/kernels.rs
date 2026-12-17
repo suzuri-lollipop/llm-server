@@ -6,6 +6,7 @@
 //! which is what makes the backend usable as the *reference* in the logit
 //! equivalence tests.
 
+#[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
 
 /// Dot product `a . b` with runtime C/ASM AVX2+FMA (4-acc) and Rust AVX2 dispatch.
@@ -17,14 +18,15 @@ pub fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
         // SAFETY: `c_kernels_enabled()` checks AVX2+FMA via CPUID.
         return unsafe { kernels_c::dot_f32_avx2(a, b) };
     }
+    #[cfg(target_arch = "x86_64")]
     if n >= 8 && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
         // SAFETY: feature checked above; slices are valid for n elements.
-        unsafe { dot_avx2(a, b) }
-    } else {
-        dot_scalar(a, b)
+        return unsafe { dot_avx2(a, b) };
     }
+    dot_scalar(a, b)
 }
 
+#[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_avx2(a: &[f32], b: &[f32]) -> f32 {
     let len = a.len();

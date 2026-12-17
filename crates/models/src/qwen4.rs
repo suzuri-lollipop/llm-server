@@ -306,28 +306,31 @@ impl Qwen4ForCausalLM {
     }
 
     /// Build a private rotating-ring `(block_table, slots, seq_len)` for the MTP
-    /// layer's compact KV cache (`cap_blocks * block_size` physical slots),
-    /// supporting arbitrary positions `0..262144` with zero trunk-KV interference.
+    /// layer's per-sequence KV ring (`base_block..base_block+cap_blocks`,
+    /// `cap_blocks * block_size` physical slots), supporting arbitrary positions
+    /// `0..262144` with zero trunk-KV or cross-sequence interference.
     fn mtp_ring_layout(
         start_pos: u32,
         n: usize,
+        base_block: i32,
         cap_blocks: usize,
         block_size: usize,
     ) -> (Vec<i32>, Vec<i32>, usize) {
         let cap_tokens = cap_blocks * block_size;
+        let base_slot = (base_block as usize) * block_size;
         let end_pos = start_pos as usize + n.saturating_sub(1);
         let slots: Vec<i32> = (0..n)
-            .map(|i| ((start_pos as usize + i) % cap_tokens) as i32)
+            .map(|i| (base_slot + ((start_pos as usize + i) % cap_tokens)) as i32)
             .collect();
         if end_pos < cap_tokens {
             let need_blks = (end_pos / block_size + 1).min(cap_blocks);
-            let table: Vec<i32> = (0..need_blks as i32).collect();
+            let table: Vec<i32> = (0..need_blks as i32).map(|b| base_block + b).collect();
             (table, slots, end_pos + 1)
         } else {
             let cur_blk = (end_pos / block_size) % cap_blocks;
             let cur_off = end_pos % block_size;
             let table: Vec<i32> = (0..cap_blocks)
-                .map(|i| ((cur_blk + 1 + i) % cap_blocks) as i32)
+                .map(|i| base_block + ((cur_blk + 1 + i) % cap_blocks) as i32)
                 .collect();
             let seq_len = (cap_blocks - 1) * block_size + cur_off + 1;
             (table, slots, seq_len)
@@ -526,13 +529,15 @@ impl Qwen4ForCausalLM {
         rows
     }
     /// Run trunk layers `0..num_layers` and return the pre-head `hc`-wide
-    /// residual `[T, hc * hidden]`.
+    /// residual `[T, hc * hidden]` (or early-gathered `[R, hc * hidden]` when
+    /// `gather_last_layer` is `Some(rows)` on the non-MTP `Standard` path).
     fn forward_trunk(
         &self,
         input_ids: &[u32],
         positions: &[u32],
         ctx: &ForwardContext,
-    ) -> Result<TensorHandle> {
+        gather_last_layer: Option<&[u32]>,
+    ) -> Result<Option<TensorHandle>> {
         let be = ctx.backend;
         let p = ctx.profile;
         let hc = self.q4.hc_count;
@@ -574,6 +579,18 @@ impl Qwen4ForCausalLM {
                 self.full_attention(be, &cur, &lp, l, positions, ctx, p)?
             };
             res = self.hc_combine(be, &res, &cur, &inject)?;
+            if l + 1 == self.cfg.num_layers {
+                if let Some(rows) = gather_last_layer {
+                    if rows.is_empty() {
+                        return Ok(None);
+                    }
+                    let all_rows = rows.len() == input_ids.len()
+                        && rows.iter().enumerate().all(|(i, &r)| r as usize == i);
+                    if !all_rows {
+                        res = be.gather_rows(&res, rows)?;
+                    }
+                }
+            }
             let (cur, inject) = self.hc_mix(
                 be,
                 &res,
@@ -589,7 +606,7 @@ impl Qwen4ForCausalLM {
             let cur = self.ffn(be, &cur, &lp, p)?;
             res = self.hc_combine(be, &res, &cur, &inject)?;
         }
-        Ok(res)
+        Ok(Some(res))
     }
 
     /// Run one forward step of the in-file MTP block (`layer = num_layers`) on
@@ -698,17 +715,30 @@ impl CausalLM for Qwen4ForCausalLM {
         let be = ctx.backend;
         let p = ctx.profile;
         let mp = join(&self.prefix, "model");
-        let res = self.forward_trunk(input_ids, positions, ctx)?;
-        let last_ids: Vec<u32> = (0..ctx.seq_ids.len())
-            .map(|s| (ctx.cu_seqlens_q[s + 1] - 1) as u32)
-            .collect();
-        let last_res = if last_ids.len() == input_ids.len()
-            && last_ids.iter().enumerate().all(|(i, &r)| r as usize == i)
-        {
-            res
-        } else {
-            be.gather_rows(&res, &last_ids)?
+        let default_ids: Vec<u32>;
+        let last_ids: &[u32] = match ctx.logit_rows {
+            Some(r) => r,
+            None => {
+                default_ids = (0..ctx.seq_ids.len())
+                    .map(|s| (ctx.cu_seqlens_q[s + 1] - 1) as u32)
+                    .collect();
+                &default_ids
+            }
         };
+        let Some(last_res) = self.forward_trunk(input_ids, positions, ctx, Some(last_ids))? else {
+            return Ok(TensorHandle::matrix(
+                0,
+                self.cfg.vocab_size,
+                Arc::new(Vec::<f32>::new()),
+            ));
+        };
+        if last_ids.is_empty() {
+            return Ok(TensorHandle::matrix(
+                0,
+                self.cfg.vocab_size,
+                Arc::new(Vec::<f32>::new()),
+            ));
+        }
         let (cur, _) = self.hc_mix(
             be,
             &last_res,
@@ -734,7 +764,20 @@ impl CausalLM for Qwen4ForCausalLM {
         let be = ctx.backend;
         let p = ctx.profile;
         let mp = join(&self.prefix, "model");
-        let res = self.forward_trunk(input_ids, positions, ctx)?;
+        let res = self
+            .forward_trunk(input_ids, positions, ctx, None)?
+            .expect("full trunk residual");
+        if logit_rows.is_empty() {
+            let hc_dim = self.q4.hc_count * self.cfg.hidden_size;
+            return Ok(VerifyForwardOutput {
+                logits: TensorHandle::matrix(0, self.cfg.vocab_size, Arc::new(Vec::<f32>::new())),
+                hidden: TensorHandle::matrix(0, hc_dim, Arc::new(Vec::<f32>::new())),
+                target_selections: Vec::new(),
+                target_selections_device: Vec::new(),
+                mtp_all_hidden: Some(res),
+                greedy_argmax_keys: None,
+            });
+        }
         let all_rows = logit_rows.len() == input_ids.len()
             && logit_rows.iter().enumerate().all(|(i, &r)| r as usize == i);
         let rows_res = if all_rows {
@@ -759,6 +802,7 @@ impl CausalLM for Qwen4ForCausalLM {
             logits,
             hidden: rows_res,
             target_selections: Vec::new(),
+            target_selections_device: Vec::new(),
             mtp_all_hidden: (!all_rows).then_some(res),
             greedy_argmax_keys: None,
         })
@@ -774,7 +818,20 @@ impl CausalLM for Qwen4ForCausalLM {
         let be = ctx.backend;
         let p = ctx.profile;
         let mp = join(&self.prefix, "model");
-        let res = self.forward_trunk(input_ids, positions, ctx)?;
+        let res = self
+            .forward_trunk(input_ids, positions, ctx, None)?
+            .expect("full trunk residual");
+        if logit_rows.is_empty() {
+            let hc_dim = self.q4.hc_count * self.cfg.hidden_size;
+            return Ok(VerifyForwardOutput {
+                logits: TensorHandle::matrix(0, self.cfg.vocab_size, Arc::new(Vec::<f32>::new())),
+                hidden: TensorHandle::matrix(0, hc_dim, Arc::new(Vec::<f32>::new())),
+                target_selections: Vec::new(),
+                target_selections_device: Vec::new(),
+                mtp_all_hidden: Some(res),
+                greedy_argmax_keys: None,
+            });
+        }
         let all_rows = logit_rows.len() == input_ids.len()
             && logit_rows.iter().enumerate().all(|(i, &r)| r as usize == i);
         let rows_res = if all_rows {
@@ -799,6 +856,7 @@ impl CausalLM for Qwen4ForCausalLM {
                 logits: TensorHandle::matrix(0, 0, Arc::new(Vec::<f32>::new())),
                 hidden: rows_res,
                 target_selections: Vec::new(),
+                target_selections_device: Vec::new(),
                 mtp_all_hidden: (!all_rows).then_some(res),
                 greedy_argmax_keys: Some(keys),
             });
@@ -808,6 +866,7 @@ impl CausalLM for Qwen4ForCausalLM {
             logits,
             hidden: rows_res,
             target_selections: Vec::new(),
+            target_selections_device: Vec::new(),
             mtp_all_hidden: (!all_rows).then_some(res),
             greedy_argmax_keys: None,
         })
@@ -869,15 +928,37 @@ impl CausalLM for Qwen4ForCausalLM {
                 ));
             }
         };
-        let n0 = tokens0.len();
-        let positions0: Vec<u32> = (0..n0 as u32).map(|i| start_pos + i).collect();
         let mtp_kv_prefix = self.kv_cache_layer_prefix(self.cfg.num_layers);
-        let cap_blocks = be
+        let total_kv_blocks = be
             .kv_num_blocks(&mtp_kv_prefix)
             .unwrap_or(block_table.len())
             .max(1);
+        let (base_block, cap_blocks) = if !block_table.is_empty()
+            && block_table[0] >= 0
+            && (block_table[0] as usize) + block_table.len() <= total_kv_blocks
+        {
+            (block_table[0], block_table.len().max(1))
+        } else {
+            (0, total_kv_blocks)
+        };
+        // Keep the sync batch strictly <= (cap_blocks - 1) * block_size so the
+        // ring never wraps onto an entry written within the same step and
+        // `seq_len >= n0` always holds.
+        let max_ring_batch = cap_blocks.saturating_sub(1).max(1) * block_size;
+        let (tokens_eff, h0_eff, eff_start_pos) = if tokens0.len() > max_ring_batch {
+            let drop_n = tokens0.len() - max_ring_batch;
+            (
+                &tokens0[drop_n..],
+                be.slice_rows(&h0, drop_n, max_ring_batch)?,
+                start_pos + drop_n as u32,
+            )
+        } else {
+            (&tokens0[..], h0, start_pos)
+        };
+        let n0 = tokens_eff.len();
+        let positions0: Vec<u32> = (0..n0 as u32).map(|i| eff_start_pos + i).collect();
         let (ring_table0, slots0, seq_len0) =
-            Self::mtp_ring_layout(start_pos, n0, cap_blocks, block_size);
+            Self::mtp_ring_layout(eff_start_pos, n0, base_block, cap_blocks, block_size);
         let p = if n0 <= 8 {
             KernelDispatchProfile::LowLatencySingle
         } else {
@@ -898,8 +979,9 @@ impl CausalLM for Qwen4ForCausalLM {
             backend: be,
             seq_ids: &seq_ids,
             history: &[],
+            logit_rows: None,
         };
-        let res_hc = self.mtp_step(be, &tokens0, &h0, &positions0, &ctx0, p)?;
+        let res_hc = self.mtp_step(be, tokens_eff, &h0_eff, &positions0, &ctx0, p)?;
         if max_k == 0 || seed_token.is_none() {
             return Ok(Vec::new());
         }
@@ -913,9 +995,9 @@ impl CausalLM for Qwen4ForCausalLM {
         drafts.push(tok);
 
         for step in 1..max_k {
-            let next_pos = start_pos + (n0 + step - 1) as u32;
+            let next_pos = eff_start_pos + (n0 + step - 1) as u32;
             let (ring_table, slot, seq_len) =
-                Self::mtp_ring_layout(next_pos, 1, cap_blocks, block_size);
+                Self::mtp_ring_layout(next_pos, 1, base_block, cap_blocks, block_size);
             let pos_arr = [next_pos];
             let tok_arr = [tok];
             let cu = [0i32, 1i32];
@@ -932,6 +1014,7 @@ impl CausalLM for Qwen4ForCausalLM {
                 backend: be,
                 seq_ids: &seq_ids,
                 history: &[],
+                logit_rows: None,
             };
             h_cur = self.mtp_step(
                 be,
@@ -963,6 +1046,10 @@ impl CausalLM for Qwen4ForCausalLM {
 
     fn layer_needs_kv_cache(&self, layer: usize) -> bool {
         !self.q4.is_recurrent(layer)
+    }
+
+    fn has_recurrent_state(&self) -> bool {
+        self.q4.is_recurrent.iter().any(|&r| r) || self.q4.ple.is_some()
     }
 }
 

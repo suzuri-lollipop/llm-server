@@ -13,10 +13,25 @@
 //!   asynchronous stream must serialize them there, which is the rule that
 //!   keeps hybrid recurrent models (Mamba / DeltaNet) race free.
 
+use std::any::Any;
+use std::sync::Arc;
+
 use crate::config::{KvDtype, RopeType, SamplingParams};
 use crate::tensor::TensorHandle;
 use crate::weights::WeightData;
 use crate::Result;
+
+/// Opaque backend-resident sparse KV cell selection table (`[num_rows, max_sel]`
+/// plus per-row counts `[num_rows]`).
+///
+/// Allows target sparse attention to export selections to DFly2 without D2H/H2D
+/// round-trips or mid-layer stream synchronizations.
+#[derive(Clone)]
+pub struct SparseSelectionDevice {
+    pub num_rows: usize,
+    pub max_sel: usize,
+    pub data: Arc<dyn Any + Send + Sync>,
+}
 
 /// Which family of kernels a call should dispatch to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,6 +129,10 @@ pub struct ForwardContext<'a> {
     pub seq_ids: &'a [u64],
     /// Tokens of every sequence that precede this batch (for n-gram lookups).
     pub history: &'a [Vec<u32>],
+    /// Optional explicit emitting row indices in `0..T` (`None` = default last
+    /// token of every sequence; `Some(&[])` = non-emitting prefill chunk that
+    /// may skip final-layer FFN / norm / `lm_head`).
+    pub logit_rows: Option<&'a [u32]>,
 }
 
 impl<'a> ForwardContext<'a> {
@@ -134,6 +153,7 @@ impl<'a> ForwardContext<'a> {
             backend,
             seq_ids: &[],
             history: &[],
+            logit_rows: None,
         }
     }
 
@@ -271,6 +291,38 @@ pub trait ComputeBackend: Send + Sync {
     /// Pick rows `rows` out of a 2-D tensor -> `[rows.len(), cols]`. Used to
     /// compute the vocabulary projection only for the positions that emit.
     fn gather_rows(&self, input: &TensorHandle, rows: &[u32]) -> Result<TensorHandle>;
+
+    /// Slice contiguous rows `[start .. start + count)` from a 2-D tensor -> `[count, cols]`.
+    fn slice_rows(&self, input: &TensorHandle, start: usize, count: usize) -> Result<TensorHandle> {
+        let rows: Vec<u32> = (start..start + count).map(|r| r as u32).collect();
+        self.gather_rows(input, &rows)
+    }
+
+    /// Concatenate 2-D tensors along the row axis -> `[sum(rows), cols]`.
+    fn concat_rows(&self, parts: &[&TensorHandle]) -> Result<TensorHandle> {
+        if parts.is_empty() {
+            return Err(crate::EngineError::InvalidArgument(
+                "concat_rows: empty".into(),
+            ));
+        }
+        if parts.len() == 1 {
+            return Ok(parts[0].clone());
+        }
+        let cols = parts[0].shape()[1];
+        let mut total_rows = 0usize;
+        let mut out = Vec::new();
+        for p in parts {
+            let (r, c) = p.try_dims2("concat_rows")?;
+            if c != cols {
+                return Err(crate::EngineError::InvalidArgument(format!(
+                    "concat_rows: col mismatch {c} vs {cols}"
+                )));
+            }
+            total_rows += r;
+            out.extend_from_slice(&self.get_floats(p)?);
+        }
+        self.host_tensor(total_rows, cols, out)
+    }
 
     /// `silu(x)` element-wise.
     fn silu(&self, x: &TensorHandle) -> Result<TensorHandle>;
@@ -914,6 +966,37 @@ pub trait ComputeBackend: Send + Sync {
         Ok(None)
     }
 
+    /// Fused Hy4-flash final output hyper-connection + RMSNorm (collapses 10 ops
+    /// into 2 kernels when supported; `Ok(None)` falls back to generic ops).
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_output_hc_norm(
+        &self,
+        _x: &TensorHandle,
+        _fn_prefix: &str,
+        _base_pre: &str,
+        _norm_weight: &str,
+        _s_pre: f32,
+        _hc: usize,
+        _hc_eps: f32,
+        _rms_eps: f32,
+    ) -> Result<Option<TensorHandle>> {
+        Ok(None)
+    }
+
+    /// Fused Hy4-flash Engram tail application:
+    /// `out[t, s*n + c] = x[t, s*n + c] + valid[t] * signal[t, c] * (gate[t, s] + hc_scale[s*n + c])`.
+    fn hy4_engram_apply(
+        &self,
+        _x: &TensorHandle,
+        _signal: &TensorHandle,
+        _gate: &TensorHandle,
+        _hc_scale_prefix: &str,
+        _valid: Option<&TensorHandle>,
+        _hc: usize,
+    ) -> Result<Option<TensorHandle>> {
+        Ok(None)
+    }
+
     /// Fused Hy4-flash post-block op:
     /// `out[t, g, :] = x[t, g, :] + rmsnorm(a + b_opt, norm_weight, eps) * post[t, g]`.
     #[allow(clippy::too_many_arguments)]
@@ -1354,6 +1437,84 @@ pub trait ComputeBackend: Send + Sync {
         self.host_tensor(bsz * width, hidden, out)
     }
 
+    /// Fused DFly2 confidence-head + screened vocabulary argmax executed with a
+    /// single stream synchronization when supported by the backend (`Ok(None)`
+    /// falls back to the separate `linear + add_bias + get_floats` / `argmax_linear` path).
+    fn dfly_conf_and_argmax(
+        &self,
+        corrected: &TensorHandle,
+        conf_proj_prefix: &str,
+        conf_bias_prefix: &str,
+        head_prefix: &str,
+        profile: KernelDispatchProfile,
+    ) -> Result<Option<(Vec<f32>, Vec<u32>)>> {
+        let _ = (
+            corrected,
+            conf_proj_prefix,
+            conf_bias_prefix,
+            head_prefix,
+            profile,
+        );
+        Ok(None)
+    }
+
+    /// Begin a piecewise CUDA Graph scope around the DFly2 5-layer trunk
+    /// (`mtp_fusion` through `final_norm`), copying `target_hidden` into a
+    /// fixed-address device buffer when graph capture/replay is active.
+    fn dfly_graph_begin(
+        &self,
+        _tag: u32,
+        _n_tokens: usize,
+        target_hidden: &TensorHandle,
+        _enabled: bool,
+    ) -> Result<TensorHandle> {
+        Ok(target_hidden.clone())
+    }
+
+    /// Variant of [`Self::dfly_graph_begin`] that also copies per-layer device
+    /// sparse selections into fixed-address graph input slots before capture/replay.
+    #[allow(clippy::type_complexity)]
+    fn dfly_graph_begin_sparse(
+        &self,
+        tag: u32,
+        n_tokens: usize,
+        target_hidden: &TensorHandle,
+        _target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
+        enabled: bool,
+    ) -> Result<(
+        TensorHandle,
+        Option<Vec<Vec<Option<(SparseSelectionDevice, usize)>>>>,
+    )> {
+        let h = self.dfly_graph_begin(tag, n_tokens, target_hidden, enabled)?;
+        Ok((h, None))
+    }
+
+    /// End a piecewise DFly2 graph scope (instantiating/launching when `ok`,
+    /// or cleanly aborting back to idle on error).
+    fn dfly_graph_end(&self, _ok: bool) -> Result<()> {
+        Ok(())
+    }
+
+    /// Execute steps 0 and 1 of the DFly2 sequential head back-to-back on GPU
+    /// (using device-resident or zero-copy mapped Q8_0 `token_embd` lookup from
+    /// step-0 argmax keys) with a single stream synchronization.
+    /// Returns `(probs0, ids0, probs1, ids1)` when supported, or `Ok(None)`.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    fn dfly_head_two_steps(
+        &self,
+        _state: &TensorHandle,
+        _seed_emb: &TensorHandle,
+        _bsz: usize,
+        _width: usize,
+        _eps: f32,
+        _embd_prefix: &str,
+        _head_prefix: &str,
+        _profile: KernelDispatchProfile,
+    ) -> Result<Option<(Vec<f32>, Vec<u32>, Vec<f32>, Vec<u32>)>> {
+        Ok(None)
+    }
+
     /// Read-only MLA attention block for DFly2 drafting: absorbs `q` through
     /// `wk_b_prefix`, attends target layer `target_layer_prefix`'s KV cache
     /// read-only (using `selected[b]` when non-empty, else `0..prefix_lens[b]`
@@ -1383,6 +1544,55 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Result<TensorHandle> {
         dfly_mla_block_generic(
             self,
+            q,
+            k_block,
+            target_layer_prefix,
+            wk_b_prefix,
+            wv_b_prefix,
+            sinks_prefix,
+            prefix_lens,
+            block_tables,
+            max_blocks_per_seq,
+            block_size,
+            selected,
+            bsz,
+            width,
+            kv_lora,
+            key_mla,
+            nope,
+            value_mla,
+            scale_dim,
+        )
+    }
+
+    /// Read-only MLA attention block for DFly2 drafting with optional
+    /// backend-resident sparse selections (`selected_device[b] = Some((handle, row_idx))`).
+    /// Falls back to [`Self::dfly_mla_block`] when `selected_device` is empty/unused.
+    #[allow(clippy::too_many_arguments)]
+    fn dfly_mla_block_device(
+        &self,
+        q: &TensorHandle,
+        k_block: &TensorHandle,
+        target_layer_prefix: &str,
+        wk_b_prefix: &str,
+        wv_b_prefix: &str,
+        sinks_prefix: &str,
+        prefix_lens: &[i32],
+        block_tables: &[i32],
+        max_blocks_per_seq: usize,
+        block_size: usize,
+        selected: Option<&[Vec<i32>]>,
+        selected_device: Option<&[Option<(SparseSelectionDevice, usize)>]>,
+        bsz: usize,
+        width: usize,
+        kv_lora: usize,
+        key_mla: usize,
+        nope: usize,
+        value_mla: usize,
+        scale_dim: usize,
+    ) -> Result<TensorHandle> {
+        let _ = selected_device;
+        self.dfly_mla_block(
             q,
             k_block,
             target_layer_prefix,
@@ -1464,6 +1674,51 @@ pub trait ComputeBackend: Send + Sync {
         _idx_dim: usize,
         _keep_pools: usize,
     ) -> Result<Option<Vec<Vec<usize>>>> {
+        Ok(None)
+    }
+
+    /// GPU-resident paged indexer top-K selection + physical KV cell expansion on device.
+    /// Stages `(d_sel, d_nsel, max_sel)` internally for the immediately following
+    /// `mla_block`/`mla_attention` call on `layer_prefix` (zero D2H/H2D round-trip during
+    /// prefill). When `export_rows` is `Some(rows)`, copies back ONLY those rows' cell lists
+    /// for DFly2 reuse. Returns `Ok(None)` when not supported.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_indexer_paged_select_device(
+        &self,
+        _layer_prefix: &str,
+        _iq: &TensorHandle,
+        _w: &TensorHandle,
+        _ctx: &ForwardContext,
+        _kpool: usize,
+        _heads: usize,
+        _idx_dim: usize,
+        _keep_pools: usize,
+        _max_sel: usize,
+        _export_rows: Option<&[u32]>,
+    ) -> Result<Option<Vec<Vec<i32>>>> {
+        Ok(None)
+    }
+
+    /// Zero-sync variant of [`Self::hy4_indexer_paged_select_device`]: keeps
+    /// exported `export_rows` cell lists device-resident in an opaque
+    /// [`SparseSelectionDevice`] handle (no D2H memcpy, no stream sync, no CPU
+    /// MoE flush). Returns `Ok(None)` if unsupported, `Ok(Some(None))` when
+    /// handled with no exported handle (e.g. `export_rows` is `None` or empty),
+    /// or `Ok(Some(Some(handle)))` with row `i` corresponding to `export_rows[i]`.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_indexer_paged_select_device_handle(
+        &self,
+        _layer_prefix: &str,
+        _iq: &TensorHandle,
+        _w: &TensorHandle,
+        _ctx: &ForwardContext,
+        _kpool: usize,
+        _heads: usize,
+        _idx_dim: usize,
+        _keep_pools: usize,
+        _max_sel: usize,
+        _export_rows: Option<&[u32]>,
+    ) -> Result<Option<Option<SparseSelectionDevice>>> {
         Ok(None)
     }
 

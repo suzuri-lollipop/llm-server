@@ -145,7 +145,9 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | `LK_CUDA_NO_GRAPHS` | CUDA Graph を使わない (launch-bound の切り分け) |
 | `LK_CUDA_NO_MULTI` / `LK_CUDA_NO_M1` | 複数行 GEMV / m=1 Q8_0 専用パスを無効化 |
 | `LK_CUDA_REPACK` | 重みの repack を有効化 |
-| `LK_NO_TC_GEMM` / `LK_NO_TC_PREFILL` | テンソルコア GEMM (Q8_0 `m ≥ 24`, Q4_0 `m ≥ 32`, Q4_K/NVFP4 `m ≥ 16`) / prefill を無効化 |
+| `LK_NO_TC_GEMM` / `LK_NO_TC_PREFILL` | テンソルコア GEMM (Q8_0 `m ≥ 12`, BF16 ルーター `m ≥ 9`, Q4_0 `m ≥ 32`, Q4_K/NVFP4 `m ≥ 16`) / prefill を無効化 |
+| `LK_NO_Q8_I8_TC` | Q8_0 warp コアレス確定 Split-K INT8 Tensor Core GEMM (`k_gemm_q8_i8_warp_tc`, `7 ≤ m ≤ 64`, `mma.sync.m16n8k32`) および MLA INT8 TC (`k_mla_q8_i8_tc`) を無効化して cuBLAS FP16 TC へ戻す |
+| `LK_NO_MLA_TC` | Blackwell Tensor Core FlashMLA-Prefill (`k_mla_attention_i8_tc_mh16<BQ,HG>`, `mma.sync.m16n8k16`) および TC Q16 スパースインデクサー (`k_hy4_idx_paged_score_tc_q16`) を無効化して FP32 経路へ戻す |
 | `LK_NO_CPU_PIPELINE` | CPU エキスパートティアの zero-copy + doorbell パイプラインを止め、同期 H2D 合算に戻す (切り分け用) |
 | `LK_NO_DFLY_Q4_DP4A` | DFly2 ドラフターの Q4_0 `__dp4a` GEMV (Q8_1 活性量子化) を無効化して FP32 経路へ |
 | `LK_CUDA_OPS_SYNC` | op 集計時にストリーム同期して実時間を入れる (`LK_CUDA_OPS` の下、CPU 待ちが混ざらなくなる) |
@@ -155,19 +157,21 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | `LK_CPU_FP32` | CPU エキスパートティアの AVX2 Q8_0 活性量子化パスを無効化して厳密 FP32 AVX2 へ切替 |
 | `LK_NO_C_KERNELS` | 全 C/AVX2/ASM ホストカーネル (GEMV / FP32 4-acc ASM dot / Engram E4M3 先読み LUT) を無効化して純 Rust パスへ切替 (`--no-c-kernels` と同じ) |
 | `LK_MOE_FP32` | GPU 側 grouped NVFP4 MoE (`__half2` `F2FP`) および Q4_K `__half2` MoE (`k_moe_*_h2`) を無効化して厳密 FP32 へ切替 |
+| `LK_NO_DIRECT_NVFP4_TC` | GPU 側オンチップ直接 NVFP4 Tensor Core MoE prefill (`k_moe_nvfp4_tc_{gate_up,down}`, `mma.sync.m16n8k16`) を無効化して cuBLAS FP16 逆量子化経路へ戻す |
 | `LK_KV_DTYPE` | KV ストレージ型の上書き (`auto` / `f32` / `f16` / `int8`、`--kv` / `--kv-cache-dtype` と同等) |
 | `LK_KV_F32` | KV を FP32 保持に強制 (`LK_KV_DTYPE=f32` より優先) |
-| `LK_NO_SWA_RING` / `LK_SWA_SNAPSHOTS` | SWA リング KV 無効化 / Prefix Cache 再利用用の SWA テールスナップショット保持上限 (既定 4) |
+| `LK_NO_SWA_RING` / `LK_SWA_SNAPSHOTS` | SWA リング KV 無効化 / Prefix Cache 再利用用の SWA テールスナップショット保持上限 (既定 16) |
 | `LK_NO_BF16_ROUTER` / `LK_GPU_EMBD` | exact-BF16 ルーター圧縮を無効化 / `token_embd`・`model.embed_tokens` を GPU 常駐に |
 | `LK_HY4_NO_DOORBELL` | GPU→CPU ルーティング待機を mapped pinned doorbell から `cudaEventSynchronize` へ戻す |
-| `LK_NO_DECODE_PCIE_SPLIT` / `LK_DECODE_PCIE_SHARE` | decode 時 CPU+PCIe ハイブリッド miss 分散を無効化 (`--no-decode-pcie-split`) / 分散比率の手動上書き |
+| `LK_NO_DECODE_PCIE_SPLIT` / `LK_DECODE_PCIE_SHARE` / `LK_UNPINNED_PEER_SPLIT` | decode 時 CPU+PCIe ハイブリッド miss 分散を無効化 (`--no-decode-pcie-split`) / 分散比率の手動上書き / 未 pin 環境での GPU1 単独オフロードを有効化 (opt-in、既定 off) |
+| `LK_DFLY_GRAPH` / `LK_NO_DFLY_GRAPH` | DFly2 区分 CUDA Graph の有効化 (opt-in、既定 off、1 エントリ上限＋大 prefill 時に自動退避) / 無効化 |
 | `LK_NO_SUFFIX_DRAFT` / `LK_HOST_SAMPLE` | 3-gram `SuffixDrafter` を無効化 (`--no-suffix-draft`) / GPU バッチサンプラを CPU 参照へ切替 |
 | `LK_RPW` / `LK_WARPS` | GEMV の rows-per-warp / warp 数の手動指定 |
 | `LK_CPU_THREADS` | CPU エキスパートティアのスレッド上限 |
 | `LK_NO_PEER` / `LK_PEER_SLOTS` / `LK_PEER_DIRECT` | 2 GPU の compute peer を無効 / スロット上限 / バルクコピーせず直接読み (docs/p2p.md) |
 | `LK_FREEZE_TIER` | エキスパートティアの非同期充填を止める (再現性) |
 | `LK_ROUTE_TAIL_SKIP` / `LK_ROUTE_PRIOR` | 損失的 decode ルーティング (`--route-tail-skip` / `--route-prior` と同じ) |
-| `LK_SPEC_MAX_BATCH` / `LK_SPEC_FIXED_K` / `LK_SPEC_CONF_THRESH` / `LK_SPEC_TIMING` | 投機的デコードのバッチ上限 / 固定 k / 信頼度閾値 (既定 0.25) / ラウンド計測 |
+| `LK_SPEC_MAX_BATCH` / `LK_SPEC_FIXED_K` / `LK_SPEC_CONF_THRESH` / `LK_SPEC_TIMING` / `LK_NO_MIXED_SPEC` | 投機的デコードのバッチ上限 (既定 8、`B = 5..8` は適応 `k = 1..2`) / 固定 k / 信頼度閾値 (既定 0.25) / ラウンド計測 / decode+prefill 混在ステップでの DFly2 投機を無効化 |
 | `LK_HY4_PROFILE` / `LK_DFLY_PROFILE` | Hy4 / DFly2 の演算プロファイル出力 |
 | `LK_TRACE_DIR` / `LK_TRACE_STEPS` | `verify cross` で両バックエンドの op 列をファイルに記録 (`models/inspect/cmp_trace.py` で比較) |
 | `RUST_LOG` | tracing のフィルタ (既定 `info`) |

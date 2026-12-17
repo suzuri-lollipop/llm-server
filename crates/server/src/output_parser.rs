@@ -88,12 +88,48 @@ pub fn extract_tool_schemas(tools: &[serde_json::Value]) -> ToolSchemas {
     out
 }
 
+const STD_THINK_OPEN_TAGS: &[&str] = &[
+    "<think>",
+    "<thought>",
+    "<|thought|>",
+    "<|begin_of_thought|>",
+    "<|content_thinking|>",
+];
+
+const STD_THINK_CLOSE_TAGS: &[&str] = &[
+    "</think>",
+    "</thought>",
+    "<|/thought|>",
+    "</|thought|>",
+    "<thought|>",
+    "<|end_of_thought|>",
+    "</content_thinking>",
+    "<|content_end|>",
+];
+
+fn find_earliest<'a>(buf: &str, tags: &[&'a str]) -> Option<(usize, &'a str)> {
+    let mut best: Option<(usize, &'a str)> = None;
+    for &tag in tags {
+        if let Some(pos) = buf.find(tag) {
+            let take = match best {
+                None => true,
+                Some((bp, bt)) => pos < bp || (pos == bp && tag.len() > bt.len()),
+            };
+            if take {
+                best = Some((pos, tag));
+            }
+        }
+    }
+    best
+}
+
 pub struct OutputParser {
     dialect: ChatDialect,
     hy4: Option<Hy4Tags>,
     state: State,
     buf: String,
     trim_leading_newlines: bool,
+    emitted_any_hy4_call_in_block: bool,
     schemas: ToolSchemas,
     next_call_idx: usize,
     call_id_prefix: String,
@@ -120,23 +156,10 @@ impl OutputParser {
             },
             buf: String::new(),
             trim_leading_newlines: false,
+            emitted_any_hy4_call_in_block: false,
             schemas,
             next_call_idx: 0,
             call_id_prefix,
-        }
-    }
-
-    fn think_open(&self) -> &str {
-        match &self.hy4 {
-            Some(t) => &t.think_open,
-            None => "<think>",
-        }
-    }
-
-    fn think_close(&self) -> &str {
-        match &self.hy4 {
-            Some(t) => &t.think_close,
-            None => "</think>",
         }
     }
 
@@ -199,9 +222,36 @@ impl OutputParser {
                 }
             }
             State::Hy4ToolBlock => {
-                // Parse any complete calls still in the buffer; drop incomplete trailing markup.
-                while self.step_hy4_tool_block(&mut out) {}
-                self.buf.clear();
+                // Parse any complete calls still in the buffer.
+                while self.state == State::Hy4ToolBlock && self.step_hy4_tool_block(&mut out) {}
+                if self.state == State::Content {
+                    let mut s = std::mem::take(&mut self.buf);
+                    if self.trim_leading_newlines {
+                        let trimmed = s.trim_start_matches(['\r', '\n']);
+                        s = trimmed.to_string();
+                        self.trim_leading_newlines = false;
+                    }
+                    if !s.is_empty() {
+                        out.push(OutputEvent::Content(s));
+                    }
+                } else {
+                    let tail = std::mem::take(&mut self.buf);
+                    let trimmed = tail.trim();
+                    let is_partial_close = self
+                        .hy4
+                        .as_ref()
+                        .is_some_and(|t| t.calls_close.starts_with(trimmed));
+                    if !trimmed.is_empty() && !is_partial_close {
+                        let emitted = if self.emitted_any_hy4_call_in_block {
+                            tail
+                        } else if let Some(t) = &self.hy4 {
+                            format!("{}{tail}", t.calls_open)
+                        } else {
+                            tail
+                        };
+                        out.push(OutputEvent::Content(emitted));
+                    }
+                }
             }
             State::StdToolCall => {
                 // Incomplete `<tool_call>` without closing tag: emit as content rather than silently losing it.
@@ -215,26 +265,32 @@ impl OutputParser {
     }
 
     fn step_reasoning(&mut self, out: &mut Vec<OutputEvent>) -> bool {
-        let close = self.think_close().to_string();
         let tool_open = self.tool_block_open().to_string();
-        let close_pos = self.buf.find(&close);
+        let hy4_close = self.hy4.as_ref().map(|t| t.think_close.clone());
+        let close_tags: Vec<&str> = match &hy4_close {
+            Some(c) => vec![c.as_str()],
+            None => STD_THINK_CLOSE_TAGS.to_vec(),
+        };
+        let close_hit = find_earliest(&self.buf, &close_tags);
         let tool_pos = self.buf.find(&tool_open);
 
-        match (close_pos, tool_pos) {
-            (Some(c), None) => {
+        match (close_hit, tool_pos) {
+            (Some((c, tag)), None) => {
+                let tag_len = tag.len();
                 if c > 0 {
                     out.push(OutputEvent::Reasoning(self.buf[..c].to_string()));
                 }
-                self.buf.drain(..c + close.len());
+                self.buf.drain(..c + tag_len);
                 self.state = State::Content;
                 self.trim_leading_newlines = true;
                 true
             }
-            (Some(c), Some(tp)) if c <= tp => {
+            (Some((c, tag)), Some(tp)) if c <= tp => {
+                let tag_len = tag.len();
                 if c > 0 {
                     out.push(OutputEvent::Reasoning(self.buf[..c].to_string()));
                 }
-                self.buf.drain(..c + close.len());
+                self.buf.drain(..c + tag_len);
                 self.state = State::Content;
                 self.trim_leading_newlines = true;
                 true
@@ -245,6 +301,7 @@ impl OutputParser {
                 }
                 self.buf.drain(..tp + tool_open.len());
                 self.state = if matches!(self.dialect, ChatDialect::Hy4Flash { .. }) {
+                    self.emitted_any_hy4_call_in_block = false;
                     State::Hy4ToolBlock
                 } else {
                     State::StdToolCall
@@ -252,7 +309,9 @@ impl OutputParser {
                 true
             }
             (None, None) => {
-                let keep = hold_back(&self.buf, &[close.as_str(), tool_open.as_str()]);
+                let mut candidates = close_tags;
+                candidates.push(tool_open.as_str());
+                let keep = hold_back(&self.buf, &candidates);
                 let safe = self.buf.len() - keep;
                 if safe > 0 {
                     out.push(OutputEvent::Reasoning(self.buf[..safe].to_string()));
@@ -276,25 +335,31 @@ impl OutputParser {
             }
         }
 
-        let think_open = self.think_open().to_string();
         let tool_open = self.tool_block_open().to_string();
-        let think_pos = self.buf.find(&think_open);
+        let hy4_open = self.hy4.as_ref().map(|t| t.think_open.clone());
+        let open_tags: Vec<&str> = match &hy4_open {
+            Some(o) => vec![o.as_str()],
+            None => STD_THINK_OPEN_TAGS.to_vec(),
+        };
+        let think_hit = find_earliest(&self.buf, &open_tags);
         let tool_pos = self.buf.find(&tool_open);
 
-        match (think_pos, tool_pos) {
-            (Some(th), None) => {
+        match (think_hit, tool_pos) {
+            (Some((th, tag)), None) => {
+                let tag_len = tag.len();
                 if th > 0 {
                     out.push(OutputEvent::Content(self.buf[..th].to_string()));
                 }
-                self.buf.drain(..th + think_open.len());
+                self.buf.drain(..th + tag_len);
                 self.state = State::Reasoning;
                 true
             }
-            (Some(th), Some(tp)) if th <= tp => {
+            (Some((th, tag)), Some(tp)) if th <= tp => {
+                let tag_len = tag.len();
                 if th > 0 {
                     out.push(OutputEvent::Content(self.buf[..th].to_string()));
                 }
-                self.buf.drain(..th + think_open.len());
+                self.buf.drain(..th + tag_len);
                 self.state = State::Reasoning;
                 true
             }
@@ -304,6 +369,7 @@ impl OutputParser {
                 }
                 self.buf.drain(..tp + tool_open.len());
                 self.state = if matches!(self.dialect, ChatDialect::Hy4Flash { .. }) {
+                    self.emitted_any_hy4_call_in_block = false;
                     State::Hy4ToolBlock
                 } else {
                     State::StdToolCall
@@ -311,7 +377,9 @@ impl OutputParser {
                 true
             }
             (None, None) => {
-                let keep = hold_back(&self.buf, &[think_open.as_str(), tool_open.as_str()]);
+                let mut candidates = open_tags;
+                candidates.push(tool_open.as_str());
+                let keep = hold_back(&self.buf, &candidates);
                 let safe = self.buf.len() - keep;
                 if safe > 0 {
                     out.push(OutputEvent::Content(self.buf[..safe].to_string()));
@@ -348,11 +416,17 @@ impl OutputParser {
                 self.buf.drain(..body_start + rel_end + t.call_close.len());
                 if let Some((name, arguments)) = self.parse_hy4_single_call(&body, &t) {
                     let id = self.next_call_id();
+                    self.emitted_any_hy4_call_in_block = true;
                     out.push(OutputEvent::ToolCall(ParsedToolCall {
                         id,
                         name,
                         arguments,
                     }));
+                } else {
+                    out.push(OutputEvent::Content(format!(
+                        "{}{body}{}",
+                        t.call_open, t.call_close
+                    )));
                 }
                 return true;
             }
@@ -361,11 +435,14 @@ impl OutputParser {
                 self.buf.drain(..body_start + rel_end + t.calls_close.len());
                 if let Some((name, arguments)) = self.parse_hy4_single_call(&body, &t) {
                     let id = self.next_call_id();
+                    self.emitted_any_hy4_call_in_block = true;
                     out.push(OutputEvent::ToolCall(ParsedToolCall {
                         id,
                         name,
                         arguments,
                     }));
+                } else {
+                    out.push(OutputEvent::Content(format!("{}{body}", t.call_open)));
                 }
                 self.state = State::Content;
                 self.trim_leading_newlines = true;
@@ -379,7 +456,8 @@ impl OutputParser {
         {
             return false;
         }
-        // Unexpected text inside tool block: skip to next tag or recover to Content.
+        // Unexpected text inside tool block: skip to next tag if already complete,
+        // otherwise keep accumulating so chunk-split tags stay chunk-invariant.
         let next_call = self.buf.find(&t.call_open);
         let next_end = self.buf.find(&t.calls_close);
         match (next_call, next_end) {
@@ -397,10 +475,7 @@ impl OutputParser {
                 self.trim_leading_newlines = true;
                 true
             }
-            (None, None) => {
-                self.state = State::Content;
-                true
-            }
+            (None, None) => false,
         }
     }
 
@@ -723,5 +798,72 @@ mod tests {
             )]
         );
         assert!(parser.finish().is_empty());
+    }
+
+    #[test]
+    fn standard_thought_tags_and_hy4_chunk_split_invariance() {
+        for (open, close) in [("<thought>", "</thought>"), ("<|thought|>", "<|/thought|>")] {
+            let full = format!("{open}step 1{close}final answer");
+            let mut p =
+                OutputParser::new(ChatDialect::Standard, false, ToolSchemas::new(), "t".into());
+            let mut r = String::new();
+            let mut c = String::new();
+            for ch in full.chars() {
+                let mut buf = [0u8; 4];
+                for ev in p.feed(ch.encode_utf8(&mut buf)) {
+                    match ev {
+                        OutputEvent::Reasoning(s) => r.push_str(&s),
+                        OutputEvent::Content(s) => c.push_str(&s),
+                        OutputEvent::ToolCall(_) => panic!("unexpected tool call"),
+                    }
+                }
+            }
+            for ev in p.finish() {
+                match ev {
+                    OutputEvent::Reasoning(s) => r.push_str(&s),
+                    OutputEvent::Content(s) => c.push_str(&s),
+                    OutputEvent::ToolCall(_) => panic!("unexpected tool call"),
+                }
+            }
+            assert_eq!(r, "step 1", "tags {open}/{close}");
+            assert_eq!(c, "final answer", "tags {open}/{close}");
+        }
+
+        // Hy4 tool block with separator text between calls: 1-byte chunks must equal single chunk.
+        let hy4_text = "<tool_calls:opensource>, <tool_call:opensource>ping<arg_key:opensource>x</arg_key:opensource><arg_value:opensource>1</arg_value:opensource></tool_call:opensource></tool_calls:opensource>tail";
+        let run = |chunk_bytes: usize| {
+            let mut p = OutputParser::new(
+                ChatDialect::Hy4Flash {
+                    suffix: ":opensource".into(),
+                },
+                false,
+                ToolSchemas::new(),
+                "h".into(),
+            );
+            let mut evs = Vec::new();
+            let mut i = 0;
+            while i < hy4_text.len() {
+                let end = (i + chunk_bytes).min(hy4_text.len());
+                evs.extend(p.feed(&hy4_text[i..end]));
+                i = end;
+            }
+            evs.extend(p.finish());
+            let mut content = String::new();
+            let mut calls = Vec::new();
+            for ev in evs {
+                match ev {
+                    OutputEvent::Content(s) => content.push_str(&s),
+                    OutputEvent::ToolCall(tc) => calls.push((tc.name, tc.arguments)),
+                    OutputEvent::Reasoning(_) => {}
+                }
+            }
+            (content, calls)
+        };
+        let whole = run(hy4_text.len());
+        let byte_by_byte = run(1);
+        assert_eq!(byte_by_byte, whole);
+        assert_eq!(whole.0, "tail");
+        assert_eq!(whole.1.len(), 1);
+        assert_eq!(whole.1[0].0, "ping");
     }
 }

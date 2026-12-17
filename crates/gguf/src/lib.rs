@@ -16,8 +16,8 @@ pub use file::{
     GgmlType, GgufFile, GgufValue, GgufValueType, TensorInfo, GGUF_MAGIC, GGUF_VERSION,
 };
 pub use loader::{
-    default_scheduler_config, map_tensor_name, read_model_config, read_tokenizer_meta, GgufLoader,
-    GgufModelInfo, MappedTensor, TokenizerMeta,
+    default_scheduler_config, map_tensor_name, read_model_config, read_model_config_shards,
+    read_tokenizer_meta, GgufLoader, GgufModelInfo, MappedTensor, TokenizerMeta,
 };
 pub use writer::GgufWriter;
 

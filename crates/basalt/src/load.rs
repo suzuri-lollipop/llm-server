@@ -59,22 +59,67 @@ impl Drop for AnonMmap {
     }
 }
 
-/// Parse a Linux sysfs CPU list like `"0-21,44-65"` into physical CPU IDs
-/// (taking the first half if SMT siblings appear as a second range).
+/// Unmap strictly interior 4 KiB PTEs from a read-only file `mmap` range so Linux
+/// `POSIX_FADV_DONTNEED` can immediately reclaim duplicate file page cache instead
+/// of skipping `folio_mapped` pages and forcing anonymous RAM into swap.
+/// Because `[ceil(addr/4096)*4096, floor((addr+len)/4096)*4096)` is strictly interior,
+/// disjoint worker byte ranges never overlap on a boundary page.
+#[cfg(target_os = "linux")]
+fn release_mapped_interior_pages(addr: usize, len: usize) {
+    const PAGE: usize = 4096;
+    let aligned_start = (addr + PAGE - 1) & !(PAGE - 1);
+    let aligned_end = (addr + len) & !(PAGE - 1);
+    if aligned_end > aligned_start {
+        unsafe {
+            libc::madvise(
+                aligned_start as *mut libc::c_void,
+                aligned_end - aligned_start,
+                libc::MADV_DONTNEED,
+            );
+        }
+    }
+}
+
+const PAGE_ALIGN: usize = 4096;
+
+#[inline]
+const fn align_up_4k(x: usize) -> usize {
+    (x + PAGE_ALIGN - 1) & !(PAGE_ALIGN - 1)
+}
+
+/// Parse a Linux sysfs CPU list like `"0-21,44-65"` into deduplicated primary
+/// physical CPU IDs (one logical thread per physical core via `thread_siblings_list`).
 #[cfg(target_os = "linux")]
 fn parse_node_cpus(node: usize) -> Vec<usize> {
     let path = format!("/sys/devices/system/node/node{node}/cpulist");
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut all = Vec::new();
     for part in text.trim().split(',') {
         if let Some((a, b)) = part.split_once('-') {
             if let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>()) {
-                out.extend(s..=e);
+                all.extend(s..=e);
             }
         } else if let Ok(c) = part.parse::<usize>() {
-            out.push(c);
+            all.push(c);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for cpu in all {
+        let sib_path = format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list");
+        let primary = std::fs::read_to_string(&sib_path)
+            .ok()
+            .and_then(|s| {
+                s.trim()
+                    .split([',', '-'])
+                    .next()
+                    .and_then(|tok| tok.parse::<usize>().ok())
+            })
+            .unwrap_or(cpu);
+        if seen.insert(primary) {
+            out.push(cpu);
         }
     }
     out
@@ -140,12 +185,48 @@ impl Pack {
     pub fn stage_experts_in_ram(&mut self) -> Result<usize> {
         let src = self.file.section_bytes("experts")?;
         let len = src.len();
+        let n_expert = self
+            .n_expert_hint
+            .or_else(|| {
+                let key = if self.arch == "deepseek41" {
+                    "deepseek41.expert_count"
+                } else {
+                    "hy_v4_flash.expert_count"
+                };
+                self.kv(key)
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|v| v as usize)
+            })
+            .unwrap_or(512);
+        // Stage each expert blob on a 4 KiB page boundary so dual-socket NUMA
+        // half-splits (`gate[0..n/2]`, `up[0..n/2]`, `down[0..n/2]`) never share
+        // boundary 4 KiB pages between Node 0 and Node 1 despite the 16-byte tail.
+        let mut blobs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut dst_len = len;
+        if !self.experts_layout.is_empty() {
+            blobs.reserve(self.experts_layout.len() * n_expert);
+            let mut ram_layer_base = 0usize;
+            for layer in &self.experts_layout {
+                let base = layer.offset as usize;
+                let bb = layer.blob_bytes as usize;
+                let ram_stride = align_up_4k(bb);
+                for e in 0..n_expert {
+                    let src_at = base + e * bb;
+                    let dst_at = ram_layer_base + e * ram_stride;
+                    if src_at + bb <= len {
+                        blobs.push((src_at, dst_at, bb));
+                    }
+                }
+                ram_layer_base += n_expert * ram_stride;
+            }
+            dst_len = ram_layer_base;
+        }
         #[cfg(target_os = "linux")]
         {
             let ptr = unsafe {
                 libc::mmap(
                     std::ptr::null_mut(),
-                    len,
+                    dst_len,
                     libc::PROT_READ | libc::PROT_WRITE,
                     libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
                     -1,
@@ -154,25 +235,12 @@ impl Pack {
             };
             if ptr != libc::MAP_FAILED {
                 unsafe {
-                    libc::madvise(ptr, len, libc::MADV_NOHUGEPAGE);
+                    libc::madvise(ptr, dst_len, libc::MADV_NOHUGEPAGE);
                 }
                 let dst_addr = ptr as usize;
                 let src_addr = src.as_ptr() as usize;
                 let node0 = parse_node_cpus(0);
                 let node1 = parse_node_cpus(1);
-                let n_expert = self
-                    .n_expert_hint
-                    .or_else(|| {
-                        let key = if self.arch == "deepseek41" {
-                            "deepseek41.expert_count"
-                        } else {
-                            "hy_v4_flash.expert_count"
-                        };
-                        self.kv(key)
-                            .and_then(serde_json::Value::as_u64)
-                            .map(|v| v as usize)
-                    })
-                    .unwrap_or(512);
                 let is_uniform_non_stq = self.experts_layout.iter().all(|l| {
                     l.per_expert.is_empty()
                         && l.gu_type < 192
@@ -209,19 +277,6 @@ impl Pack {
                     let gu_half = (n_ff / 2) * row(n_in);
                     let d_rows = n_in * row(n_ff);
                     let d_half = (n_in / 2) * row(n_ff);
-                    // Build flat list of (offset, blob_bytes) for all experts across all layers.
-                    let mut blobs: Vec<(usize, usize)> =
-                        Vec::with_capacity(self.experts_layout.len() * n_expert);
-                    for layer in &self.experts_layout {
-                        let base = layer.offset as usize;
-                        let bb = layer.blob_bytes as usize;
-                        for e in 0..n_expert {
-                            let at = base + e * bb;
-                            if at + bb <= len {
-                                blobs.push((at, bb));
-                            }
-                        }
-                    }
                     let blobs = Arc::new(blobs);
                     let workers_per_node = node0.len().min(node1.len()).clamp(1, 16);
                     std::thread::scope(|s| {
@@ -248,31 +303,38 @@ impl Pack {
                                     let total = blobs.len();
                                     let start = wi * total / workers_per_node;
                                     let end = (wi + 1) * total / workers_per_node;
-                                    for &(at, bb) in &blobs[start..end] {
+                                    for &(src_at, dst_at, bb) in &blobs[start..end] {
                                         let ranges: [(usize, usize); 3] = if side == 0 {
                                             [
-                                                (at, gu_half),
-                                                (at + gu_rows, gu_half),
-                                                (at + 2 * gu_rows, d_half),
+                                                (0, gu_half),
+                                                (gu_rows, gu_half),
+                                                (2 * gu_rows, d_half),
                                             ]
                                         } else {
                                             let tail_end = bb;
                                             let d_start = 2 * gu_rows + d_half;
                                             [
-                                                (at + gu_half, gu_rows - gu_half),
-                                                (at + gu_rows + gu_half, gu_rows - gu_half),
-                                                (at + d_start, tail_end.saturating_sub(d_start)),
+                                                (gu_half, gu_rows - gu_half),
+                                                (gu_rows + gu_half, gu_rows - gu_half),
+                                                (d_start, tail_end.saturating_sub(d_start)),
                                             ]
                                         };
-                                        for (off, sz) in ranges {
-                                            if sz > 0 && off + sz <= len {
+                                        for (rel_off, sz) in ranges {
+                                            if sz > 0
+                                                && src_at + rel_off + sz <= len
+                                                && dst_at + rel_off + sz <= dst_len
+                                            {
                                                 unsafe {
                                                     std::ptr::copy_nonoverlapping(
-                                                        (src_addr + off) as *const u8,
-                                                        (dst_addr + off) as *mut u8,
+                                                        (src_addr + src_at + rel_off) as *const u8,
+                                                        (dst_addr + dst_at + rel_off) as *mut u8,
                                                         sz,
                                                     );
                                                 }
+                                                release_mapped_interior_pages(
+                                                    src_addr + src_at + rel_off,
+                                                    sz,
+                                                );
                                             }
                                         }
                                     }
@@ -280,18 +342,32 @@ impl Pack {
                             }
                         }
                     });
-                    // Copy any gap/header bytes outside expert blobs (typically 0).
-                    let covered_end = blobs.last().map(|&(at, bb)| at + bb).unwrap_or(0).min(len);
-                    if covered_end < len {
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                (src_addr + covered_end) as *const u8,
-                                (dst_addr + covered_end) as *mut u8,
-                                len - covered_end,
-                            );
-                        }
-                    }
                     let _ = d_rows;
+                } else if !blobs.is_empty() {
+                    let blobs = Arc::new(blobs);
+                    let nthr = std::thread::available_parallelism()
+                        .map(|n| n.get().min(32))
+                        .unwrap_or(8);
+                    std::thread::scope(|s| {
+                        for t in 0..nthr {
+                            let blobs = Arc::clone(&blobs);
+                            let total = blobs.len();
+                            let start = t * total / nthr;
+                            let end = (t + 1) * total / nthr;
+                            s.spawn(move || {
+                                for &(src_at, dst_at, bb) in &blobs[start..end] {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            (src_addr + src_at) as *const u8,
+                                            (dst_addr + dst_at) as *mut u8,
+                                            bb,
+                                        );
+                                    }
+                                    release_mapped_interior_pages(src_addr + src_at, bb);
+                                }
+                            });
+                        }
+                    });
                 } else {
                     let nthr = std::thread::available_parallelism()
                         .map(|n| n.get().min(32))
@@ -300,22 +376,32 @@ impl Pack {
                         for t in 0..nthr {
                             let start = t * len / nthr;
                             let end = (t + 1) * len / nthr;
-                            s.spawn(move || unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    (src_addr + start) as *const u8,
-                                    (dst_addr + start) as *mut u8,
-                                    end - start,
-                                );
+                            s.spawn(move || {
+                                const CHUNK: usize = 64 << 20;
+                                let mut cur = start;
+                                while cur < end {
+                                    let next = (cur + CHUNK).min(end);
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            (src_addr + cur) as *const u8,
+                                            (dst_addr + cur) as *mut u8,
+                                            next - cur,
+                                        );
+                                    }
+                                    release_mapped_interior_pages(src_addr + cur, next - cur);
+                                    cur = next;
+                                }
                             });
                         }
                     });
                 }
                 self.experts_ram = Some(Bytes::from_owner(AnonMmap {
                     ptr: ptr as *mut u8,
-                    len,
+                    len: dst_len,
                 }));
-                // Drop the now-duplicate 78 GiB `experts` file page cache so the
-                // 59 GiB Engram table stays hot in page cache without eviction.
+                // Unmap remaining mmap PTEs first (`folio_mapped` blocks `POSIX_FADV_DONTNEED`),
+                // then drop the now-duplicate 78 GiB `experts` file page cache.
+                release_mapped_interior_pages(src_addr, len);
                 if let Some(sec) = self.file.section("experts") {
                     if let Ok(f) = std::fs::File::open(self.file.path()) {
                         use std::os::unix::io::AsRawFd;
@@ -329,13 +415,19 @@ impl Pack {
                         }
                     }
                 }
-                return Ok(len);
+                return Ok(dst_len);
             }
         }
-        let mut v = vec![0u8; len];
-        v.copy_from_slice(src);
+        let mut v = vec![0u8; dst_len];
+        if !blobs.is_empty() {
+            for &(src_at, dst_at, bb) in &blobs {
+                v[dst_at..dst_at + bb].copy_from_slice(&src[src_at..src_at + bb]);
+            }
+        } else {
+            v.copy_from_slice(src);
+        }
         self.experts_ram = Some(bytes::Bytes::from(v));
-        Ok(len)
+        Ok(dst_len)
     }
 
     /// Copy the Engram table (59 GiB) into anonymous memory in parallel: its
@@ -357,6 +449,39 @@ impl Pack {
                 )
             };
             if ptr != libc::MAP_FAILED {
+                // Spread the 59 GiB Engram table evenly across all online NUMA nodes
+                // before parallel copy threads fault in pages (doubles memory BW on
+                // dual-socket hosts; silently ignored if unsupported or single-node).
+                if let Ok(online) = std::fs::read_to_string("/sys/devices/system/node/online") {
+                    let mut mask = 0u64;
+                    for part in online.trim().split(',') {
+                        if let Some((a, b)) = part.split_once('-') {
+                            if let (Ok(lo), Ok(hi)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                                for n in lo..=hi.min(63) {
+                                    mask |= 1u64 << n;
+                                }
+                            }
+                        } else if let Ok(n) = part.parse::<u32>() {
+                            if n < 64 {
+                                mask |= 1u64 << n;
+                            }
+                        }
+                    }
+                    if mask.count_ones() >= 2 {
+                        const MPOL_INTERLEAVE: libc::c_int = 3;
+                        unsafe {
+                            let _ = libc::syscall(
+                                libc::SYS_mbind,
+                                ptr,
+                                len,
+                                MPOL_INTERLEAVE,
+                                &mask as *const u64,
+                                64usize,
+                                0u32,
+                            );
+                        }
+                    }
+                }
                 let src_addr = src.as_ptr() as usize;
                 let dst_addr = ptr as usize;
                 let nthr = std::thread::available_parallelism()
@@ -366,12 +491,21 @@ impl Pack {
                     for t in 0..nthr {
                         let start = t * len / nthr;
                         let end = (t + 1) * len / nthr;
-                        s.spawn(move || unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                (src_addr + start) as *const u8,
-                                (dst_addr + start) as *mut u8,
-                                end - start,
-                            );
+                        s.spawn(move || {
+                            const CHUNK: usize = 64 << 20;
+                            let mut cur = start;
+                            while cur < end {
+                                let next = (cur + CHUNK).min(end);
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        (src_addr + cur) as *const u8,
+                                        (dst_addr + cur) as *mut u8,
+                                        next - cur,
+                                    );
+                                }
+                                release_mapped_interior_pages(src_addr + cur, next - cur);
+                                cur = next;
+                            }
                         });
                     }
                 });
@@ -379,6 +513,20 @@ impl Pack {
                     ptr: ptr as *mut u8,
                     len,
                 }));
+                release_mapped_interior_pages(src_addr, len);
+                if let Some(sec) = self.file.section("engram") {
+                    if let Ok(f) = std::fs::File::open(self.file.path()) {
+                        use std::os::unix::io::AsRawFd;
+                        unsafe {
+                            libc::posix_fadvise(
+                                f.as_raw_fd(),
+                                sec.offset as libc::off_t,
+                                sec.bytes as libc::off_t,
+                                libc::POSIX_FADV_DONTNEED,
+                            );
+                        }
+                    }
+                }
                 return Ok(len);
             }
         }
@@ -389,9 +537,9 @@ impl Pack {
     }
 
     /// Spawn a background thread that sequentially warms the mapped `"engram"`
-    /// section into Linux page cache when the host has ample free RAM
-    /// (`MemAvailable >= engram_bytes + 24 GiB`), avoiding startup delay while
-    /// eliminating random 4 KiB NVMe page faults during high-concurrency decode.
+    /// section into Linux page cache while preserving a 20 GiB free-RAM safety
+    /// headroom, avoiding startup delay while eliminating random 4 KiB NVMe
+    /// page faults during high-concurrency decode.
     pub fn spawn_engram_warmer(&self) {
         if self.engram_ram.is_some() {
             return;
@@ -415,21 +563,40 @@ impl Pack {
                         .map(|kb| kb * 1024)
                 })
                 .unwrap_or(0);
-            let need = slice.len().saturating_add(24usize << 30);
-            if avail_bytes < need {
+            let safety_headroom = 20usize << 30;
+            let warm_len = avail_bytes.saturating_sub(safety_headroom).min(slice.len());
+            if warm_len < (4usize << 30) {
                 return;
             }
             let warm_cpu = {
                 let n1 = parse_node_cpus(1);
                 let n0 = parse_node_cpus(0);
-                // Pin onto a reserved physical core (node 1's 2nd core, e.g. CPU 23,
-                // or node 0's 2nd core, CPU 1) so the warmer NEVER preempts any of
-                // the barrier-synchronized NumaExpertPool worker cores (2..21, 24..43).
-                n1.get(1)
-                    .copied()
-                    .or_else(|| n0.get(1).copied())
-                    .or_else(|| n0.first().copied())
+                // On dual-socket systems, pin onto a reserved physical core on
+                // node 1 so the warmer never preempts barrier-synchronized
+                // NumaExpertPool worker cores. On single-socket systems, let
+                // CFS schedule the 1 ms-throttled warmer without colliding with
+                // a pinned worker core.
+                if !n0.is_empty() && !n1.is_empty() {
+                    if n0.len() > 4 && n1.len() > 4 {
+                        Some(n1[1])
+                    } else if n0.len() > 2 && n1.len() > 2 {
+                        Some(n1[0])
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
             };
+            let engram_gib = slice.len() as f64 / 1073741824.0;
+            let warm_gib = warm_len as f64 / 1073741824.0;
+            let avail_gib = avail_bytes as f64 / 1073741824.0;
+            tracing::info!(
+                engram_gib,
+                warm_gib,
+                avail_gib,
+                "spawning background engram page-cache warmer"
+            );
             let _ = std::thread::Builder::new()
                 .name("engram-warmer".into())
                 .spawn(move || {
@@ -437,7 +604,7 @@ impl Pack {
                         pin_thread_to_cpu(cpu);
                     }
                     let base = slice.as_ptr() as usize;
-                    let len = slice.len();
+                    let len = warm_len;
                     let chunk = 64usize << 20;
                     let mut off = 0usize;
                     let mut sink = 0u8;
@@ -458,7 +625,82 @@ impl Pack {
                         std::thread::sleep(std::time::Duration::from_millis(1));
                     }
                     std::hint::black_box(sink);
+                    drop(slice);
                 });
+        }
+    }
+
+    /// Size in bytes of a named `.basalt` section (`0` if absent).
+    pub fn section_len(&self, name: &str) -> u64 {
+        self.file.section(name).map(|s| s.bytes).unwrap_or(0)
+    }
+
+    /// Number of routed experts per MoE layer (`0` if the pack has no routed experts).
+    pub fn expert_count(&self) -> usize {
+        if self.experts_layout.is_empty() {
+            return 0;
+        }
+        self.kv("hy_v4_flash.expert_count")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(512) as usize
+    }
+
+    /// Total number of routed experts across all MoE layers (e.g. `41 * 512 = 20,992`).
+    pub fn total_routed_experts(&self) -> usize {
+        self.experts_layout.len() * self.expert_count()
+    }
+
+    /// Every `(layer, expert)` pair in the pack, interleaved across layers.
+    pub fn routed_expert_pairs(&self) -> Vec<(usize, usize)> {
+        let n_expert = self.expert_count();
+        if n_expert == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.experts_layout.len() * n_expert);
+        for e in 0..n_expert {
+            for layer in &self.experts_layout {
+                out.push((layer.layer, e));
+            }
+        }
+        out
+    }
+
+    /// Release the file page cache occupied by the read-only mmap `"experts"` section
+    /// after all routed experts have been copied directly into GPU VRAM (i.e. when
+    /// `stage_experts_in_ram` was skipped). Never touches `"gguf"`, `"dense"`, `"dfly"`,
+    /// or `"engram"`, preserving host-mapped weights and freeing ~78 GiB of host RAM for
+    /// the Engram page cache on 128 GB hosts.
+    pub fn release_experts_page_cache(&self) -> usize {
+        if self.experts_ram.is_some() {
+            return 0;
+        }
+        let Ok(slice) = self.file.section_slice("experts") else {
+            return 0;
+        };
+        if slice.is_empty() {
+            return 0;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            release_mapped_interior_pages(slice.as_ptr() as usize, slice.len());
+            if let Some(sec) = self.file.section("experts") {
+                if let Ok(f) = std::fs::File::open(self.file.path()) {
+                    use std::os::unix::io::AsRawFd;
+                    unsafe {
+                        libc::posix_fadvise(
+                            f.as_raw_fd(),
+                            sec.offset as libc::off_t,
+                            sec.bytes as libc::off_t,
+                            libc::POSIX_FADV_DONTNEED,
+                        );
+                    }
+                }
+            }
+            slice.len()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            0
         }
     }
 
@@ -616,7 +858,6 @@ impl Pack {
                 })
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(1536) as usize;
-
             let mat_bytes = |dt: QuantType, rows: usize, cols: usize| -> Result<usize> {
                 if let QuantType::StqPair1(n) = dt {
                     let ri = gguf::stq::stq_pair1_rate_idx(n).ok_or_else(|| {
@@ -637,11 +878,23 @@ impl Pack {
                     .flat_map(|s| s.to_le_bytes())
                     .collect::<Vec<u8>>(),
             );
+            let staged = self.experts_ram.is_some();
+            let mut ram_layer_base = 0usize;
             for layer in &self.experts_layout {
-                let layer_rel = layer.offset as usize;
+                let bb = layer.blob_bytes as usize;
+                let stride = if staged { align_up_4k(bb) } else { bb };
+                let layer_rel = if staged {
+                    ram_layer_base
+                } else {
+                    layer.offset as usize
+                };
                 for e in 0..n_expert {
                     let (rel_in_layer, blob_bytes, gu_type, up_type, d_type) = layer.expert_spec(e);
-                    let at = layer_rel + rel_in_layer as usize;
+                    let at = if staged && layer.per_expert.is_empty() {
+                        layer_rel + e * stride
+                    } else {
+                        layer_rel + rel_in_layer as usize
+                    };
                     let g_dt = crate::ggml_type_to_quant(gu_type).ok_or_else(|| {
                         engine_core::EngineError::UnsupportedArchitecture(format!(
                             "expert gate type {gu_type}"
@@ -716,6 +969,7 @@ impl Pack {
                     )?;
                     report.expert_matrices += 3;
                 }
+                ram_layer_base += n_expert * stride;
             }
         }
         backend.finish_loading()?;
@@ -1267,13 +1521,20 @@ pub fn weight_names(pack: &Pack) -> HashMap<String, Vec<String>> {
         } else if pack.tensors[name].shape.len() == 3 {
             let (stem, _) = split_suffix(name);
             let n = pack.tensors[name].shape[2] as usize;
-            out.insert(
-                name.clone(),
-                (0..n).map(|h| format!("{stem}.h{h}")).collect(),
-            );
+            let mut list = Vec::with_capacity(n + 1);
+            list.push(stem.clone());
+            for h in 0..n {
+                list.push(format!("{stem}.h{h}"));
+            }
+            out.insert(name.clone(), list);
         } else {
-            let (stem, _) = split_suffix(name);
-            out.insert(name.clone(), vec![stem]);
+            let (stem, kind) = split_suffix(name);
+            let mut list = vec![stem.clone()];
+            if kind == "hc_attn_base" || kind == "hc_ffn_base" {
+                list.push(format!("{stem}.pre"));
+                list.push(format!("{stem}.post"));
+            }
+            out.insert(name.clone(), list);
         }
     }
     out
