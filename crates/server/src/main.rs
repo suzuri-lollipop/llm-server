@@ -2,9 +2,11 @@
 
 mod engine_thread;
 mod http;
+mod output_parser;
 
 use std::sync::Arc;
 
+use anyhow::Context as _;
 use clap::Parser;
 
 #[derive(Parser, Debug)]
@@ -28,6 +30,9 @@ struct Args {
     /// CUDA device index.
     #[arg(long, default_value_t = 0)]
     device: i32,
+    /// KV cache storage dtype: auto, f32, f16, or int8 (grouped-64 symmetric).
+    #[arg(long, alias = "kv-cache-dtype", default_value = "auto")]
+    kv: String,
     /// KV blocks (tokens = blocks * block-size).
     #[arg(long)]
     kv_blocks: Option<usize>,
@@ -49,10 +54,16 @@ struct Args {
     /// Per-request chunk cap.
     #[arg(long)]
     chunk_cap: Option<usize>,
+    /// Prefill token cap when sharing a step with active decode sequences (0 = uncapped; defaults to 16 with --host-experts, else 256).
+    #[arg(long)]
+    decode_prefill_tokens: Option<usize>,
+    /// Steps between piggybacked prefill chunks while decode is active (1 = every step; >= 2 reserves intervening steps for decode + DFly2).
+    #[arg(long)]
+    decode_prefill_interval: Option<usize>,
     /// Rayon threads for the CPU backend.
     #[arg(long, default_value_t = 0)]
     threads: usize,
-    /// Disable the C/AVX2 kernels (CPU).
+    /// Disable the C/AVX2/ASM host kernels (CPU GEMV, FP32 dot, Engram E4M3, CPU MoE reduction).
     #[arg(long)]
     no_c_kernels: bool,
     /// Dequantize all weights to FP32 at load.
@@ -89,6 +100,10 @@ struct Args {
     /// CUDA: disable the NUMA CPU expert tier (stream misses over PCIe instead).
     #[arg(long)]
     no_cpu_experts: bool,
+    /// CUDA: disable decode-time CPU + dual-GPU PCIe hybrid miss splitting (run
+    /// all decode/verify misses on CPU only).
+    #[arg(long)]
+    no_decode_pcie_split: bool,
     /// CUDA: lossy decode routing (Basalt --route-tail-skip R). Skip a non-resident
     /// expert when every window entry naming it ranks R or lower by router weight
     /// (0-based of top-k). Fewer missed experts -> faster decode, small accuracy
@@ -110,10 +125,131 @@ struct Args {
     /// Run forwards on a dedicated stream thread (overlap scheduler).
     #[arg(long, default_value_t = true)]
     overlap: bool,
-    /// Maximum DFly2 speculative draft tokens per round (default: 5 when the
-    /// `.basalt` pack includes a DFly2 drafter; pass `--spec 0` to disable).
+    /// Maximum DFly2 / in-file MTP speculative draft tokens per round (default: 5
+    /// for `.basalt` DFly2, 4 for Qwen4 MTP; pass `--spec 0` to disable).
     #[arg(long)]
     spec: Option<usize>,
+    /// Disable n-gram SuffixDrafter lookup/hybrid speculative extension.
+    #[arg(long)]
+    no_suffix_draft: bool,
+}
+
+fn apply_scheduler_overrides(
+    config: &mut engine_core::EngineConfig,
+    args: &Args,
+) -> anyhow::Result<()> {
+    config.kv_cache_dtype = args.kv.clone();
+    let _ = engine_core::KvDtype::parse(&config.kv_cache_dtype)?;
+    if let Some(b) = args.block_size {
+        config.scheduler.block_size = b;
+    }
+    if let Some(c) = args.context_len {
+        config.scheduler.context_len = c;
+        if args.kv_blocks.is_none() {
+            config.scheduler.num_kv_blocks = c.div_ceil(config.scheduler.block_size);
+        }
+    }
+    if let Some(b) = args.kv_blocks {
+        config.scheduler.num_kv_blocks = b;
+    }
+    if let Some(m) = args.max_seqs {
+        config.scheduler.max_num_seqs = m;
+    }
+    if let Some(t) = args.max_batched_tokens {
+        config.scheduler.max_num_batched_tokens = t;
+    }
+    if let Some(t) = args.max_prefill_tokens {
+        config.scheduler.max_prefill_tokens = t;
+    }
+    if let Some(t) = args.chunk_cap {
+        config.scheduler.per_request_chunk_cap = t;
+    }
+    if let Some(t) = args.decode_prefill_tokens {
+        config.scheduler.decode_prefill_tokens = t;
+    } else if args.host_experts {
+        // Host-offloaded MoE (e.g. Hy4-flash) stalls active decode for 1-2 s
+        // under a 256-token piggyback chunk; default to 16 tokens so mixed
+        // steps stay responsive while standalone prefill uses large chunks
+        // (amortizing the 78 GiB non-resident experts across 2,048 tokens!).
+        config.scheduler.decode_prefill_tokens = config.scheduler.decode_prefill_tokens.min(16);
+    }
+    if config.model.hy4.is_some() && args.host_experts {
+        // With --pin-experts, PCIe DMA runs at full zero-copy speed so a
+        // 4,096-token solo chunk halves host MoE weight scans vs 2,048 while
+        // sub-chunked attention/engram keep peak VRAM bounded.
+        let solo_chunk = if args.pin_experts { 4096 } else { 2048 };
+        if args.max_prefill_tokens.is_none() {
+            config.scheduler.max_prefill_tokens =
+                config.scheduler.max_prefill_tokens.max(solo_chunk);
+        }
+        if args.chunk_cap.is_none() {
+            config.scheduler.per_request_chunk_cap =
+                config.scheduler.per_request_chunk_cap.max(solo_chunk);
+        }
+        if args.max_batched_tokens.is_none() {
+            config.scheduler.max_num_batched_tokens =
+                config.scheduler.max_num_batched_tokens.max(solo_chunk);
+        }
+    }
+    if let Some(iv) = args.decode_prefill_interval {
+        config.scheduler.decode_prefill_interval = iv.max(1);
+    }
+    // At 64k–262k context on single-GPU Qwen4 with in-file MTP + 2-bit head screen,
+    // keep default prefill chunks <= 256 tokens so peak scratch fits comfortably in 24 GB.
+    if config.model.qwen4.is_some() && config.scheduler.context_len >= 65536 {
+        if args.max_prefill_tokens.is_none() {
+            config.scheduler.max_prefill_tokens = config.scheduler.max_prefill_tokens.min(256);
+        }
+        if args.chunk_cap.is_none() {
+            config.scheduler.per_request_chunk_cap =
+                config.scheduler.per_request_chunk_cap.min(256);
+        }
+        if args.max_batched_tokens.is_none() {
+            config.scheduler.max_num_batched_tokens =
+                config.scheduler.max_num_batched_tokens.min(256);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn host_mem_total_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|txt| {
+                txt.lines()
+                    .find(|l| l.starts_with("MemTotal:"))
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .and_then(|kb| kb.parse::<u64>().ok())
+                    .map(|kb| kb.saturating_mul(1024))
+            })
+            .unwrap_or(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn estimate_hy4_kv_bytes(config: &engine_core::EngineConfig) -> u64 {
+    let Some(hy4) = &config.model.hy4 else {
+        return 0;
+    };
+    let pool_tokens = (config.scheduler.num_kv_blocks * config.scheduler.block_size) as u64;
+    let sparse_layers = hy4.is_swa.iter().filter(|&&swa| !swa).count() as u64;
+    // Per sparse-layer token: MLA KV row + FP16 pooled sparse indexer entry (64 B/tok).
+    let row_bytes: u64 = match config.kv_cache_dtype.to_ascii_lowercase().as_str() {
+        "int8" => 736,
+        "f32" => 2368,
+        _ => 1216,
+    };
+    sparse_layers
+        .saturating_mul(pool_tokens)
+        .saturating_mul(row_bytes)
+        .saturating_add(256 << 20)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -124,12 +260,21 @@ fn main() -> anyhow::Result<()> {
         .with_target(false)
         .init();
     let args = Args::parse();
-    // Lossy decode routing knobs read by the CUDA backend per step.
+    if args.no_c_kernels {
+        kernels_c::set_c_kernels_disabled(true);
+    }
+    // Lossy decode routing and hybrid-split knobs read by the CUDA backend.
     if args.route_tail_skip > 0 {
         std::env::set_var("LK_ROUTE_TAIL_SKIP", args.route_tail_skip.to_string());
     }
     if args.route_prior > 0.0 {
         std::env::set_var("LK_ROUTE_PRIOR", args.route_prior.to_string());
+    }
+    if args.no_decode_pcie_split {
+        std::env::set_var("LK_NO_DECODE_PCIE_SPLIT", "1");
+    }
+    if args.no_suffix_draft {
+        std::env::set_var("LK_NO_SUFFIX_DRAFT", "1");
     }
 
     models::install_global();
@@ -180,11 +325,59 @@ fn main() -> anyhow::Result<()> {
     // a .basalt pack (Hy4-flash) carries its own metadata; GGUF files go
     // through the GGUF loader
     let is_basalt = args.model.ends_with(".basalt");
-    let (mut config, model, mut tokenizer) = if is_basalt {
+    let (config, model, mut tokenizer, basalt_pack, experts_staged) = if is_basalt {
         let mut pack = basalt::Pack::open(&args.model)?;
-        let config = pack.config()?;
+        let mut config = pack.config()?;
+        apply_scheduler_overrides(&mut config, &args)?;
+        let skip_stage_experts = {
+            #[cfg(feature = "cuda")]
+            {
+                let mut skip = args.no_stage_experts;
+                if let Some(cuda) = &cuda_backend {
+                    let experts_bytes = pack.section_len("experts");
+                    let engram_bytes = pack.section_len("engram");
+                    let (free_vram, _total_vram) = cuda.memory_info()?;
+                    let est_kv = estimate_hy4_kv_bytes(&config);
+                    let vram_for_experts =
+                        (free_vram as u64).saturating_sub(est_kv.saturating_add(9 << 30));
+                    let all_experts_fit_vram =
+                        experts_bytes > 0 && vram_for_experts >= experts_bytes;
+                    let mostly_fits_vram =
+                        experts_bytes > 0 && vram_for_experts >= (experts_bytes * 17) / 20;
+                    if !skip
+                        && !args.pin_experts
+                        && std::env::var_os("LK_FORCE_STAGE_EXPERTS").is_none()
+                        && mostly_fits_vram
+                    {
+                        let mem_total = host_mem_total_bytes();
+                        if mem_total > 0
+                            && mem_total
+                                < experts_bytes
+                                    .saturating_add(engram_bytes)
+                                    .saturating_add(32 << 30)
+                        {
+                            skip = true;
+                            tracing::info!(
+                                free_vram_gib = free_vram as f64 / 1073741824.0,
+                                mem_total_gib = mem_total as f64 / 1073741824.0,
+                                experts_gib = experts_bytes as f64 / 1073741824.0,
+                                engram_gib = engram_bytes as f64 / 1073741824.0,
+                                all_fit_vram = all_experts_fit_vram,
+                                "most/all experts fit in GPU VRAM and host RAM cannot hold both staged experts and engram; skipping RAM expert staging"
+                            );
+                        }
+                    }
+                }
+                skip
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                args.no_stage_experts
+            }
+        };
+        let mut staged = false;
         // Stage routed experts into NUMA-striped anonymous RAM in parallel.
-        if args.backend == "cuda" && !args.no_stage_experts {
+        if args.backend == "cuda" && !skip_stage_experts {
             let t = std::time::Instant::now();
             let bytes = pack.stage_experts_in_ram()?;
             if args.pin_experts {
@@ -198,17 +391,20 @@ fn main() -> anyhow::Result<()> {
                 pinned = args.pin_experts,
                 "experts staged in NUMA-striped RAM"
             );
-            if args.stage_engram {
-                let t = std::time::Instant::now();
-                let bytes = pack.stage_engram_in_ram()?;
-                tracing::info!(
-                    gib = bytes as f64 / 1073741824.0,
-                    secs = t.elapsed().as_secs_f64(),
-                    "engram table staged in RAM"
-                );
-            } else if !args.no_warm_engram {
-                pack.spawn_engram_warmer();
-            }
+            staged = true;
+        }
+        // Decouple `--stage-engram` from expert staging so `--no-stage-experts --stage-engram`
+        // still binds `per_layer_token_embd` to staged RAM before `load_weights`.
+        if args.backend == "cuda" && args.stage_engram {
+            let t = std::time::Instant::now();
+            let bytes = pack.stage_engram_in_ram()?;
+            tracing::info!(
+                gib = bytes as f64 / 1073741824.0,
+                secs = t.elapsed().as_secs_f64(),
+                "engram table staged in RAM"
+            );
+        } else if args.backend == "cuda" && !args.no_warm_engram {
+            pack.spawn_engram_warmer();
         }
         let model = engine_core::registry::build_global(&config, "")?;
         let report = pack.load_weights(backend.as_ref())?;
@@ -226,44 +422,6 @@ fn main() -> anyhow::Result<()> {
                 "DFly2 speculative drafter loaded (Q8_0/Q4_0 projections)"
             );
         }
-        // the GPU keeps the most routed experts resident (a fixed slot pool)
-        #[cfg(feature = "cuda")]
-        if let Some(cuda) = cuda_backend.clone() {
-            use engine_core::ComputeBackend as _;
-            let slot_bytes = cuda
-                .weight_shape("blk.1.experts.0.blob")
-                .map(|s| s[1])
-                .unwrap_or(0);
-            if slot_bytes > 0 {
-                let (free, total) = cuda.memory_info()?;
-                tracing::info!(
-                    free_gib = free as f64 / 1073741824.0,
-                    total_gib = total as f64 / 1073741824.0,
-                    slot_bytes,
-                    "gpu memory before the expert tier"
-                );
-                let slots = cuda.init_expert_tier(
-                    slot_bytes,
-                    args.expert_slots,
-                    args.vram_reserve_mib * 1048576,
-                )?;
-                tracing::info!(
-                    slots,
-                    gib = (slots * slot_bytes) as f64 / 1073741824.0,
-                    "expert tier on the GPU"
-                );
-                if let Some(prof) = &args.expert_profile {
-                    let w =
-                        cuda.warm_expert_tier_from_profile(std::path::Path::new(prof), &|l, e| {
-                            // l is already the blk index (warm_expert_tier_from_profile
-                            // converts the profile's 0-based MoE layer to blk index)
-                            let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
-                            Ok((b.as_ptr(), b.len()))
-                        })?;
-                    tracing::info!(warmed = w, "expert tier warmed from the routing profile");
-                }
-            }
-        }
         tracing::info!(
             arch = %config.model.architecture,
             tensors = report.tensors,
@@ -273,55 +431,62 @@ fn main() -> anyhow::Result<()> {
             pack.tensors.len(),
             pack.experts_layout.len()
         );
-        let meta = pack.tokenizer_meta()?;
-        let tokenizer = llm_tokenizer::Tokenizer::from_gguf(&meta, &args.model)?;
-        (config, model, tokenizer)
+        let tokenizer = match &args.tokenizer {
+            Some(dir) => {
+                let mut t = llm_tokenizer::Tokenizer::from_hf_dir(dir)?;
+                if t.chat_template.is_none() {
+                    if let Ok(meta) = pack.tokenizer_meta() {
+                        if let Some(tpl) = meta.chat_template {
+                            t.set_chat_template(Some(tpl));
+                        }
+                    }
+                }
+                t
+            }
+            None => {
+                let meta = pack.tokenizer_meta()?;
+                llm_tokenizer::Tokenizer::from_gguf(&meta, &args.model)?
+            }
+        };
+        (config, model, tokenizer, Some(pack), staged)
     } else {
         let loader = gguf::GgufLoader::new(&args.model);
         let info = loader.inspect()?;
-        let model = engine_core::registry::build_global(&info.config, "")?;
+        let mut config = info.config.clone();
+        apply_scheduler_overrides(&mut config, &args)?;
+        let model = engine_core::registry::build_global(&config, "")?;
         let n = loader.load(&info, backend.as_ref())?;
-        tracing::info!(arch = %info.config.model.architecture, weights = n, "model loaded from {}", args.model);
+        tracing::info!(arch = %config.model.architecture, weights = n, "model loaded from {}", args.model);
+        // Warm Qwen4 host-resident PLE table (20.7 GiB) into the OS page cache in
+        // the background so cold-boot decode does not stall on NVMe major faults.
+        if config.model.qwen4.is_some() && !args.no_warm_engram {
+            let shards = info.shard_paths.clone();
+            let _ = std::thread::Builder::new()
+                .name("ple-warm".into())
+                .spawn(move || {
+                    use std::io::Read as _;
+                    let mut buf = vec![0u8; 4 << 20];
+                    for p in shards {
+                        if let Ok(mut f) = std::fs::File::open(&p) {
+                            while let Ok(r) = f.read(&mut buf) {
+                                if r == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+        }
         let tokenizer = match &args.tokenizer {
             Some(dir) => llm_tokenizer::Tokenizer::from_hf_dir(dir)?,
             None => llm_tokenizer::Tokenizer::from_gguf(&info.tokenizer, &args.model)?,
         };
-        (info.config.clone(), model, tokenizer)
+        (config, model, tokenizer, None, false)
     };
     let secs = t0.elapsed().as_secs_f64();
     tracing::info!(secs, "model loaded from {}", args.model);
-    if let Some(b) = args.kv_blocks {
-        config.scheduler.num_kv_blocks = b;
-    }
-    if let Some(b) = args.block_size {
-        config.scheduler.block_size = b;
-    }
-    if let Some(c) = args.context_len {
-        config.scheduler.context_len = c;
-    } else if let Some(top_k) = config.model.qwen4.as_ref().and_then(|q| q.qsa_top_k) {
-        // the QSA layers attend densely only within the selection budget;
-        // cap the default context so longer prompts are refused at admission
-        config.scheduler.context_len = config.scheduler.context_len.min(top_k);
-    }
-    if let Some(m) = args.max_seqs {
-        config.scheduler.max_num_seqs = m;
-    }
-    if let Some(t) = args.max_batched_tokens {
-        config.scheduler.max_num_batched_tokens = t;
-    }
-    if let Some(t) = args.max_prefill_tokens {
-        config.scheduler.max_prefill_tokens = t;
-    }
-    if let Some(t) = args.chunk_cap {
-        config.scheduler.per_request_chunk_cap = t;
-    }
-    if !is_basalt {
-        if let Some(dir) = &args.tokenizer {
-            tokenizer = llm_tokenizer::Tokenizer::from_hf_dir(dir)?;
-        }
-    }
     if let Some(t) = &args.chat_template {
-        tokenizer.chat_template = Some(t.clone());
+        tokenizer.set_chat_template(Some(t.clone()));
     }
     let tokenizer = Arc::new(tokenizer);
     tracing::info!(
@@ -335,19 +500,140 @@ fn main() -> anyhow::Result<()> {
     let spec_k = args.spec.unwrap_or_else(|| {
         if is_basalt && model.supports_dfly2(backend.as_ref()) {
             5
+        } else if model.supports_mtp(backend.as_ref()) {
+            4
         } else {
             0
         }
     });
-    let handle = engine_thread::EngineHandle::spawn(
-        config,
-        model,
-        backend,
-        eos,
-        args.overlap,
-        spec_k,
-        Arc::clone(&tokenizer),
-    )?;
+    // Build the engine synchronously BEFORE sizing the expert tier and BEFORE
+    // binding HTTP so all main KV, SWA rings, Hy4 FP16 indexer pools, and MTP
+    // KV caches are already allocated in VRAM (fail-closed on KV OOM, exact
+    // post-KV headroom for the expert tier).
+    let mut engine = engines::HighThroughputEngine::new(
+        config.clone(),
+        Arc::clone(&model),
+        Arc::clone(&backend),
+    )
+    .context("failed to initialize engine (KV cache allocation)")?;
+    if args.overlap {
+        let stream = Arc::new(engines::ForwardStream::new(Arc::clone(&backend)));
+        engine = engine.with_stream(stream);
+    }
+    if spec_k > 0 {
+        engine = engine.with_spec_k(spec_k);
+    }
+    engine = engine.with_suffix_draft(!args.no_suffix_draft);
+    engine.scheduler_mut().eos_token_id = eos;
+
+    // Now that all KV caches are resident, fill the remaining GPU VRAM above
+    // `vram_reserve_mib` with the resident expert tier.
+    #[cfg(feature = "cuda")]
+    if is_basalt {
+        if let Some(cuda) = cuda_backend.clone() {
+            use engine_core::ComputeBackend as _;
+            let slot_bytes = cuda
+                .weight_shape("blk.1.experts.0.blob")
+                .map(|s| s[1])
+                .unwrap_or(0);
+            if slot_bytes > 0 {
+                let min_reserve_mib =
+                    if config.model.hy4.is_some() && config.scheduler.max_prefill_tokens >= 2048 {
+                        2048usize
+                    } else {
+                        960usize
+                    };
+                let reserve_bytes = (args.vram_reserve_mib.max(min_reserve_mib)) * 1048576;
+                let (free, total) = cuda.memory_info()?;
+                tracing::info!(
+                    free_gib = free as f64 / 1073741824.0,
+                    total_gib = total as f64 / 1073741824.0,
+                    reserve_gib = reserve_bytes as f64 / 1073741824.0,
+                    kv = %config.kv_cache_dtype,
+                    swa_ring = engine.has_swa_ring(),
+                    slot_bytes,
+                    "gpu memory after KV allocation, before expert tier"
+                );
+                if free < reserve_bytes {
+                    tracing::warn!(
+                        free_mib = free / 1048576,
+                        reserve_mib = reserve_bytes / 1048576,
+                        "free VRAM after KV allocation is below vram-reserve-mib; expert tier will have 0 local slots"
+                    );
+                }
+                let total_routed_experts = basalt_pack
+                    .as_ref()
+                    .map(|p| p.total_routed_experts())
+                    .unwrap_or(0);
+                let slots = cuda.init_expert_tier(slot_bytes, args.expert_slots, reserve_bytes)?;
+                tracing::info!(
+                    slots,
+                    gib = (slots * slot_bytes) as f64 / 1073741824.0,
+                    "expert tier on the GPU"
+                );
+                let mut warmed = 0usize;
+                if slots > 0 {
+                    if let Some(prof) = &args.expert_profile {
+                        let w = cuda.warm_expert_tier_from_profile(
+                            std::path::Path::new(prof),
+                            &|l, e| {
+                                let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
+                                Ok((b.as_ptr(), b.len()))
+                            },
+                        )?;
+                        warmed = w;
+                        tracing::info!(warmed = w, "expert tier warmed from the routing profile");
+                    }
+                    if total_routed_experts > 0
+                        && slots >= total_routed_experts
+                        && warmed < total_routed_experts
+                    {
+                        if let Some(pack) = basalt_pack.as_ref() {
+                            let pairs = pack.routed_expert_pairs();
+                            let extra = cuda.warm_expert_tier_pairs(&pairs, &|l, e| {
+                                let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
+                                Ok((b.as_ptr(), b.len()))
+                            })?;
+                            warmed += extra;
+                            tracing::info!(
+                                warmed,
+                                extra,
+                                "expert tier auto-warmed to 100% GPU residency"
+                            );
+                        }
+                    }
+                }
+                if total_routed_experts > 0 && warmed >= total_routed_experts {
+                    models::dfly2::set_gpu_resident_cost_hint(true);
+                    engine.set_all_experts_gpu_resident(true);
+                    tracing::info!(
+                        warmed,
+                        "all routed experts resident in GPU VRAM; full-VRAM speculative draft policy active"
+                    );
+                    if !experts_staged {
+                        if let Some(pack) = basalt_pack.as_ref() {
+                            let freed = pack.release_experts_page_cache();
+                            if freed > 0 {
+                                tracing::info!(
+                                    gib = freed as f64 / 1073741824.0,
+                                    "released mmap experts page cache after full GPU warm"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(pack) = basalt_pack.as_ref() {
+        if args.backend == "cuda" && !experts_staged && !args.stage_engram && !args.no_warm_engram {
+            pack.spawn_engram_warmer();
+        }
+    }
+    drop(basalt_pack);
+
+    let handle = engine_thread::EngineHandle::spawn(engine, Arc::clone(&tokenizer))?;
     let state = Arc::new(http::AppState {
         engine: handle,
         tokenizer,

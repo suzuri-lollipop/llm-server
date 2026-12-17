@@ -26,6 +26,9 @@ pub struct OwnedAttentionMetadata {
     pub seq_ids: Vec<u64>,
     /// Tokens preceding the batch, per sequence (n-gram lookups).
     pub history: Vec<Vec<u32>>,
+    /// Optional explicit emitting row indices (`None` = last token per sequence;
+    /// `Some(vec![])` = non-emitting prefill chunk).
+    pub logit_rows: Option<Vec<u32>>,
 }
 
 impl OwnedAttentionMetadata {
@@ -50,6 +53,7 @@ impl OwnedAttentionMetadata {
             backend,
             seq_ids: &self.seq_ids,
             history: &self.history,
+            logit_rows: self.logit_rows.as_deref(),
         }
     }
 }
@@ -141,10 +145,62 @@ impl ForwardStream {
         attn: OwnedAttentionMetadata,
         low_latency: bool,
     ) -> StreamTicket<TensorHandle> {
-        self.submit(move |b| model.forward(&input_ids, &positions, &attn.context(b, low_latency)))
+        self.submit(move |b| {
+            let graph = attn.seq_ids.len() == 1 && input_ids.len() == 1;
+            if graph {
+                b.begin_step_tagged(attn.seq_ids[0], 1, &input_ids);
+            }
+            let out = model.forward(&input_ids, &positions, &attn.context(b, low_latency));
+            if graph {
+                match (out, b.end_step()) {
+                    (Ok(v), Ok(())) => Ok(v),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            } else {
+                out
+            }
+        })
     }
 
-    /// Queue an export/verify forward (for DFly2 speculative decoding).
+    /// Queue a model forward + post-`end_step()` sampling in a single stream round-trip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_forward_sampled(
+        &self,
+        model: Arc<dyn engine_core::CausalLM>,
+        input_ids: Vec<u32>,
+        positions: Vec<u32>,
+        attn: OwnedAttentionMetadata,
+        low_latency: bool,
+        emit_params: Vec<SamplingParams>,
+    ) -> StreamTicket<(TensorHandle, Vec<u32>)> {
+        self.submit(move |b| {
+            let graph = attn.seq_ids.len() == 1 && input_ids.len() == 1;
+            if graph {
+                b.begin_step_tagged(attn.seq_ids[0], 1, &input_ids);
+            }
+            let out = model.forward(&input_ids, &positions, &attn.context(b, low_latency));
+            let logits = if graph {
+                match (out, b.end_step()) {
+                    (Ok(v), Ok(())) => v,
+                    (Err(e), _) | (_, Err(e)) => return Err(e),
+                }
+            } else {
+                out?
+            };
+            let sampled =
+                if emit_params.is_empty() || logits.shape().first().copied().unwrap_or(0) == 0 {
+                    Vec::new()
+                } else if emit_params.iter().all(|p| p.is_greedy() || p.top_k == 1) {
+                    b.argmax(&logits)?
+                } else {
+                    b.sample_next_tokens(&logits, emit_params.len(), &emit_params)?
+                };
+            Ok((logits, sampled))
+        })
+    }
+
+    /// Queue an export/verify forward (for DFly2 / Qwen4 MTP speculative decoding).
+    #[allow(clippy::too_many_arguments)]
     pub fn submit_forward_export(
         &self,
         model: Arc<dyn engine_core::CausalLM>,
@@ -153,14 +209,87 @@ impl ForwardStream {
         attn: OwnedAttentionMetadata,
         logit_rows: Vec<u32>,
         low_latency: bool,
+        greedy: bool,
+        spec_verify_ids: Vec<u64>,
+        graph_tag: Option<(u64, u32)>,
     ) -> StreamTicket<engine_core::VerifyForwardOutput> {
         self.submit(move |b| {
-            model.forward_export(
-                &input_ids,
-                &positions,
-                &attn.context(b, low_latency),
-                &logit_rows,
-            )
+            for &id in &spec_verify_ids {
+                b.begin_recurrent_spec_verify(id)?;
+            }
+            if let Some((rid, tag)) = graph_tag {
+                b.begin_step_tagged(rid, tag, &input_ids);
+            }
+            let ctx = attn.context(b, low_latency);
+            let out = if greedy {
+                model.forward_export_greedy(&input_ids, &positions, &ctx, &logit_rows)
+            } else {
+                model.forward_export(&input_ids, &positions, &ctx, &logit_rows)
+            };
+            if graph_tag.is_some() {
+                match (out, b.end_step()) {
+                    (Ok(v), Ok(())) => Ok(v),
+                    (Err(e), _) | (_, Err(e)) => Err(e),
+                }
+            } else {
+                out
+            }
+        })
+    }
+
+    /// Queue an export/verify forward + post-`end_step()` sampling/`read_argmax_keys`
+    /// in a single stream round-trip.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_forward_export_sampled(
+        &self,
+        model: Arc<dyn engine_core::CausalLM>,
+        input_ids: Vec<u32>,
+        positions: Vec<u32>,
+        attn: OwnedAttentionMetadata,
+        logit_rows: Vec<u32>,
+        low_latency: bool,
+        greedy_export: bool,
+        all_greedy_emit: bool,
+        row_params: Vec<SamplingParams>,
+        spec_verify_ids: Vec<u64>,
+        graph_tag: Option<(u64, u32)>,
+    ) -> StreamTicket<(engine_core::VerifyForwardOutput, Vec<u32>)> {
+        self.submit(move |b| {
+            for &id in &spec_verify_ids {
+                b.begin_recurrent_spec_verify(id)?;
+            }
+            if let Some((rid, tag)) = graph_tag {
+                b.begin_step_tagged(rid, tag, &input_ids);
+            }
+            let ctx = attn.context(b, low_latency);
+            let out = if greedy_export {
+                model.forward_export_greedy(&input_ids, &positions, &ctx, &logit_rows)
+            } else {
+                model.forward_export(&input_ids, &positions, &ctx, &logit_rows)
+            };
+            let export = if graph_tag.is_some() {
+                match (out, b.end_step()) {
+                    (Ok(v), Ok(())) => v,
+                    (Err(e), _) | (_, Err(e)) => return Err(e),
+                }
+            } else {
+                out?
+            };
+            let sampled = if logit_rows.is_empty() {
+                Vec::new()
+            } else if let Some(ref keys) = export.greedy_argmax_keys {
+                b.read_argmax_keys(keys)?
+            } else if all_greedy_emit {
+                b.argmax(&export.logits)?
+            } else {
+                let n_rows = export.logits.shape().first().copied().unwrap_or(0);
+                if n_rows == 0 {
+                    Vec::new()
+                } else {
+                    b.sample_next_tokens(&export.logits, n_rows, &row_params)?
+                }
+            };
+            Ok((export, sampled))
         })
     }
 

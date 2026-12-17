@@ -22,11 +22,11 @@ pub mod weights;
 
 pub use backend::{
     dfly_mla_block_generic, mla_block_generic, AttentionMetadata, ComputeBackend, ForwardContext,
-    KernelDispatchProfile, MatmulKernel,
+    KernelDispatchProfile, MatmulKernel, SparseSelectionDevice,
 };
 pub use config::{
-    Dfly2Config, EngineConfig, EngramConfig, Hy4Config, ModelConfig, PleConfig, PreemptionMode,
-    QuantType, Qwen4Config, RopeType, SamplingParams, SchedulerConfig,
+    Dfly2Config, EngineConfig, EngramConfig, Hy4Config, KvDtype, ModelConfig, PleConfig,
+    PreemptionMode, QuantType, Qwen4Config, RopeType, SamplingParams, SchedulerConfig,
 };
 pub use error::EngineError;
 pub use model::{

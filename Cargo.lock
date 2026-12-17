@@ -188,6 +188,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -207,7 +208,9 @@ dependencies = [
  "engine-core",
  "engines",
  "gguf",
+ "llm-tokenizer",
  "models",
+ "scheduler",
  "serde_json",
  "verify",
 ]
@@ -1245,6 +1248,7 @@ dependencies = [
  "engines",
  "futures",
  "gguf",
+ "kernels-c",
  "llm-tokenizer",
  "models",
  "scheduler",

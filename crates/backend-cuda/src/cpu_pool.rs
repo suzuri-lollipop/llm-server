@@ -5,16 +5,26 @@
 //!   NUMA node 0; rows `[rows/2 .. rows)` live on NUMA node 1.
 //! * Node 0 physical cores ONLY read rows `[0 .. rows/2)`; node 1 physical
 //!   cores ONLY read rows `[rows/2 .. rows)`. Even when a single expert misses,
-//!   all 44 physical cores read 100% local DRAM (~85 GB/s effective NVFP4 BW).
+//!   all physical cores on both sockets read 100% local DRAM.
 //! * Multiple tokens routed to the same missed expert are grouped into one
-//!   [`CpuExpertJob`] and evaluated in batched AVX2 (`lk_nvfp4_*_rows`), so
+//!   [`CpuExpertJob`] and evaluated in batched AVX2 (`lk_nvfp4_*_rows_q8`), so
 //!   DRAM traffic stays flat up to 8 tokens per expert.
-//! * Dispatch is non-blocking so GPU0 (local experts + shared expert) and GPU1
-//!   (peer experts) execute completely concurrently with the CPU pool.
+//! * Supports zero-copy direct output into mapped pinned host memory with an
+//!   atomic GPU doorbell release written by the last finishing worker, so GPU0
+//!   wakes up immediately while the host thread overlaps enqueueing the next layer.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
+
+#[repr(align(64))]
+struct PaddedAtomicUsize(AtomicUsize);
+
+impl PaddedAtomicUsize {
+    fn new(v: usize) -> Self {
+        Self(AtomicUsize::new(v))
+    }
+}
 
 /// One missed expert and its slice into the flat reusable buffers of [`SharedBatch`].
 struct CpuExpertJob {
@@ -28,52 +38,103 @@ struct CpuExpertJob {
     x_offset: usize,
 }
 
+/// 64-byte cache-line aligned byte buffer for AVX2 `lk_q8_act64_t` blocks
+/// (satisfies C11 `aligned(32)` contract and eliminates 50% L1D split loads).
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct CacheLine([u8; 64]);
+
+struct AlignedBytes64 {
+    lines: Vec<CacheLine>,
+}
+
+impl AlignedBytes64 {
+    fn new() -> Self {
+        Self { lines: Vec::new() }
+    }
+
+    fn ensure_bytes(&mut self, bytes: usize) {
+        let need_lines = bytes.div_ceil(64);
+        if self.lines.len() < need_lines {
+            self.lines.resize(need_lines, CacheLine([0u8; 64]));
+        }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        self.lines.as_ptr() as *const u8
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.lines.as_mut_ptr() as *mut u8
+    }
+}
+
 struct SharedBatch {
     jobs: Vec<CpuExpertJob>,
     all_tokens: Vec<i32>,
     all_weights: Vec<f32>,
     all_x_packed: Vec<f32>,
-    all_x_q8: Vec<u8>,
+    all_x_q8: AlignedBytes64,
     /// Per-pair raw pointers into `all_x_q8` (stored as `usize` for `Send`).
     all_x_q8_ptrs: Vec<usize>,
     act_buf: Vec<f32>,
-    act_q8_buf: Vec<u8>,
+    act_q8_buf: AlignedBytes64,
     out_acc: Vec<f32>,
-    /// Per-worker Phase-2 scratch `[n_workers * total_m * max_half_hidden]`
-    /// used for dynamic work-stealing + socket-local reduction (`total_m <= 64`).
-    p2_scratch: Vec<f32>,
+    /// Optional external destination buffer (e.g. mapped pinned `h_out`).
+    /// When non-zero, Phase 2 writes directly here instead of `out_acc`.
+    out_dst_ptr: usize,
+    /// Optional mapped pinned doorbell flag (`*mut u32`) written with `doorbell_seq`
+    /// by the last finishing worker right after Phase 2 completes.
+    doorbell_ptr: usize,
+    doorbell_seq: u32,
+    dispatch_start: Instant,
+    finish_us: AtomicU64,
     total_m: usize,
+    total_pairs: usize,
     hidden: usize,
     ffn: usize,
     limit: f32,
     gu_row_bytes: usize,
     d_row_bytes: usize,
+    x_q8_row_bytes: usize,
     act_q8_row_bytes: usize,
+    x_host_ptr: usize,
     use_q8: bool,
+    parallel_x_q8: bool,
     p1_chunks: usize,
-    p2_chunks: usize,
-    p2_dynamic: bool,
-    p2_stride: usize,
+    p1_inline_q8: bool,
+    p2_row_dynamic: bool,
 }
 
 struct PoolInner {
-    n_workers: usize,
-    side_base: [usize; 2],
+    side_totals: [usize; 2],
+    active_sides: usize,
     split_mode: bool,
     /// Reserved physical CPU for the dispatching/CUDA engine thread (e.g. CPU 0
-    /// on dual-socket) so it never migrates onto a worker core or its HT sibling.
+    /// on dual-socket or a dedicated P-core on single-socket hybrid CPUs) so it
+    /// never migrates onto a worker core or its HT sibling.
     host_cpu: Option<usize>,
+    /// Spin-wait budget (microseconds) before workers park on the condvar.
+    spin_budget_us: u64,
     generation: AtomicU64,
-    phase1_done: AtomicUsize,
-    phase2_done: AtomicUsize,
-    /// Per-NUMA-node dynamic task counters for Phase 1 and Phase 2 work-stealing.
-    node_p1_next: [AtomicUsize; 2],
-    node_p2_next: [AtomicUsize; 2],
-    node_p2_compute_done: [AtomicUsize; 2],
+    all_done_gen: AtomicU64,
+    /// Optional Phase-0 parallel input activation quantization (`total_m > 32`).
+    p0_next: PaddedAtomicUsize,
+    node_p0_done: [PaddedAtomicUsize; 2],
+    /// Per-socket cache-line-isolated task & barrier counters (zero cross-socket RMWs!).
+    node_p1_next: [PaddedAtomicUsize; 2],
+    node_p1_done: [PaddedAtomicUsize; 2],
+    node_p1_q8_next: [PaddedAtomicUsize; 2],
+    node_p1_q8_done: [PaddedAtomicUsize; 2],
+    node_p2_next: [PaddedAtomicUsize; 2],
+    node_p2_done: [PaddedAtomicUsize; 2],
+    p2_sides_done: PaddedAtomicUsize,
     parked_workers: AtomicUsize,
     shutdown: AtomicBool,
     // Raw pointer to current batch while a dispatch is live (valid from
-    // generation increment until phase2_done == n_workers).
+    // generation increment until all_done_gen == expected_gen).
     batch_ptr: AtomicUsize,
     wake_mu: Mutex<u64>,
     wake_cv: Condvar,
@@ -82,8 +143,8 @@ struct PoolInner {
 /// Persistent dual-socket NUMA-pinned thread pool.
 pub struct NumaExpertPool {
     inner: Arc<PoolInner>,
-    /// Exclusive lock serializing dispatches (one layer at a time).
-    active: Mutex<()>,
+    /// Exclusive flag serializing dispatches (one layer at a time; makes [`CpuJobHandle`] `Send`).
+    active: AtomicBool,
     /// Reusable scratch buffers to avoid per-layer heap churn.
     scratch: Mutex<Box<SharedBatch>>,
     _threads: Vec<std::thread::JoinHandle<()>>,
@@ -92,22 +153,64 @@ pub struct NumaExpertPool {
 /// In-flight CPU expert computation that can be overlapped with GPU work.
 pub struct CpuJobHandle<'a> {
     pool: &'a NumaExpertPool,
-    _guard: std::sync::MutexGuard<'a, ()>,
+    expected_gen: u64,
     total_elems: usize,
+    wrote_direct: bool,
+    done: bool,
 }
 
 impl<'a> CpuJobHandle<'a> {
-    /// Wait for all NUMA workers to finish Phase 2 and copy the reduced
-    /// `[total_m, hidden]` output directly into `dst` (e.g. a pinned H2D buffer).
-    pub fn join_into(self, dst: &mut [f32]) {
+    fn wait_inner(&mut self) -> u64 {
+        if self.done {
+            return 0;
+        }
         let inner = &self.pool.inner;
-        let target = inner.n_workers;
-        while inner.phase2_done.load(Ordering::Acquire) < target {
+        while inner.all_done_gen.load(Ordering::Acquire) < self.expected_gen {
             std::hint::spin_loop();
         }
         inner.batch_ptr.store(0, Ordering::Release);
-        let batch = self.pool.scratch.lock().expect("cpu pool scratch");
-        dst[..self.total_elems].copy_from_slice(&batch.out_acc[..self.total_elems]);
+        let us = {
+            let batch = self.pool.scratch.lock().expect("cpu pool scratch");
+            batch.finish_us.load(Ordering::Relaxed)
+        };
+        self.done = true;
+        self.pool.active.store(false, Ordering::Release);
+        us
+    }
+
+    /// Wait for all NUMA workers to finish Phase 2 (for direct-output doorbell mode)
+    /// and return pure CPU compute duration in microseconds.
+    pub fn wait_done(mut self) -> u64 {
+        self.wait_inner()
+    }
+
+    /// Wait for all NUMA workers to finish Phase 2 and copy the reduced
+    /// `[total_m, hidden]` output directly into `dst` (e.g. a pinned H2D buffer).
+    pub fn join_into(self, dst: &mut [f32]) {
+        let _ = self.join_into_us(dst);
+    }
+
+    /// Like [`Self::join_into`], also returning pure CPU compute duration in microseconds
+    /// measured from dispatch to the last finishing worker (independent of GPU overlap).
+    pub fn join_into_us(mut self, dst: &mut [f32]) -> u64 {
+        if self.done {
+            return 0;
+        }
+        let inner = &self.pool.inner;
+        while inner.all_done_gen.load(Ordering::Acquire) < self.expected_gen {
+            std::hint::spin_loop();
+        }
+        inner.batch_ptr.store(0, Ordering::Release);
+        let us = {
+            let batch = self.pool.scratch.lock().expect("cpu pool scratch");
+            if !self.wrote_direct {
+                dst[..self.total_elems].copy_from_slice(&batch.out_acc[..self.total_elems]);
+            }
+            batch.finish_us.load(Ordering::Relaxed)
+        };
+        self.done = true;
+        self.pool.active.store(false, Ordering::Release);
+        us
     }
 
     /// Wait for all NUMA workers to finish Phase 2 and return the reduced
@@ -117,6 +220,14 @@ impl<'a> CpuJobHandle<'a> {
         let mut out = vec![0.0f32; self.total_elems];
         self.join_into(&mut out);
         out
+    }
+}
+
+impl Drop for CpuJobHandle<'_> {
+    fn drop(&mut self) {
+        if !self.done {
+            self.wait_inner();
+        }
     }
 }
 
@@ -158,6 +269,80 @@ fn physical_cpus_for_node(node: usize) -> Vec<usize> {
 }
 
 #[cfg(target_os = "linux")]
+fn cpu_max_freq_khz(cpu: usize) -> Option<u64> {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&f| f > 0)
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn select_single_socket_cpus(
+    cpus_with_freq: &[(usize, Option<u64>)],
+    max_threads: Option<usize>,
+) -> (Option<usize>, Vec<usize>, bool) {
+    let mut min_f = u64::MAX;
+    let mut max_f = 0u64;
+    for &(_, freq) in cpus_with_freq {
+        if let Some(f) = freq.filter(|&f| f > 0) {
+            min_f = min_f.min(f);
+            max_f = max_f.max(f);
+        }
+    }
+    let is_hybrid =
+        max_f > 0 && min_f < u64::MAX && min_f.saturating_mul(100) < max_f.saturating_mul(90);
+
+    let mut remaining: Vec<(usize, Option<u64>)> = cpus_with_freq.to_vec();
+    let mut host_cpu: Option<usize> = None;
+    if is_hybrid && remaining.len() > 4 {
+        // Reserve the first highest-frequency P-core for the engine/CUDA submission thread,
+        // and leave 1-2 lowest-frequency E-cores unpinned for CUDA driver / FillWorker / OS IRQs.
+        let p_idx = remaining
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| {
+                a.1.unwrap_or(0)
+                    .cmp(&b.1.unwrap_or(0))
+                    .then_with(|| ib.cmp(ia))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        host_cpu = Some(remaining.remove(p_idx).0);
+        let extra_reserve = if cpus_with_freq.len() >= 12 { 2 } else { 1 };
+        for _ in 0..extra_reserve {
+            if remaining.len() <= 2 {
+                break;
+            }
+            if let Some(e_idx) = remaining
+                .iter()
+                .enumerate()
+                .min_by(|(ia, a), (ib, b)| {
+                    a.1.unwrap_or(u64::MAX)
+                        .cmp(&b.1.unwrap_or(u64::MAX))
+                        .then_with(|| ia.cmp(ib))
+                })
+                .map(|(i, _)| i)
+            {
+                remaining.remove(e_idx);
+            }
+        }
+    } else if remaining.len() > 4 {
+        host_cpu = Some(remaining[0].0);
+        remaining.drain(..2);
+    } else if remaining.len() > 2 {
+        host_cpu = Some(remaining[0].0);
+        remaining.remove(0);
+    }
+
+    let mut workers: Vec<usize> = remaining.into_iter().map(|(c, _)| c).collect();
+    if let Some(cap) = max_threads {
+        workers.truncate(cap);
+    }
+    (host_cpu, workers, is_hybrid)
+}
+
+#[cfg(target_os = "linux")]
 fn pin_to_cpu(cpu: usize) {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -182,6 +367,7 @@ impl NumaExpertPool {
         // Build worker assignments: (cpu_id_opt, side 0/1, side_idx, side_total, split_mode)
         let mut assignments: Vec<(Option<usize>, usize, usize, usize, bool)> = Vec::new();
         let mut host_cpu: Option<usize> = None;
+        let mut spin_budget_us: u64 = 25_000;
         #[cfg(target_os = "linux")]
         {
             let mut n0 = physical_cpus_for_node(0);
@@ -207,6 +393,20 @@ impl NumaExpertPool {
                 }
                 let t0 = n0.len();
                 let t1 = n1.len();
+                let mut min_f = u64::MAX;
+                let mut max_f = 0u64;
+                for &cpu in n0.iter().chain(n1.iter()) {
+                    if let Some(f) = cpu_max_freq_khz(cpu) {
+                        min_f = min_f.min(f);
+                        max_f = max_f.max(f);
+                    }
+                }
+                let is_hybrid = max_f > 0
+                    && min_f < u64::MAX
+                    && min_f.saturating_mul(100) < max_f.saturating_mul(90);
+                if !is_hybrid {
+                    spin_budget_us = 100_000;
+                }
                 for (i, &cpu) in n0.iter().enumerate() {
                     assignments.push((Some(cpu), 0, i, t0, true));
                 }
@@ -214,12 +414,16 @@ impl NumaExpertPool {
                     assignments.push((Some(cpu), 1, i, t1, true));
                 }
             } else {
-                let mut cpus = if !n0.is_empty() { n0 } else { n1 };
-                if let Some(cap) = max_threads {
-                    cpus.truncate(cap);
-                }
-                let tot = cpus.len().max(1);
-                for (i, &cpu) in cpus.iter().enumerate() {
+                let raw_cpus = if !n0.is_empty() { n0 } else { n1 };
+                let cpus_with_freq: Vec<(usize, Option<u64>)> = raw_cpus
+                    .into_iter()
+                    .map(|c| (c, cpu_max_freq_khz(c)))
+                    .collect();
+                let (hcpu, workers, _is_hybrid) =
+                    select_single_socket_cpus(&cpus_with_freq, max_threads);
+                host_cpu = hcpu;
+                let tot = workers.len().max(1);
+                for (i, cpu) in workers.into_iter().enumerate() {
                     assignments.push((Some(cpu), 0, i, tot, false));
                 }
             }
@@ -238,18 +442,26 @@ impl NumaExpertPool {
         }
         let n_workers = assignments.len();
         let side0_count = assignments.iter().filter(|a| a.1 == 0).count();
+        let side1_count = assignments.iter().filter(|a| a.1 == 1).count();
+        let active_sides = usize::from(side0_count > 0) + usize::from(side1_count > 0);
         let split_mode = assignments.first().is_some_and(|a| a.4);
         let inner = Arc::new(PoolInner {
-            n_workers,
-            side_base: [0, side0_count],
+            side_totals: [side0_count, side1_count],
+            active_sides,
             split_mode,
             host_cpu,
+            spin_budget_us,
             generation: AtomicU64::new(0),
-            phase1_done: AtomicUsize::new(0),
-            phase2_done: AtomicUsize::new(0),
-            node_p1_next: [AtomicUsize::new(0), AtomicUsize::new(0)],
-            node_p2_next: [AtomicUsize::new(0), AtomicUsize::new(0)],
-            node_p2_compute_done: [AtomicUsize::new(0), AtomicUsize::new(0)],
+            all_done_gen: AtomicU64::new(0),
+            p0_next: PaddedAtomicUsize::new(0),
+            node_p0_done: [PaddedAtomicUsize::new(0), PaddedAtomicUsize::new(0)],
+            node_p1_next: [PaddedAtomicUsize::new(0), PaddedAtomicUsize::new(0)],
+            node_p1_done: [PaddedAtomicUsize::new(0), PaddedAtomicUsize::new(0)],
+            node_p1_q8_next: [PaddedAtomicUsize::new(0), PaddedAtomicUsize::new(0)],
+            node_p1_q8_done: [PaddedAtomicUsize::new(0), PaddedAtomicUsize::new(0)],
+            node_p2_next: [PaddedAtomicUsize::new(0), PaddedAtomicUsize::new(0)],
+            node_p2_done: [PaddedAtomicUsize::new(0), PaddedAtomicUsize::new(0)],
+            p2_sides_done: PaddedAtomicUsize::new(0),
             parked_workers: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             batch_ptr: AtomicUsize::new(0),
@@ -269,44 +481,51 @@ impl NumaExpertPool {
                         pin_to_cpu(cpu);
                     }
                     let _ = cpu_opt;
-                    worker_loop(&inner, wi, side, side_idx, side_total, split_mode);
+                    worker_loop(&inner, side, side_idx, side_total, split_mode);
                 })
                 .expect("spawn numa worker");
             threads.push(h);
         }
         Self {
             inner,
-            active: Mutex::new(()),
+            active: AtomicBool::new(false),
             scratch: Mutex::new(Box::new(SharedBatch {
                 jobs: Vec::new(),
                 all_tokens: Vec::new(),
                 all_weights: Vec::new(),
                 all_x_packed: Vec::new(),
-                all_x_q8: Vec::new(),
+                all_x_q8: AlignedBytes64::new(),
                 all_x_q8_ptrs: Vec::new(),
                 act_buf: Vec::new(),
-                act_q8_buf: Vec::new(),
+                act_q8_buf: AlignedBytes64::new(),
                 out_acc: Vec::new(),
-                p2_scratch: Vec::new(),
+                out_dst_ptr: 0,
+                doorbell_ptr: 0,
+                doorbell_seq: 0,
+                dispatch_start: Instant::now(),
+                finish_us: AtomicU64::new(0),
                 total_m: 0,
+                total_pairs: 0,
                 hidden: 0,
                 ffn: 0,
                 limit: 0.0,
                 gu_row_bytes: 0,
                 d_row_bytes: 0,
+                x_q8_row_bytes: 0,
                 act_q8_row_bytes: 0,
+                x_host_ptr: 0,
                 use_q8: false,
+                parallel_x_q8: false,
                 p1_chunks: 1,
-                p2_chunks: 1,
-                p2_dynamic: false,
-                p2_stride: 0,
+                p1_inline_q8: true,
+                p2_row_dynamic: false,
             })),
             _threads: threads,
         }
     }
 
-    /// Non-blocking dispatch of missed experts for one layer.
-    /// `by_expert`: `(blob_ptr, scales, [(token_idx, weight)])` for each missed expert.
+    /// Non-blocking dispatch of missed experts for one layer (outputs to internal
+    /// buffer; call [`CpuJobHandle::join_into`] or [`CpuJobHandle::join`]).
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::type_complexity)]
     pub fn dispatch<'a>(
@@ -318,6 +537,61 @@ impl NumaExpertPool {
         ffn: usize,
         limit: f32,
     ) -> CpuJobHandle<'a> {
+        self.dispatch_internal(
+            x_host,
+            experts.iter().map(|&(b, s, m)| (b, s, m)),
+            total_m,
+            hidden,
+            ffn,
+            limit,
+            None,
+            None,
+        )
+    }
+
+    /// Non-blocking dispatch writing Phase-2 results directly into `dst_out`
+    /// (e.g. mapped pinned host RAM) and optionally releasing a GPU-visible
+    /// doorbell `(flag_ptr, seq)` from the last finishing worker thread.
+    ///
+    /// # Safety
+    /// `dst_out` must remain valid for `total_m * hidden` `f32` writes until the
+    /// returned [`CpuJobHandle`] finishes (`wait_done` / `Drop`), and `flag_ptr`
+    /// (if `Some`) must point to an aligned `u32` valid for the same duration.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn dispatch_flat_into<'a, 'b, I>(
+        &'a self,
+        x_host: &[f32],
+        experts: I,
+        total_m: usize,
+        hidden: usize,
+        ffn: usize,
+        limit: f32,
+        dst_out: Option<*mut f32>,
+        doorbell: Option<(*mut u32, u32)>,
+    ) -> CpuJobHandle<'a>
+    where
+        I: Iterator<Item = (usize, [f32; 4], &'b [(usize, f32)])>,
+    {
+        self.dispatch_internal(
+            x_host, experts, total_m, hidden, ffn, limit, dst_out, doorbell,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_internal<'a, 'b, I>(
+        &'a self,
+        x_host: &[f32],
+        experts: I,
+        total_m: usize,
+        hidden: usize,
+        ffn: usize,
+        limit: f32,
+        dst_out: Option<*mut f32>,
+        doorbell: Option<(*mut u32, u32)>,
+    ) -> CpuJobHandle<'a>
+    where
+        I: Iterator<Item = (usize, [f32; 4], &'b [(usize, f32)])>,
+    {
         #[cfg(target_os = "linux")]
         if let Some(cpu) = self.inner.host_cpu {
             thread_local! {
@@ -330,7 +604,13 @@ impl NumaExpertPool {
                 }
             });
         }
-        let guard = self.active.lock().expect("cpu pool active");
+        while self
+            .active
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
         let total_elems = total_m * hidden;
         let mut total_pairs = 0usize;
         static FORCE_FP32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -341,30 +621,60 @@ impl NumaExpertPool {
             && hidden.is_multiple_of(64)
             && ffn.is_multiple_of(64)
             && p1_half_ok;
+        let wrote_direct = dst_out.is_some();
         {
             let mut batch = self.scratch.lock().expect("cpu pool scratch");
             batch.jobs.clear();
             batch.all_tokens.clear();
             batch.all_weights.clear();
             batch.use_q8 = use_q8;
+            batch.dispatch_start = Instant::now();
+            batch.finish_us.store(0, Ordering::Relaxed);
+            batch.out_dst_ptr = dst_out.map_or(0, |p| p as usize);
+            match doorbell {
+                Some((ptr, seq)) => {
+                    batch.doorbell_ptr = ptr as usize;
+                    batch.doorbell_seq = seq;
+                }
+                None => {
+                    batch.doorbell_ptr = 0;
+                    batch.doorbell_seq = 0;
+                }
+            }
             if use_q8 {
                 let x_q8_stride = (hidden / 64) * kernels_c::NVFP4_Q8_BLOCK_BYTES;
+                batch.x_q8_row_bytes = x_q8_stride;
                 let need_xq = total_m * x_q8_stride;
-                if batch.all_x_q8.len() < need_xq {
-                    batch.all_x_q8.resize(need_xq, 0);
-                }
-                for t in 0..total_m {
-                    unsafe {
-                        kernels_c::nvfp4_quant_act(
-                            x_host.as_ptr().add(t * hidden),
-                            batch.all_x_q8.as_mut_ptr().add(t * x_q8_stride),
-                            hidden,
-                        );
+                batch.all_x_q8.ensure_bytes(need_xq);
+                // Offload `nvfp4_quant_act` to the 42 NUMA workers in Phase 0 once
+                // `total_m >= 16`. In zero-copy pipelined mode (`wrote_direct`), copy
+                // the compact `[total_m, hidden]` activation into `batch.all_x_packed`
+                // so `x_host` can be safely reused on the engine thread immediately.
+                let par_q8 = total_m >= 16;
+                batch.parallel_x_q8 = par_q8;
+                if par_q8 {
+                    if wrote_direct {
+                        batch.all_x_packed.clear();
+                        batch.all_x_packed.extend_from_slice(&x_host[..total_elems]);
+                        batch.x_host_ptr = batch.all_x_packed.as_ptr() as usize;
+                    } else {
+                        batch.x_host_ptr = x_host.as_ptr() as usize;
+                    }
+                } else {
+                    batch.x_host_ptr = 0;
+                    for t in 0..total_m {
+                        unsafe {
+                            kernels_c::nvfp4_quant_act(
+                                x_host.as_ptr().add(t * hidden),
+                                batch.all_x_q8.as_mut_ptr().add(t * x_q8_stride),
+                                hidden,
+                            );
+                        }
                     }
                 }
                 let xq_base = batch.all_x_q8.as_ptr() as usize;
                 batch.all_x_q8_ptrs.clear();
-                for &(blob_ptr, scales, members) in experts {
+                for (blob_ptr, scales, members) in experts {
                     if members.is_empty() {
                         continue;
                     }
@@ -386,16 +696,11 @@ impl NumaExpertPool {
                 let act_q8_row = (ffn / 64) * kernels_c::NVFP4_Q8_BLOCK_BYTES;
                 batch.act_q8_row_bytes = act_q8_row;
                 let need_aq = total_pairs * act_q8_row;
-                if batch.act_q8_buf.len() < need_aq {
-                    batch.act_q8_buf.resize(need_aq, 0);
-                }
+                batch.act_q8_buf.ensure_bytes(need_aq);
             } else {
                 batch.all_x_packed.clear();
-                // Copy flat `x_host` once (`total_m * hidden`) at the front of `all_x_packed`;
-                // single-token expert jobs index directly into `[0..total_m*hidden)` with zero
-                // per-job memcpy, and only multi-token jobs (`m > 1`) pack a contiguous slice.
                 batch.all_x_packed.extend_from_slice(&x_host[..total_elems]);
-                for &(blob_ptr, scales, members) in experts {
+                for (blob_ptr, scales, members) in experts {
                     if members.is_empty() {
                         continue;
                     }
@@ -426,87 +731,114 @@ impl NumaExpertPool {
                     total_pairs += m;
                 }
                 batch.act_q8_row_bytes = 0;
+                batch.x_q8_row_bytes = 0;
+                batch.parallel_x_q8 = false;
+                batch.x_host_ptr = 0;
             }
-            let need_act = total_pairs * ffn;
-            if batch.act_buf.len() < need_act {
-                batch.act_buf.resize(need_act, 0.0);
+            // Choose Phase-1 chunks to eliminate idle-core and 2x tail imbalance
+            // on small expert counts (`n_jobs = 1..3`, 80%+ of decode layers!).
+            let n_jobs = batch.jobs.len().max(1);
+            let p1_span = if self.inner.split_mode { ffn / 2 } else { ffn };
+            let p1_aligned_64 = ffn.is_multiple_of(64)
+                && p1_span.is_multiple_of(64)
+                && p1_span >= 64
+                && (!self.inner.split_mode || (ffn - ffn / 2).is_multiple_of(64));
+            if use_q8 {
+                let max_p1_64 = (p1_span / 64).max(1);
+                if n_jobs <= 3 && p1_aligned_64 {
+                    // 48 total tasks per socket across 20 cores -> 0 idle cores!
+                    // Socket-local parallel Q8 quantization runs in <0.5 us right
+                    // after Phase 1 while `act_buf` is L2-hot on this socket.
+                    let max_16 = p1_span / 16;
+                    let chunks = (48usize / n_jobs).clamp(1, max_16);
+                    batch.p1_chunks = chunks;
+                    batch.p1_inline_q8 =
+                        chunks <= max_p1_64 && (p1_span / 64).is_multiple_of(chunks);
+                } else if p1_aligned_64 {
+                    let want_p1 = if n_jobs <= 8 {
+                        12
+                    } else if n_jobs <= 16 {
+                        6
+                    } else {
+                        3
+                    };
+                    batch.p1_chunks = want_p1.min(max_p1_64);
+                    batch.p1_inline_q8 = true;
+                } else {
+                    let want_p1 = if n_jobs <= 8 { 12 } else { 6 };
+                    batch.p1_chunks = want_p1.min((p1_span / 16).max(1));
+                    batch.p1_inline_q8 = false;
+                }
+            } else {
+                let want_p1 = if n_jobs == 1 {
+                    48
+                } else if n_jobs <= 3 {
+                    24
+                } else if n_jobs <= 8 {
+                    12
+                } else if n_jobs <= 16 {
+                    6
+                } else {
+                    3
+                };
+                batch.p1_chunks = want_p1.min((p1_span / 16).max(1));
+                batch.p1_inline_q8 = false;
             }
-            if batch.out_acc.len() < total_elems {
+            // Skip allocating/touching FP32 `act_buf` (~74 MiB on 2k prefill!) when
+            // Phase 1 quantizes directly from a 2 KiB L1D stack tile into `act_q8_buf`.
+            if !use_q8 || !batch.p1_inline_q8 {
+                let need_act = total_pairs * ffn;
+                if batch.act_buf.len() < need_act {
+                    batch.act_buf.resize(need_act, 0.0);
+                }
+            }
+            if !wrote_direct && batch.out_acc.len() < total_elems {
                 batch.out_acc.resize(total_elems, 0.0);
             }
-            batch.out_acc[..total_elems].fill(0.0);
             batch.total_m = total_m;
+            batch.total_pairs = total_pairs;
             batch.hidden = hidden;
             batch.ffn = ffn;
             batch.limit = limit;
             batch.gu_row_bytes = (hidden / 64) * 36;
             batch.d_row_bytes = (ffn / 64) * 36;
-            // Choose cache-line / 64-row aligned chunk count per job for dynamic
-            // work-stealing (eliminates imbalance, act_buf false sharing, and allows
-            // L1-hot Q8_0 quantization of Phase 1 outputs with zero extra pass).
-            let n_jobs = batch.jobs.len().max(1);
-            if use_q8 {
-                let p1_span = if self.inner.split_mode { ffn / 2 } else { ffn };
-                let max_p1_chunks = (p1_span / 64).max(1);
-                let want_p1 = if n_jobs <= 2 {
-                    12
-                } else if n_jobs <= 6 {
-                    6
-                } else if n_jobs <= 16 {
-                    4
-                } else {
-                    2
-                };
-                batch.p1_chunks = want_p1.min(max_p1_chunks);
+
+            // Disjoint 16-row dynamic Phase 2 (all `total_m`):
+            // Each task owns 16 output rows (64 bytes = 1 cache line, zero false
+            // sharing) across all jobs, writing directly into `out_base` with
+            // zero intermediate barrier and dynamic work-stealing across all cores!
+            let p2_span0 = if self.inner.split_mode {
+                hidden / 2
             } else {
-                batch.p1_chunks = if n_jobs <= 2 {
-                    16
-                } else if n_jobs <= 6 {
-                    8
-                } else if n_jobs <= 16 {
-                    4
-                } else {
-                    2
-                };
-            }
-            batch.p2_chunks = if n_jobs <= 2 {
-                16
-            } else if n_jobs <= 6 {
-                8
-            } else if n_jobs <= 16 {
-                4
-            } else {
-                2
+                hidden
             };
-            // Dynamic Phase 2 uses per-worker scratch `[total_m, span]` and
-            // socket-local reduction; covers both decode and typical prefill chunks.
-            let p2_dynamic = total_m <= 64 && hidden.is_multiple_of(32);
-            batch.p2_dynamic = p2_dynamic;
-            if p2_dynamic {
-                // Span per worker is at most `hidden` (single-socket) or `hidden - hidden/2` (dual-socket).
-                let max_span = if self.inner.side_base[1] < self.inner.n_workers {
-                    hidden - hidden / 2
-                } else {
-                    hidden
-                };
-                let stride = total_m * max_span;
-                batch.p2_stride = stride;
-                let need_p2 = self.inner.n_workers * stride;
-                if batch.p2_scratch.len() < need_p2 {
-                    batch.p2_scratch.resize(need_p2, 0.0);
-                }
+            let p2_span1 = if self.inner.split_mode {
+                hidden - hidden / 2
             } else {
-                batch.p2_stride = 0;
-            }
+                hidden
+            };
+            batch.p2_row_dynamic = p2_span0 >= 16
+                && p2_span0.is_multiple_of(16)
+                && p2_span1 >= 16
+                && p2_span1.is_multiple_of(16);
+
             let raw_ptr = (&**batch as *const SharedBatch) as usize;
-            self.inner.phase1_done.store(0, Ordering::Relaxed);
-            self.inner.phase2_done.store(0, Ordering::Relaxed);
-            self.inner.node_p1_next[0].store(0, Ordering::Relaxed);
-            self.inner.node_p1_next[1].store(0, Ordering::Relaxed);
-            self.inner.node_p2_next[0].store(0, Ordering::Relaxed);
-            self.inner.node_p2_next[1].store(0, Ordering::Relaxed);
-            self.inner.node_p2_compute_done[0].store(0, Ordering::Relaxed);
-            self.inner.node_p2_compute_done[1].store(0, Ordering::Relaxed);
+            self.inner.p0_next.0.store(0, Ordering::Relaxed);
+            self.inner.node_p0_done[0].0.store(0, Ordering::Relaxed);
+            self.inner.node_p0_done[1].0.store(0, Ordering::Relaxed);
+            self.inner.node_p1_next[0].0.store(0, Ordering::Relaxed);
+            self.inner.node_p1_next[1].0.store(0, Ordering::Relaxed);
+            self.inner.node_p1_done[0].0.store(0, Ordering::Relaxed);
+            self.inner.node_p1_done[1].0.store(0, Ordering::Relaxed);
+            self.inner.node_p1_q8_next[0].0.store(0, Ordering::Relaxed);
+            self.inner.node_p1_q8_next[1].0.store(0, Ordering::Relaxed);
+            self.inner.node_p1_q8_done[0].0.store(0, Ordering::Relaxed);
+            self.inner.node_p1_q8_done[1].0.store(0, Ordering::Relaxed);
+            self.inner.node_p2_next[0].0.store(0, Ordering::Relaxed);
+            self.inner.node_p2_next[1].0.store(0, Ordering::Relaxed);
+            self.inner.node_p2_done[0].0.store(0, Ordering::Relaxed);
+            self.inner.node_p2_done[1].0.store(0, Ordering::Relaxed);
+            self.inner.p2_sides_done.0.store(0, Ordering::Relaxed);
             self.inner.batch_ptr.store(raw_ptr, Ordering::Release);
         }
         let next_gen = self.inner.generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -518,8 +850,10 @@ impl NumaExpertPool {
         }
         CpuJobHandle {
             pool: self,
-            _guard: guard,
+            expected_gen: next_gen,
             total_elems,
+            wrote_direct,
+            done: false,
         }
     }
 }
@@ -541,8 +875,6 @@ fn row_slice(
     } else {
         (0, total_rows)
     };
-    // Align slices to 4-row units when span is divisible by 4 so the 4-row
-    // AVX2 kernel runs with zero remainder and minimal load imbalance.
     if span.is_multiple_of(4) && span / 4 >= side_total {
         let chunks = span / 4;
         let s = base + (side_idx * chunks / side_total) * 4;
@@ -602,21 +934,53 @@ fn chunk_slice(base: usize, span: usize, chunk_idx: usize, chunks: usize) -> (us
     (s, e)
 }
 
+fn finish_worker_gen(
+    inner: &PoolInner,
+    side: usize,
+    side_total: usize,
+    cur_gen: u64,
+    batch: Option<&SharedBatch>,
+) {
+    let my_side_done = inner.node_p2_done[side].0.fetch_add(1, Ordering::AcqRel) + 1;
+    if my_side_done == side_total {
+        let sides_done = inner.p2_sides_done.0.fetch_add(1, Ordering::AcqRel) + 1;
+        if sides_done == inner.active_sides {
+            if let Some(b) = batch {
+                b.finish_us.store(
+                    b.dispatch_start.elapsed().as_micros() as u64,
+                    Ordering::Relaxed,
+                );
+                if b.doorbell_ptr != 0 {
+                    std::sync::atomic::fence(Ordering::SeqCst);
+                    unsafe {
+                        let flag = &*(b.doorbell_ptr as *const AtomicU32);
+                        flag.store(b.doorbell_seq, Ordering::Release);
+                        #[cfg(target_arch = "x86_64")]
+                        std::arch::x86_64::_mm_sfence();
+                    }
+                }
+            }
+            inner.all_done_gen.store(cur_gen, Ordering::Release);
+        }
+    }
+}
+
 fn worker_loop(
     inner: &PoolInner,
-    worker_id: usize,
     side: usize,
     side_idx: usize,
     side_total: usize,
     split_mode: bool,
 ) {
     let mut seen_gen = 0u64;
-    // Keep CPU cores warm across DFly2 + attention + engram gaps (~15-30ms)
-    // so Layer 1 never suffers a 3ms Linux futex wake storm, while parking cleanly
-    // as soon as requests finish.
-    let spin_budget_us = 100_000u128;
-    // Reusable worker-local accumulator for static Phase 2 (large prefill `total_m > 32`).
+    // Keep CPU cores warm across inter-layer and DFly2 + attention + engram gaps
+    // so Layer 1 never suffers a Linux futex wake storm, while parking promptly on
+    // single-socket / hybrid CPUs so idle gaps do not burn PL2 turbo budget.
+    let spin_budget_us = inner.spin_budget_us as u128;
+    // Reusable worker-local accumulator for static Phase 2 (large prefill `total_m > 16`).
     let mut local_out: Vec<f32> = Vec::new();
+    let other_side = 1 - side;
+    let other_total = inner.side_totals[other_side];
     loop {
         // Fast spin-wait for the next layer (sub-microsecond latency!)
         let mut cur_gen = inner.generation.load(Ordering::Acquire);
@@ -626,7 +990,8 @@ fn worker_loop(
                 if inner.shutdown.load(Ordering::Relaxed) {
                     return;
                 }
-                if spin_start.elapsed().as_micros() >= spin_budget_us {
+                let elapsed_us = spin_start.elapsed().as_micros();
+                if elapsed_us >= spin_budget_us {
                     inner.parked_workers.fetch_add(1, Ordering::SeqCst);
                     let mut g = inner.wake_mu.lock().expect("wake");
                     while inner.generation.load(Ordering::SeqCst) == seen_gen {
@@ -641,7 +1006,8 @@ fn worker_loop(
                     cur_gen = inner.generation.load(Ordering::Acquire);
                     break;
                 }
-                for _ in 0..32 {
+                let pause_iters = if elapsed_us < 2_000 { 32 } else { 256 };
+                for _ in 0..pause_iters {
                     std::hint::spin_loop();
                 }
                 cur_gen = inner.generation.load(Ordering::Acquire);
@@ -650,7 +1016,7 @@ fn worker_loop(
         seen_gen = cur_gen;
         let ptr = inner.batch_ptr.load(Ordering::Acquire) as *mut SharedBatch;
         if ptr.is_null() {
-            inner.phase2_done.fetch_add(1, Ordering::Release);
+            finish_worker_gen(inner, side, side_total, cur_gen, None);
             continue;
         }
         let batch = unsafe { &*ptr };
@@ -661,7 +1027,11 @@ fn worker_loop(
         let gu_bytes = ffn * batch.gu_row_bytes;
         let act_base = batch.act_buf.as_ptr() as *mut f32;
         let act_q8_base = batch.act_q8_buf.as_ptr() as *mut u8;
-        let out_base = batch.out_acc.as_ptr() as *mut f32;
+        let out_base = if batch.out_dst_ptr != 0 {
+            batch.out_dst_ptr as *mut f32
+        } else {
+            batch.out_acc.as_ptr() as *mut f32
+        };
         let all_x = batch.all_x_packed.as_ptr();
         let all_xq_ptrs = batch.all_x_q8_ptrs.as_ptr() as *const *const u8;
         let all_toks = batch.all_tokens.as_ptr();
@@ -669,18 +1039,48 @@ fn worker_loop(
         let use_q8 = batch.use_q8;
         let act_q8_row = batch.act_q8_row_bytes;
 
-        // Phase 1: dynamic per-NUMA-node work-stealing over cache-line / 64-row
-        // aligned `(job, chunk)` tasks in this socket's local half of `gate` & `up`.
+        // Optional Phase 0: parallel input activation quantization (`total_m > 32`).
+        if batch.parallel_x_q8 {
+            let x_src = batch.x_host_ptr as *const f32;
+            let x_q8_dst = batch.all_x_q8.as_ptr() as *mut u8;
+            let x_q8_stride = batch.x_q8_row_bytes;
+            loop {
+                let t = inner.p0_next.0.fetch_add(1, Ordering::Relaxed);
+                if t >= total_m {
+                    break;
+                }
+                unsafe {
+                    kernels_c::nvfp4_quant_act(
+                        x_src.add(t * hidden),
+                        x_q8_dst.add(t * x_q8_stride),
+                        hidden,
+                    );
+                }
+            }
+            inner.node_p0_done[side].0.fetch_add(1, Ordering::AcqRel);
+            while inner.node_p0_done[side].0.load(Ordering::Acquire) < side_total {
+                std::hint::spin_loop();
+            }
+            if other_total > 0 {
+                while inner.node_p0_done[other_side].0.load(Ordering::Acquire) < other_total {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+
+        // Phase 1: dynamic per-NUMA-node work-stealing over cache-line aligned
+        // `(job, chunk)` tasks in this socket's local half of `gate` & `up`.
         let (p1_base, p1_span) = node_span(ffn, side, split_mode);
         let p1_chunks = batch.p1_chunks;
         let p1_total = batch.jobs.len() * p1_chunks;
+        let p1_inline_q8 = batch.p1_inline_q8;
         loop {
-            let task = inner.node_p1_next[side].fetch_add(1, Ordering::Relaxed);
+            let task = inner.node_p1_next[side].0.fetch_add(1, Ordering::Relaxed);
             if task >= p1_total {
                 break;
             }
             let job = &batch.jobs[task / p1_chunks];
-            let (j0, j1) = if use_q8 {
+            let (j0, j1) = if use_q8 && p1_inline_q8 {
                 chunk_slice_64(p1_base, p1_span, task % p1_chunks, p1_chunks)
             } else {
                 chunk_slice(p1_base, p1_span, task % p1_chunks, p1_chunks)
@@ -688,9 +1088,19 @@ fn worker_loop(
             if j0 < j1 {
                 let gate_ptr = job.blob_ptr as *const u8;
                 let up_ptr = unsafe { gate_ptr.add(gu_bytes) };
-                let act_out = unsafe { act_base.add(job.pair_offset * ffn) };
                 if use_q8 {
-                    let act_q8_out = unsafe { act_q8_base.add(job.pair_offset * act_q8_row) };
+                    let inline_tile =
+                        p1_inline_q8 && (j0 & 63) == 0 && (j1 & 63) == 0 && ffn.is_multiple_of(64);
+                    let act_out = if inline_tile {
+                        std::ptr::null_mut()
+                    } else {
+                        unsafe { act_base.add(job.pair_offset * ffn) }
+                    };
+                    let act_q8_out = if inline_tile {
+                        unsafe { act_q8_base.add(job.pair_offset * act_q8_row) }
+                    } else {
+                        std::ptr::null_mut()
+                    };
                     let xq_ptr = unsafe { all_xq_ptrs.add(job.pair_offset) };
                     unsafe {
                         kernels_c::nvfp4_gate_up_rows_q8(
@@ -710,6 +1120,7 @@ fn worker_loop(
                         );
                     }
                 } else {
+                    let act_out = unsafe { act_base.add(job.pair_offset * ffn) };
                     let x_ptr = unsafe { all_x.add(job.x_offset) };
                     unsafe {
                         kernels_c::nvfp4_gate_up_rows(
@@ -731,97 +1142,125 @@ fn worker_loop(
             }
         }
 
-        // Wait for all workers to finish Phase 1 (so full act[0..ffn] is ready)
-        inner.phase1_done.fetch_add(1, Ordering::AcqRel);
-        while inner.phase1_done.load(Ordering::Acquire) < inner.n_workers {
+        // If Phase 1 used fine 16/32/48-row chunks (for `n_jobs = 1..3`), quantize
+        // this socket's L2-hot `[p1_base .. p1_base + p1_span)` slice into `act_q8_buf`
+        // in parallel across this socket's cores before signaling Phase-1 completion.
+        if use_q8 && !p1_inline_q8 {
+            inner.node_p1_done[side].0.fetch_add(1, Ordering::AcqRel);
+            while inner.node_p1_done[side].0.load(Ordering::Acquire) < side_total {
+                std::hint::spin_loop();
+            }
+            let blks_per_side = p1_span / 64;
+            let q_base_blk = p1_base / 64;
+            let total_q_tasks = batch.total_pairs * blks_per_side;
+            loop {
+                let qt = inner.node_p1_q8_next[side]
+                    .0
+                    .fetch_add(1, Ordering::Relaxed);
+                if qt >= total_q_tasks {
+                    break;
+                }
+                let pair = qt / blks_per_side;
+                let b = qt - pair * blks_per_side;
+                let row_off = p1_base + b * 64;
+                let q_off = (q_base_blk + b) * kernels_c::NVFP4_Q8_BLOCK_BYTES;
+                unsafe {
+                    kernels_c::nvfp4_quant_act(
+                        act_base.add(pair * ffn + row_off),
+                        act_q8_base.add(pair * act_q8_row + q_off),
+                        64,
+                    );
+                }
+            }
+        }
+
+        // Per-socket Phase-1 completion barrier (zero cross-socket RMWs!).
+        inner.node_p1_q8_done[side].0.fetch_add(1, Ordering::AcqRel);
+        while inner.node_p1_q8_done[side].0.load(Ordering::Acquire) < side_total {
             std::hint::spin_loop();
+        }
+        if other_total > 0 {
+            while inner.node_p1_q8_done[other_side].0.load(Ordering::Acquire) < other_total {
+                std::hint::spin_loop();
+            }
         }
 
         // Phase 2: down projection on this socket's local half of `down`.
-        if batch.p2_dynamic {
+        if batch.p2_row_dynamic {
             let (p2_base, p2_span) = node_span(hidden, side, split_mode);
-            let stride = batch.p2_stride;
-            let my_buf = unsafe { (batch.p2_scratch.as_ptr() as *mut f32).add(worker_id * stride) };
-            let elems = total_m * p2_span;
-            unsafe {
-                std::ptr::write_bytes(my_buf, 0, elems);
+            // Use 8-row chunks when 16-row chunks leave a steep wave tail on this socket
+            // (e.g. 768 / 16 = 48 chunks on 20 cores = 2.4 -> 3 waves, wasting 25% of Phase 2;
+            //  768 / 8 = 96 chunks on 20 cores = 4.8 -> 5 waves = 4% tail + 16 KB L1D-hot `local_out`!).
+            let chunk = if p2_span.is_multiple_of(8)
+                && side_total > 0
+                && !(p2_span / 16).is_multiple_of(side_total)
+                && p2_span / 8 >= side_total * 2
+            {
+                8usize
+            } else {
+                16usize
+            };
+            let n_chunks = p2_span / chunk;
+            let local_elems = total_m * chunk;
+            if local_out.len() < local_elems {
+                local_out.resize(local_elems, 0.0);
             }
-            let p2_chunks = batch.p2_chunks;
-            let p2_total = batch.jobs.len() * p2_chunks;
+            let local_ptr = local_out.as_mut_ptr();
             loop {
-                let task = inner.node_p2_next[side].fetch_add(1, Ordering::Relaxed);
-                if task >= p2_total {
+                let c = inner.node_p2_next[side].0.fetch_add(1, Ordering::Relaxed);
+                if c >= n_chunks {
                     break;
                 }
-                let job = &batch.jobs[task / p2_chunks];
-                let (i0, i1) = chunk_slice(p2_base, p2_span, task % p2_chunks, p2_chunks);
-                if i0 < i1 {
+                let r0 = p2_base + c * chunk;
+                local_out[..local_elems].fill(0.0);
+                for job in &batch.jobs {
                     let down_ptr = unsafe { (job.blob_ptr as *const u8).add(2 * gu_bytes) };
                     let w_ptr = unsafe { all_wts.add(job.pair_offset) };
                     let t_ptr = unsafe { all_toks.add(job.pair_offset) };
-                    // Pass `down_base` aligned to `p2_base` and write into `my_buf[t * p2_span + (i0-p2_base)..(i1-p2_base)]`.
-                    let down_side = unsafe { down_ptr.add(p2_base * batch.d_row_bytes) };
+                    let down_r0 = unsafe { down_ptr.add(r0 * batch.d_row_bytes) };
                     if use_q8 {
                         let act_q8_mat = unsafe { act_q8_base.add(job.pair_offset * act_q8_row) };
                         unsafe {
                             kernels_c::nvfp4_down_rows_q8(
-                                down_side,
+                                down_r0,
                                 job.scales[2],
                                 w_ptr,
                                 act_q8_mat,
                                 job.pair_len,
                                 ffn,
-                                p2_span,
-                                i0 - p2_base,
-                                i1 - p2_base,
+                                chunk,
+                                0,
+                                chunk,
                                 t_ptr,
-                                my_buf,
+                                local_ptr,
                             );
                         }
                     } else {
                         let act_mat = unsafe { act_base.add(job.pair_offset * ffn) };
                         unsafe {
                             kernels_c::nvfp4_down_rows(
-                                down_side,
+                                down_r0,
                                 job.scales[2],
                                 w_ptr,
                                 act_mat,
                                 job.pair_len,
                                 ffn,
-                                p2_span,
-                                i0 - p2_base,
-                                i1 - p2_base,
+                                chunk,
+                                0,
+                                chunk,
                                 t_ptr,
-                                my_buf,
+                                local_ptr,
                             );
                         }
                     }
                 }
-            }
-            // Socket-local barrier + parallel reduction across this socket's workers ONLY!
-            inner.node_p2_compute_done[side].fetch_add(1, Ordering::AcqRel);
-            while inner.node_p2_compute_done[side].load(Ordering::Acquire) < side_total {
-                std::hint::spin_loop();
-            }
-            let (r0, r1) = chunk_slice(0, p2_span, side_idx, side_total);
-            if r0 < r1 {
-                let w_start = inner.side_base[side];
-                let scratch_base = batch.p2_scratch.as_ptr();
                 for t in 0..total_m {
-                    let dst = unsafe { out_base.add(t * hidden + p2_base + r0) };
-                    let row_off = t * p2_span + r0;
-                    let len = r1 - r0;
-                    let first_src = unsafe { scratch_base.add(w_start * stride + row_off) };
                     unsafe {
-                        std::ptr::copy_nonoverlapping(first_src, dst, len);
-                    }
-                    for w_off in 1..side_total {
-                        let src = unsafe { scratch_base.add((w_start + w_off) * stride + row_off) };
-                        for k in 0..len {
-                            unsafe {
-                                *dst.add(k) += *src.add(k);
-                            }
-                        }
+                        std::ptr::copy_nonoverlapping(
+                            local_ptr.add(t * chunk),
+                            out_base.add(t * hidden + r0),
+                            chunk,
+                        );
                     }
                 }
             }
@@ -888,6 +1327,52 @@ fn worker_loop(
             }
         }
 
-        inner.phase2_done.fetch_add(1, Ordering::Release);
+        finish_worker_gen(inner, side, side_total, cur_gen, Some(batch));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_single_socket_cpus;
+
+    #[test]
+    fn cpu_pool_single_socket_homogeneous_reserves_two_cores() {
+        let cpus: Vec<(usize, Option<u64>)> = (0..16).map(|c| (c, Some(4_500_000))).collect();
+        let (host, workers, hybrid) = select_single_socket_cpus(&cpus, None);
+        assert!(!hybrid);
+        assert_eq!(host, Some(0));
+        assert_eq!(workers.len(), 14);
+        assert!(!workers.contains(&0));
+        assert!(!workers.contains(&1));
+        assert_eq!(workers[0], 2);
+
+        let (host_cap, workers_cap, _) = select_single_socket_cpus(&cpus, Some(8));
+        assert_eq!(host_cap, Some(0));
+        assert_eq!(workers_cap.len(), 8);
+    }
+
+    #[test]
+    fn cpu_pool_single_socket_hybrid_reserves_p_core_for_host_and_e_cores_for_housekeeping() {
+        // Core Ultra 7 style topology: 8 P-cores @ 5.2 GHz + 12 E-cores @ 4.6 GHz
+        let mut cpus = Vec::new();
+        for c in 0..8 {
+            cpus.push((c, Some(5_200_000)));
+        }
+        for c in 8..20 {
+            cpus.push((c, Some(4_600_000)));
+        }
+        let (host, workers, hybrid) = select_single_socket_cpus(&cpus, None);
+        assert!(hybrid);
+        assert_eq!(host, Some(0), "host_cpu should be a P-core");
+        // 1 P-core for host + 2 E-cores for housekeeping => 17 workers (7 P-cores + 10 E-cores)
+        assert_eq!(workers.len(), 17);
+        assert!(!workers.contains(&0));
+        // All remaining 7 P-cores (1..=7) should stay in the worker pool
+        for p in 1..8 {
+            assert!(workers.contains(&p), "P-core {p} should remain a worker");
+        }
+        // Two lowest-index E-cores (8, 9) reserved for CUDA driver / FillWorker / OS IRQs
+        assert!(!workers.contains(&8));
+        assert!(!workers.contains(&9));
     }
 }

@@ -22,6 +22,16 @@ use std::collections::VecDeque;
 use engine_core::{EngineError, Result, SchedulerConfig, SequenceRequest, StopReason};
 use kv_cache::{BlockPool, KvBlockTable, RadixCache};
 
+/// Block-aligned prefix lengths where SWA ring layers save and probe tail snapshots.
+pub const SWA_SNAPSHOT_LANDMARKS: &[usize] = &[256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdmitOutcome {
+    Admitted,
+    FailedPermanent,
+    Blocked,
+}
+
 /// A sequence together with its KV bookkeeping.
 #[derive(Debug, Clone)]
 pub struct SequenceEntry {
@@ -128,8 +138,14 @@ pub struct Scheduler {
     /// Models with recurrent state cannot resume from a cached prefix (the
     /// state at the prefix end is not cached), so prefix reuse is disabled.
     pub recurrent: bool,
+    /// Disable prefix reuse explicitly (e.g. when a backend cannot snapshot
+    /// sliding-window ring buffers across requests).
+    pub disable_prefix_cache: bool,
     /// Reserved PD-disaggregation hook (plan 3.1-3); no-op on a single node.
     pub kv_connector: std::sync::Arc<dyn KVConnector>,
+    /// Remaining decode-only steps before the next piggybacked prefill chunk
+    /// when `config.decode_prefill_interval > 1`.
+    decode_prefill_countdown: usize,
 }
 
 impl Scheduler {
@@ -144,8 +160,25 @@ impl Scheduler {
             eos_token_id: None,
             watermark_blocks: 1,
             recurrent: false,
+            disable_prefix_cache: false,
             kv_connector: std::sync::Arc::new(NoopKVConnector),
+            decode_prefill_countdown: 0,
         }
+    }
+
+    /// True when pending prefill work is allowed to piggyback onto the next step.
+    /// Returns false only when active decode sequences are running and
+    /// `decode_prefill_interval > 1` reserves the upcoming step for decode-only.
+    pub fn next_step_allows_piggyback_prefill(&self) -> bool {
+        let interval = self.config.decode_prefill_interval.max(1);
+        if interval <= 1 {
+            return true;
+        }
+        let any_decoding = self
+            .running
+            .iter()
+            .any(|e| e.seq.is_decoding() && !e.seq.is_finished());
+        !any_decoding || self.decode_prefill_countdown == 0
     }
 
     /// Sequence entry of a running request (for per-sequence batch context).
@@ -170,6 +203,7 @@ impl Scheduler {
                 e.seq.reset_for_recompute();
                 self.waiting.push_back(e);
             }
+            self.decode_prefill_countdown = 0;
         }
     }
 
@@ -258,11 +292,13 @@ impl Scheduler {
             self.release_entry(e);
         }
         self.cache.reset(&mut self.pool);
+        self.decode_prefill_countdown = 0;
     }
 
     /// Drop the cached prefixes but keep the requests.
     pub fn clear_prefix_cache(&mut self) {
         self.cache.reset(&mut self.pool);
+        self.decode_prefill_countdown = 0;
     }
 
     fn release_entry(&mut self, mut e: SequenceEntry) {
@@ -273,22 +309,89 @@ impl Scheduler {
     /// Give back the radix references of a sequence (the cached blocks are
     /// still referenced by its own block table).
     fn release_cached_prefix(&mut self, e: &mut SequenceEntry) {
+        Self::release_cached_prefix_with(&mut self.cache, &mut self.pool, e);
+    }
+
+    fn release_cached_prefix_with(
+        cache: &mut RadixCache,
+        pool: &mut BlockPool,
+        e: &mut SequenceEntry,
+    ) {
         if e.num_cached_tokens > 0 {
-            // the cached prefix may extend into generated tokens
-            let mut tokens = e.seq.prompt_tokens.clone();
-            tokens.extend_from_slice(&e.seq.generated_tokens);
-            let n = e.num_cached_tokens.min(tokens.len());
             let cached = std::mem::take(&mut e.cached_blocks);
-            self.cache
-                .release_match(&tokens[..n], n, &cached, &mut self.pool);
+            if e.num_cached_tokens <= e.seq.prompt_tokens.len() {
+                let n = e.num_cached_tokens;
+                cache.release_match(&e.seq.prompt_tokens[..n], n, &cached, pool);
+            } else {
+                let mut tokens =
+                    Vec::with_capacity(e.seq.prompt_tokens.len() + e.seq.generated_tokens.len());
+                tokens.extend_from_slice(&e.seq.prompt_tokens);
+                tokens.extend_from_slice(&e.seq.generated_tokens);
+                let n = e.num_cached_tokens.min(tokens.len());
+                cache.release_match(&tokens[..n], n, &cached, pool);
+            }
             e.num_cached_tokens = 0;
         }
     }
 
+    fn cache_filled_blocks_with(
+        recurrent: bool,
+        disable_prefix_cache: bool,
+        bs: usize,
+        cache: &mut RadixCache,
+        pool: &mut BlockPool,
+        e: &mut SequenceEntry,
+    ) {
+        if recurrent || disable_prefix_cache {
+            return;
+        }
+        let full = e.seq.num_computed_tokens / bs;
+        let cached = e.num_cached_tokens / bs;
+        if full <= cached || e.blocks.len() < full || e.seq.is_finished() {
+            return;
+        }
+        let target = full * bs;
+        if target <= e.seq.prompt_tokens.len() {
+            let slice = &e.seq.prompt_tokens[..target];
+            cache.insert(slice, &e.blocks.blocks[..full], pool);
+            cache.lock_prefix(slice, cached * bs);
+        } else {
+            let total_len = e.seq.prompt_tokens.len() + e.seq.generated_tokens.len();
+            if total_len < target {
+                return;
+            }
+            let mut tokens = Vec::with_capacity(target);
+            tokens.extend_from_slice(&e.seq.prompt_tokens);
+            let need_gen = target - e.seq.prompt_tokens.len();
+            tokens.extend_from_slice(&e.seq.generated_tokens[..need_gen]);
+            cache.insert(&tokens, &e.blocks.blocks[..full], pool);
+            cache.lock_prefix(&tokens, cached * bs);
+        }
+        let new_blocks = e.blocks.blocks[cached..full].to_vec();
+        e.cached_blocks.extend_from_slice(&new_blocks);
+        e.num_cached_tokens = target;
+    }
+
+    /// Remove `self.running[rem_idx]` while keeping every already-scheduled
+    /// sequence's `running_index` pointing at its true entry.
+    fn remove_running(&mut self, rem_idx: usize, out: &mut SchedulerOutput) -> SequenceEntry {
+        let e = self.running.remove(rem_idx);
+        for s in &mut out.scheduled {
+            debug_assert_ne!(
+                s.running_index, rem_idx,
+                "cannot remove a sequence already scheduled in this step"
+            );
+            if s.running_index > rem_idx {
+                s.running_index -= 1;
+            }
+        }
+        e
+    }
+
     /// RECOMPUTE preemption: release KV, fold generated tokens into the prompt
     /// and put the sequence at the front of the waiting queue.
-    fn preempt(&mut self, idx: usize) -> u64 {
-        let mut e = self.running.remove(idx);
+    fn preempt(&mut self, idx: usize, out: &mut SchedulerOutput) -> u64 {
+        let mut e = self.remove_running(idx, out);
         self.release_cached_prefix(&mut e);
         e.blocks.free(&mut self.pool);
         let id = e.seq.request_id;
@@ -298,37 +401,105 @@ impl Scheduler {
     }
 
     /// Make sure `running[idx]` has KV capacity for `num_tokens` positions,
-    /// preempting lower-priority sequences if needed. Returns false when the
-    /// sequence itself had to be preempted (or failed).
-    fn ensure_blocks(&mut self, idx: usize, num_tokens: usize, out: &mut SchedulerOutput) -> bool {
+    /// evicting cold prefix-cache entries first and preempting lower-priority
+    /// unscheduled sequences only if needed.
+    ///
+    /// Never preempts a sequence already scheduled in `out.scheduled`, and
+    /// during Phase 2 (`!is_decode_phase`) never preempts an active decoding
+    /// sequence. Returns false when `running[idx]` could not be provisioned
+    /// (preempted, failed, or deferred in Phase 2).
+    fn ensure_blocks(
+        &mut self,
+        idx: usize,
+        num_tokens: usize,
+        is_decode_phase: bool,
+        out: &mut SchedulerOutput,
+    ) -> bool {
         let bs = self.config.block_size;
+        if num_tokens.div_ceil(bs) > self.pool.num_blocks() {
+            let id = self.running[idx].seq.request_id;
+            self.fail_running(
+                idx,
+                out,
+                format!("sequence needs {num_tokens} tokens of KV, more than the pool holds"),
+            );
+            out.failed
+                .push((id, "kv pool too small for the request".into()));
+            return false;
+        }
         loop {
+            let needed = num_tokens
+                .div_ceil(bs)
+                .saturating_sub(self.running[idx].blocks.len());
+            if self.pool.num_free_blocks() < needed {
+                let short = needed - self.pool.num_free_blocks();
+                self.cache.evict(short, &mut self.pool);
+            }
             let (entry, pool) = (&mut self.running[idx], &mut self.pool);
             match entry.blocks.ensure_capacity(pool, num_tokens, bs) {
                 Ok(_) => return true,
                 Err(_) => {
+                    if self.cache.evict(needed.max(1), &mut self.pool) > 0 {
+                        continue;
+                    }
+                    // Pick the lowest-priority running sequence strictly after
+                    // `idx` that is NOT already scheduled in this step (and,
+                    // during Phase 2 prefill, is NOT actively decoding).
+                    let victim = ((idx + 1)..self.running.len()).rev().find(|&v| {
+                        let req = &self.running[v].seq;
+                        let already_sched =
+                            out.scheduled.iter().any(|s| s.request_id == req.request_id);
+                        if already_sched {
+                            return false;
+                        }
+                        if !is_decode_phase && req.is_decoding() && !req.is_finished() {
+                            return false;
+                        }
+                        true
+                    });
+                    if let Some(v) = victim {
+                        let id = self.preempt(v, out);
+                        self.metrics.preemptions += 1;
+                        out.preempted.push(id);
+                        continue;
+                    }
                     if self.running.len() == 1 {
                         // Nothing left to preempt: this sequence alone does not fit.
                         let id = self.running[idx].seq.request_id;
-                        self.fail_running(idx, format!("sequence needs {num_tokens} tokens of KV, more than the pool holds"));
+                        self.fail_running(
+                            idx,
+                            out,
+                            format!(
+                                "sequence needs {num_tokens} tokens of KV, more than the pool holds"
+                            ),
+                        );
                         out.failed
                             .push((id, "kv pool too small for the request".into()));
                         return false;
                     }
-                    let victim = self.running.len() - 1;
-                    let id = self.preempt(victim);
-                    self.metrics.preemptions += 1;
-                    out.preempted.push(id);
-                    if victim == idx {
+                    if is_decode_phase {
+                        let already_sched = out
+                            .scheduled
+                            .iter()
+                            .any(|s| s.request_id == self.running[idx].seq.request_id);
+                        if !already_sched {
+                            let id = self.preempt(idx, out);
+                            self.metrics.preemptions += 1;
+                            out.preempted.push(id);
+                        }
                         return false;
                     }
+                    // Phase 2 prefill: protected decode / earlier-scheduled
+                    // sequences hold the remaining blocks; defer this prefill
+                    // chunk without preempting or failing.
+                    return false;
                 }
             }
         }
     }
 
-    fn fail_running(&mut self, idx: usize, _why: String) {
-        let e = self.running.remove(idx);
+    fn fail_running(&mut self, idx: usize, out: &mut SchedulerOutput, _why: String) {
+        let e = self.remove_running(idx, out);
         self.release_entry(e);
     }
 
@@ -420,24 +591,57 @@ impl Scheduler {
         Ok(())
     }
 
-    /// Admit `waiting` front into `running` (with prefix caching) and schedule
-    /// its first chunk. Returns false when it could not be admitted.
-    fn admit_front(
+    /// True when `prompt` shares its next uncached full KV block with an active
+    /// prefilling leader in `self.running` (so deferring `prompt` lets the leader
+    /// populate `RadixCache` and avoids duplicate prefill work).
+    fn has_active_prefill_leader(&self, prompt: &[u32]) -> bool {
+        if self.recurrent || self.disable_prefix_cache {
+            return false;
+        }
+        let bs = self.config.block_size;
+        let match_len = prompt.len().saturating_sub(1);
+        let matched = self.cache.prefix_match_len(&prompt[..match_len]);
+        if matched + bs > match_len {
+            return false;
+        }
+        let key = &prompt[..matched + bs];
+        self.running.iter().any(|r| {
+            !r.seq.is_finished()
+                && r.seq.remaining_prefill_tokens() > 0
+                && r.seq.prompt_tokens.len() >= key.len()
+                && &r.seq.prompt_tokens[..key.len()] == key
+        })
+    }
+
+    /// Admit the first eligible entry from `waiting` into `running` (with prefix
+    /// caching and shared-prefix leader deferral) and schedule its first chunk.
+    #[allow(clippy::type_complexity)]
+    fn admit_next(
         &mut self,
         total: &mut usize,
         prefill: &mut usize,
+        chunk_cap: usize,
         out: &mut SchedulerOutput,
-    ) -> Result<bool> {
+        prefix_validator: &mut Option<&mut dyn FnMut(u64, &[u32]) -> Result<bool>>,
+    ) -> Result<AdmitOutcome> {
         let bs = self.config.block_size;
-        let Some(mut e) = self.waiting.pop_front() else {
-            return Ok(false);
+        let Some(w_idx) = (0..self.waiting.len())
+            .find(|&i| !self.has_active_prefill_leader(&self.waiting[i].seq.prompt_tokens))
+        else {
+            return Ok(AdmitOutcome::Blocked);
+        };
+        let Some(mut e) = self.waiting.remove(w_idx) else {
+            return Ok(AdmitOutcome::Blocked);
         };
         // Leave at least one prompt token uncached so the first step computes
         // logits for that token (prevents matched == prompt_tokens.len()).
         let match_len = e.seq.prompt_tokens.len().saturating_sub(1);
-        let (matched, cached) = self
-            .cache
-            .prefix_match(&e.seq.prompt_tokens[..match_len], &mut self.pool);
+        let (mut matched, cached) = if self.recurrent || self.disable_prefix_cache {
+            (0, Vec::new())
+        } else {
+            self.cache
+                .prefix_match(&e.seq.prompt_tokens[..match_len], &mut self.pool)
+        };
         e.blocks = KvBlockTable::from_blocks(cached.clone());
         e.cached_blocks = cached;
         e.num_cached_tokens = matched;
@@ -462,22 +666,25 @@ impl Scheduler {
                     self.pool.num_blocks()
                 ),
             ));
-            return Ok(false);
+            return Ok(AdmitOutcome::FailedPermanent);
         }
-        let remaining = e.seq.remaining_prefill_tokens().max(1);
-        let n = remaining
-            .min(self.config.per_request_chunk_cap)
-            .min(*prefill)
-            .min(*total)
-            .max(1);
-        let needed = (matched + n).div_ceil(bs).saturating_sub(e.blocks.len());
-        if self.pool.num_free_blocks() < needed + self.watermark_blocks {
+        // When no sequence is running, never let `watermark_blocks` permanently
+        // block a prompt that fits within the total KV pool.
+        let watermark = if self.running.is_empty() {
+            0
+        } else {
+            self.watermark_blocks
+        };
+        let mut remaining = e.seq.remaining_prefill_tokens().max(1);
+        let mut n = remaining.min(chunk_cap).min(*prefill).min(*total).max(1);
+        let mut needed = (matched + n).div_ceil(bs).saturating_sub(e.blocks.len());
+        if self.pool.num_free_blocks() < needed + watermark {
             // cold cached prefixes give way before the request waits: nothing
             // else may run to evict them
-            let short = needed + self.watermark_blocks - self.pool.num_free_blocks();
+            let short = needed + watermark - self.pool.num_free_blocks();
             self.cache.evict(short, &mut self.pool);
         }
-        if self.pool.num_free_blocks() < needed + self.watermark_blocks {
+        if self.pool.num_free_blocks() < needed + watermark {
             // Not enough room without disturbing running sequences: put it back.
             self.cache.release_match(
                 &e.seq.prompt_tokens[..matched],
@@ -490,22 +697,120 @@ impl Scheduler {
             e.num_cached_tokens = 0;
             e.seq.num_computed_tokens = 0;
             e.seq.num_cached_tokens = 0;
-            self.waiting.push_front(e);
-            return Ok(false);
+            self.waiting.insert(w_idx, e);
+            return Ok(AdmitOutcome::Blocked);
+        }
+        // When SWA ring KV caches are active, verify/restore the tail-window
+        // snapshot for the matched prefix (probing shorter saved landmarks
+        // before falling back fail-closed to matched = 0).
+        if matched > 0 {
+            if let Some(validate) = prefix_validator.as_deref_mut() {
+                if !validate(e.seq.request_id, &e.seq.prompt_tokens[..matched])? {
+                    let orig_matched = matched;
+                    self.cache.release_match(
+                        &e.seq.prompt_tokens[..orig_matched],
+                        orig_matched,
+                        &e.cached_blocks,
+                        &mut self.pool,
+                    );
+                    e.blocks.free(&mut self.pool);
+                    e.cached_blocks.clear();
+                    e.num_cached_tokens = 0;
+                    e.seq.num_computed_tokens = 0;
+                    e.seq.num_cached_tokens = 0;
+                    matched = 0;
+
+                    for &cand in SWA_SNAPSHOT_LANDMARKS.iter().rev() {
+                        if cand >= orig_matched || !cand.is_multiple_of(bs) {
+                            continue;
+                        }
+                        let cand_rem = e.seq.prompt_tokens.len().saturating_sub(cand).max(1);
+                        let cand_n = cand_rem.min(chunk_cap).min(*prefill).min(*total).max(1);
+                        let cand_need = (cand + cand_n).div_ceil(bs).saturating_sub(cand / bs);
+                        let avail = self.pool.num_free_blocks() + self.cache.evictable_blocks();
+                        if avail < cand_need + watermark {
+                            continue;
+                        }
+                        if validate(e.seq.request_id, &e.seq.prompt_tokens[..cand])? {
+                            let (m2, c2) = self
+                                .cache
+                                .prefix_match(&e.seq.prompt_tokens[..cand], &mut self.pool);
+                            if m2 == cand {
+                                e.blocks = KvBlockTable::from_blocks(c2.clone());
+                                e.cached_blocks = c2;
+                                e.num_cached_tokens = m2;
+                                e.seq.num_computed_tokens = m2;
+                                e.seq.num_cached_tokens = m2;
+                                matched = m2;
+                                break;
+                            } else {
+                                self.cache.release_match(
+                                    &e.seq.prompt_tokens[..m2],
+                                    m2,
+                                    &c2,
+                                    &mut self.pool,
+                                );
+                            }
+                        }
+                    }
+
+                    remaining = e.seq.remaining_prefill_tokens().max(1);
+                    n = remaining.min(chunk_cap).min(*prefill).min(*total).max(1);
+                    needed = (matched + n).div_ceil(bs).saturating_sub(e.blocks.len());
+                    if self.pool.num_free_blocks() < needed + watermark {
+                        let short = needed + watermark - self.pool.num_free_blocks();
+                        self.cache.evict(short, &mut self.pool);
+                    }
+                    if self.pool.num_free_blocks() < needed + watermark {
+                        if matched > 0 {
+                            self.cache.release_match(
+                                &e.seq.prompt_tokens[..matched],
+                                matched,
+                                &e.cached_blocks,
+                                &mut self.pool,
+                            );
+                            e.blocks.free(&mut self.pool);
+                            e.cached_blocks.clear();
+                            e.num_cached_tokens = 0;
+                            e.seq.num_computed_tokens = 0;
+                            e.seq.num_cached_tokens = 0;
+                        }
+                        self.waiting.insert(w_idx, e);
+                        return Ok(AdmitOutcome::Blocked);
+                    }
+                }
+            }
+        }
+        // Provision blocks directly before pushing into `running` (never triggers preemption).
+        if e.blocks
+            .ensure_capacity(&mut self.pool, matched + n, bs)
+            .is_err()
+        {
+            if matched > 0 {
+                self.cache.release_match(
+                    &e.seq.prompt_tokens[..matched],
+                    matched,
+                    &e.cached_blocks,
+                    &mut self.pool,
+                );
+            }
+            e.blocks.free(&mut self.pool);
+            e.cached_blocks.clear();
+            e.num_cached_tokens = 0;
+            e.seq.num_computed_tokens = 0;
+            e.seq.num_cached_tokens = 0;
+            self.waiting.insert(w_idx, e);
+            return Ok(AdmitOutcome::Blocked);
         }
         self.running.push(e);
         let idx = self.running.len() - 1;
         self.metrics.admitted += 1;
         self.metrics.cache_hit_tokens += matched as u64;
-        self.ensure_blocks(idx, matched + n, out);
-        if idx >= self.running.len() || self.running[idx].seq.is_finished() {
-            return Ok(false);
-        }
         let n = n.min(*prefill).min(*total).max(1);
         *total -= n;
         *prefill -= n;
         self.push_chunk(idx, n, false, out)?;
-        Ok(true)
+        Ok(AdmitOutcome::Admitted)
     }
 
     /// Plan the next step (no speculative drafts).
@@ -520,6 +825,18 @@ impl Scheduler {
         &mut self,
         drafts: &std::collections::HashMap<u64, Vec<u32>>,
     ) -> Result<SchedulerOutput> {
+        self.schedule_with_drafts_and_prefix_validator(drafts, None)
+    }
+
+    /// Plan the next step with speculative drafts and an optional prefix-match
+    /// validator/restorer (used by SWA ring KV caches to fail closed when no
+    /// tail snapshot exists for a prefix-cache hit).
+    #[allow(clippy::type_complexity)]
+    pub fn schedule_with_drafts_and_prefix_validator(
+        &mut self,
+        drafts: &std::collections::HashMap<u64, Vec<u32>>,
+        mut prefix_validator: Option<&mut dyn FnMut(u64, &[u32]) -> Result<bool>>,
+    ) -> Result<SchedulerOutput> {
         let mut out = SchedulerOutput {
             cu_seqlens_q: vec![0],
             ..Default::default()
@@ -530,16 +847,17 @@ impl Scheduler {
 
         // Phase 1: decode first - every decoding sequence gets its seed token
         // plus any speculative draft tokens that fit the request & pool bounds.
-        let pool_cap_tokens = self.pool.num_blocks() * self.config.block_size;
+        let bs = self.config.block_size;
+        let pool_cap_tokens = self.pool.num_blocks() * bs;
         let mut idx = 0;
         while idx < self.running.len() {
             if total == 0 {
                 break;
             }
+            let req_id = self.running[idx].seq.request_id;
             let is_decoding =
                 self.running[idx].seq.is_decoding() && !self.running[idx].seq.is_finished();
             if is_decoding {
-                let req_id = self.running[idx].seq.request_id;
                 let start = self.running[idx].seq.num_computed_tokens;
                 let max_tok = self.running[idx].seq.sampling.max_tokens;
                 let gen_so_far = self.running[idx].seq.generated_tokens.len();
@@ -550,29 +868,160 @@ impl Scheduler {
                 };
                 let rem_ctx = self.config.context_len.saturating_sub(start);
                 let draft_slice: &[u32] = drafts.get(&req_id).map(|v| v.as_slice()).unwrap_or(&[]);
-                let max_drafts = draft_slice
+                let mut max_drafts = draft_slice
                     .len()
                     .min(rem_max.saturating_sub(1))
                     .min(rem_ctx.saturating_sub(1))
                     .min(pool_cap_tokens.saturating_sub(start + 1))
                     .min(total.saturating_sub(1));
+                // Clamp optional speculative draft blocks so drafts never force
+                // RECOMPUTE preemption when mandatory 1-token decode fits.
+                if max_drafts > 0 {
+                    let cur_blocks = self.running[idx].blocks.len();
+                    let own_mandatory_new = (start + 1).div_ceil(bs).saturating_sub(cur_blocks);
+                    let later_mandatory_new: usize = self.running[idx + 1..]
+                        .iter()
+                        .filter(|e| e.seq.is_decoding() && !e.seq.is_finished())
+                        .map(|e| {
+                            (e.seq.num_computed_tokens + 1)
+                                .div_ceil(bs)
+                                .saturating_sub(e.blocks.len())
+                        })
+                        .sum();
+                    let want_new = (start + 1 + max_drafts)
+                        .div_ceil(bs)
+                        .saturating_sub(cur_blocks);
+                    let need_free = want_new + later_mandatory_new;
+                    if self.pool.num_free_blocks() < need_free {
+                        let short = need_free - self.pool.num_free_blocks();
+                        self.cache.evict(short, &mut self.pool);
+                    }
+                    if self.pool.num_free_blocks() >= own_mandatory_new {
+                        let usable_free = self
+                            .pool
+                            .num_free_blocks()
+                            .saturating_sub(later_mandatory_new)
+                            .max(own_mandatory_new);
+                        let max_toks_no_preempt = (cur_blocks + usable_free) * bs;
+                        max_drafts = max_drafts.min(max_toks_no_preempt.saturating_sub(start + 1));
+                    } else {
+                        max_drafts = 0;
+                    }
+                }
                 let n_tok = 1 + max_drafts;
                 let need = start + n_tok;
-                if self.ensure_blocks(idx, need, &mut out) {
+                if self.ensure_blocks(idx, need, true, &mut out) {
                     self.push_decode_verify(idx, &draft_slice[..max_drafts], &mut out)?;
                     total -= n_tok;
                     self.metrics.decode_tokens += n_tok as u64;
                 }
             }
-            idx += 1;
+            if self.running.get(idx).map(|e| e.seq.request_id) == Some(req_id) {
+                idx += 1;
+            }
         }
 
         // When active decode sequences share this step, bound the piggybacked
-        // prefill chunk to keep inter-token latency (Tail ITL) responsive while
-        // still letting standalone prefill use the full 2048-token chunk cap.
+        // prefill chunk (and optionally pace it with `decode_prefill_interval`)
+        // to keep inter-token latency (Tail ITL) responsive while standalone
+        // prefill still uses the full `max_prefill_tokens` / `per_request_chunk_cap`.
         if !out.scheduled.is_empty() {
-            prefill = prefill.min(256);
+            let interval = self.config.decode_prefill_interval.max(1);
+            let pending_prefill = !self.waiting.is_empty()
+                || self
+                    .running
+                    .iter()
+                    .any(|e| !e.seq.is_finished() && e.seq.remaining_prefill_tokens() > 0);
+            if interval > 1 && pending_prefill {
+                if self.decode_prefill_countdown == 0 {
+                    self.decode_prefill_countdown = interval - 1;
+                } else {
+                    self.decode_prefill_countdown -= 1;
+                    prefill = 0;
+                }
+            } else {
+                self.decode_prefill_countdown = 0;
+            }
+            if prefill > 0 && self.config.decode_prefill_tokens > 0 {
+                prefill = prefill.min(self.config.decode_prefill_tokens);
+            }
+        } else {
+            self.decode_prefill_countdown = 0;
         }
+
+        // On pure-prefill steps with tight piggyback throttling (`decode_prefill_tokens
+        // < max_prefill_tokens`), balance the prefill chunk budget across concurrent
+        // independent prefilling/waiting leaders so one prompt doesn't finish early
+        // and throttle the remaining prompts down to `decode_prefill_tokens` per step,
+        // while still allowing all sequences to finish unthrottled if their combined
+        // remaining prefill fits in a single step.
+        let pure_prefill = out.scheduled.is_empty();
+        let balance_prefills = pure_prefill
+            && self.config.decode_prefill_tokens > 0
+            && self.config.decode_prefill_tokens < self.config.max_prefill_tokens;
+        let mut rem_prefill_seqs = if balance_prefills {
+            let mut count = 0usize;
+            let mut total_rem = 0usize;
+            let mut all_under_cap = true;
+            let mut seen_leaders: Vec<&[u32]> = Vec::new();
+            for e in &self.running {
+                let rem = e.seq.remaining_prefill_tokens();
+                if !e.seq.is_finished() && rem > 0 {
+                    count += 1;
+                    total_rem += rem;
+                    if rem > self.config.per_request_chunk_cap {
+                        all_under_cap = false;
+                    }
+                    if !self.recurrent && !self.disable_prefix_cache {
+                        let ml = e.seq.prompt_tokens.len().saturating_sub(1);
+                        let m = self.cache.prefix_match_len(&e.seq.prompt_tokens[..ml]);
+                        if m + bs <= ml {
+                            seen_leaders.push(&e.seq.prompt_tokens[..m + bs]);
+                        }
+                    }
+                }
+            }
+            let waiting_room = self.config.max_num_seqs.saturating_sub(self.running.len());
+            let mut avail_blocks = self.pool.num_free_blocks() + self.cache.evictable_blocks();
+            let mut admitted_est = 0usize;
+            for w in &self.waiting {
+                if admitted_est >= waiting_room {
+                    break;
+                }
+                let ml = w.seq.prompt_tokens.len().saturating_sub(1);
+                let m = if self.recurrent || self.disable_prefix_cache {
+                    0
+                } else {
+                    self.cache.prefix_match_len(&w.seq.prompt_tokens[..ml])
+                };
+                if !self.recurrent && !self.disable_prefix_cache && m + bs <= ml {
+                    let key = &w.seq.prompt_tokens[..m + bs];
+                    if seen_leaders.contains(&key) {
+                        continue;
+                    }
+                    seen_leaders.push(key);
+                }
+                let rem = w.seq.prompt_tokens.len().saturating_sub(m).max(1);
+                let need_first = rem.min(self.config.per_request_chunk_cap).div_ceil(bs);
+                if need_first > avail_blocks {
+                    continue;
+                }
+                avail_blocks -= need_first;
+                admitted_est += 1;
+                count += 1;
+                total_rem += rem;
+                if rem > self.config.per_request_chunk_cap {
+                    all_under_cap = false;
+                }
+            }
+            if count >= 2 && all_under_cap && total_rem <= prefill.min(total) {
+                0
+            } else {
+                count
+            }
+        } else {
+            0
+        };
 
         // Phase 2: continue prefill of running sequences with the leftover budget.
         let mut idx = 0;
@@ -580,32 +1029,78 @@ impl Scheduler {
             if total == 0 || prefill == 0 {
                 break;
             }
+            let req_id = self.running[idx].seq.request_id;
             let remaining = self.running[idx].seq.remaining_prefill_tokens();
             if remaining > 0 && !self.running[idx].seq.is_finished() {
-                let n = remaining
-                    .min(self.config.per_request_chunk_cap)
-                    .min(prefill)
-                    .min(total);
-                if self.ensure_blocks(idx, self.running[idx].seq.num_computed_tokens + n, &mut out)
-                {
+                let cap = if rem_prefill_seqs >= 2 {
+                    let raw_share = prefill.div_ceil(rem_prefill_seqs);
+                    let aligned_share = if prefill >= bs {
+                        raw_share.div_ceil(bs) * bs
+                    } else {
+                        raw_share
+                    };
+                    self.config.per_request_chunk_cap.min(aligned_share)
+                } else {
+                    self.config.per_request_chunk_cap
+                };
+                let n = remaining.min(cap).min(prefill).min(total);
+                let target_toks = self.running[idx].seq.num_computed_tokens + n;
+                if self.ensure_blocks(idx, target_toks, false, &mut out) {
                     self.push_chunk(idx, n, false, &mut out)?;
                     total -= n;
                     prefill -= n;
                     self.metrics.prefill_tokens += n as u64;
                 }
+                rem_prefill_seqs = rem_prefill_seqs.saturating_sub(1);
             }
-            idx += 1;
+            if self.running.get(idx).map(|e| e.seq.request_id) == Some(req_id) {
+                idx += 1;
+            }
         }
 
         // Phase 3: admit waiting requests while there is budget and room.
         while total > 0 && prefill > 0 && self.running.len() < self.config.max_num_seqs {
-            if !self.admit_front(&mut total, &mut prefill, &mut out)? {
-                break;
+            let cap = if rem_prefill_seqs >= 2 {
+                let raw_share = prefill.div_ceil(rem_prefill_seqs);
+                let aligned_share = if prefill >= bs {
+                    raw_share.div_ceil(bs) * bs
+                } else {
+                    raw_share
+                };
+                self.config.per_request_chunk_cap.min(aligned_share)
+            } else {
+                self.config.per_request_chunk_cap
+            };
+            match self.admit_next(
+                &mut total,
+                &mut prefill,
+                cap,
+                &mut out,
+                &mut prefix_validator,
+            )? {
+                AdmitOutcome::Admitted => {
+                    rem_prefill_seqs = rem_prefill_seqs.saturating_sub(1);
+                }
+                AdmitOutcome::FailedPermanent => {}
+                AdmitOutcome::Blocked => break,
             }
         }
 
         if out.input_ids.is_empty() {
             return Ok(out);
+        }
+
+        // Reconcile `running_index` by `request_id` defensively before flattening block tables.
+        for s in &mut out.scheduled {
+            if self.running.get(s.running_index).map(|e| e.seq.request_id) != Some(s.request_id) {
+                if let Some(pos) = self
+                    .running
+                    .iter()
+                    .position(|e| e.seq.request_id == s.request_id)
+                {
+                    s.running_index = pos;
+                }
+            }
         }
 
         // Flatten block tables for the backend.
@@ -661,7 +1156,14 @@ impl Scheduler {
         let mut results = Vec::with_capacity(out.scheduled.len());
         let context_len = self.config.context_len;
         for (row, s) in out.scheduled.iter().enumerate() {
-            let Some(e) = self.running.get_mut(s.running_index) else {
+            let entry_opt = match self.running.get_mut(s.running_index) {
+                Some(e) if e.seq.request_id == s.request_id => Some(e),
+                _ => self
+                    .running
+                    .iter_mut()
+                    .find(|e| e.seq.request_id == s.request_id),
+            };
+            let Some(e) = entry_opt else {
                 continue;
             };
             if !s.emits {
@@ -669,13 +1171,9 @@ impl Scheduler {
                 continue;
             }
             let toks: &[u32] = committed.get(row).map(|v| v.as_slice()).unwrap_or(&[]);
-            if s.is_decode && !s.spec_drafts.is_empty() {
-                let m = toks.len().clamp(1, s.num_new_tokens);
-                e.seq.num_computed_tokens += m;
-            } else {
-                e.seq.num_computed_tokens += s.num_new_tokens;
-            }
+            let mut kept_toks = 0usize;
             for &token in toks {
+                kept_toks += 1;
                 e.seq.generated_tokens.push(token);
                 let hit_eos = self.eos_token_id == Some(token) && !e.seq.sampling.ignore_eos;
                 let hit_max = e.seq.sampling.max_tokens > 0
@@ -701,16 +1199,25 @@ impl Scheduler {
                     });
                 }
             }
+            if s.is_decode && !s.spec_drafts.is_empty() {
+                let m = kept_toks.clamp(1, s.num_new_tokens);
+                e.seq.num_computed_tokens += m;
+            } else {
+                e.seq.num_computed_tokens += s.num_new_tokens;
+            }
         }
         // Publish freshly filled blocks to the prefix cache so that other
         // requests can share them while this one is still running.
-        for i in 0..self.running.len() {
-            let mut e = std::mem::replace(
-                &mut self.running[i],
-                SequenceEntry::new(SequenceRequest::new(0, vec![0])),
+        let bs = self.config.block_size;
+        for e in &mut self.running {
+            Self::cache_filled_blocks_with(
+                self.recurrent,
+                self.disable_prefix_cache,
+                bs,
+                &mut self.cache,
+                &mut self.pool,
+                e,
             );
-            self.cache_filled_blocks(&mut e);
-            self.running[i] = e;
         }
         // Retire finished sequences, preserving the order of the rest.
         let mut i = 0;
@@ -733,33 +1240,6 @@ impl Scheduler {
         results
     }
 
-    /// Insert the sequence's full blocks that are not cached yet and lock them.
-    fn cache_filled_blocks(&mut self, e: &mut SequenceEntry) {
-        if self.recurrent {
-            return;
-        }
-        let bs = self.config.block_size;
-        let full = e.seq.num_computed_tokens / bs;
-        let cached = e.num_cached_tokens / bs;
-        if full <= cached || e.blocks.len() < full || e.seq.is_finished() {
-            return;
-        }
-        let mut tokens = e.seq.prompt_tokens.clone();
-        tokens.extend_from_slice(&e.seq.generated_tokens);
-        if tokens.len() < full * bs {
-            return;
-        }
-        self.cache.insert(
-            &tokens[..full * bs],
-            &e.blocks.blocks[..full],
-            &mut self.pool,
-        );
-        self.cache.lock_prefix(&tokens[..full * bs], cached * bs);
-        let new_blocks = e.blocks.blocks[cached..full].to_vec();
-        e.cached_blocks.extend_from_slice(&new_blocks);
-        e.num_cached_tokens = full * bs;
-    }
-
     /// Cache the full blocks of a finished sequence and release its KV.
     fn on_finished(&mut self, e: SequenceEntry) {
         let bs = self.config.block_size;
@@ -767,16 +1247,27 @@ impl Scheduler {
         let full_blocks = computed / bs;
         if full_blocks > 0
             && !self.recurrent
+            && !self.disable_prefix_cache
             && matches!(e.seq.status, engine_core::SequenceStatus::Finished(_))
+            && e.blocks.len() >= full_blocks
         {
-            let mut tokens = e.seq.prompt_tokens.clone();
-            tokens.extend_from_slice(&e.seq.generated_tokens);
-            if tokens.len() >= full_blocks * bs && e.blocks.len() >= full_blocks {
+            let target = full_blocks * bs;
+            if target <= e.seq.prompt_tokens.len() {
                 self.cache.insert(
-                    &tokens[..full_blocks * bs],
+                    &e.seq.prompt_tokens[..target],
                     &e.blocks.blocks[..full_blocks],
                     &mut self.pool,
                 );
+            } else {
+                let total_len = e.seq.prompt_tokens.len() + e.seq.generated_tokens.len();
+                if total_len >= target {
+                    let mut tokens = Vec::with_capacity(target);
+                    tokens.extend_from_slice(&e.seq.prompt_tokens);
+                    let need_gen = target - e.seq.prompt_tokens.len();
+                    tokens.extend_from_slice(&e.seq.generated_tokens[..need_gen]);
+                    self.cache
+                        .insert(&tokens, &e.blocks.blocks[..full_blocks], &mut self.pool);
+                }
             }
         }
         self.release_entry(e);
@@ -793,6 +1284,8 @@ mod tests {
             max_num_batched_tokens: total,
             max_prefill_tokens: prefill,
             per_request_chunk_cap: cap,
+            decode_prefill_tokens: 256,
+            decode_prefill_interval: 1,
             max_num_seqs: 32,
             block_size: bs,
             num_kv_blocks: blocks,
@@ -909,6 +1402,8 @@ mod tests {
             max_num_batched_tokens: 9,
             max_prefill_tokens: 7,
             per_request_chunk_cap: 5,
+            decode_prefill_tokens: 256,
+            decode_prefill_interval: 1,
             max_num_seqs: 32,
             block_size: 8,
             num_kv_blocks: 6,
@@ -996,5 +1491,169 @@ mod tests {
         assert_eq!(s.num_running(), 0);
         // the 3 prompt tokens + 1 generated (4) = one full block is now cached
         assert_eq!(s.cache.stats().cached_blocks, 1);
+    }
+
+    #[test]
+    fn decode_prefill_tokens_bounds_piggyback_only() {
+        let mut c = cfg(128, 16, 4096, 2048, 2048);
+        c.decode_prefill_tokens = 16;
+        c.context_len = 512;
+        let mut s = Scheduler::new(c);
+        s.set_num_blocks(128);
+        // Standalone prefill uses the full prompt (64 tokens > decode_prefill_tokens=16).
+        s.add_request(SequenceRequest::new(1, vec![1; 64])).unwrap();
+        let out = s.schedule().unwrap();
+        assert_eq!(out.num_tokens(), 64);
+        assert!(out.scheduled[0].emits);
+        s.update_after_forward(&out, &[7]);
+
+        // Now req 1 is decoding: a newly submitted 50-token prompt must be capped at 16 tokens.
+        s.add_request(SequenceRequest::new(2, vec![2; 50])).unwrap();
+        let out = s.schedule().unwrap();
+        assert_eq!(out.scheduled.len(), 2);
+        assert!(out.scheduled[0].is_decode);
+        assert_eq!(out.scheduled[0].num_new_tokens, 1);
+        assert!(!out.scheduled[1].is_decode);
+        assert_eq!(out.scheduled[1].num_new_tokens, 16);
+        assert!(!out.scheduled[1].emits);
+    }
+
+    #[test]
+    fn decode_prefill_interval_reserves_decode_only_steps() {
+        let mut c = cfg(128, 16, 4096, 2048, 2048);
+        c.decode_prefill_tokens = 10;
+        c.decode_prefill_interval = 3;
+        c.context_len = 512;
+        let mut s = Scheduler::new(c);
+        s.set_num_blocks(128);
+        s.add_request(SequenceRequest::new(1, vec![1; 8])).unwrap();
+        let out = s.schedule().unwrap();
+        s.update_after_forward(&out, &[7]);
+
+        // Req 2 arrives with 25 prompt tokens -> needs 3 prefill chunks (10, 10, 5).
+        s.add_request(SequenceRequest::new(2, vec![2; 25])).unwrap();
+        // Step A: piggyback allowed -> decode (1) + prefill (10)
+        assert!(s.next_step_allows_piggyback_prefill());
+        let out = s.schedule().unwrap();
+        assert_eq!(out.scheduled.len(), 2);
+        assert_eq!(out.scheduled[1].num_new_tokens, 10);
+        s.update_after_forward(&out, &[8, 0]);
+
+        // Step B: reserved for decode-only (countdown 2 -> 1)
+        assert!(!s.next_step_allows_piggyback_prefill());
+        let out = s.schedule().unwrap();
+        assert_eq!(out.scheduled.len(), 1);
+        assert!(out.scheduled[0].is_decode);
+        s.update_after_forward(&out, &[9]);
+
+        // Step C: reserved for decode-only (countdown 1 -> 0)
+        assert!(!s.next_step_allows_piggyback_prefill());
+        let out = s.schedule().unwrap();
+        assert_eq!(out.scheduled.len(), 1);
+        assert!(out.scheduled[0].is_decode);
+        s.update_after_forward(&out, &[10]);
+
+        // Step D: piggyback allowed again -> decode (1) + prefill (10)
+        assert!(s.next_step_allows_piggyback_prefill());
+        let out = s.schedule().unwrap();
+        assert_eq!(out.scheduled.len(), 2);
+        assert_eq!(out.scheduled[1].num_new_tokens, 10);
+        s.update_after_forward(&out, &[11, 0]);
+    }
+
+    #[test]
+    fn pure_prefill_balances_concurrent_prompts() {
+        let mut c = cfg(512, 16, 2048, 2048, 2048);
+        c.decode_prefill_tokens = 16;
+        c.context_len = 8192;
+        let mut s = Scheduler::new(c);
+        s.set_num_blocks(512);
+        // 4 concurrent 1400-token prompts should share the 2048 chunk (512 each)
+        // and all finish prefill together in 3 full chunks rather than throttling
+        // requests 2..4 down to 16 tokens/step!
+        for id in 1..=4 {
+            s.add_request(SequenceRequest::new(id, vec![id as u32; 1400]))
+                .unwrap();
+        }
+        let out1 = s.schedule().unwrap();
+        assert_eq!(out1.scheduled.len(), 4);
+        assert!(out1
+            .scheduled
+            .iter()
+            .all(|x| x.num_new_tokens == 512 && !x.emits));
+        s.update_after_forward(&out1, &[0; 4]);
+
+        let out2 = s.schedule().unwrap();
+        assert_eq!(out2.scheduled.len(), 4);
+        assert!(out2
+            .scheduled
+            .iter()
+            .all(|x| x.num_new_tokens == 512 && !x.emits));
+        s.update_after_forward(&out2, &[0; 4]);
+
+        let out3 = s.schedule().unwrap();
+        assert_eq!(out3.scheduled.len(), 4);
+        assert!(out3
+            .scheduled
+            .iter()
+            .all(|x| x.num_new_tokens == 376 && x.emits));
+    }
+
+    #[test]
+    fn ensure_blocks_evicts_cold_prefix_cache_on_chunked_prefill() {
+        // Pool has 12 blocks (48 tokens). Two finished 16-token requests leave 8 cold
+        // cached blocks in the prefix cache (only 4 free blocks left). A subsequent
+        // 36-token prompt (9 blocks across 3 chunks of 16+16+4) must evict those cold
+        // blocks inside `ensure_blocks` on chunks 2 and 3 instead of failing!
+        let mut c = cfg(12, 4, 16, 16, 16);
+        c.context_len = 48;
+        let mut s = Scheduler::new(c);
+        s.set_num_blocks(12);
+
+        for req_id in 1..=2u64 {
+            let mut req = SequenceRequest::new(req_id, vec![(req_id as u32) * 100; 16]);
+            req.sampling.max_tokens = 1;
+            s.add_request(req).unwrap();
+            let out = s.schedule().unwrap();
+            assert!(out.failed.is_empty());
+            assert_eq!(out.scheduled.len(), 1);
+            let res = s.update_after_forward(&out, &[999]);
+            assert_eq!(res.len(), 1);
+        }
+        assert!(
+            s.num_free_blocks() <= 4,
+            "cold prefix cache should occupy at least 8 of 12 blocks, free={}",
+            s.num_free_blocks()
+        );
+
+        let mut big = SequenceRequest::new(3, (1000..1036u32).collect());
+        big.sampling.max_tokens = 1;
+        s.add_request(big).unwrap();
+
+        let mut emitted = false;
+        for _ in 0..8 {
+            let out = s.schedule().unwrap();
+            assert!(
+                out.failed.is_empty(),
+                "chunked prefill falsely failed with cold prefix cache blocks available: {:?}",
+                out.failed
+            );
+            assert_eq!(out.scheduled.len(), 1);
+            let res = s.update_after_forward(&out, &[777]);
+            if res.iter().any(|r| {
+                matches!(
+                    r,
+                    StepOutput::Finished {
+                        request_id: 3,
+                        token: Some(777),
+                        ..
+                    }
+                )
+            }) {
+                emitted = true;
+                break;
+            }
+        }
+        assert!(emitted, "36-token multi-chunk prefill did not complete");
     }
 }

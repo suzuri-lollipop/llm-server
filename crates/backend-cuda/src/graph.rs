@@ -11,10 +11,14 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::{check, ffi, DeviceBuffer, EngineError, Result};
+
+/// Reserved `GraphState` owner id for piecewise DFly2 drafter graphs.
+/// Capped to at most 1 live entry at a time and evicted automatically on large prefill.
+pub const DFLY_GRAPH_OWNER: u64 = u64::MAX - 1;
 
 /// Pinned host memory owned by a site.
 pub struct PinnedBuffer {
@@ -25,11 +29,13 @@ pub struct PinnedBuffer {
 unsafe impl Send for PinnedBuffer {}
 unsafe impl Sync for PinnedBuffer {}
 
-fn write_padded_i32(pinned: &PinnedBuffer, v: &[i32], capacity: usize) {
+fn write_padded_i32(pinned: &PinnedBuffer, v: &[i32], capacity: usize, zero_tail: bool) {
     let n = v.len().min(capacity);
     let dst = unsafe { std::slice::from_raw_parts_mut(pinned.ptr as *mut i32, capacity) };
     dst[..n].copy_from_slice(&v[..n]);
-    dst[n..].fill(0);
+    if zero_tail {
+        dst[n..].fill(0);
+    }
 }
 
 impl PinnedBuffer {
@@ -99,8 +105,6 @@ const CACHE_MAX_ENTRIES: usize = 512;
 struct Arena {
     pinned: Option<PinnedBuffer>,
     used: usize,
-    /// Buffers handed out since the last recycle (keep-alive for the copies).
-    live: Vec<std::sync::Arc<DeviceBuffer>>,
     /// Verified content cache: hash -> (bytes, device buffer).
     cache: HashMap<u64, (Vec<u8>, std::sync::Arc<DeviceBuffer>)>,
     cache_bytes: usize,
@@ -144,22 +148,39 @@ pub enum Mode {
 }
 
 #[derive(Default)]
+struct GraphEntry {
+    graph: Option<Graph>,
+    sites: Vec<Site>,
+    outputs: Vec<engine_core::TensorHandle>,
+    /// Intermediate scratch buffers baked into `graph`; pinned here for the
+    /// lifetime of `graph` so `Mode::Idle` / `arena.cache` / `pool_drain_idle`
+    /// can never alias or free them. Returned to `POOL` when the entry drops.
+    scratch: Vec<DeviceBuffer>,
+    /// Per-size-class peak new allocations observed during `Warming`, used to
+    /// top up the thread-local buffer pool before `Capturing` without leaking
+    /// high-water marks across unrelated steps or subtracting externally live
+    /// tensors.
+    needed_pool: HashMap<usize, usize>,
+    warmups: u8,
+    /// `pool_drain_epoch()` recorded when `graph` was captured; mismatch forces recapture.
+    capture_epoch: u64,
+}
+
+#[derive(Default)]
 pub struct GraphState {
     pub mode: AtomicU8,
-    /// Recorded graphs keyed by the state owner (request id).
-    graphs: Mutex<HashMap<u64, Graph>>,
-    /// Sites of the graph being recorded or replayed.
-    sites: Mutex<Vec<Site>>,
+    /// Per-(request_id, shape_tag, n_tokens) recorded graph + its own sites/outputs.
+    entries: Mutex<HashMap<(u64, u32, usize), GraphEntry>>,
+    /// Active `(request_id, tag, n_tokens)` for the step currently in progress.
+    active_key: Mutex<(u64, u32, usize)>,
+    /// `pool_live` snapshot taken at the start of `Mode::Warming`.
+    warm_start_live: Mutex<HashMap<usize, usize>>,
     /// Next site index for the step in progress.
-    site_idx: AtomicU8,
-    /// The request whose state the current step touches.
-    owner: Mutex<u64>,
-    /// Single-token steps seen since the last capture (the first warms the pool).
-    warmups: AtomicU8,
-    /// Op outputs of the recorded step (index order = call order).
-    outputs: Mutex<Vec<engine_core::TensorHandle>>,
+    site_idx: AtomicUsize,
     /// Next output index for the replay in progress.
     out_idx: std::sync::atomic::AtomicUsize,
+    /// `pool_drain_epoch()` recorded immediately before `begin_capture`.
+    capture_start_epoch: AtomicU64,
     /// Idle-mode pinned staging arena.
     arena: Mutex<Arena>,
 }
@@ -168,13 +189,12 @@ impl GraphState {
     pub fn new() -> Self {
         Self {
             mode: AtomicU8::new(0),
-            graphs: Mutex::new(HashMap::new()),
-            sites: Mutex::new(Vec::new()),
-            site_idx: AtomicU8::new(0),
-            owner: Mutex::new(0),
-            warmups: AtomicU8::new(0),
-            outputs: Mutex::new(Vec::new()),
+            entries: Mutex::new(HashMap::new()),
+            active_key: Mutex::new((0, 0, 0)),
+            warm_start_live: Mutex::new(HashMap::new()),
+            site_idx: AtomicUsize::new(0),
             out_idx: std::sync::atomic::AtomicUsize::new(0),
+            capture_start_epoch: AtomicU64::new(0),
             arena: Mutex::new(Arena::default()),
         }
     }
@@ -200,39 +220,91 @@ impl GraphState {
         );
     }
 
-    /// A single-token forward starts: capture on the second one (the first
-    /// warms the buffer pool so no allocation happens under capture), then
-    /// replay. Returns the mode for this step.
+    /// A fixed-shape forward starts: capture on the second call for
+    /// `(owner, tag, n_tokens)` (the first warms the sites and buffer pool so
+    /// no allocation happens under capture), then replay on every later call
+    /// with the same `(owner, tag, n_tokens)`.
+    #[allow(dead_code)]
     pub fn step_begin(&self, owner: u64, disabled: bool) -> Result<Mode> {
-        *self.owner.lock().unwrap() = owner;
+        self.step_begin_tagged(owner, 0, 1, disabled)
+    }
+
+    pub fn step_begin_tagged(
+        &self,
+        owner: u64,
+        tag: u32,
+        n_tokens: usize,
+        disabled: bool,
+    ) -> Result<Mode> {
+        let key = (owner, tag, n_tokens);
+        *self.active_key.lock().unwrap() = key;
         if disabled {
             self.set_mode(Mode::Idle);
             return Ok(Mode::Idle);
         }
-        if self.graphs.lock().unwrap().contains_key(&owner) {
-            self.site_idx.store(0, Ordering::Relaxed);
-            self.out_idx.store(0, Ordering::Relaxed);
-            self.set_mode(Mode::Replaying);
-            return Ok(Mode::Replaying);
-        }
-        if self.warmups.fetch_add(1, Ordering::Relaxed) == 0 {
-            // warm-up: allocate every site and output buffer now, because
-            // neither pinned nor device memory may be allocated under capture
-            self.sites.lock().unwrap().clear();
-            self.site_idx.store(0, Ordering::Relaxed);
-            self.set_mode(Mode::Warming);
-            return Ok(Mode::Warming);
-        }
+        let needed_pool = {
+            let epoch = crate::pool_drain_epoch();
+            let mut entries = self.entries.lock().unwrap();
+            if owner == DFLY_GRAPH_OWNER {
+                entries
+                    .retain(|&(o, t, n), _| o != DFLY_GRAPH_OWNER || (t == tag && n == n_tokens));
+            }
+            let any_live_graph = entries
+                .values()
+                .any(|e| e.graph.is_some() && e.capture_epoch == epoch);
+            let entry = entries.entry(key).or_default();
+            if entry.graph.is_some() && entry.capture_epoch != epoch {
+                // Idle pooled scratch buffers were freed since this graph was captured;
+                // drop the stale graph and re-warm/re-capture safely.
+                entry.graph = None;
+                entry.sites.clear();
+                entry.outputs.clear();
+                entry.scratch.clear();
+                entry.needed_pool.clear();
+                entry.warmups = 0;
+            }
+            if entry.graph.is_some() {
+                self.site_idx.store(0, Ordering::Relaxed);
+                self.out_idx.store(0, Ordering::Relaxed);
+                self.set_mode(Mode::Replaying);
+                return Ok(Mode::Replaying);
+            }
+            if entry.warmups == 0 {
+                entry.warmups = 1;
+                entry.sites.clear();
+                entry.outputs.clear();
+                entry.scratch.clear();
+                entry.needed_pool.clear();
+                self.site_idx.store(0, Ordering::Relaxed);
+                // Only drain idle pool when no other live graph depends on pooled scratch.
+                if !any_live_graph {
+                    crate::pool_drain_idle();
+                }
+                *self.warm_start_live.lock().unwrap() = crate::pool_live_snapshot();
+                crate::pool_reset_high_water();
+                self.set_mode(Mode::Warming);
+                return Ok(Mode::Warming);
+            }
+            entry.outputs.clear();
+            entry.scratch.clear();
+            entry.needed_pool.clone()
+        };
         // the warm-up pass created the sites; keep them
-        self.outputs.lock().unwrap().clear();
         self.site_idx.store(0, Ordering::Relaxed);
         self.out_idx.store(0, Ordering::Relaxed);
         // no allocation may happen under capture: fill the pool first
-        crate::pool_top_up()?;
-        check(
+        crate::flush_pending_cpu_moe();
+        crate::pool_top_up_for(&needed_pool)?;
+        self.capture_start_epoch
+            .store(crate::pool_drain_epoch(), Ordering::Release);
+        crate::pool_capture_begin();
+        if let Err(e) = check(
             unsafe { ffi::lk_cuda_stream_begin_capture() },
             "begin_capture",
-        )?;
+        ) {
+            let _ = crate::pool_capture_end();
+            return Err(e);
+        }
         self.set_mode(Mode::Capturing);
         Ok(Mode::Capturing)
     }
@@ -243,14 +315,28 @@ impl GraphState {
     /// Like `host_input` but the device buffer always holds `capacity` values
     /// (zero padded), so a growing host slice (block tables) maps to one site.
     pub fn host_input_padded_i32(&self, v: &[i32], capacity: usize) -> Result<DeviceBuffer> {
-        let idx = self.site_idx.fetch_add(1, Ordering::Relaxed) as usize;
-        let mut sites = self.sites.lock().unwrap();
-        let bytes = capacity * 4;
-        match self.mode() {
+        let mode = self.mode();
+        if mode == Mode::Idle {
+            let n = v.len();
+            if n == 0 {
+                let z = [0i32; 1];
+                let bytes = unsafe { std::slice::from_raw_parts(z.as_ptr() as *const u8, 4) };
+                return self.arena_input(bytes, 1);
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, n * 4) };
+            return self.arena_input(bytes, n);
+        }
+        let cap = capacity.max(v.len()).max(1);
+        let idx = self.site_idx.fetch_add(1, Ordering::Relaxed);
+        let key = *self.active_key.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap();
+        let sites = &mut entries.entry(key).or_default().sites;
+        let bytes = cap * 4;
+        match mode {
             Mode::Warming => {
                 let pinned = PinnedBuffer::alloc(bytes)?;
-                write_padded_i32(&pinned, v, capacity);
-                let device = std::sync::Arc::new(DeviceBuffer::alloc(capacity)?);
+                write_padded_i32(&pinned, v, cap, true);
+                let device = std::sync::Arc::new(DeviceBuffer::alloc(cap)?);
                 check(
                     unsafe {
                         ffi::lk_cuda_memcpy_async(
@@ -263,44 +349,49 @@ impl GraphState {
                     "h2d async",
                 )?;
                 sites.push(Site { pinned, device });
-                Ok(sites[idx].device.view(0, capacity))
+                Ok(sites[idx].device.view(0, cap))
             }
             Mode::Capturing | Mode::Replaying => {
                 let site = sites
                     .get(idx)
                     .ok_or_else(|| EngineError::Backend(format!("graph site {idx} missing")))?;
-                write_padded_i32(&site.pinned, v, capacity);
-                if self.mode() == Mode::Capturing {
+                let site_cap = site.device.len;
+                if v.len() > site_cap {
+                    return Err(EngineError::Backend(format!(
+                        "graph padded site {idx} overflow: {} > {site_cap}",
+                        v.len()
+                    )));
+                }
+                write_padded_i32(&site.pinned, v, site_cap, false);
+                if mode == Mode::Capturing {
                     check(
                         unsafe {
                             ffi::lk_cuda_memcpy_async(
                                 site.device.as_mut_ptr() as *mut c_void,
                                 site.pinned.as_ptr(),
-                                bytes,
+                                site_cap * 4,
                                 1,
                             )
                         },
                         "h2d async",
                     )?;
                 }
-                Ok(site.device.view(0, capacity))
+                Ok(site.device.view(0, site_cap))
             }
-            Mode::Idle => {
-                let mut padded = vec![0i32; capacity];
-                let n = v.len().min(capacity);
-                padded[..n].copy_from_slice(&v[..n]);
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(padded.as_ptr() as *const u8, capacity * 4)
-                };
-                self.arena_input(bytes, capacity)
-            }
+            Mode::Idle => unreachable!(),
         }
     }
 
     pub fn host_input(&self, src: &[u8], len: usize) -> Result<DeviceBuffer> {
-        let idx = self.site_idx.fetch_add(1, Ordering::Relaxed) as usize;
-        let mut sites = self.sites.lock().unwrap();
-        match self.mode() {
+        let mode = self.mode();
+        if mode == Mode::Idle {
+            return self.arena_input(src, len);
+        }
+        let idx = self.site_idx.fetch_add(1, Ordering::Relaxed);
+        let key = *self.active_key.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap();
+        let sites = &mut entries.entry(key).or_default().sites;
+        match mode {
             Mode::Warming => {
                 let pinned = PinnedBuffer::alloc(src.len())?;
                 pinned.write(src);
@@ -367,7 +458,7 @@ impl GraphState {
                 site.pinned.write(src);
                 Ok(site.device.view(0, len))
             }
-            Mode::Idle => self.arena_input(src, len),
+            Mode::Idle => unreachable!(),
         }
     }
 
@@ -406,9 +497,9 @@ impl GraphState {
         let cap = arena.pinned.as_ref().unwrap().bytes;
         if arena.used + src.len() > cap {
             // Every queued copy ran before the staging memory is recycled.
+            crate::flush_pending_cpu_moe();
             check(unsafe { ffi::lk_cuda_stream_synchronize() }, "arena sync")?;
             arena.used = 0;
-            arena.live.clear();
             arena.cache.clear();
             arena.cache_bytes = 0;
         } else if cacheable
@@ -416,40 +507,52 @@ impl GraphState {
                 || arena.cache_bytes + src.len() > CACHE_MAX_BYTES)
         {
             // Evict metadata cache entries without stalling the GPU stream:
-            // `arena.live` still keeps the underlying DeviceBuffers alive until
-            // the 16 MiB staging arena itself wraps.
+            // evicted DeviceBuffers return directly to the stream-ordered pool.
             arena.cache.clear();
             arena.cache_bytes = 0;
         }
         let at = arena.used;
         arena.pinned.as_ref().unwrap().write_at(src, at);
         arena.used = (at + src.len() + 15) & !15;
-        let device = std::sync::Arc::new(DeviceBuffer::alloc(len)?);
-        check(
-            unsafe {
-                ffi::lk_cuda_memcpy_async(
-                    device.as_mut_ptr() as *mut c_void,
-                    arena.pinned.as_ref().unwrap().as_ptr().add(at),
-                    src.len(),
-                    1,
-                )
-            },
-            "h2d async",
-        )?;
-        let out = device.view(0, len);
         if cacheable {
+            let device = std::sync::Arc::new(DeviceBuffer::alloc(len)?);
+            check(
+                unsafe {
+                    ffi::lk_cuda_memcpy_async(
+                        device.as_mut_ptr() as *mut c_void,
+                        arena.pinned.as_ref().unwrap().as_ptr().add(at),
+                        src.len(),
+                        1,
+                    )
+                },
+                "h2d async",
+            )?;
+            let out = device.view(0, len);
             arena.cache_bytes += src.len();
-            arena
-                .cache
-                .insert(h, (src.to_vec(), std::sync::Arc::clone(&device)));
+            arena.cache.insert(h, (src.to_vec(), device));
+            Ok(out)
+        } else {
+            let device = DeviceBuffer::alloc(len)?;
+            check(
+                unsafe {
+                    ffi::lk_cuda_memcpy_async(
+                        device.as_mut_ptr() as *mut c_void,
+                        arena.pinned.as_ref().unwrap().as_ptr().add(at),
+                        src.len(),
+                        1,
+                    )
+                },
+                "h2d async",
+            )?;
+            Ok(device)
         }
-        arena.live.push(device);
-        Ok(out)
     }
 
     /// Record an op output while capturing.
     pub fn record_output(&self, t: &engine_core::TensorHandle) {
-        self.outputs.lock().unwrap().push(t.clone());
+        let key = *self.active_key.lock().unwrap();
+        let mut entries = self.entries.lock().unwrap();
+        entries.entry(key).or_default().outputs.push(t.clone());
     }
 
     /// The next `n` recorded outputs without consuming them (replay only).
@@ -458,7 +561,9 @@ impl GraphState {
             return None;
         }
         let i = self.out_idx.load(Ordering::Relaxed);
-        let outs = self.outputs.lock().unwrap();
+        let key = *self.active_key.lock().unwrap();
+        let entries = self.entries.lock().unwrap();
+        let outs = &entries.get(&key)?.outputs;
         (i + n <= outs.len()).then(|| outs[i..i + n].to_vec())
     }
 
@@ -468,61 +573,196 @@ impl GraphState {
             return None;
         }
         let i = self.out_idx.fetch_add(1, Ordering::Relaxed);
-        self.outputs.lock().unwrap().get(i).cloned()
+        let key = *self.active_key.lock().unwrap();
+        let entries = self.entries.lock().unwrap();
+        entries.get(&key)?.outputs.get(i).cloned()
     }
 
     /// The step produced its logits: finish the recording (first time) or
-    /// replay the graph, then wait for the result.
+    /// replay the graph, then return to `Mode::Idle`.
     pub fn step_end(&self) -> Result<()> {
+        let key = *self.active_key.lock().unwrap();
         match self.mode() {
             Mode::Warming => {
-                // release the recorded outputs back into the pool
-                self.outputs.lock().unwrap().clear();
+                let hw = crate::pool_high_water_snapshot();
+                let start = self.warm_start_live.lock().unwrap().clone();
+                let mut needed = HashMap::new();
+                for (class, high) in hw {
+                    let base = start.get(&class).copied().unwrap_or(0);
+                    let delta = high.saturating_sub(base);
+                    if delta > 0 {
+                        needed.insert(class, delta);
+                    }
+                }
+                if let Some(e) = self.entries.lock().unwrap().get_mut(&key) {
+                    e.needed_pool = needed;
+                    e.outputs.clear();
+                }
                 self.set_mode(Mode::Idle);
                 Ok(())
             }
             Mode::Idle => Ok(()),
             Mode::Replaying => {
-                let owner = *self.owner.lock().unwrap();
-                let g = self.graphs.lock().unwrap();
-                let graph = g
-                    .get(&owner)
-                    .ok_or_else(|| EngineError::Backend("graph vanished".into()))?;
-                check(
-                    unsafe { ffi::lk_cuda_graph_launch(graph.exec) },
-                    "graph_launch",
-                )?;
+                let now_epoch = crate::pool_drain_epoch();
+                let exec = {
+                    let mut entries = self.entries.lock().unwrap();
+                    let Some(e) = entries.get_mut(&key) else {
+                        self.set_mode(Mode::Idle);
+                        return Err(EngineError::Backend("graph vanished".into()));
+                    };
+                    if e.capture_epoch != now_epoch {
+                        e.graph = None;
+                        e.sites.clear();
+                        e.outputs.clear();
+                        e.scratch.clear();
+                        e.needed_pool.clear();
+                        e.warmups = 0;
+                        self.set_mode(Mode::Idle);
+                        return Err(EngineError::Backend(
+                            "CUDA graph invalidated mid-replay by scratch reallocation".into(),
+                        ));
+                    }
+                    e.graph
+                        .as_ref()
+                        .map(|g| g.exec)
+                        .ok_or_else(|| EngineError::Backend("graph vanished".into()))?
+                };
+                self.set_mode(Mode::Idle);
+                check(unsafe { ffi::lk_cuda_graph_launch(exec) }, "graph_launch")?;
                 Ok(())
             }
             Mode::Capturing => {
+                self.set_mode(Mode::Idle);
                 let mut graph: *mut c_void = std::ptr::null_mut();
-                check(
-                    unsafe { ffi::lk_cuda_stream_end_capture(&mut graph) },
-                    "end_capture",
-                )?;
+                let end_rc = unsafe { ffi::lk_cuda_stream_end_capture(&mut graph) };
+                let scratch = crate::pool_capture_end();
+                if let Err(e) = check(end_rc, "end_capture") {
+                    drop(scratch);
+                    if let Some(ent) = self.entries.lock().unwrap().get_mut(&key) {
+                        ent.outputs.clear();
+                        ent.scratch.clear();
+                        ent.warmups = 0;
+                    }
+                    return Err(e);
+                }
                 let mut exec: *mut c_void = std::ptr::null_mut();
-                check(
+                if let Err(e) = check(
                     unsafe { ffi::lk_cuda_graph_instantiate(graph, &mut exec) },
                     "graph_instantiate",
-                )?;
-                let owner = *self.owner.lock().unwrap();
-                check(unsafe { ffi::lk_cuda_graph_launch(exec) }, "graph_launch")?;
-                self.graphs
-                    .lock()
-                    .unwrap()
-                    .insert(owner, Graph { exec, graph });
-                self.set_mode(Mode::Idle);
+                ) {
+                    unsafe { ffi::lk_cuda_graph_destroy(graph, std::ptr::null_mut()) };
+                    drop(scratch);
+                    if let Some(ent) = self.entries.lock().unwrap().get_mut(&key) {
+                        ent.outputs.clear();
+                        ent.scratch.clear();
+                        ent.warmups = 0;
+                    }
+                    return Err(e);
+                }
+                if let Err(e) = check(unsafe { ffi::lk_cuda_graph_launch(exec) }, "graph_launch") {
+                    unsafe { ffi::lk_cuda_graph_destroy(graph, exec) };
+                    drop(scratch);
+                    if let Some(ent) = self.entries.lock().unwrap().get_mut(&key) {
+                        ent.outputs.clear();
+                        ent.scratch.clear();
+                        ent.warmups = 0;
+                    }
+                    return Err(e);
+                }
+                let start_epoch = self.capture_start_epoch.load(Ordering::Acquire);
+                let now_epoch = crate::pool_drain_epoch();
+                if now_epoch != start_epoch {
+                    unsafe { ffi::lk_cuda_graph_destroy(graph, exec) };
+                    drop(scratch);
+                    if let Some(ent) = self.entries.lock().unwrap().get_mut(&key) {
+                        ent.graph = None;
+                        ent.outputs.clear();
+                        ent.scratch.clear();
+                        ent.warmups = 0;
+                    }
+                    return Ok(());
+                }
+                if let Some(e) = self.entries.lock().unwrap().get_mut(&key) {
+                    e.graph = Some(Graph { exec, graph });
+                    e.scratch = scratch;
+                    e.capture_epoch = now_epoch;
+                }
                 Ok(())
             }
         }
     }
 
-    /// Drop the graph of a finished request (its state buffers are gone).
+    /// True when at least one captured/warming graph entry belongs to `owner`.
+    pub fn has_owner(&self, owner: u64) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .keys()
+            .any(|&(o, _, _)| o == owner)
+    }
+
+    /// True when `(owner, tag, n_tokens)` currently has a warming or captured entry.
+    pub fn has_key(&self, owner: u64, tag: u32, n_tokens: usize) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .contains_key(&(owner, tag, n_tokens))
+    }
+
+    #[cfg(test)]
+    pub fn owner_entry_count(&self, owner: u64) -> usize {
+        self.entries
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|&&(o, _, _)| o == owner)
+            .count()
+    }
+
+    /// Drop all graphs of a finished request (its state buffers are gone).
     pub fn forget(&self, owner: u64) {
-        self.graphs.lock().unwrap().remove(&owner);
+        self.entries
+            .lock()
+            .unwrap()
+            .retain(|&(o, _, _), _| o != owner);
     }
 
     pub fn disable(&self) {
         self.set_mode(Mode::Idle);
+    }
+
+    /// Abort any active capture/warmup/replay cleanly back to `Mode::Idle` on error
+    /// so a failed graph scope can never poison subsequent steps.
+    pub fn abort_to_idle(&self) {
+        let key = *self.active_key.lock().unwrap();
+        match self.mode() {
+            Mode::Capturing => {
+                self.set_mode(Mode::Idle);
+                let mut graph: *mut c_void = std::ptr::null_mut();
+                let rc = unsafe { ffi::lk_cuda_stream_end_capture(&mut graph) };
+                let scratch = crate::pool_capture_end();
+                if rc == 0 && !graph.is_null() {
+                    unsafe { ffi::lk_cuda_graph_destroy(graph, std::ptr::null_mut()) };
+                }
+                drop(scratch);
+                if let Some(ent) = self.entries.lock().unwrap().get_mut(&key) {
+                    ent.outputs.clear();
+                    ent.scratch.clear();
+                    ent.warmups = 0;
+                }
+            }
+            Mode::Warming => {
+                self.set_mode(Mode::Idle);
+                if let Some(ent) = self.entries.lock().unwrap().get_mut(&key) {
+                    ent.outputs.clear();
+                    ent.sites.clear();
+                    ent.warmups = 0;
+                }
+            }
+            Mode::Replaying => {
+                self.set_mode(Mode::Idle);
+            }
+            Mode::Idle => {}
+        }
     }
 }

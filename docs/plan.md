@@ -307,10 +307,10 @@ impl HighThroughputEngine {
 | :-- | :-- | :-- |
 | 1 | 対象リポジトリの領域別解読と IR 抽出 | **完了** — `docs/ir/01〜04` (コードコピーなし) |
 | 2 | 共通ベース + 数値検証ハーネス (純 Rust CPU FP32 参照) | **完了** — `engine-core` / `backend-cpu` / `verify`、f64 参照 4.6e-6、llama.cpp オラクルと argmax 全一致 |
-| 3 | 計算カーネルの段階的実装 | **完了相当** — CUDA (decode GEMV・タイル GEMM・paged/MLA attention・Qwen4 & Hy4 の層・CUDA Graph)、C/AVX2 GEMV。AVX-512 / NEON・SME は未対応 |
-| 4 | 2系統エンジン + 高度機能 + サービング層 | **ほぼ完了** — Engine A/B、Chunked Prefill、Radix、RECOMPUTE、`KVConnector`、OpenAI/Anthropic 互換 API。未: FlashAttention タイル、placeholder 先読み、HiCache、MoE の SSD オフロード |
+| 3 | 計算カーネルの段階的実装 | **完了相当** — CUDA (decode GEMV・タイル GEMM・paged/MLA/QSA attention・grouped-64 int8 KV・Qwen4 & Hy4 の層・CUDA Graph)、C/AVX2 GEMV。AVX-512 / NEON・SME は未対応 |
+| 4 | 2系統エンジン + 高度機能 + サービング層 | **ほぼ完了** — Engine A/B、Chunked Prefill、Radix、RECOMPUTE、`KVConnector`、DFly2 & Qwen4 in-file `blk.40` MTP (リカレント状態ロールバック付き)、OpenAI/Anthropic 互換 API。未: FlashAttention タイル、placeholder 先読み、HiCache、MoE の SSD オフロード |
 | 5 | 自己改善ループ | **稼働** — `tools/self-improve/self_improve.py` (profile → generate → gate → commit/revert) |
-| 追加 | 実モデル対応 | Qwen4-35B-A3B (Unsloth GGUF) が CPU / CUDA で動作、Hy4-flash は Basalt `.basalt` パックで継続バッチング動作 ([docs/models.md](models.md)、[docs/hy4-flash.md](hy4-flash.md)) |
+| 追加 | 実モデル対応 | Qwen4-35B-A3B (Unsloth GGUF) が CPU / CUDA (262k + int8 KV + QSA + in-file MTP 最大 282.8 tok/s) で動作、Hy4-flash は Basalt `.basalt` パックで CUDA 262k + int8 MLA KV (53.62 tok/s) + 継続バッチング動作 ([docs/models.md](models.md)、[docs/hy4-flash.md](hy4-flash.md)) |
 
 残作業の優先度順は [AGENTS.md](../AGENTS.md) §11 と [docs/review/REVIEW.md](review/REVIEW.md) §5。
 
@@ -339,4 +339,4 @@ impl HighThroughputEngine {
 | 4 | 無検閲 GGUF | [orcarouter/Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/orcarouter/Qwen4-35B-A3B-abliterated-GGUF) | GGUF | 派生。ロード・生成の互換性のみ検証 |
 | 4 | 無検閲 GGUF | [huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF) | GGUF | 同上 |
 
-**進捗 (2026-12-15)**: ③ Unsloth GGUF は解消済みで、QSA indexer (dense フォールバック、選択予算超は拒否)・PLE 3D conv (ローダーで正規化)・tiled V 順を実装し、実 Qwen4-35B-A3B が CPU / CUDA で動作します (`docs/models.md` §7、`docs/review/REVIEW.md` 追記)。未対応は ① 公式 Safetensors (BF16 / FP8) のローダと ② NVFP4 + DFlash2 の直接ロード — 第 1 関門は公式 BF16 を GGUF 化して llama.cpp オラクルと一致させ、実重みの数値参照を確定させることです。
+**進捗 (2026-12-15)**: ③ Unsloth GGUF は完全対応済みで、QSA top-k indexer (262,144 コンテキスト + INT8 プール)・grouped-64 int8 KV・PLE 3D conv・tiled V 順・in-file `blk.40` MTP (DeltaNet/conv ロールバック込み) を実装し、実 Qwen4-35B-A3B が CPU / CUDA (最大 282.8 tok/s @ 262k int8 KV) で動作します (`docs/models.md` §7、`docs/perf.md` §2)。未対応は ① 公式 Safetensors (BF16 / FP8) のローダと ② NVFP4 + 外部 DFlash2 の直接ロード — 第 1 関門は公式 BF16 を GGUF 化して llama.cpp オラクルと一致させ、実重みの数値参照を確定させることです。
