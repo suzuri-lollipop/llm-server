@@ -163,7 +163,8 @@ cargo test -p verify --test qwen4_bisect -- --ignored --nocapture
 | `LK_NO_SWA_RING` / `LK_SWA_SNAPSHOTS` | SWA リング KV 無効化 / Prefix Cache 再利用用の SWA テールスナップショット保持上限 (既定 16) |
 | `LK_NO_BF16_ROUTER` / `LK_GPU_EMBD` | exact-BF16 ルーター圧縮を無効化 / `token_embd`・`model.embed_tokens` を GPU 常駐に |
 | `LK_HY4_NO_DOORBELL` | GPU→CPU ルーティング待機を mapped pinned doorbell から `cudaEventSynchronize` へ戻す |
-| `LK_NO_DECODE_PCIE_SPLIT` / `LK_DECODE_PCIE_SHARE` | decode 時 CPU+PCIe ハイブリッド miss 分散を無効化 (`--no-decode-pcie-split`) / 分散比率の手動上書き |
+| `LK_NO_DECODE_PCIE_SPLIT` / `LK_DECODE_PCIE_SHARE` / `LK_UNPINNED_PEER_SPLIT` | decode 時 CPU+PCIe ハイブリッド miss 分散を無効化 (`--no-decode-pcie-split`) / 分散比率の手動上書き / 未 pin 環境での GPU1 単独オフロードを有効化 (opt-in、既定 off) |
+| `LK_DFLY_GRAPH` / `LK_NO_DFLY_GRAPH` | DFly2 区分 CUDA Graph の有効化 (opt-in、既定 off、1 エントリ上限＋大 prefill 時に自動退避) / 無効化 |
 | `LK_NO_SUFFIX_DRAFT` / `LK_HOST_SAMPLE` | 3-gram `SuffixDrafter` を無効化 (`--no-suffix-draft`) / GPU バッチサンプラを CPU 参照へ切替 |
 | `LK_RPW` / `LK_WARPS` | GEMV の rows-per-warp / warp 数の手動指定 |
 | `LK_CPU_THREADS` | CPU エキスパートティアのスレッド上限 |

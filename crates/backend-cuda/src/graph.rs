@@ -11,10 +11,14 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::{check, ffi, DeviceBuffer, EngineError, Result};
+
+/// Reserved `GraphState` owner id for piecewise DFly2 drafter graphs.
+/// Capped to at most 1 live entry at a time and evicted automatically on large prefill.
+pub const DFLY_GRAPH_OWNER: u64 = u64::MAX - 1;
 
 /// Pinned host memory owned by a site.
 pub struct PinnedBuffer {
@@ -175,6 +179,8 @@ pub struct GraphState {
     site_idx: AtomicUsize,
     /// Next output index for the replay in progress.
     out_idx: std::sync::atomic::AtomicUsize,
+    /// `pool_drain_epoch()` recorded immediately before `begin_capture`.
+    capture_start_epoch: AtomicU64,
     /// Idle-mode pinned staging arena.
     arena: Mutex<Arena>,
 }
@@ -188,6 +194,7 @@ impl GraphState {
             warm_start_live: Mutex::new(HashMap::new()),
             site_idx: AtomicUsize::new(0),
             out_idx: std::sync::atomic::AtomicUsize::new(0),
+            capture_start_epoch: AtomicU64::new(0),
             arena: Mutex::new(Arena::default()),
         }
     }
@@ -238,6 +245,10 @@ impl GraphState {
         let needed_pool = {
             let epoch = crate::pool_drain_epoch();
             let mut entries = self.entries.lock().unwrap();
+            if owner == DFLY_GRAPH_OWNER {
+                entries
+                    .retain(|&(o, t, n), _| o != DFLY_GRAPH_OWNER || (t == tag && n == n_tokens));
+            }
             let any_live_graph = entries
                 .values()
                 .any(|e| e.graph.is_some() && e.capture_epoch == epoch);
@@ -284,6 +295,8 @@ impl GraphState {
         // no allocation may happen under capture: fill the pool first
         crate::flush_pending_cpu_moe();
         crate::pool_top_up_for(&needed_pool)?;
+        self.capture_start_epoch
+            .store(crate::pool_drain_epoch(), Ordering::Release);
         crate::pool_capture_begin();
         if let Err(e) = check(
             unsafe { ffi::lk_cuda_stream_begin_capture() },
@@ -590,11 +603,27 @@ impl GraphState {
             }
             Mode::Idle => Ok(()),
             Mode::Replaying => {
+                let now_epoch = crate::pool_drain_epoch();
                 let exec = {
-                    let entries = self.entries.lock().unwrap();
-                    entries
-                        .get(&key)
-                        .and_then(|e| e.graph.as_ref())
+                    let mut entries = self.entries.lock().unwrap();
+                    let Some(e) = entries.get_mut(&key) else {
+                        self.set_mode(Mode::Idle);
+                        return Err(EngineError::Backend("graph vanished".into()));
+                    };
+                    if e.capture_epoch != now_epoch {
+                        e.graph = None;
+                        e.sites.clear();
+                        e.outputs.clear();
+                        e.scratch.clear();
+                        e.needed_pool.clear();
+                        e.warmups = 0;
+                        self.set_mode(Mode::Idle);
+                        return Err(EngineError::Backend(
+                            "CUDA graph invalidated mid-replay by scratch reallocation".into(),
+                        ));
+                    }
+                    e.graph
+                        .as_ref()
                         .map(|g| g.exec)
                         .ok_or_else(|| EngineError::Backend("graph vanished".into()))?
                 };
@@ -640,10 +669,23 @@ impl GraphState {
                     }
                     return Err(e);
                 }
+                let start_epoch = self.capture_start_epoch.load(Ordering::Acquire);
+                let now_epoch = crate::pool_drain_epoch();
+                if now_epoch != start_epoch {
+                    unsafe { ffi::lk_cuda_graph_destroy(graph, exec) };
+                    drop(scratch);
+                    if let Some(ent) = self.entries.lock().unwrap().get_mut(&key) {
+                        ent.graph = None;
+                        ent.outputs.clear();
+                        ent.scratch.clear();
+                        ent.warmups = 0;
+                    }
+                    return Ok(());
+                }
                 if let Some(e) = self.entries.lock().unwrap().get_mut(&key) {
                     e.graph = Some(Graph { exec, graph });
                     e.scratch = scratch;
-                    e.capture_epoch = crate::pool_drain_epoch();
+                    e.capture_epoch = now_epoch;
                 }
                 Ok(())
             }
@@ -659,6 +701,24 @@ impl GraphState {
             .any(|&(o, _, _)| o == owner)
     }
 
+    /// True when `(owner, tag, n_tokens)` currently has a warming or captured entry.
+    pub fn has_key(&self, owner: u64, tag: u32, n_tokens: usize) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .contains_key(&(owner, tag, n_tokens))
+    }
+
+    #[cfg(test)]
+    pub fn owner_entry_count(&self, owner: u64) -> usize {
+        self.entries
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|&&(o, _, _)| o == owner)
+            .count()
+    }
+
     /// Drop all graphs of a finished request (its state buffers are gone).
     pub fn forget(&self, owner: u64) {
         self.entries
@@ -669,5 +729,40 @@ impl GraphState {
 
     pub fn disable(&self) {
         self.set_mode(Mode::Idle);
+    }
+
+    /// Abort any active capture/warmup/replay cleanly back to `Mode::Idle` on error
+    /// so a failed graph scope can never poison subsequent steps.
+    pub fn abort_to_idle(&self) {
+        let key = *self.active_key.lock().unwrap();
+        match self.mode() {
+            Mode::Capturing => {
+                self.set_mode(Mode::Idle);
+                let mut graph: *mut c_void = std::ptr::null_mut();
+                let rc = unsafe { ffi::lk_cuda_stream_end_capture(&mut graph) };
+                let scratch = crate::pool_capture_end();
+                if rc == 0 && !graph.is_null() {
+                    unsafe { ffi::lk_cuda_graph_destroy(graph, std::ptr::null_mut()) };
+                }
+                drop(scratch);
+                if let Some(ent) = self.entries.lock().unwrap().get_mut(&key) {
+                    ent.outputs.clear();
+                    ent.scratch.clear();
+                    ent.warmups = 0;
+                }
+            }
+            Mode::Warming => {
+                self.set_mode(Mode::Idle);
+                if let Some(ent) = self.entries.lock().unwrap().get_mut(&key) {
+                    ent.outputs.clear();
+                    ent.sites.clear();
+                    ent.warmups = 0;
+                }
+            }
+            Mode::Replaying => {
+                self.set_mode(Mode::Idle);
+            }
+            Mode::Idle => {}
+        }
     }
 }

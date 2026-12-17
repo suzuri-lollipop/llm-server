@@ -11,8 +11,9 @@ use engine_core::{
 
 use crate::file::{GgufFile, GgufValue};
 
-/// Read the `qwen4exp` hyper-parameters.
-fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> {
+/// Read the `qwen4exp` hyper-parameters across all GGUF shards.
+fn read_qwen4_config(shards: &[GgufFile], num_layers: usize) -> Result<Qwen4Config> {
+    let file = &shards[0];
     let ak = |name: &str| file.arch_key(name);
     let u = |name: &str| -> Result<usize> {
         ak(name)
@@ -83,9 +84,9 @@ fn read_qwen4_config(file: &GgufFile, num_layers: usize) -> Result<Qwen4Config> 
     let nextn = ak("nextn_predict_layers")
         .and_then(GgufValue::as_u64)
         .unwrap_or(0) as usize;
-    let n_all = file
-        .tensors
+    let n_all = shards
         .iter()
+        .flat_map(|s| &s.tensors)
         .filter(|t| t.name.starts_with("blk."))
         .filter_map(|t| t.name[4..].split('.').next())
         .filter_map(|d| d.parse::<usize>().ok())
@@ -359,8 +360,16 @@ pub struct GgufModelInfo {
     pub num_expert_tensors_split: usize,
 }
 
-/// Read the model hyper-parameters of a GGUF file.
+/// Read the model hyper-parameters of a single GGUF file.
 pub fn read_model_config(file: &GgufFile) -> Result<ModelConfig> {
+    read_model_config_shards(std::slice::from_ref(file))
+}
+
+/// Read the model hyper-parameters across all shards of a (possibly split) GGUF.
+pub fn read_model_config_shards(shards: &[GgufFile]) -> Result<ModelConfig> {
+    let file = shards
+        .first()
+        .ok_or_else(|| EngineError::Format("empty GGUF shard list".into()))?;
     let arch = file
         .arch()
         .ok_or_else(|| EngineError::Format("missing general.architecture".into()))?
@@ -432,11 +441,13 @@ pub fn read_model_config(file: &GgufFile) -> Result<ModelConfig> {
     // Qwen4 (`qwen4exp`): hyper-connections, hybrid linear/full attention,
     // PLE n-gram embeddings, optional in-file MTP block.
     let qwen4 = if arch == "qwen4exp" {
-        Some(read_qwen4_config(file, num_layers)?)
+        Some(read_qwen4_config(shards, num_layers)?)
     } else {
         None
     };
-    let has_output = file.tensor("output").is_some();
+    let has_output = shards
+        .iter()
+        .any(|s| s.tensor("output.weight").is_some() || s.tensor("output").is_some());
     // HF `norm_topk_prob`: false for Qwen2-MoE, true for the rest; an explicit
     // `{arch}.expert_weights_norm` key wins when present.
     let normalize_expert_weights = ak("expert_weights_norm")
@@ -678,10 +689,10 @@ impl GgufLoader {
     pub fn inspect(&self) -> Result<GgufModelInfo> {
         let shards = crate::file::open_shards(&self.path)?;
         let file = &shards[0];
-        let model = read_model_config(file)?;
+        let model = read_model_config_shards(&shards)?;
         let arch = model.architecture.clone();
         if arch == crate::hy4::ARCH {
-            return inspect_hy4(file);
+            return inspect_hy4(&self.path, &shards);
         }
         let scheduler = default_scheduler_config(&model);
         let mut config = EngineConfig::new(model, scheduler);
@@ -832,31 +843,34 @@ fn _weight_data_shape(w: &WeightData) -> Vec<usize> {
     w.shape.clone()
 }
 
-/// `inspect` for a `hy_v4_flash` file: the configuration and the weight
-/// names (every tensor maps 1:1 or per head / per expert).
-fn inspect_hy4(file: &GgufFile) -> Result<GgufModelInfo> {
+/// `inspect` for a `hy_v4_flash` file (single or multi-shard): the configuration
+/// and the weight names across all shards.
+fn inspect_hy4(passed_path: &Path, shards: &[GgufFile]) -> Result<GgufModelInfo> {
+    let file = &shards[0];
     let config = crate::hy4::read_config(file)?;
     let tokenizer = read_tokenizer_meta(file);
     let mut weights = HashMap::new();
     let mut split = 0usize;
-    for t in &file.tensors {
-        let qt = t.quant_type().ok_or_else(|| {
-            EngineError::Format(format!(
-                "{}: unsupported tensor type {}",
-                t.name,
-                t.ggml_type.name()
-            ))
-        })?;
-        for (name, _) in crate::hy4::weight_names(t, &config.model)? {
-            weights.insert(name, (t.name.clone(), qt));
-        }
-        if t.name.ends_with("_exps.weight") {
-            split += 1;
+    for shard in shards {
+        for t in &shard.tensors {
+            let qt = t.quant_type().ok_or_else(|| {
+                EngineError::Format(format!(
+                    "{}: unsupported tensor type {}",
+                    t.name,
+                    t.ggml_type.name()
+                ))
+            })?;
+            for (name, _) in crate::hy4::weight_names(t, &config.model)? {
+                weights.insert(name, (t.name.clone(), qt));
+            }
+            if t.name.ends_with("_exps.weight") {
+                split += 1;
+            }
         }
     }
     Ok(GgufModelInfo {
-        path: file.path.clone(),
-        shard_paths: vec![file.path.clone()],
+        path: passed_path.to_path_buf(),
+        shard_paths: shards.iter().map(|s| s.path.clone()).collect(),
         arch: crate::hy4::ARCH.to_string(),
         config,
         tokenizer,

@@ -198,6 +198,7 @@ fn run_qwen4_spec_rollback_check(
             backend: backend.as_ref(),
             seq_ids: &seq_ids,
             history: &history,
+            logit_rows: None,
         };
         if let Some(tag) = graph_tag {
             backend.begin_step_tagged(req_id, tag, ids);

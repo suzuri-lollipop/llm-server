@@ -160,6 +160,12 @@ impl LowLatencyEngine {
             )?;
         }
         self.cache.reset(&mut self.pool);
+        if models::model_is_recurrent(model.as_ref()) {
+            self.spec_ngram = 0;
+        } else if self.spec_ngram == 0 {
+            self.spec_ngram = 3;
+        }
+        self.last_logits = None;
         self.model = model;
         Ok(())
     }
@@ -199,8 +205,8 @@ impl LowLatencyEngine {
     /// Release the KV of a finished sequence and cache its full blocks.
     pub fn finish_sequence(&mut self, req: &SequenceRequest, state: &mut SequenceState) {
         let bs = self.config.scheduler.block_size;
-        let full = req.num_computed_tokens / bs;
         let tokens = Self::full_tokens(req);
+        let full = req.num_computed_tokens.min(tokens.len()) / bs;
         let skip_prefix = models::model_is_recurrent(self.model.as_ref())
             || models::model_has_swa_layers(self.model.as_ref());
         if !skip_prefix && full > 0 && state.blocks.len() >= full {
@@ -244,6 +250,7 @@ impl LowLatencyEngine {
             backend: self.backend.as_ref(),
             seq_ids,
             history,
+            logit_rows: None,
         }
     }
 
@@ -267,6 +274,11 @@ impl LowLatencyEngine {
         req: &mut SequenceRequest,
         state: &mut SequenceState,
     ) -> Result<u32> {
+        if req.prompt_tokens.is_empty() {
+            return Err(engine_core::EngineError::InvalidArgument(
+                "step_single: empty prompt".into(),
+            ));
+        }
         let bs = self.config.scheduler.block_size;
         let (input_ids, positions): (Vec<u32>, Vec<u32>) = if !req.is_decoding() {
             let start = req.num_computed_tokens;
@@ -308,7 +320,14 @@ impl LowLatencyEngine {
         let logits = self.model.forward(&input_ids, &positions, &ctx)?;
         self.last_logits = Some(logits.clone());
         self.backend.end_step()?;
-        let params = [req.sampling.clone()];
+        let mut sp = req.sampling.clone();
+        if !sp.is_greedy() && sp.top_k != 1 {
+            if let Some(seed) = sp.seed {
+                let emit_pos = *positions.last().unwrap_or(&0) as u64;
+                sp.seed = Some(crate::high_throughput::mix_seed(seed, emit_pos));
+            }
+        }
+        let params = [sp];
         let tokens = self.backend.sample_next_tokens(&logits, 1, &params)?;
         let next = tokens[0];
         req.num_computed_tokens += n;
@@ -321,10 +340,10 @@ impl LowLatencyEngine {
         self.stats.steps += 1;
         if req.is_decoding() {
             // publish full blocks while running (multi-turn sharing)
-            let full = req.num_computed_tokens / bs;
+            let mut tokens = req.prompt_tokens.clone();
+            tokens.extend_from_slice(&req.generated_tokens);
+            let full = req.num_computed_tokens.min(tokens.len()) / bs;
             if full > state.num_cached_tokens / bs && state.blocks.len() >= full {
-                let mut tokens = req.prompt_tokens.clone();
-                tokens.extend_from_slice(&req.generated_tokens);
                 self.cache.insert(
                     &tokens[..full * bs],
                     &state.blocks.blocks[..full],
@@ -362,40 +381,79 @@ impl LowLatencyEngine {
         mut on_token: impl FnMut(u32, &SequenceRequest),
     ) -> Result<StopReason> {
         let eos = self.eos_token_id;
-        let max_new = req.max_generate_tokens(self.config.scheduler.context_len);
+        let ctx_len = self.config.scheduler.context_len;
+        if req.num_tokens() >= ctx_len {
+            req.finish(StopReason::Length);
+            return Ok(StopReason::Length);
+        }
+        let ctx_room = ctx_len - req.num_tokens();
+        let max_new = if req.sampling.max_tokens == 0 {
+            ctx_room
+        } else {
+            ctx_room.min(
+                req.sampling
+                    .max_tokens
+                    .saturating_sub(req.generated_tokens.len()),
+            )
+        };
+        if max_new == 0 {
+            req.finish(StopReason::Length);
+            return Ok(StopReason::Length);
+        }
+        let pool_cap = self.pool.num_blocks() * self.config.scheduler.block_size;
         let mut generated = 0usize;
         loop {
-            let token = if self.spec_ngram > 0 && req.is_decoding() {
-                let drafts = self.propose_drafts(req, self.spec_max_drafts);
+            let allow_ngram = (req.sampling.is_greedy() || req.sampling.top_k == 1)
+                && self.spec_ngram > 0
+                && req.is_decoding();
+            let token = if allow_ngram {
+                let p0 = req.num_computed_tokens;
+                let draft_cap = self
+                    .spec_max_drafts
+                    .min(ctx_len.saturating_sub(p0 + 1))
+                    .min(pool_cap.saturating_sub(p0 + 1))
+                    .min(max_new.saturating_sub(generated + 1));
+                let drafts = if draft_cap > 0 {
+                    self.propose_drafts(req, draft_cap)
+                } else {
+                    Vec::new()
+                };
                 if drafts.is_empty() {
                     self.step_single(req, state)?
                 } else {
                     let (accepted, bonus) = self.step_single_speculative(req, state, &drafts)?;
                     self.stats.draft_tokens += drafts.len() as u64;
                     self.stats.accepted_draft_tokens += accepted as u64;
-                    // Speculative decoding must match greedy exactly: stop at the
-                    // first accepted EOS draft (or max_tokens), discarding the
-                    // remaining drafts and the bonus token.
-                    let stop_at = drafts[..accepted]
-                        .iter()
-                        .position(|&t| Some(t) == eos && !req.sampling.ignore_eos)
-                        .or_else(|| {
-                            if max_new > 0 && generated + accepted >= max_new {
-                                Some(max_new - generated)
-                            } else {
-                                None
-                            }
-                        });
-                    if let Some(p) = stop_at {
-                        // generated_tokens currently ends with drafts[..accepted] + bonus;
-                        // keep only drafts[..=p].
-                        let drop = (accepted - p) + 1;
+                    // Speculative decoding must match greedy exactly: evaluate
+                    // stopping uniformly over `drafts[..accepted]` + `bonus`.
+                    let eos_stop = (0..=accepted).find(|&k| {
+                        let t = if k < accepted { drafts[k] } else { bonus };
+                        Some(t) == eos && !req.sampling.ignore_eos
+                    });
+                    let len_stop =
+                        (generated + accepted + 1 >= max_new).then_some(max_new - generated - 1);
+                    let stop_k = match (eos_stop, len_stop) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
+                    if let Some(k) = stop_k {
+                        let drop_cnt = accepted - k;
                         req.generated_tokens
-                            .truncate(req.generated_tokens.len() - drop);
-                        for t in &drafts[..=p] {
-                            on_token(*t, req);
+                            .truncate(req.generated_tokens.len() - drop_cnt);
+                        req.num_computed_tokens -= drop_cnt;
+                        for t in drafts
+                            .iter()
+                            .copied()
+                            .take(accepted)
+                            .chain(std::iter::once(bonus))
+                            .take(k + 1)
+                        {
+                            on_token(t, req);
                         }
-                        let reason = if Some(drafts[p]) == eos && !req.sampling.ignore_eos {
+                        let last_t = if k < accepted { drafts[k] } else { bonus };
+                        let reason = if Some(last_t) == eos && !req.sampling.ignore_eos {
                             StopReason::EosToken
                         } else {
                             StopReason::Length
@@ -418,11 +476,7 @@ impl LowLatencyEngine {
                 req.finish(StopReason::EosToken);
                 return Ok(StopReason::EosToken);
             }
-            if max_new > 0 && generated >= max_new {
-                req.finish(StopReason::Length);
-                return Ok(StopReason::Length);
-            }
-            if req.num_tokens() >= self.config.scheduler.context_len {
+            if generated >= max_new || req.num_tokens() >= ctx_len {
                 req.finish(StopReason::Length);
                 return Ok(StopReason::Length);
             }

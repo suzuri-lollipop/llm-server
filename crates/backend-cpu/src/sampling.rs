@@ -21,6 +21,9 @@ pub fn argmax(row: &[f32]) -> u32 {
 /// Exact order: `top_k` (if > 0) -> temperature scaling -> `top_p` nucleus
 /// truncation (if < 1.0) -> multinomial draw.
 pub fn sample(row: &[f32], params: &SamplingParams, rng: &mut SmallRng) -> u32 {
+    if row.is_empty() {
+        return 0;
+    }
     if params.is_greedy() || params.top_k == 1 {
         return argmax(row);
     }
@@ -29,19 +32,26 @@ pub fn sample(row: &[f32], params: &SamplingParams, rng: &mut SmallRng) -> u32 {
 
     // Fast path: pure temperature + top_p without sorting the entire vocab.
     if params.top_k == 0 && params.top_p < 1.0 && row.len() > 2048 {
-        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let max = row
+            .iter()
+            .copied()
+            .filter(|v| v.is_finite())
+            .fold(f32::NEG_INFINITY, f32::max);
         if !max.is_finite() {
             return 0;
         }
         let mut total_mass = 0.0f64;
         for &v in row {
+            if !v.is_finite() {
+                continue;
+            }
             let dz = (max - v) * inv_t;
             if dz < 80.0 {
                 total_mass += (-dz).exp() as f64;
             }
         }
-        if total_mass <= 0.0 {
-            return argmax(row);
+        if !total_mass.is_finite() || total_mass <= 0.0 {
+            return 0;
         }
         // Any token with p_i >= 1/2048: by pigeonhole, at most 2048 tokens qualify.
         // If their mass already covers `top_p`, sorting only them is 100% exact.
@@ -49,6 +59,9 @@ pub fn sample(row: &[f32], params: &SamplingParams, rng: &mut SmallRng) -> u32 {
         let mut cands: Vec<(usize, f32, f32)> = Vec::with_capacity(256);
         let mut kept_mass = 0.0f64;
         for (i, &v) in row.iter().enumerate() {
+            if !v.is_finite() {
+                continue;
+            }
             let dz = (max - v) * inv_t;
             if dz < 80.0 {
                 let w = (-dz).exp();
@@ -81,7 +94,15 @@ pub fn sample(row: &[f32], params: &SamplingParams, rng: &mut SmallRng) -> u32 {
         }
     }
 
-    let mut candidates: Vec<(usize, f32)> = row.iter().copied().enumerate().collect();
+    let mut candidates: Vec<(usize, f32)> = row
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|(_, v)| v.is_finite())
+        .collect();
+    if candidates.is_empty() {
+        return 0;
+    }
     if params.top_k > 0 && params.top_k < candidates.len() {
         // partial sort: keep the k largest
         candidates.select_nth_unstable_by(params.top_k - 1, |a, b| {
@@ -97,6 +118,9 @@ pub fn sample(row: &[f32], params: &SamplingParams, rng: &mut SmallRng) -> u32 {
             .map(|(_, v)| ((v - max) * inv_t).exp())
             .collect();
         let total: f64 = weights.iter().map(|&w| w as f64).sum();
+        if !total.is_finite() || total <= 0.0 {
+            return candidates[0].0 as u32;
+        }
         let mut cum = 0.0f64;
         let mut keep = candidates.len();
         for (i, &w) in weights.iter().enumerate() {
@@ -125,6 +149,9 @@ pub fn sample(row: &[f32], params: &SamplingParams, rng: &mut SmallRng) -> u32 {
         .map(|(_, v)| ((v - max) * inv_t).exp())
         .collect();
     let sum: f64 = weights.iter().map(|&w| w as f64).sum();
+    if !sum.is_finite() || sum <= 0.0 {
+        return candidates[0].0 as u32;
+    }
     let r = (rng.next_f32() as f64) * sum;
     let mut acc = 0.0f64;
     for (&(idx, _), &w) in candidates.iter().zip(&weights) {
@@ -199,5 +226,37 @@ mod tests {
             assert_eq!(x, sample(&row, &p, &mut b));
             assert!(x == 1 || x == 2);
         }
+    }
+
+    #[test]
+    fn non_finite_logits_do_not_panic_or_win() {
+        let p = SamplingParams {
+            temperature: 0.7,
+            top_k: 4,
+            top_p: 0.9,
+            ..SamplingParams::default()
+        };
+        let row = [f32::NAN, -1.0, f32::INFINITY, 2.5, f32::NEG_INFINITY];
+        for seed in 1..=20 {
+            let tok = sample(&row, &p, &mut SmallRng::new(seed));
+            assert!(tok == 1 || tok == 3, "unexpected non-finite winner: {tok}");
+        }
+        assert_eq!(sample(&[f32::NAN, f32::NAN], &p, &mut SmallRng::new(7)), 0);
+        assert_eq!(
+            sample(
+                &[f32::NEG_INFINITY, f32::NEG_INFINITY],
+                &p,
+                &mut SmallRng::new(7)
+            ),
+            0
+        );
+        assert_eq!(
+            sample(
+                &[f32::NAN, 1.0, 2.0],
+                &SamplingParams::default(),
+                &mut SmallRng::new(1)
+            ),
+            2
+        );
     }
 }

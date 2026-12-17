@@ -26,7 +26,7 @@ pub fn qwen4_factory(config: &EngineConfig, prefix: &str) -> Arc<dyn CausalLM> {
 /// True when the model keeps recurrent state (prefix caching must then start
 /// at position 0 and drafting must not skip state updates).
 pub fn model_is_recurrent(model: &dyn CausalLM) -> bool {
-    model.architecture() == "qwen4exp"
+    model.has_recurrent_state()
 }
 
 /// True when the model has any sliding-window attention layer (`layer_kv_window > 0`).
@@ -82,8 +82,11 @@ fn mlp(
     mlp_prefix: &str,
     profile: KernelDispatchProfile,
 ) -> Result<TensorHandle> {
-    let gate = be.linear(x, &format!("{mlp_prefix}.gate_proj"), profile)?;
-    let up = be.linear(x, &format!("{mlp_prefix}.up_proj"), profile)?;
+    let w_gate = format!("{mlp_prefix}.gate_proj");
+    let w_up = format!("{mlp_prefix}.up_proj");
+    let mut proj = be.linears(x, &[&w_gate, &w_up], profile)?;
+    let up = proj.pop().unwrap();
+    let gate = proj.pop().unwrap();
     let act = be.silu_mul(&gate, &up)?;
     be.linear(&act, &format!("{mlp_prefix}.down_proj"), profile)
 }
@@ -102,6 +105,19 @@ fn transformer_forward(
     let profile = ctx.profile;
     let (eps, theta, hd) = (cfg.rms_norm_eps, cfg.rope_theta, cfg.head_dim());
     let rope_type: RopeType = cfg.rope_type;
+    let default_rows: Vec<u32>;
+    let rows: &[u32] = match ctx.logit_rows {
+        Some(r) => r,
+        None => {
+            default_rows = (0..ctx.seq_lens.len())
+                .map(|s| (ctx.cu_seqlens_q[s + 1] - 1) as u32)
+                .collect();
+            &default_rows
+        }
+    };
+    let all_rows =
+        rows.len() == input_ids.len() && rows.iter().enumerate().all(|(i, &r)| r as usize == i);
+    let mut gathered_early = false;
     let mut h = embedding(be, input_ids, &format!("{prefix}.embed_tokens"))?;
     let qk_norm_layer0 = has_qk_norm(be, prefix, 0);
     for l in 0..cfg.num_layers {
@@ -109,9 +125,13 @@ fn transformer_forward(
         let attn_p = format!("{lp}.self_attn");
         let residual = h.clone();
         let normed = be.rmsnorm(&h, &format!("{lp}.input_layernorm"), eps)?;
-        let q = be.linear(&normed, &format!("{attn_p}.q_proj"), profile)?;
-        let k = be.linear(&normed, &format!("{attn_p}.k_proj"), profile)?;
-        let v = be.linear(&normed, &format!("{attn_p}.v_proj"), profile)?;
+        let wq = format!("{attn_p}.q_proj");
+        let wk = format!("{attn_p}.k_proj");
+        let wv = format!("{attn_p}.v_proj");
+        let mut qkv = be.linears(&normed, &[&wq, &wk, &wv], profile)?;
+        let v = qkv.pop().unwrap();
+        let k = qkv.pop().unwrap();
+        let q = qkv.pop().unwrap();
         let (q, k) = if qk_norm_layer0 && has_qk_norm(be, prefix, l) {
             (
                 be.rmsnorm_per_head(&q, &format!("{attn_p}.q_norm"), eps, hd)?,
@@ -127,6 +147,20 @@ fn transformer_forward(
         let attn = be.linear(&attn, &format!("{attn_p}.o_proj"), profile)?;
         h = be.add(&residual, &attn)?;
 
+        if l + 1 == cfg.num_layers {
+            if rows.is_empty() {
+                return Ok(TensorHandle::matrix(
+                    0,
+                    cfg.vocab_size,
+                    Arc::new(Vec::<f32>::new()),
+                ));
+            }
+            if !all_rows {
+                h = be.gather_rows(&h, rows)?;
+                gathered_early = true;
+            }
+        }
+
         let residual = h.clone();
         let normed = be.rmsnorm(&h, &format!("{lp}.post_attention_layernorm"), eps)?;
         let mlp_out = match moe {
@@ -135,12 +169,19 @@ fn transformer_forward(
         };
         h = be.add(&residual, &mlp_out)?;
     }
-    let h = be.rmsnorm(&h, &format!("{prefix}.norm"), eps)?;
-    // Only the last position of every sequence produces logits.
-    let rows: Vec<u32> = (0..ctx.seq_lens.len())
-        .map(|s| (ctx.cu_seqlens_q[s + 1] - 1) as u32)
-        .collect();
-    let last = be.gather_rows(&h, &rows)?;
+    if rows.is_empty() {
+        return Ok(TensorHandle::matrix(
+            0,
+            cfg.vocab_size,
+            Arc::new(Vec::<f32>::new()),
+        ));
+    }
+    let last = if all_rows || gathered_early {
+        h
+    } else {
+        be.gather_rows(&h, rows)?
+    };
+    let last = be.rmsnorm(&last, &format!("{prefix}.norm"), eps)?;
     be.lm_head(&last, profile)
 }
 
@@ -278,29 +319,44 @@ impl MoeForCausalLM {
         be: &dyn ComputeBackend,
         x: &TensorHandle,
         lp: &str,
-        layer: usize,
+        _layer: usize,
         profile: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
         let k = self.cfg.num_experts_per_tok;
         let router = be.linear(x, &format!("{lp}.mlp.gate"), profile)?;
-        let (ids, weights) = be.topk_softmax(&router, k, self.cfg.normalize_expert_weights)?;
-        if let Ok(mut usage) = self.last_usage.lock() {
-            if layer < usage.len() {
-                usage[layer] = ids.clone();
-            }
-        }
-        let mut out = be.moe(x, &format!("{lp}.mlp.experts"), &ids, &weights, profile)?;
         if self.cfg.shared_expert_intermediate_size > 0 {
-            let mut shared = mlp(be, x, &format!("{lp}.mlp.shared_expert"), profile)?;
-            // Qwen2-MoE: shared expert is gated by sigmoid(shared_expert_gate(x))
             let gate_prefix = format!("{lp}.mlp.shared_expert_gate");
             if be.has_weight(&gate_prefix) {
-                let g = be.sigmoid(&be.linear(x, &gate_prefix, profile)?)?;
-                shared = be.mul_rows(&shared, &g)?;
+                return be.moe_with_shared(
+                    x,
+                    &router,
+                    &format!("{lp}.mlp.experts"),
+                    k,
+                    self.cfg.normalize_expert_weights,
+                    &format!("{lp}.mlp.shared_expert"),
+                    &gate_prefix,
+                    profile,
+                );
             }
-            out = be.add(&out, &shared)?;
+            let out = be.moe_routed(
+                x,
+                &router,
+                &format!("{lp}.mlp.experts"),
+                k,
+                self.cfg.normalize_expert_weights,
+                profile,
+            )?;
+            let shared = mlp(be, x, &format!("{lp}.mlp.shared_expert"), profile)?;
+            return be.add(&out, &shared);
         }
-        Ok(out)
+        be.moe_routed(
+            x,
+            &router,
+            &format!("{lp}.mlp.experts"),
+            k,
+            self.cfg.normalize_expert_weights,
+            profile,
+        )
     }
 }
 

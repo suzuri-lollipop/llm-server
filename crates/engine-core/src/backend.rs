@@ -129,6 +129,10 @@ pub struct ForwardContext<'a> {
     pub seq_ids: &'a [u64],
     /// Tokens of every sequence that precede this batch (for n-gram lookups).
     pub history: &'a [Vec<u32>],
+    /// Optional explicit emitting row indices in `0..T` (`None` = default last
+    /// token of every sequence; `Some(&[])` = non-emitting prefill chunk that
+    /// may skip final-layer FFN / norm / `lm_head`).
+    pub logit_rows: Option<&'a [u32]>,
 }
 
 impl<'a> ForwardContext<'a> {
@@ -149,6 +153,7 @@ impl<'a> ForwardContext<'a> {
             backend,
             seq_ids: &[],
             history: &[],
+            logit_rows: None,
         }
     }
 
@@ -733,6 +738,37 @@ pub trait ComputeBackend: Send + Sync {
         Ok(None)
     }
 
+    /// Fused Hy4-flash final output hyper-connection + RMSNorm (collapses 10 ops
+    /// into 2 kernels when supported; `Ok(None)` falls back to generic ops).
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_output_hc_norm(
+        &self,
+        _x: &TensorHandle,
+        _fn_prefix: &str,
+        _base_pre: &str,
+        _norm_weight: &str,
+        _s_pre: f32,
+        _hc: usize,
+        _hc_eps: f32,
+        _rms_eps: f32,
+    ) -> Result<Option<TensorHandle>> {
+        Ok(None)
+    }
+
+    /// Fused Hy4-flash Engram tail application:
+    /// `out[t, s*n + c] = x[t, s*n + c] + valid[t] * signal[t, c] * (gate[t, s] + hc_scale[s*n + c])`.
+    fn hy4_engram_apply(
+        &self,
+        _x: &TensorHandle,
+        _signal: &TensorHandle,
+        _gate: &TensorHandle,
+        _hc_scale_prefix: &str,
+        _valid: Option<&TensorHandle>,
+        _hc: usize,
+    ) -> Result<Option<TensorHandle>> {
+        Ok(None)
+    }
+
     /// Fused Hy4-flash post-block op:
     /// `out[t, g, :] = x[t, g, :] + rmsnorm(a + b_opt, norm_weight, eps) * post[t, g]`.
     #[allow(clippy::too_many_arguments)]
@@ -1191,6 +1227,63 @@ pub trait ComputeBackend: Send + Sync {
             head_prefix,
             profile,
         );
+        Ok(None)
+    }
+
+    /// Begin a piecewise CUDA Graph scope around the DFly2 5-layer trunk
+    /// (`mtp_fusion` through `final_norm`), copying `target_hidden` into a
+    /// fixed-address device buffer when graph capture/replay is active.
+    fn dfly_graph_begin(
+        &self,
+        _tag: u32,
+        _n_tokens: usize,
+        target_hidden: &TensorHandle,
+        _enabled: bool,
+    ) -> Result<TensorHandle> {
+        Ok(target_hidden.clone())
+    }
+
+    /// Variant of [`Self::dfly_graph_begin`] that also copies per-layer device
+    /// sparse selections into fixed-address graph input slots before capture/replay.
+    #[allow(clippy::type_complexity)]
+    fn dfly_graph_begin_sparse(
+        &self,
+        tag: u32,
+        n_tokens: usize,
+        target_hidden: &TensorHandle,
+        _target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
+        enabled: bool,
+    ) -> Result<(
+        TensorHandle,
+        Option<Vec<Vec<Option<(SparseSelectionDevice, usize)>>>>,
+    )> {
+        let h = self.dfly_graph_begin(tag, n_tokens, target_hidden, enabled)?;
+        Ok((h, None))
+    }
+
+    /// End a piecewise DFly2 graph scope (instantiating/launching when `ok`,
+    /// or cleanly aborting back to idle on error).
+    fn dfly_graph_end(&self, _ok: bool) -> Result<()> {
+        Ok(())
+    }
+
+    /// Execute steps 0 and 1 of the DFly2 sequential head back-to-back on GPU
+    /// (using device-resident or zero-copy mapped Q8_0 `token_embd` lookup from
+    /// step-0 argmax keys) with a single stream synchronization.
+    /// Returns `(probs0, ids0, probs1, ids1)` when supported, or `Ok(None)`.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    fn dfly_head_two_steps(
+        &self,
+        _state: &TensorHandle,
+        _seed_emb: &TensorHandle,
+        _bsz: usize,
+        _width: usize,
+        _eps: f32,
+        _embd_prefix: &str,
+        _head_prefix: &str,
+        _profile: KernelDispatchProfile,
+    ) -> Result<Option<(Vec<f32>, Vec<u32>, Vec<f32>, Vec<u32>)>> {
         Ok(None)
     }
 

@@ -72,6 +72,45 @@ impl RadixCache {
         &self.stats
     }
 
+    /// Read-only length (in tokens, block-aligned) of the longest cached prefix
+    /// matching `tokens` without modifying LRU state or refcounts.
+    pub fn prefix_match_len(&self, tokens: &[u32]) -> usize {
+        let mut node = 0usize;
+        let mut matched = 0usize;
+        while let Some((child, common)) = self.child_of(node, tokens, matched) {
+            if common == 0 {
+                break;
+            }
+            matched += common;
+            if common < self.nodes[child].key.len() {
+                break;
+            }
+            node = child;
+        }
+        matched
+    }
+
+    /// Number of currently evictable (unlocked subtree) blocks held by the cache.
+    pub fn evictable_blocks(&self) -> usize {
+        self.evictable_in(0).1
+    }
+
+    fn evictable_in(&self, id: usize) -> (bool, usize) {
+        let mut all_children_free = true;
+        let mut total = 0usize;
+        for &child in self.nodes[id].children.values() {
+            let (cf, cb) = self.evictable_in(child);
+            all_children_free &= cf;
+            total += cb;
+        }
+        if id != 0 && self.nodes[id].ref_count == 0 && all_children_free {
+            total += self.nodes[id].blocks.len();
+            (true, total)
+        } else {
+            (false, total)
+        }
+    }
+
     fn tick(&mut self) -> u64 {
         self.clock += 1;
         self.clock

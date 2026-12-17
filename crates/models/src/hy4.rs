@@ -410,6 +410,16 @@ impl Hy4ForCausalLM {
         drop(keyn);
         let signal = be.rmsnorm(&value, &self.n(layer, "engram_pre_gamma"), ENGRAM_EPS)?; // [T, n]
         drop(value);
+        if let Some(fused) = be.hy4_engram_apply(
+            x,
+            &signal,
+            &gate,
+            &self.n(layer, "engram_hc_scale"),
+            valid_t.as_ref(),
+            hc,
+        )? {
+            return Ok(fused);
+        }
         // the gate is per stream: [T, hc] -> [T*hc, 1] -> [T*hc, n] -> [T, hc*n],
         // so stream s's gate precedes its n channels (repeat_groups copies rows)
         let gate_wide = be.reshape(
@@ -1240,7 +1250,7 @@ impl Hy4ForCausalLM {
         let t = input_ids.len();
         let n = self.cfg.hidden_size;
         let default_rows: Vec<u32>;
-        let rows: &[u32] = match export_rows {
+        let rows: &[u32] = match export_rows.or(ctx.logit_rows) {
             Some(r) => r,
             None => {
                 default_rows = (0..ctx.seq_lens.len())
@@ -1314,10 +1324,27 @@ impl Hy4ForCausalLM {
             }
             // Bit-exact last-layer prompt-skip: after the final layer's attention
             // has written KV for all T tokens, FFN + output head are strictly
-            // token-independent, so gather only the emitting `rows` before MoE FFN!
-            if l + 1 == self.cfg.num_layers && !all_rows {
-                x = be.gather_rows(&x, rows)?;
-                gathered_early = true;
+            // token-independent, so skip entirely when `rows` is empty or gather
+            // only the emitting `rows` before MoE FFN!
+            if l + 1 == self.cfg.num_layers {
+                if rows.is_empty() {
+                    return Ok(VerifyForwardOutput {
+                        logits: TensorHandle::matrix(
+                            0,
+                            self.cfg.vocab_size,
+                            Arc::new(Vec::<f32>::new()),
+                        ),
+                        hidden: TensorHandle::matrix(0, n, Arc::new(Vec::<f32>::new())),
+                        target_selections,
+                        target_selections_device,
+                        mtp_all_hidden: None,
+                        greedy_argmax_keys: None,
+                    });
+                }
+                if !all_rows {
+                    x = be.gather_rows(&x, rows)?;
+                    gathered_early = true;
+                }
             }
             let tf = std::time::Instant::now();
             {
@@ -1346,6 +1373,16 @@ impl Hy4ForCausalLM {
                 ffn_us += tf.elapsed().as_micros();
             }
         }
+        if rows.is_empty() {
+            return Ok(VerifyForwardOutput {
+                logits: TensorHandle::matrix(0, self.cfg.vocab_size, Arc::new(Vec::<f32>::new())),
+                hidden: TensorHandle::matrix(0, n, Arc::new(Vec::<f32>::new())),
+                target_selections,
+                target_selections_device,
+                mtp_all_hidden: None,
+                greedy_argmax_keys: None,
+            });
+        }
         // head: reuse early-gathered rows on the final layer (or all_rows on verify).
         let th = std::time::Instant::now();
         let x_rows = if all_rows || gathered_early {
@@ -1354,19 +1391,32 @@ impl Hy4ForCausalLM {
             be.gather_rows(&x, rows)?
         };
         let r_cnt = rows.len();
-        let flat = be.reshape(&x_rows, r_cnt, hc * n)?;
-        let normed = be.rmsnorm_plain(&flat, self.eps())?;
-        let mixes = be.linear(&normed, &self.g("output_hc_fn"), p)?; // [R, hc]
-        let pre = be.add_bias(
-            &be.scale(&mixes, scales[self.cfg.num_layers][0])?,
+        let hidden = if let Some(fused) = be.hy4_output_hc_norm(
+            &x_rows,
+            &self.g("output_hc_fn"),
             &self.g("output_hc_base"),
-        )?;
-        let pre = be.add_scalar(&be.sigmoid(&pre)?, self.hy4.hc_eps)?;
-        let cur = be.scale(
-            &be.group_mean(&be.mul_group_scale(&x_rows, &pre, hc)?, hc)?,
-            hc as f32,
-        )?;
-        let hidden = be.rmsnorm(&cur, &self.g("output_norm"), self.eps())?;
+            &self.g("output_norm"),
+            scales[self.cfg.num_layers][0],
+            hc,
+            self.hy4.hc_eps,
+            self.eps(),
+        )? {
+            fused
+        } else {
+            let flat = be.reshape(&x_rows, r_cnt, hc * n)?;
+            let normed = be.rmsnorm_plain(&flat, self.eps())?;
+            let mixes = be.linear(&normed, &self.g("output_hc_fn"), p)?; // [R, hc]
+            let pre = be.add_bias(
+                &be.scale(&mixes, scales[self.cfg.num_layers][0])?,
+                &self.g("output_hc_base"),
+            )?;
+            let pre = be.add_scalar(&be.sigmoid(&pre)?, self.hy4.hc_eps)?;
+            let cur = be.scale(
+                &be.group_mean(&be.mul_group_scale(&x_rows, &pre, hc)?, hc)?,
+                hc as f32,
+            )?;
+            be.rmsnorm(&cur, &self.g("output_norm"), self.eps())?
+        };
         let (logits, greedy_argmax_keys) = if greedy_head {
             if let Some(keys) = be.argmax_linear_device(&hidden, &self.g("output"), p)? {
                 (

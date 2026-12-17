@@ -228,6 +228,12 @@ impl TensorInfo {
         self.dims.iter().map(|&d| d as usize).product()
     }
 
+    pub fn checked_numel(&self) -> Option<usize> {
+        self.dims
+            .iter()
+            .try_fold(1usize, |acc, &d| usize::try_from(d).ok()?.checked_mul(acc))
+    }
+
     pub fn quant_type(&self) -> Option<QuantType> {
         self.ggml_type.quant_type()
     }
@@ -351,6 +357,21 @@ impl GgufFile {
         }
         let tensor_count = r.u64()?;
         let kv_count = r.u64()?;
+        const MAX_GGUF_KV_COUNT: u64 = 1_000_000;
+        const MAX_GGUF_TENSOR_COUNT: u64 = 1_000_000;
+        let body_bytes = len - 24;
+        if kv_count > MAX_GGUF_KV_COUNT || kv_count > body_bytes / 13 {
+            return Err(EngineError::Format(format!(
+                "{}: excessive GGUF kv_count {kv_count}",
+                path.display()
+            )));
+        }
+        if tensor_count > MAX_GGUF_TENSOR_COUNT || tensor_count > body_bytes / 32 {
+            return Err(EngineError::Format(format!(
+                "{}: excessive GGUF tensor_count {tensor_count}",
+                path.display()
+            )));
+        }
         let mut metadata = HashMap::new();
         let mut order = Vec::with_capacity(kv_count as usize);
         for _ in 0..kv_count {
@@ -390,7 +411,12 @@ impl GgufFile {
             .and_then(GgufValue::as_u64)
             .unwrap_or(32)
             .max(1);
-        let data_offset = (r.pos as u64).div_ceil(alignment) * alignment;
+        let data_offset = (r.pos as u64)
+            .div_ceil(alignment)
+            .checked_mul(alignment)
+            .ok_or_else(|| {
+                EngineError::Format(format!("{}: GGUF data_offset overflow", path.display()))
+            })?;
         if data_offset > len {
             return Err(EngineError::Format(format!(
                 "{}: header exceeds file size",
@@ -421,8 +447,7 @@ impl GgufFile {
         )
     }
 
-    /// Raw bytes of a tensor.
-    pub fn tensor_bytes(&self, info: &TensorInfo) -> Result<&[u8], EngineError> {
+    fn tensor_span(&self, info: &TensorInfo) -> Result<(QuantType, usize, usize), EngineError> {
         let qt = info.quant_type().ok_or_else(|| {
             EngineError::Format(format!(
                 "{}: unsupported tensor type {}",
@@ -430,7 +455,9 @@ impl GgufFile {
                 info.ggml_type.name()
             ))
         })?;
-        let n = info.numel();
+        let n = info
+            .checked_numel()
+            .ok_or_else(|| EngineError::Format(format!("{}: tensor shape overflow", info.name)))?;
         let bs = qt.block_size();
         if !n.is_multiple_of(bs) {
             return Err(EngineError::Format(format!(
@@ -441,40 +468,40 @@ impl GgufFile {
         let bpb = qt
             .bytes_per_block()
             .ok_or_else(|| EngineError::Format(format!("{qt} unsupported")))?;
-        let start = self.data_offset as usize + info.offset as usize;
-        let end = start + n / bs * bpb;
-        let bytes: &[u8] = &self.map;
-        if end > bytes.len() {
+        let nbytes = (n / bs).checked_mul(bpb).ok_or_else(|| {
+            EngineError::Format(format!("{}: tensor byte size overflow", info.name))
+        })?;
+        let start_u64 = self
+            .data_offset
+            .checked_add(info.offset)
+            .ok_or_else(|| EngineError::Format(format!("{}: tensor offset overflow", info.name)))?;
+        let start = usize::try_from(start_u64).map_err(|_| {
+            EngineError::Format(format!(
+                "{}: tensor offset exceeds addressable memory",
+                info.name
+            ))
+        })?;
+        let end = start.checked_add(nbytes).ok_or_else(|| {
+            EngineError::Format(format!("{}: tensor end offset overflow", info.name))
+        })?;
+        if end > self.map.len() {
             return Err(EngineError::Format(format!(
                 "{}: tensor data exceeds file size",
                 info.name
             )));
         }
-        Ok(&bytes[start..end])
+        Ok((qt, start, end))
+    }
+
+    /// Raw bytes of a tensor.
+    pub fn tensor_bytes(&self, info: &TensorInfo) -> Result<&[u8], EngineError> {
+        let (_, start, end) = self.tensor_span(info)?;
+        Ok(&self.map[start..end])
     }
 
     /// Zero-copy `WeightData` for a tensor (logical shape, GGUF dtype).
     pub fn weight(&self, info: &TensorInfo) -> Result<WeightData, EngineError> {
-        let dtype = info.quant_type().ok_or_else(|| {
-            EngineError::Format(format!(
-                "{}: unsupported tensor type {}",
-                info.name,
-                info.ggml_type.name()
-            ))
-        })?;
-        let start = self.data_offset as usize + info.offset as usize;
-        let n = info.numel();
-        let bpb = dtype
-            .bytes_per_block()
-            .ok_or_else(|| EngineError::Format(format!("{dtype} unsupported")))?;
-        let end = start + n / dtype.block_size() * bpb;
-        let bytes: &[u8] = &self.map;
-        if end > bytes.len() {
-            return Err(EngineError::Format(format!(
-                "{}: tensor data exceeds file size",
-                info.name
-            )));
-        }
+        let (dtype, start, end) = self.tensor_span(info)?;
         let data = Bytes::from_owner(MmapOwner(Arc::clone(&self.map))).slice(start..end);
         WeightData::new(info.logical_shape(), dtype, data)
     }
@@ -603,11 +630,15 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], EngineError> {
-        if self.pos + n > self.b.len() {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| EngineError::Format("truncated GGUF".into()))?;
+        if end > self.b.len() {
             return Err(EngineError::Format("truncated GGUF".into()));
         }
-        let s = &self.b[self.pos..self.pos + n];
-        self.pos += n;
+        let s = &self.b[self.pos..end];
+        self.pos = end;
         Ok(s)
     }
 
@@ -649,10 +680,12 @@ impl<'a> Reader<'a> {
             GgufValueType::Array => {
                 let et = GgufValueType::from_u32(self.u32()?)
                     .ok_or_else(|| EngineError::Format("bad array element type".into()))?;
-                let n = self.u64()? as usize;
-                if n > self.b.len() {
+                let n_u64 = self.u64()?;
+                let rem = self.b.len().saturating_sub(self.pos) as u64;
+                if n_u64 > rem {
                     return Err(EngineError::Format("array length exceeds file".into()));
                 }
+                let n = n_u64 as usize;
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
                     v.push(self.value(et)?);

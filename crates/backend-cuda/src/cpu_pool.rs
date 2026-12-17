@@ -113,8 +113,11 @@ struct PoolInner {
     active_sides: usize,
     split_mode: bool,
     /// Reserved physical CPU for the dispatching/CUDA engine thread (e.g. CPU 0
-    /// on dual-socket) so it never migrates onto a worker core or its HT sibling.
+    /// on dual-socket or a dedicated P-core on single-socket hybrid CPUs) so it
+    /// never migrates onto a worker core or its HT sibling.
     host_cpu: Option<usize>,
+    /// Spin-wait budget (microseconds) before workers park on the condvar.
+    spin_budget_us: u64,
     generation: AtomicU64,
     all_done_gen: AtomicU64,
     /// Optional Phase-0 parallel input activation quantization (`total_m > 32`).
@@ -266,6 +269,80 @@ fn physical_cpus_for_node(node: usize) -> Vec<usize> {
 }
 
 #[cfg(target_os = "linux")]
+fn cpu_max_freq_khz(cpu: usize) -> Option<u64> {
+    let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&f| f > 0)
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn select_single_socket_cpus(
+    cpus_with_freq: &[(usize, Option<u64>)],
+    max_threads: Option<usize>,
+) -> (Option<usize>, Vec<usize>, bool) {
+    let mut min_f = u64::MAX;
+    let mut max_f = 0u64;
+    for &(_, freq) in cpus_with_freq {
+        if let Some(f) = freq.filter(|&f| f > 0) {
+            min_f = min_f.min(f);
+            max_f = max_f.max(f);
+        }
+    }
+    let is_hybrid =
+        max_f > 0 && min_f < u64::MAX && min_f.saturating_mul(100) < max_f.saturating_mul(90);
+
+    let mut remaining: Vec<(usize, Option<u64>)> = cpus_with_freq.to_vec();
+    let mut host_cpu: Option<usize> = None;
+    if is_hybrid && remaining.len() > 4 {
+        // Reserve the first highest-frequency P-core for the engine/CUDA submission thread,
+        // and leave 1-2 lowest-frequency E-cores unpinned for CUDA driver / FillWorker / OS IRQs.
+        let p_idx = remaining
+            .iter()
+            .enumerate()
+            .max_by(|(ia, a), (ib, b)| {
+                a.1.unwrap_or(0)
+                    .cmp(&b.1.unwrap_or(0))
+                    .then_with(|| ib.cmp(ia))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        host_cpu = Some(remaining.remove(p_idx).0);
+        let extra_reserve = if cpus_with_freq.len() >= 12 { 2 } else { 1 };
+        for _ in 0..extra_reserve {
+            if remaining.len() <= 2 {
+                break;
+            }
+            if let Some(e_idx) = remaining
+                .iter()
+                .enumerate()
+                .min_by(|(ia, a), (ib, b)| {
+                    a.1.unwrap_or(u64::MAX)
+                        .cmp(&b.1.unwrap_or(u64::MAX))
+                        .then_with(|| ia.cmp(ib))
+                })
+                .map(|(i, _)| i)
+            {
+                remaining.remove(e_idx);
+            }
+        }
+    } else if remaining.len() > 4 {
+        host_cpu = Some(remaining[0].0);
+        remaining.drain(..2);
+    } else if remaining.len() > 2 {
+        host_cpu = Some(remaining[0].0);
+        remaining.remove(0);
+    }
+
+    let mut workers: Vec<usize> = remaining.into_iter().map(|(c, _)| c).collect();
+    if let Some(cap) = max_threads {
+        workers.truncate(cap);
+    }
+    (host_cpu, workers, is_hybrid)
+}
+
+#[cfg(target_os = "linux")]
 fn pin_to_cpu(cpu: usize) {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -290,6 +367,7 @@ impl NumaExpertPool {
         // Build worker assignments: (cpu_id_opt, side 0/1, side_idx, side_total, split_mode)
         let mut assignments: Vec<(Option<usize>, usize, usize, usize, bool)> = Vec::new();
         let mut host_cpu: Option<usize> = None;
+        let mut spin_budget_us: u64 = 25_000;
         #[cfg(target_os = "linux")]
         {
             let mut n0 = physical_cpus_for_node(0);
@@ -315,6 +393,20 @@ impl NumaExpertPool {
                 }
                 let t0 = n0.len();
                 let t1 = n1.len();
+                let mut min_f = u64::MAX;
+                let mut max_f = 0u64;
+                for &cpu in n0.iter().chain(n1.iter()) {
+                    if let Some(f) = cpu_max_freq_khz(cpu) {
+                        min_f = min_f.min(f);
+                        max_f = max_f.max(f);
+                    }
+                }
+                let is_hybrid = max_f > 0
+                    && min_f < u64::MAX
+                    && min_f.saturating_mul(100) < max_f.saturating_mul(90);
+                if !is_hybrid {
+                    spin_budget_us = 100_000;
+                }
                 for (i, &cpu) in n0.iter().enumerate() {
                     assignments.push((Some(cpu), 0, i, t0, true));
                 }
@@ -322,12 +414,16 @@ impl NumaExpertPool {
                     assignments.push((Some(cpu), 1, i, t1, true));
                 }
             } else {
-                let mut cpus = if !n0.is_empty() { n0 } else { n1 };
-                if let Some(cap) = max_threads {
-                    cpus.truncate(cap);
-                }
-                let tot = cpus.len().max(1);
-                for (i, &cpu) in cpus.iter().enumerate() {
+                let raw_cpus = if !n0.is_empty() { n0 } else { n1 };
+                let cpus_with_freq: Vec<(usize, Option<u64>)> = raw_cpus
+                    .into_iter()
+                    .map(|c| (c, cpu_max_freq_khz(c)))
+                    .collect();
+                let (hcpu, workers, _is_hybrid) =
+                    select_single_socket_cpus(&cpus_with_freq, max_threads);
+                host_cpu = hcpu;
+                let tot = workers.len().max(1);
+                for (i, cpu) in workers.into_iter().enumerate() {
                     assignments.push((Some(cpu), 0, i, tot, false));
                 }
             }
@@ -354,6 +450,7 @@ impl NumaExpertPool {
             active_sides,
             split_mode,
             host_cpu,
+            spin_budget_us,
             generation: AtomicU64::new(0),
             all_done_gen: AtomicU64::new(0),
             p0_next: PaddedAtomicUsize::new(0),
@@ -876,10 +973,10 @@ fn worker_loop(
     split_mode: bool,
 ) {
     let mut seen_gen = 0u64;
-    // Keep CPU cores warm across DFly2 + attention + engram gaps (~15-30ms)
-    // so Layer 1 never suffers a 3ms Linux futex wake storm, while parking cleanly
-    // as soon as requests finish.
-    let spin_budget_us = 100_000u128;
+    // Keep CPU cores warm across inter-layer and DFly2 + attention + engram gaps
+    // so Layer 1 never suffers a Linux futex wake storm, while parking promptly on
+    // single-socket / hybrid CPUs so idle gaps do not burn PL2 turbo budget.
+    let spin_budget_us = inner.spin_budget_us as u128;
     // Reusable worker-local accumulator for static Phase 2 (large prefill `total_m > 16`).
     let mut local_out: Vec<f32> = Vec::new();
     let other_side = 1 - side;
@@ -893,7 +990,8 @@ fn worker_loop(
                 if inner.shutdown.load(Ordering::Relaxed) {
                     return;
                 }
-                if spin_start.elapsed().as_micros() >= spin_budget_us {
+                let elapsed_us = spin_start.elapsed().as_micros();
+                if elapsed_us >= spin_budget_us {
                     inner.parked_workers.fetch_add(1, Ordering::SeqCst);
                     let mut g = inner.wake_mu.lock().expect("wake");
                     while inner.generation.load(Ordering::SeqCst) == seen_gen {
@@ -908,7 +1006,8 @@ fn worker_loop(
                     cur_gen = inner.generation.load(Ordering::Acquire);
                     break;
                 }
-                for _ in 0..32 {
+                let pause_iters = if elapsed_us < 2_000 { 32 } else { 256 };
+                for _ in 0..pause_iters {
                     std::hint::spin_loop();
                 }
                 cur_gen = inner.generation.load(Ordering::Acquire);
@@ -1229,5 +1328,51 @@ fn worker_loop(
         }
 
         finish_worker_gen(inner, side, side_total, cur_gen, Some(batch));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_single_socket_cpus;
+
+    #[test]
+    fn cpu_pool_single_socket_homogeneous_reserves_two_cores() {
+        let cpus: Vec<(usize, Option<u64>)> = (0..16).map(|c| (c, Some(4_500_000))).collect();
+        let (host, workers, hybrid) = select_single_socket_cpus(&cpus, None);
+        assert!(!hybrid);
+        assert_eq!(host, Some(0));
+        assert_eq!(workers.len(), 14);
+        assert!(!workers.contains(&0));
+        assert!(!workers.contains(&1));
+        assert_eq!(workers[0], 2);
+
+        let (host_cap, workers_cap, _) = select_single_socket_cpus(&cpus, Some(8));
+        assert_eq!(host_cap, Some(0));
+        assert_eq!(workers_cap.len(), 8);
+    }
+
+    #[test]
+    fn cpu_pool_single_socket_hybrid_reserves_p_core_for_host_and_e_cores_for_housekeeping() {
+        // Core Ultra 7 style topology: 8 P-cores @ 5.2 GHz + 12 E-cores @ 4.6 GHz
+        let mut cpus = Vec::new();
+        for c in 0..8 {
+            cpus.push((c, Some(5_200_000)));
+        }
+        for c in 8..20 {
+            cpus.push((c, Some(4_600_000)));
+        }
+        let (host, workers, hybrid) = select_single_socket_cpus(&cpus, None);
+        assert!(hybrid);
+        assert_eq!(host, Some(0), "host_cpu should be a P-core");
+        // 1 P-core for host + 2 E-cores for housekeeping => 17 workers (7 P-cores + 10 E-cores)
+        assert_eq!(workers.len(), 17);
+        assert!(!workers.contains(&0));
+        // All remaining 7 P-cores (1..=7) should stay in the worker pool
+        for p in 1..8 {
+            assert!(workers.contains(&p), "P-core {p} should remain a worker");
+        }
+        // Two lowest-index E-cores (8, 9) reserved for CUDA driver / FillWorker / OS IRQs
+        assert!(!workers.contains(&8));
+        assert!(!workers.contains(&9));
     }
 }

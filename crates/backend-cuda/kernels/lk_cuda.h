@@ -63,6 +63,10 @@ int lk_local_moe_nvfp4(const float * d_x, float * d_out, int m, int hidden, int 
                        const void * const * host_blob_ptrs, const float * host_scales,
                        const int * host_exp_first, const int * host_exp_len, int n_experts,
                        const int * host_pair_tokens, const float * host_pair_weights, int n_pairs);
+int lk_gpu_local_moe_nvfp4(const float * d_x, float * d_out, int m, int hidden, int ffn, float limit,
+                           int top_k, int n_experts,
+                           const void * const * d_layer_blobs, const float * d_layer_scales,
+                           const uint32_t * d_topk_ids, const float * d_topk_weights);
 /* Dual-GPU Compute Peer Engine (GPU1 executes its own resident experts at local VRAM BW) */
 int lk_peer_init(int main_dev, int peer_dev);
 int lk_peer_copy_fill(int peer_dev, void * dst, const void * src, size_t bytes);
@@ -303,6 +307,24 @@ int lk_cuda_set_device(int device);
 /* Exact-BF16 router GEMV and stream-ordered D2D copy for SWA snapshots */
 int lk_cuda_linear_bf16(const float * x, const uint16_t * w_bf16, float * out, int m, int k, int n);
 int lk_cuda_memcpy_d2d_stream(void * dst, const void * src, size_t bytes);
+uint64_t lk_cuda_scratch_epoch(void);
+int lk_cuda_host_register_mapped(void * page_ptr, size_t page_len, const void * host_ptr, void ** out_dev_ptr);
+int lk_embed_q8_from_argmax_keys(const uint8_t * table, const unsigned long long * keys,
+                                 float * out, int bsz, int cols, int vocab_rows);
+int lk_hy4_output_hc_norm_f32(const float * x, const float * w_fn, const float * base_pre,
+                              const float * norm_w, float s_pre, float hc_eps, float rms_eps,
+                              int n_tokens, int hc, int n, float * scratch, float * cur);
+int lk_hy4_engram_apply(const float * x, const float * signal, const float * gate,
+                        const float * hc_scale, const float * valid, float * out,
+                        int n_tokens, int hc, int n);
+int lk_gdn_batched(const float * q, const float * k, const float * v, const float * g, const float * beta,
+                   float * const * states, float * const * snap_states, const int * cu_seqlens,
+                   float * out, int n_seqs, int k_heads, int heads, int dk, int dv);
+int lk_gdn_prep_batched(const float * qkv, float * const * hists, float * const * snap_hists,
+                        const int * cu_seqlens, const float * conv_w,
+                        const float * beta_p, const float * alpha, const float * dt_bias, const float * a_log,
+                        float * q_out, float * k_out, float * v_out, float * g_out, float * beta_out,
+                        int n_seqs, int taps, int hk, int hv, int d, float eps);
 
 #ifdef __cplusplus
 }

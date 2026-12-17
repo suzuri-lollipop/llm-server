@@ -47,6 +47,12 @@ pub trait CausalLM: Send + Sync {
         true
     }
 
+    /// True when the model keeps recurrent state (DeltaNet / SSM / PLE conv)
+    /// that cannot be arbitrarily resumed from a paged KV prefix cache.
+    fn has_recurrent_state(&self) -> bool {
+        (0..self.num_layers()).any(|l| !self.layer_needs_kv_cache(l))
+    }
+
     /// Sliding-window capacity (in tokens) for layer `layer`, or `0` when the
     /// layer retains full context. Backends use this to size SWA layers as
     /// compact per-sequence ring buffers instead of full-context page pools.

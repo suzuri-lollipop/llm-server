@@ -74,6 +74,8 @@ struct SeqMtpState {
     sync_hiddens: Option<TensorHandle>,
     /// Position of `sync_tokens[0]` (or of the next seed token when `sync_tokens` is empty).
     next_sync_pos: u32,
+    /// Private MTP KV ring slot index (`0..mtp_num_slots`) allocated to this sequence.
+    ring_slot: usize,
 }
 
 pub struct HighThroughputEngine {
@@ -97,6 +99,12 @@ pub struct HighThroughputEngine {
     mtp_states: HashMap<u64, SeqMtpState>,
     /// Whether extra MTP KV layers have been allocated on the backend.
     mtp_kv_allocated: bool,
+    /// Blocks per sequence-private MTP ring (`cap_blocks >= 2`).
+    mtp_ring_blocks: usize,
+    /// Total sequence-private MTP ring slots allocated in the MTP KV pool.
+    mtp_num_slots: usize,
+    /// Available MTP ring slot indices (`0..mtp_num_slots`).
+    mtp_free_slots: Vec<usize>,
     /// Online expected-tokens-per-ms draft policies for single-stream drafting
     /// (kept separate for greedy vs stochastic sampling because temperature > 0
     /// has a distinct acceptance-vs-confidence curve).
@@ -181,9 +189,9 @@ fn allocate_model_kv_caches(
 }
 
 enum ForwardResult {
-    Standard(StreamTicket<TensorHandle>),
+    Standard(StreamTicket<(TensorHandle, Vec<u32>)>),
     Export {
-        ticket: StreamTicket<VerifyForwardOutput>,
+        ticket: StreamTicket<(VerifyForwardOutput, Vec<u32>)>,
         /// For each scheduled sequence: `(start_row_in_logits, num_rows_in_logits)`.
         row_ranges: Vec<(usize, usize)>,
         /// Per-request DFly2 confidences + SuffixDrafter lookup metadata.
@@ -243,6 +251,9 @@ impl HighThroughputEngine {
             dfly_states: HashMap::new(),
             mtp_states: HashMap::new(),
             mtp_kv_allocated: false,
+            mtp_ring_blocks: 0,
+            mtp_num_slots: 0,
+            mtp_free_slots: Vec::new(),
             draft_policy_greedy: DraftPolicy::new(),
             draft_policy_stochastic: DraftPolicy::new(),
             spec_metrics: SpecMetrics::default(),
@@ -272,9 +283,30 @@ impl HighThroughputEngine {
     /// Enable checkpoint-native DFly2 or in-file MTP speculative decoding up to
     /// `spec_k` draft tokens per round (0 disables speculative decoding).
     pub fn with_spec_k(mut self, spec_k: usize) -> Self {
+        self.set_spec_k(spec_k);
+        self
+    }
+
+    pub fn spec_k(&self) -> usize {
+        self.spec_k
+    }
+
+    /// Propagate 100% GPU-resident MoE expert status into the engine's adaptive
+    /// speculative draft policies so they immediately adopt the flat VRAM cost curve.
+    pub fn set_all_experts_gpu_resident(&mut self, resident: bool) {
+        self.draft_policy_greedy
+            .set_all_experts_gpu_resident(resident);
+        self.draft_policy_stochastic
+            .set_all_experts_gpu_resident(resident);
+    }
+
+    /// Change the active speculative draft width (e.g. `0` to disable for reference runs),
+    /// validating model capability, clamping to model limits, and allocating per-sequence
+    /// MTP KV ring slots when needed.
+    pub fn set_spec_k(&mut self, spec_k: usize) {
         if spec_k == 0 {
             self.spec_k = 0;
-            return self;
+            return;
         }
         let dfly_cap = self.model.dfly2_max_draft_tokens();
         let mtp_cap = self.model.mtp_max_draft_tokens();
@@ -288,42 +320,79 @@ impl HighThroughputEngine {
                     self.config.scheduler.num_kv_blocks,
                     self.config.scheduler.block_size,
                 );
-                // The in-file MTP drafter attends over a compact local ring
-                // (up to 2,048 tokens = 2.1 MiB at int8 KV, matching QSA's
-                // 2,048-token attention budget) while the trunk keeps the full
-                // 262,144-token KV + QSA sparse index.
-                let mtp_blocks = blocks.min(2048usize.div_ceil(bs));
-                for prefix in &extra {
-                    if let Err(e) = self.backend.allocate_kv_cache(
-                        prefix,
-                        mtp_blocks,
-                        bs,
-                        self.model.num_kv_heads(),
-                        self.model.head_dim(),
-                    ) {
-                        eprintln!("MTP KV cache allocation failed ({e}); disabling MTP");
-                        ok = false;
+                // Each active sequence gets its own isolated compact local ring
+                // (`mtp_ring_blocks` blocks, up to 2,048 tokens) so parallel decode
+                // and mixed prefill never collide in blk.40's KV cache.
+                let ring_blocks = blocks.min(2048usize.div_ceil(bs)).max(2);
+                let want_slots = self.config.scheduler.max_num_seqs.max(1);
+                let fallback_slots = self.spec_max_batch.max(1).min(want_slots);
+                let n_kv_heads = self.model.num_kv_heads();
+                let head_dim = self.model.head_dim();
+                let mut allocated_slots = 0usize;
+                for &slots in &[want_slots, fallback_slots, 1usize] {
+                    if slots == 0 {
+                        continue;
+                    }
+                    let total_blocks = slots * ring_blocks;
+                    let extra_c = extra.clone();
+                    let res = self.run_on_backend(move |be| {
+                        for prefix in &extra_c {
+                            be.allocate_kv_cache(prefix, total_blocks, bs, n_kv_heads, head_dim)?;
+                        }
+                        Ok(())
+                    });
+                    if res.is_ok() {
+                        allocated_slots = slots;
                         break;
+                    } else if slots == 1 {
+                        if let Err(e) = res {
+                            eprintln!("MTP KV cache allocation failed ({e}); disabling MTP");
+                        }
                     }
                 }
-                if ok {
+                if allocated_slots > 0 {
                     self.mtp_kv_allocated = true;
+                    self.mtp_ring_blocks = ring_blocks;
+                    self.mtp_num_slots = allocated_slots;
+                    self.mtp_free_slots = (0..allocated_slots).rev().collect();
+                } else {
+                    ok = false;
                 }
             }
             self.spec_k = if ok { spec_k.min(mtp_cap) } else { 0 };
         } else {
             self.spec_k = 0;
         }
-        self
     }
 
-    pub fn spec_k(&self) -> usize {
-        self.spec_k
+    fn remove_mtp_state(&mut self, req_id: u64) -> bool {
+        if let Some(st) = self.mtp_states.remove(&req_id) {
+            if st.ring_slot < self.mtp_num_slots && !self.mtp_free_slots.contains(&st.ring_slot) {
+                self.mtp_free_slots.push(st.ring_slot);
+            }
+            true
+        } else {
+            false
+        }
     }
 
-    /// Change the active speculative draft width (e.g. `0` to disable for reference runs).
-    pub fn set_spec_k(&mut self, k: usize) {
-        self.spec_k = k;
+    fn clear_mtp_states(&mut self) {
+        self.mtp_states.clear();
+        self.mtp_free_slots = (0..self.mtp_num_slots).rev().collect();
+    }
+
+    fn alloc_mtp_ring_slot(&mut self, req_id: u64) -> Option<usize> {
+        if let Some(st) = self.mtp_states.get(&req_id) {
+            return Some(st.ring_slot);
+        }
+        self.mtp_free_slots.pop()
+    }
+
+    fn mtp_ring_block_table(&self, slot: usize) -> Vec<i32> {
+        let start = slot * self.mtp_ring_blocks;
+        (start..start + self.mtp_ring_blocks)
+            .map(|b| b as i32)
+            .collect()
     }
 
     pub fn spec_metrics(&self) -> &SpecMetrics {
@@ -373,7 +442,7 @@ impl HighThroughputEngine {
     /// Abort a request and release its KV, recurrent, and speculative state.
     pub fn abort(&mut self, request_id: u64) -> bool {
         let had_dfly = self.dfly_states.remove(&request_id).is_some();
-        let had_mtp = self.mtp_states.remove(&request_id).is_some();
+        let had_mtp = self.remove_mtp_state(request_id);
         let had_sfx = self.suffix_drafters.remove(&request_id).is_some();
         let aborted = self.scheduler.abort(request_id);
         if aborted || had_dfly || had_mtp || had_sfx {
@@ -404,15 +473,14 @@ impl HighThroughputEngine {
         self.scheduler.recurrent = models::model_is_recurrent(model.as_ref());
         self.scheduler.clear_prefix_cache();
         self.dfly_states.clear();
-        self.mtp_states.clear();
-        self.suffix_drafters.clear();
         self.mtp_kv_allocated = false;
+        self.mtp_ring_blocks = 0;
+        self.mtp_num_slots = 0;
+        self.clear_mtp_states();
+        self.suffix_drafters.clear();
         self.model = model;
-        if !self.model.supports_dfly2(self.backend.as_ref())
-            && !self.model.supports_mtp(self.backend.as_ref())
-        {
-            self.spec_k = 0;
-        }
+        let prev_k = self.spec_k;
+        self.set_spec_k(prev_k);
         Ok(())
     }
 
@@ -810,6 +878,19 @@ impl HighThroughputEngine {
         if k_cap == 0 {
             return Ok((draft_map, meta_map));
         }
+        // Collect all MTP draft jobs and execute them inside one ForwardStream round-trip,
+        // passing each sequence's isolated MTP ring block table (`ring_slot`).
+        struct MtpDraftJob {
+            req_id: u64,
+            seed: u32,
+            max_k: usize,
+            ring_table: Vec<i32>,
+            sync_tokens: Vec<u32>,
+            sync_hiddens: Option<TensorHandle>,
+            seed_hidden: TensorHandle,
+            start_pos: u32,
+        }
+        let mut jobs = Vec::with_capacity(bsz);
         for &idx in &eligible {
             let (req_id, seed, max_k) = {
                 let e = &self.scheduler.running[idx];
@@ -833,31 +914,50 @@ impl HighThroughputEngine {
             if max_k == 0 {
                 continue;
             }
-            let block_table = self.scheduler.running[idx].blocks.blocks.clone();
-            let (sync_tokens, sync_hiddens, seed_hidden, start_pos) = {
+            let (ring_slot, sync_tokens, sync_hiddens, seed_hidden, start_pos) = {
                 let st = self.mtp_states.get_mut(&req_id).unwrap();
                 let toks = std::mem::take(&mut st.sync_tokens);
                 let hids = st.sync_hiddens.take();
                 let sp = st.next_sync_pos;
-                (toks, hids, st.pending_h.clone(), sp)
+                (st.ring_slot, toks, hids, st.pending_h.clone(), sp)
             };
+            let ring_table = self.mtp_ring_block_table(ring_slot);
+            jobs.push(MtpDraftJob {
+                req_id,
+                seed,
+                max_k,
+                ring_table,
+                sync_tokens,
+                sync_hiddens,
+                seed_hidden,
+                start_pos,
+            });
+        }
+        if !jobs.is_empty() {
             let model = Arc::clone(&self.model);
-            let drafts = self.run_on_backend(move |be| {
-                model.mtp_sync_and_draft(
-                    be,
-                    req_id,
-                    &sync_tokens,
-                    sync_hiddens.as_ref(),
-                    Some(seed),
-                    Some(&seed_hidden),
-                    start_pos,
-                    &block_table,
-                    bs,
-                    max_k,
-                )
+            let all_drafts = self.run_on_backend(move |be| {
+                let mut res = Vec::with_capacity(jobs.len());
+                for job in jobs {
+                    let drafts = model.mtp_sync_and_draft(
+                        be,
+                        job.req_id,
+                        &job.sync_tokens,
+                        job.sync_hiddens.as_ref(),
+                        Some(job.seed),
+                        Some(&job.seed_hidden),
+                        job.start_pos,
+                        &job.ring_table,
+                        bs,
+                        job.max_k,
+                    )?;
+                    res.push((job.req_id, drafts));
+                }
+                Ok(res)
             })?;
-            if !drafts.is_empty() {
-                draft_map.insert(req_id, drafts);
+            for (req_id, drafts) in all_drafts {
+                if !drafts.is_empty() {
+                    draft_map.insert(req_id, drafts);
+                }
             }
         }
         Ok((draft_map, meta_map))
@@ -897,9 +997,15 @@ impl HighThroughputEngine {
                 let len = prefix_tokens.len();
                 match &stream {
                     Some(st) => st
-                        .run(move |be| be.restore_swa_snapshot(req_id, key, len))
+                        .run(move |be| {
+                            be.reset_recurrent_state(req_id);
+                            be.restore_swa_snapshot(req_id, key, len)
+                        })
                         .wait(),
-                    None => backend.restore_swa_snapshot(req_id, key, len),
+                    None => {
+                        backend.reset_recurrent_state(req_id);
+                        backend.restore_swa_snapshot(req_id, key, len)
+                    }
                 }
             };
             self.scheduler
@@ -909,7 +1015,7 @@ impl HighThroughputEngine {
         };
         for id in &out.preempted {
             self.dfly_states.remove(id);
-            self.mtp_states.remove(id);
+            self.remove_mtp_state(*id);
             self.suffix_drafters.remove(id);
         }
         if out.input_ids.is_empty() && out.failed.is_empty() {
@@ -932,8 +1038,14 @@ impl HighThroughputEngine {
             .map(|r| r.sampling.clone())
             .collect();
         self.pending_batch_tokens = out.num_tokens();
-        // Row order of the logits is fixed by the batch, so publish it at submit time.
-        self.last_logits_rows = out.scheduled.iter().map(|s| s.request_id).collect();
+        // Row order of the logits covers only emitting sequences (empty on pure
+        // intermediate prefill chunks so `!any_emit` skips `lm_head` + sampler).
+        self.last_logits_rows = out
+            .scheduled
+            .iter()
+            .filter(|s| s.emits)
+            .map(|s| s.request_id)
+            .collect();
         let attn = OwnedAttentionMetadata {
             cu_seqlens_q: out.cu_seqlens_q.clone(),
             slot_mapping: out.slot_mapping.clone(),
@@ -944,6 +1056,7 @@ impl HighThroughputEngine {
             block_size: self.config.scheduler.block_size,
             seq_ids: Vec::new(),
             history: Vec::new(),
+            logit_rows: None,
         };
         // Per-sequence batch context: request ids and only the small trailing
         // window of prior tokens needed by n-gram modules (Engram / PLE look
@@ -974,15 +1087,27 @@ impl HighThroughputEngine {
                 .unwrap_or_default();
             history.push(hist);
         }
-        // a preempted sequence recomputes from position 0: drop its recurrent state,
-        // EXCEPT if the scheduler already re-admitted it into `out.scheduled` in this
-        // same step (which already ran `restore_swa_snapshot` for its restored prefix!).
+        // A preempted sequence recomputes from position 0: always drop its
+        // recurrent state UNLESS SWA ring KV is active AND the scheduler already
+        // re-admitted it with a restored cached prefix (`num_cached_tokens > 0`,
+        // in which case the validator above already reset & restored its SWA slot).
         if !out.preempted.is_empty() {
             let ids: Vec<u64> = out
                 .preempted
                 .iter()
                 .copied()
-                .filter(|id| !out.scheduled.iter().any(|s| s.request_id == *id))
+                .filter(|id| {
+                    if !self.has_swa_ring {
+                        return true;
+                    }
+                    !out.scheduled.iter().any(|s| {
+                        s.request_id == *id
+                            && self
+                                .scheduler
+                                .running_entry(s.running_index)
+                                .is_some_and(|e| e.num_cached_tokens > 0)
+                    })
+                })
                 .collect();
             if !ids.is_empty() {
                 self.run_on_backend(move |be| {
@@ -1002,7 +1127,7 @@ impl HighThroughputEngine {
             // Compute which flattened rows need logits + exported hidden/selections:
             // - speculative decode seqs need ALL `1 + k` verify rows
             // - normal emitting seqs (prefill end or non-spec decode) need only their last row
-            // - non-emitting prefill chunks need 0 rows
+            // - non-emitting prefill chunks need 0 rows (skips final norm + lm_head + sampler)
             let mut logit_rows: Vec<u32> = Vec::new();
             let mut row_ranges: Vec<(usize, usize)> = Vec::with_capacity(out.scheduled.len());
             let mut spec_verify_ids: Vec<u64> = Vec::new();
@@ -1022,23 +1147,51 @@ impl HighThroughputEngine {
                     row_ranges.push((start, 1));
                 }
             }
-            if logit_rows.is_empty() {
-                logit_rows.push((out.num_tokens() - 1) as u32);
-            }
             let single_decode = out.scheduled.len() == 1
                 && out.scheduled[0].is_decode
                 && (1..=8).contains(&out.input_ids.len());
-            let any_emit = out.scheduled.iter().any(|s| s.emits);
+            let any_emit = !logit_rows.is_empty();
             let all_greedy_emit = any_emit
                 && out
                     .scheduled
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| s.emits)
-                    .all(|(i, _)| params[i].is_greedy());
+                    .all(|(i, _)| params[i].is_greedy() || params[i].top_k == 1);
             let greedy_export = all_greedy_emit
                 && (self.mtp_active() || self.dfly_active())
                 && logit_rows.len() <= 32;
+            let row_params: Vec<SamplingParams> = if any_emit && !all_greedy_emit {
+                let n_rows = logit_rows.len();
+                let mut rp_vec = vec![SamplingParams::default(); n_rows];
+                for (seq_i, s) in out.scheduled.iter().enumerate() {
+                    if !s.emits {
+                        continue;
+                    }
+                    let (r0, rcnt) = row_ranges[seq_i];
+                    let base_p = &params[seq_i];
+                    let base_pos = out
+                        .positions
+                        .get(s.batch_offset + s.num_new_tokens - rcnt)
+                        .copied()
+                        .unwrap_or(0) as u64;
+                    for j in 0..rcnt {
+                        let mut rp = base_p.clone();
+                        if !rp.is_greedy() && rp.top_k != 1 {
+                            rp.seed = Some(match base_p.seed {
+                                Some(seed) => mix_seed(seed, base_pos + j as u64),
+                                None => self.next_u64(),
+                            });
+                        }
+                        if r0 + j < n_rows {
+                            rp_vec[r0 + j] = rp;
+                        }
+                    }
+                }
+                rp_vec
+            } else {
+                Vec::new()
+            };
             let graph_tag = if single_decode && self.mtp_active() {
                 let base = if greedy_export { 200u32 } else { 100u32 };
                 Some((
@@ -1050,7 +1203,7 @@ impl HighThroughputEngine {
             };
             let low_latency = single_decode;
             let ticket = match &self.stream {
-                Some(stream) => stream.submit_forward_export(
+                Some(stream) => stream.submit_forward_export_sampled(
                     Arc::clone(&self.model),
                     out.input_ids.clone(),
                     out.positions.clone(),
@@ -1058,6 +1211,8 @@ impl HighThroughputEngine {
                     logit_rows,
                     low_latency,
                     greedy_export,
+                    all_greedy_emit,
+                    row_params,
                     spec_verify_ids,
                     graph_tag,
                 ),
@@ -1091,14 +1246,36 @@ impl HighThroughputEngine {
                                     &logit_rows,
                                 )
                             };
-                            if graph_tag.is_some() {
+                            let export_res = if graph_tag.is_some() {
                                 match (r, self.backend.end_step()) {
                                     (Ok(v), Ok(())) => Ok(v),
                                     (Err(e), _) | (_, Err(e)) => Err(e),
                                 }
                             } else {
                                 r
-                            }
+                            };
+                            export_res.and_then(|export| {
+                                let sampled = if logit_rows.is_empty() {
+                                    Vec::new()
+                                } else if let Some(ref keys) = export.greedy_argmax_keys {
+                                    self.backend.read_argmax_keys(keys)?
+                                } else if all_greedy_emit {
+                                    self.backend.argmax(&export.logits)?
+                                } else {
+                                    let n_rows =
+                                        export.logits.shape().first().copied().unwrap_or(0);
+                                    if n_rows == 0 {
+                                        Vec::new()
+                                    } else {
+                                        self.backend.sample_next_tokens(
+                                            &export.logits,
+                                            n_rows,
+                                            &row_params,
+                                        )?
+                                    }
+                                };
+                                Ok((export, sampled))
+                            })
                         }
                     };
                     StreamTicket::from_result(result)
@@ -1112,23 +1289,72 @@ impl HighThroughputEngine {
                 draft_batch_size,
             }
         } else {
+            let mut emit_rows = Vec::new();
+            let mut emit_params = Vec::new();
+            for (seq_i, s) in out.scheduled.iter().enumerate() {
+                if !s.emits {
+                    continue;
+                }
+                let row_idx = s.batch_offset + s.num_new_tokens - 1;
+                emit_rows.push(row_idx as u32);
+                let mut rp = params[seq_i].clone();
+                if !rp.is_greedy() && rp.top_k != 1 {
+                    let emit_pos = out.positions.get(row_idx).copied().unwrap_or(0) as u64;
+                    rp.seed = Some(match rp.seed {
+                        Some(seed) => mix_seed(seed, emit_pos),
+                        None => self.next_u64(),
+                    });
+                }
+                emit_params.push(rp);
+            }
+            attn.logit_rows = Some(emit_rows);
             let single_decode =
                 out.scheduled.len() == 1 && out.scheduled[0].is_decode && out.input_ids.len() == 1;
             let ticket = match &self.stream {
-                Some(stream) => stream.submit_forward(
+                Some(stream) => stream.submit_forward_sampled(
                     Arc::clone(&self.model),
                     out.input_ids.clone(),
                     out.positions.clone(),
                     attn,
                     single_decode,
+                    emit_params,
                 ),
                 None => {
-                    // Run inline on the calling thread but keep the ticket API.
-                    let result = self.model.forward(
+                    // Run inline on the calling thread while preserving the consolidated ticket API.
+                    let graph = attn.seq_ids.len() == 1 && out.input_ids.len() == 1;
+                    if graph {
+                        self.backend
+                            .begin_step_tagged(attn.seq_ids[0], 1, &out.input_ids);
+                    }
+                    let fw = self.model.forward(
                         &out.input_ids,
                         &out.positions,
                         &attn.context(self.backend.as_ref(), single_decode),
                     );
+                    let logits_res = if graph {
+                        match (fw, self.backend.end_step()) {
+                            (Ok(v), Ok(())) => Ok(v),
+                            (Err(e), _) | (_, Err(e)) => Err(e),
+                        }
+                    } else {
+                        fw
+                    };
+                    let result = logits_res.and_then(|logits| {
+                        let sampled = if emit_params.is_empty()
+                            || logits.shape().first().copied().unwrap_or(0) == 0
+                        {
+                            Vec::new()
+                        } else if emit_params.iter().all(|p| p.is_greedy() || p.top_k == 1) {
+                            self.backend.argmax(&logits)?
+                        } else {
+                            self.backend.sample_next_tokens(
+                                &logits,
+                                emit_params.len(),
+                                &emit_params,
+                            )?
+                        };
+                        Ok((logits, sampled))
+                    });
                     StreamTicket::from_result(result)
                 }
             };
@@ -1150,9 +1376,9 @@ impl HighThroughputEngine {
         x.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    /// Save compact SWA tail-window snapshots for sequences finishing prefill or
-    /// generation while their ring slots are still live (before `update_after_*`
-    /// retires them and before `reset_recurrent_state` frees their slots).
+    /// Save compact SWA tail-window snapshots for sequences crossing landmarks,
+    /// finishing prefill, or finishing generation while their ring slots are still live
+    /// (batched into a single `ForwardStream` round-trip per step).
     fn save_swa_snapshots_before_update(
         &self,
         out: &SchedulerOutput,
@@ -1161,38 +1387,44 @@ impl HighThroughputEngine {
         let bs = self.config.scheduler.block_size.max(1);
         let context_len = self.config.scheduler.context_len;
         let eos_id = self.scheduler.eos_token_id;
+        let mut to_save: Vec<(u64, u128, usize)> = Vec::new();
         for (row, s) in out.scheduled.iter().enumerate() {
             let Some(e) = self.scheduler.running_entry(s.running_index) else {
                 continue;
             };
-            if !s.emits {
-                // Save intermediate chunk-boundary SWA snapshots at common prefix
-                // landmarks so shared-prefix requests hit the snapshot cache.
-                if !s.is_decode {
-                    let new_computed = e.seq.num_computed_tokens + s.num_new_tokens;
-                    if matches!(new_computed, 512 | 1024 | 2048 | 4096)
-                        && new_computed.is_multiple_of(bs)
-                        && e.seq.prompt_tokens.len() >= new_computed
+            // 1. Save any crossed SWA prefix landmarks during prefill (both
+            //    intermediate and final prefill chunks, since the ring retains
+            //    `win + max_chunk` tokens!).
+            if !s.is_decode {
+                let old_computed = e.seq.num_computed_tokens;
+                let new_computed = old_computed + s.num_new_tokens;
+                for &lm in scheduler::SWA_SNAPSHOT_LANDMARKS {
+                    if old_computed < lm
+                        && lm <= new_computed
+                        && lm < e.seq.prompt_tokens.len()
+                        && lm.is_multiple_of(bs)
                     {
-                        let key = prefix_hash_128(&e.seq.prompt_tokens[..new_computed]);
-                        let req_id = s.request_id;
-                        self.run_on_backend(move |be| {
-                            be.save_swa_snapshot(req_id, key, new_computed)
-                        })?;
+                        let key = prefix_hash_128(&e.seq.prompt_tokens[..lm]);
+                        to_save.push((s.request_id, key, lm));
                     }
                 }
+            }
+            if !s.emits {
                 continue;
             }
-            // 1. Prompt-prefix snapshot right after prefill completes (for identical prompt reuse).
+            // 2. Prompt-prefix snapshot right after prefill completes (for identical prompt reuse).
             if !s.is_decode {
                 let snap_len = (e.seq.prompt_tokens.len().saturating_sub(1) / bs) * bs;
-                if snap_len > 0 {
+                if snap_len > 0
+                    && !to_save
+                        .iter()
+                        .any(|&(id, _, len)| id == s.request_id && len == snap_len)
+                {
                     let key = prefix_hash_128(&e.seq.prompt_tokens[..snap_len]);
-                    let req_id = s.request_id;
-                    self.run_on_backend(move |be| be.save_swa_snapshot(req_id, key, snap_len))?;
+                    to_save.push((s.request_id, key, snap_len));
                 }
             }
-            // 2. Full-conversation snapshot when this step finishes the sequence (multi-turn reuse).
+            // 3. Full-conversation snapshot when this step finishes the sequence (multi-turn reuse).
             let raw_toks = committed.get(row).map(|v| v.as_slice()).unwrap_or(&[]);
             let mut gen_len = e.seq.generated_tokens.len();
             let mut will_finish = false;
@@ -1226,11 +1458,18 @@ impl HighThroughputEngine {
                     full.extend_from_slice(toks);
                     if full.len() >= snap_len {
                         let key = prefix_hash_128(&full[..snap_len]);
-                        let req_id = s.request_id;
-                        self.run_on_backend(move |be| be.save_swa_snapshot(req_id, key, snap_len))?;
+                        to_save.push((s.request_id, key, snap_len));
                     }
                 }
             }
+        }
+        if !to_save.is_empty() {
+            self.run_on_backend(move |be| {
+                for (req_id, key, snap_len) in to_save {
+                    be.save_swa_snapshot(req_id, key, snap_len)?;
+                }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -1244,15 +1483,22 @@ impl HighThroughputEngine {
         } = ticket;
         let mut results = match forward {
             Some(ForwardResult::Standard(f)) => {
-                let logits = f.wait()?;
-                self.last_logits = Some(logits.clone());
-                self.last_logits_rows = out.scheduled.iter().map(|s| s.request_id).collect();
-                let n_seqs = out.scheduled.len();
-                let logits_t = logits.clone();
-                let row_params = params.clone();
-                let sampled = self.run_on_backend(move |be| {
-                    be.sample_next_tokens(&logits_t, n_seqs, &row_params)
-                })?;
+                let (logits, sampled_emit) = f.wait()?;
+                self.last_logits = Some(logits);
+                self.last_logits_rows = out
+                    .scheduled
+                    .iter()
+                    .filter(|s| s.emits)
+                    .map(|s| s.request_id)
+                    .collect();
+                let mut sampled = vec![0u32; out.scheduled.len()];
+                let mut ei = 0usize;
+                for (i, s) in out.scheduled.iter().enumerate() {
+                    if s.emits {
+                        sampled[i] = sampled_emit.get(ei).copied().unwrap_or(0);
+                        ei += 1;
+                    }
+                }
                 if self.has_swa_ring {
                     let committed: Vec<Vec<u32>> = out
                         .scheduled
@@ -1278,7 +1524,7 @@ impl HighThroughputEngine {
                 draft_batch_size,
             }) => {
                 let fw0 = Instant::now();
-                let export = ticket.wait()?;
+                let (export, sampled_ids) = ticket.wait()?;
                 let forward_ms = fw0.elapsed().as_secs_f64() * 1000.0;
                 if std::env::var_os("LK_SPEC_TIMING").is_some() {
                     let round_ms = round_start.elapsed().as_secs_f64() * 1000.0;
@@ -1286,8 +1532,11 @@ impl HighThroughputEngine {
                         "[round] forward_wait={forward_ms:.2}ms round_so_far={round_ms:.2}ms"
                     );
                 }
-                if export.greedy_argmax_keys.is_some() || export.logits.shape()[0] == 0 {
+                if export.greedy_argmax_keys.is_some() {
                     self.last_logits = None;
+                    self.last_logits_rows.clear();
+                } else if export.logits.shape()[0] == 0 {
+                    self.last_logits = Some(export.logits.clone());
                     self.last_logits_rows.clear();
                 } else {
                     let mut rows_map = Vec::with_capacity(export.logits.shape()[0]);
@@ -1309,54 +1558,6 @@ impl HighThroughputEngine {
                 }
 
                 let total_rows = export.hidden.shape()[0];
-                let all_greedy = out
-                    .scheduled
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.emits)
-                    .all(|(i, _)| params[i].is_greedy());
-
-                // Device-side sampling for ALL rows (greedy 2-bit screened head,
-                // GPU argmax, or exact GPU batch top-k/top-p/temperature sampler).
-                // Zero multi-MB logit D2H and zero CPU O(V log V) sorting!
-                let sampled_ids: Vec<u32> = if let Some(ref keys) = export.greedy_argmax_keys {
-                    let keys_t = keys.clone();
-                    self.run_on_backend(move |be| be.read_argmax_keys(&keys_t))?
-                } else if all_greedy {
-                    let logits_t = export.logits.clone();
-                    self.run_on_backend(move |be| be.argmax(&logits_t))?
-                } else {
-                    let n_rows = export.logits.shape()[0];
-                    let mut row_params = vec![SamplingParams::default(); n_rows];
-                    for (seq_i, s) in out.scheduled.iter().enumerate() {
-                        if !s.emits {
-                            continue;
-                        }
-                        let (r0, rcnt) = row_ranges[seq_i];
-                        let base_p = &params[seq_i];
-                        let base_pos = out
-                            .positions
-                            .get(s.batch_offset + s.num_new_tokens - rcnt)
-                            .copied()
-                            .unwrap_or(0) as u64;
-                        for j in 0..rcnt {
-                            let mut rp = base_p.clone();
-                            if !rp.is_greedy() {
-                                rp.seed = Some(match base_p.seed {
-                                    Some(seed) => mix_seed(seed, base_pos + j as u64),
-                                    None => self.next_u64(),
-                                });
-                            }
-                            if r0 + j < n_rows {
-                                row_params[r0 + j] = rp;
-                            }
-                        }
-                    }
-                    let logits_t = export.logits.clone();
-                    self.run_on_backend(move |be| {
-                        be.sample_next_tokens(&logits_t, n_rows, &row_params)
-                    })?
-                };
                 let round_ms = round_start.elapsed().as_secs_f64() * 1000.0;
 
                 let mut committed: Vec<Vec<u32>> = Vec::with_capacity(out.scheduled.len());
@@ -1471,23 +1672,30 @@ impl HighThroughputEngine {
                     .collect();
                 for id in &finished_ids {
                     self.dfly_states.remove(id);
-                    self.mtp_states.remove(id);
+                    self.remove_mtp_state(*id);
                     self.suffix_drafters.remove(id);
                 }
 
                 if self.mtp_active() {
                     let bs = self.config.scheduler.block_size;
+                    let mtp_ring_window = (self.mtp_ring_blocks.saturating_sub(1) * bs).max(bs);
                     let all_h = export.mtp_all_hidden.as_ref().unwrap_or(&export.hidden);
                     for (seq_i, s) in out.scheduled.iter().enumerate() {
                         if finished_ids.contains(&s.request_id) {
                             continue;
                         }
                         let req_id = s.request_id;
+                        let Some(ring_slot) = self.alloc_mtp_ring_slot(req_id) else {
+                            // No private MTP ring slot free for this extra sequence;
+                            // run it non-speculatively without colliding with others.
+                            continue;
+                        };
+                        let ring_table = self.mtp_ring_block_table(ring_slot);
                         if !s.is_decode {
                             // Prefill chunk [off .. off + n]: sync blk.40's compact
-                            // 2,048-token local ring only for chunks within the final
-                            // 2,048 prompt tokens (earlier chunks would be overwritten
-                            // before decoding starts).
+                            // per-sequence local ring only for chunks within the final
+                            // `mtp_ring_window` prompt tokens (earlier chunks would be
+                            // overwritten before decoding starts).
                             let off = s.batch_offset;
                             let n = s.num_new_tokens;
                             let start_pos = out.positions[off];
@@ -1498,11 +1706,8 @@ impl HighThroughputEngine {
                                     r.prompt_tokens.len().saturating_sub(start_pos as usize + n)
                                 })
                                 .unwrap_or(0);
-                            let need_sync = rem_prompt < 2048;
+                            let need_sync = rem_prompt < mtp_ring_window;
                             let chunk_tokens = out.input_ids[off..off + n].to_vec();
-                            let bt_start = seq_i * out.max_blocks_per_seq;
-                            let bt_end = bt_start + out.max_blocks_per_seq;
-                            let block_table = out.block_tables[bt_start..bt_end].to_vec();
                             let prev_h =
                                 self.mtp_states.get(&req_id).map(|st| st.pending_h.clone());
                             let h_src = all_h.clone();
@@ -1530,7 +1735,7 @@ impl HighThroughputEngine {
                                         None,
                                         None,
                                         start_pos,
-                                        &block_table,
+                                        &ring_table,
                                         bs,
                                         0,
                                     )?;
@@ -1544,6 +1749,7 @@ impl HighThroughputEngine {
                                     sync_tokens: Vec::new(),
                                     sync_hiddens: None,
                                     next_sync_pos: start_pos + n as u32,
+                                    ring_slot,
                                 },
                             );
                         } else if !s.spec_drafts.is_empty() {
@@ -1572,6 +1778,7 @@ impl HighThroughputEngine {
                                     sync_tokens: s.spec_drafts[..a].to_vec(),
                                     sync_hiddens,
                                     next_sync_pos: verify_start_pos + 1,
+                                    ring_slot,
                                 },
                             );
                         } else {
@@ -1604,6 +1811,7 @@ impl HighThroughputEngine {
                                         sync_tokens,
                                         sync_hiddens: Some(merged),
                                         next_sync_pos,
+                                        ring_slot: prev.ring_slot,
                                     },
                                 );
                             } else {
@@ -1614,6 +1822,7 @@ impl HighThroughputEngine {
                                         sync_tokens: Vec::new(),
                                         sync_hiddens: None,
                                         next_sync_pos: pos + 1,
+                                        ring_slot,
                                     },
                                 );
                             }
@@ -1680,7 +1889,7 @@ impl HighThroughputEngine {
         for (id, _why) in &out.failed {
             reset_ids.push(*id);
             self.dfly_states.remove(id);
-            self.mtp_states.remove(id);
+            self.remove_mtp_state(*id);
             self.suffix_drafters.remove(id);
             results.push(StepOutput::Finished {
                 request_id: *id,
@@ -1697,7 +1906,7 @@ impl HighThroughputEngine {
                     reset_ids.push(*request_id);
                 }
                 self.dfly_states.remove(request_id);
-                self.mtp_states.remove(request_id);
+                self.remove_mtp_state(*request_id);
                 self.suffix_drafters.remove(request_id);
             }
         }
@@ -1733,7 +1942,7 @@ impl HighThroughputEngine {
 
 /// Derive an independent, deterministic per-position RNG seed from `(base_seed, pos)`.
 #[inline]
-fn mix_seed(base: u64, pos: u64) -> u64 {
+pub(crate) fn mix_seed(base: u64, pos: u64) -> u64 {
     let mut x = base ^ pos.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
