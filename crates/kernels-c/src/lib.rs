@@ -71,6 +71,27 @@ extern "C" {
         tok_idx: *const i32,
         out_acc: *mut f32,
     );
+    fn lk_stq_pair1_pre_quant(
+        suh_f16: *const u8,
+        x: *const f32,
+        m: i32,
+        k: i32,
+        xq: *mut i16,
+        xscale: *mut f64,
+    );
+    fn lk_stq_pair1_matvec_rows(
+        trellis: *const u8,
+        rate_idx: i32,
+        xq: *const i16,
+        xscale: *const f64,
+        m: i32,
+        k: i32,
+        n: i32,
+        nt_start: i32,
+        nt_end: i32,
+        out_acc: *mut f32,
+    );
+    fn lk_stq_pair1_post(svh_f16: *const u8, out: *mut f32, m: i32, n: i32);
     fn lk_stq_pair1_matvec(
         trellis: *const u8,
         rate_idx: i32,
@@ -430,6 +451,63 @@ pub unsafe fn stq_pair1_expert_avx2(
         limit,
         out.as_mut_ptr(),
     );
+}
+
+/// Pre-scale + Hadamard-128 + `int16` quantize rows for `stq_pair1_matvec_rows_avx2`.
+///
+/// # Safety
+/// `suh_f16` has >= `2 * k` bytes, `x` >= `m * k`, `xq` >= `m * k`, `xscale` >= `m`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn stq_pair1_pre_quant_avx2(
+    suh_f16: *const u8,
+    x: *const f32,
+    m: usize,
+    k: usize,
+    xq: *mut i16,
+    xscale: *mut f64,
+) {
+    lk_stq_pair1_pre_quant(suh_f16, x, m as i32, k as i32, xq, xscale);
+}
+
+/// Compute output tile range `[nt_start..nt_end)` of an STQ PAIR1 matvec (thread-safe
+/// across disjoint tile ranges for parallel row-striping across CPU cores).
+///
+/// # Safety
+/// All pointers must remain valid across `[nt_start..nt_end)` and ranges across threads
+/// must be disjoint on `out_acc`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn stq_pair1_matvec_rows_avx2(
+    trellis: *const u8,
+    rate_idx: u8,
+    xq: *const i16,
+    xscale: *const f64,
+    m: usize,
+    k: usize,
+    n: usize,
+    nt_start: usize,
+    nt_end: usize,
+    out_acc: *mut f32,
+) {
+    lk_stq_pair1_matvec_rows(
+        trellis,
+        rate_idx as i32,
+        xq,
+        xscale,
+        m as i32,
+        k as i32,
+        n as i32,
+        nt_start as i32,
+        nt_end as i32,
+        out_acc,
+    );
+}
+
+/// Apply post-Hadamard-128 and `svh_f16` scaling in-place on `[m, n]`.
+///
+/// # Safety
+/// `svh_f16` has >= `2 * n` bytes and `out` has >= `m * n` floats.
+pub unsafe fn stq_pair1_post_avx2(svh_f16: *const u8, out: *mut f32, m: usize, n: usize) {
+    lk_stq_pair1_post(svh_f16, out, m as i32, n as i32);
 }
 
 #[cfg(test)]

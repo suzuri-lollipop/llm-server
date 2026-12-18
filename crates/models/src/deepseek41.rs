@@ -23,8 +23,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use engine_core::{
-    CausalLM, ComputeBackend, DeepSeek41Config, EngineConfig, EngineError, ForwardContext,
-    KernelDispatchProfile, ModelConfig, Result, SupportsMoE, TensorHandle,
+    CausalLM, ComputeBackend, DeepSeek41Config, DraftEarlyStop, DraftProposal, Dsv41CandBlocks,
+    Dsv41Selection, EngineConfig, EngineError, ForwardContext, KernelDispatchProfile, ModelConfig,
+    Result, SparseSelectionDevice, SupportsMoE, TensorHandle, VerifyForwardOutput,
 };
 use rayon::prelude::*;
 
@@ -32,9 +33,10 @@ pub struct DeepSeek41ForCausalLM {
     cfg: ModelConfig,
     d41: DeepSeek41Config,
     names: Mutex<HashMap<(usize, &'static str), Arc<str>>>,
-    router_biases: Mutex<Option<Vec<Option<Vec<f32>>>>>,
     last_usage: Mutex<Vec<Vec<u32>>>,
     block_size: usize,
+    max_num_seqs: usize,
+    dspark_mask_emb: Mutex<Option<TensorHandle>>,
 }
 
 impl DeepSeek41ForCausalLM {
@@ -44,10 +46,15 @@ impl DeepSeek41ForCausalLM {
             cfg: config.model.clone(),
             d41: config.model.deepseek41.clone().expect("deepseek41 config"),
             names: Mutex::new(HashMap::new()),
-            router_biases: Mutex::new(None),
             last_usage: Mutex::new(vec![Vec::new(); n_layers]),
             block_size: config.scheduler.block_size,
+            max_num_seqs: config.scheduler.max_num_seqs.max(8),
+            dspark_mask_emb: Mutex::new(None),
         }
+    }
+
+    fn has_dspark_loaded(&self, be: &dyn ComputeBackend) -> bool {
+        self.d41.dspark.is_some() && be.has_weight("dspark.fc")
     }
 
     fn n(&self, layer: usize, suffix: &'static str) -> Arc<str> {
@@ -73,25 +80,23 @@ impl DeepSeek41ForCausalLM {
         }
     }
 
-    fn router_bias(&self, be: &dyn ComputeBackend, layer: usize, e: usize) -> Option<Vec<f32>> {
-        let mut guard = self.router_biases.lock().expect("router_biases");
-        let vec = guard.get_or_insert_with(|| {
-            (0..self.cfg.num_layers)
-                .map(|l| {
-                    let name = self.n(l, "exp_probs_b");
-                    if !be.has_weight(&name) {
-                        return None;
-                    }
-                    be.embedding(&[0], &name)
-                        .and_then(|t| be.get_floats(&t))
-                        .ok()
-                })
-                .collect()
-        });
-        vec.get(layer)
-            .and_then(|o| o.as_ref())
-            .filter(|b| b.len() == e)
-            .cloned()
+    #[inline]
+    fn comp_block_size(bs: usize, ratio: usize) -> usize {
+        if ratio > 1 && bs.is_multiple_of(ratio) {
+            bs / ratio
+        } else {
+            bs
+        }
+    }
+
+    #[inline]
+    fn comp_slot_of(tbl: &[i32], bs: usize, comp_bs: usize, ratio: usize, r: usize) -> i32 {
+        if comp_bs * ratio == bs {
+            tbl[r / comp_bs] * comp_bs as i32 + (r % comp_bs) as i32
+        } else {
+            let pos0 = r * ratio;
+            tbl[pos0 / bs] * comp_bs as i32 + (pos0 % bs) as i32
+        }
     }
 
     /// Per-layer RoPE parameters `(freq_base, freq_scale, ext_factor, beta_fast, beta_slow, orig_ctx)`.
@@ -145,9 +150,7 @@ impl DeepSeek41ForCausalLM {
         x: &TensorHandle,
         pre: &TensorHandle,
     ) -> Result<TensorHandle> {
-        let hc = self.d41.hc_count;
-        let weighted = be.mul_group_scale(x, pre, hc)?;
-        be.scale(&be.group_mean(&weighted, hc)?, hc as f32)
+        be.dsv41_hc_collapse(x, pre, self.d41.hc_count)
     }
 
     /// Engram module for layer `layer` (module index `module`).
@@ -214,22 +217,28 @@ impl DeepSeek41ForCausalLM {
             ))
         })?;
         let bs = self.cfg_block_size(ctx);
+        let comp_bs = Self::comp_block_size(bs, ratio);
         let comp_prefix = format!("blk.{layer}.comp");
-        let comp_width = self.d41.head_dim + self.d41.indexer_key_length;
         if be.kv_num_blocks(&comp_prefix) != Some(blocks) {
-            be.allocate_kv_cache(&comp_prefix, blocks, bs, 1, comp_width)?;
+            be.allocate_dsv41_comp_cache(
+                &comp_prefix,
+                blocks,
+                comp_bs,
+                self.d41.head_dim,
+                self.d41.indexer_key_length,
+            )?;
         }
         if ratio == 2 {
             let pend_prefix = format!("blk.{layer}.comp_pending");
             if be.kv_num_blocks(&pend_prefix) != Some(blocks) {
-                be.allocate_kv_cache(&pend_prefix, blocks, bs, 1, 2 * self.d41.head_dim)?;
+                be.allocate_dsv41_pending_cache(&pend_prefix, blocks, bs, self.d41.head_dim)?;
             }
         }
         Ok(())
     }
 
     /// KV-source compressor: pools groups of `ratio` tokens into `[comp | k_idx]`
-    /// and writes completed rows into `blk.{layer}.comp` at `slot_of(seq, r)`.
+    /// and writes completed rows into `blk.{layer}.comp`.
     #[allow(clippy::too_many_arguments)]
     #[allow(clippy::needless_range_loop)]
     fn update_compressed_kv(
@@ -244,12 +253,13 @@ impl DeepSeek41ForCausalLM {
     ) -> Result<()> {
         self.ensure_comp_caches(be, layer, ratio, ctx)?;
         let bs = self.cfg_block_size(ctx);
+        let comp_bs = Self::comp_block_size(bs, ratio);
         let d_h = self.d41.head_dim;
         let d_idx = self.d41.indexer_key_length;
         let comp_prefix = format!("blk.{layer}.comp");
-        let slot_of = |seq: usize, pos: usize| -> i32 {
+        let comp_slot = |seq: usize, r: usize| -> i32 {
             let tbl = &ctx.block_tables[seq * ctx.max_blocks_per_seq..];
-            tbl[pos / bs] * bs as i32 + (pos % bs) as i32
+            Self::comp_slot_of(tbl, bs, comp_bs, ratio, r)
         };
 
         let state_kv = be.linear(cur, &self.n(layer, "attn_compressor_kv"), p)?; // [T, d_h]
@@ -264,7 +274,7 @@ impl DeepSeek41ForCausalLM {
             let write_pos: Vec<u32> = tok_seq_pos.iter().map(|&(_, pos)| pos as u32).collect();
             let write_slots: Vec<i32> = tok_seq_pos
                 .iter()
-                .map(|&(seq, pos)| slot_of(seq, pos))
+                .map(|&(seq, pos)| comp_slot(seq, pos))
                 .collect();
             let ik = be.rmsnorm(
                 &be.linear(&comp_pre, &self.n(layer, "indexer.attn_k"), p)?,
@@ -282,70 +292,35 @@ impl DeepSeek41ForCausalLM {
         let state_score = be.linear(cur, &self.n(layer, "attn_compressor_gate"), p)?; // [T, d_h]
         let pend_prefix = format!("blk.{layer}.comp_pending");
 
-        // Persist all even-position tokens into comp_pending at slot_of(seq, pos)
-        let mut even_rows: Vec<u32> = Vec::new();
-        let mut even_slots: Vec<i32> = Vec::new();
-        let mut odd_indices: Vec<(usize, usize, usize)> = Vec::new(); // (ti, seq, pos)
-        for (ti, &(seq, pos)) in tok_seq_pos.iter().enumerate() {
-            if pos % 2 == 0 {
-                even_rows.push(ti as u32);
-                even_slots.push(slot_of(seq, pos));
-            } else {
-                odd_indices.push((ti, seq, pos));
-            }
-        }
-        if !even_rows.is_empty() {
-            let ev_kv = be.gather_rows(&state_kv, &even_rows)?;
-            let ev_sc = be.gather_rows(&state_score, &even_rows)?;
-            let ev_packed = be.concat_cols(&ev_kv, &ev_sc)?;
-            be.kv_write_rows(&pend_prefix, &ev_packed, &even_slots)?;
-        }
-
-        if odd_indices.is_empty() {
+        let Some(pooled_t) = be.dsv41_pool_and_stage_ratio2(
+            &pend_prefix,
+            &state_kv,
+            &state_score,
+            tok_seq_pos,
+            ctx,
+            d_h,
+        )?
+        else {
             return Ok(());
-        }
-
-        // Read partner (pos - 1) from comp_pending for each odd token
-        let prev_slots: Vec<i32> = odd_indices
-            .iter()
-            .map(|&(_, seq, pos)| slot_of(seq, pos - 1))
-            .collect();
-        let odd_rows: Vec<u32> = odd_indices.iter().map(|&(ti, _, _)| ti as u32).collect();
-        let prev_packed = be.get_floats(&be.kv_read_rows(&pend_prefix, &prev_slots)?)?;
-        let cur_kv = be.get_floats(&be.gather_rows(&state_kv, &odd_rows)?)?;
-        let cur_sc = be.get_floats(&be.gather_rows(&state_score, &odd_rows)?)?;
-
-        let n_blocks = odd_indices.len();
-        let mut pooled = vec![0f32; n_blocks * d_h];
-        for b in 0..n_blocks {
-            let pv = &prev_packed[b * 2 * d_h..b * 2 * d_h + d_h];
-            let ps = &prev_packed[b * 2 * d_h + d_h..(b + 1) * 2 * d_h];
-            let cv = &cur_kv[b * d_h..(b + 1) * d_h];
-            let cs = &cur_sc[b * d_h..(b + 1) * d_h];
-            let dst = &mut pooled[b * d_h..(b + 1) * d_h];
-            for c in 0..d_h {
-                let m = ps[c].max(cs[c]);
-                let w0 = (ps[c] - m).exp();
-                let w1 = (cs[c] - m).exp();
-                dst[c] = (w0 * pv[c] + w1 * cv[c]) / (w0 + w1);
-            }
-        }
-        let pooled_t = be.host_tensor(n_blocks, d_h, pooled)?;
+        };
         let comp_pre = be.rmsnorm(
             &pooled_t,
             &self.n(layer, "attn_compressor_norm"),
             self.eps(),
         )?;
 
-        // A compressed group represents its first token's position (pos - 1 = r * 2)
-        let write_pos: Vec<u32> = odd_indices
-            .iter()
-            .map(|&(_, _, pos)| (pos - 1) as u32)
-            .collect();
-        let write_slots: Vec<i32> = odd_indices
-            .iter()
-            .map(|&(_, seq, pos)| slot_of(seq, pos / 2))
-            .collect();
+        // A compressed group `r = (pos - 1) / 2` represents raw positions `[pos-1, pos]`.
+        // With compact `comp_bs = bs / 2`, `r` sits inside the exact same physical block
+        // `tbl[(pos - 1) / bs]` at intra-block index `r % comp_bs`, preserving RadixCache
+        // prefix-block isolation while halving VRAM on all `ratio == 2` layers.
+        let mut write_pos: Vec<u32> = Vec::new();
+        let mut write_slots: Vec<i32> = Vec::new();
+        for &(seq, pos) in tok_seq_pos {
+            if !pos.is_multiple_of(2) {
+                write_pos.push((pos - 1) as u32);
+                write_slots.push(comp_slot(seq, (pos - 1) / 2));
+            }
+        }
         let ik = be.rmsnorm(
             &be.linear(&comp_pre, &self.n(layer, "indexer.attn_k"), p)?,
             &self.n(layer, "indexer.k_norm"),
@@ -373,9 +348,9 @@ impl DeepSeek41ForCausalLM {
         layer: usize,
         kv_src: usize,
         ratio: usize,
-        cand_blocks: &mut Option<Vec<Vec<usize>>>,
+        cand_blocks: &mut Option<Dsv41CandBlocks>,
         p: KernelDispatchProfile,
-    ) -> Result<Vec<Vec<i32>>> {
+    ) -> Result<Dsv41Selection> {
         let t = positions.len();
         let n_vis_per_tok: Vec<usize> = tok_seq_pos
             .iter()
@@ -384,9 +359,9 @@ impl DeepSeek41ForCausalLM {
         let max_vis_all = n_vis_per_tok.iter().copied().max().unwrap_or(0);
         if max_vis_all == 0 {
             if self.d41.candidate_source_layer == Some(layer) {
-                *cand_blocks = Some(vec![Vec::new(); t]);
+                *cand_blocks = Some(Dsv41CandBlocks::Host(vec![Vec::new(); t]));
             }
-            return Ok(vec![Vec::new(); t]);
+            return Ok(Dsv41Selection::Host(vec![Vec::new(); t]));
         }
 
         let bs = self.cfg_block_size(ctx);
@@ -402,8 +377,39 @@ impl DeepSeek41ForCausalLM {
         let iw = be.linear(cur, &self.n(layer, "indexer.proj"), p)?; // [T, n_idx_h]
         let iw = be.scale(&iw, 1.0 / ((n_idx_h * d_idx) as f32).sqrt())?;
 
+        let pick_blk = self.d41.candidate_source_layer == Some(layer);
+        let use_blk =
+            self.d41.candidate_source_layer.is_some_and(|cs| layer > cs) && cand_blocks.is_some();
+        let cand_bs = self.d41.candidate_block_size;
+        let cand_kb = self.d41.candidate_top_k_blocks;
+
+        // Fast device-resident GPU indexer (zero D2H of `.comp`, zero H2D re-upload!)
+        if let Some((sel, new_cands)) = be.dsv41_sparse_indexer(
+            &iq,
+            &iw,
+            &comp_prefix,
+            d_h,
+            d_idx,
+            n_idx_h,
+            ratio,
+            top_k,
+            pick_blk,
+            use_blk,
+            cand_bs,
+            cand_kb,
+            cand_blocks.as_ref(),
+            ctx,
+        )? {
+            if let Some(c) = new_cands {
+                *cand_blocks = Some(c);
+            }
+            return Ok(sel);
+        }
+
+        let iq = be.dsv41_round_indexer_q(&iq, d_idx)?;
         let iq_f = be.get_floats(&iq)?;
         let iw_f = be.get_floats(&iw)?;
+        let comp_bs = Self::comp_block_size(bs, ratio);
 
         // Read all compressed rows visible to each sequence from `comp_prefix`
         let n_seqs = ctx.seq_lens.len();
@@ -420,7 +426,7 @@ impl DeepSeek41ForCausalLM {
             let mv = seq_max_vis[seq];
             let mut slots = Vec::with_capacity(mv);
             for r in 0..mv {
-                let s = tbl[r / bs] * bs as i32 + (r % bs) as i32;
+                let s = Self::comp_slot_of(tbl, bs, comp_bs, ratio, r);
                 slots.push(s);
                 flat_slots.push(s);
             }
@@ -432,12 +438,10 @@ impl DeepSeek41ForCausalLM {
             be.get_floats(&be.kv_read_rows(&comp_prefix, &flat_slots)?)?
         };
 
-        let pick_blk = self.d41.candidate_source_layer == Some(layer);
-        let use_blk =
-            self.d41.candidate_source_layer.is_some_and(|cs| layer > cs) && cand_blocks.is_some();
-        let cand_bs = self.d41.candidate_block_size;
-        let cand_kb = self.d41.candidate_top_k_blocks;
-        let prev_cands = cand_blocks.as_deref();
+        let prev_cands: Option<&[Vec<usize>]> = match cand_blocks.as_ref() {
+            Some(Dsv41CandBlocks::Host(v)) => Some(v.as_slice()),
+            _ => None,
+        };
 
         let results: Vec<(Vec<i32>, Option<Vec<usize>>)> = (0..t)
             .into_par_iter()
@@ -529,9 +533,9 @@ impl DeepSeek41ForCausalLM {
             }
         }
         if let Some(c) = out_cands {
-            *cand_blocks = Some(c);
+            *cand_blocks = Some(Dsv41CandBlocks::Host(c));
         }
-        Ok(out_slots)
+        Ok(Dsv41Selection::Host(out_slots))
     }
 
     /// DeepSeek-V4.1 attention sublayer.
@@ -544,8 +548,8 @@ impl DeepSeek41ForCausalLM {
         tok_seq_pos: &[(usize, usize)],
         ctx: &ForwardContext,
         layer: usize,
-        topk_by_src: &mut HashMap<usize, Vec<Vec<i32>>>,
-        cand_blocks: &mut Option<Vec<Vec<usize>>>,
+        topk_by_src: &mut HashMap<usize, Dsv41Selection>,
+        cand_blocks: &mut Option<Dsv41CandBlocks>,
         p: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
         let n_h = self.cfg.num_attention_heads;
@@ -593,10 +597,9 @@ impl DeepSeek41ForCausalLM {
         let comp_sel = self
             .d41
             .topk_source(layer)
-            .and_then(|s| topk_by_src.get(&s))
-            .map(|v| v.as_slice());
+            .and_then(|s| topk_by_src.get(&s));
 
-        let attn = be.dsv41_single_kv_attention(
+        let attn = be.dsv41_single_kv_attention_sel(
             &q,
             &kv_raw,
             &format!("blk.{layer}.attn"),
@@ -610,26 +613,10 @@ impl DeepSeek41ForCausalLM {
         // De-RoPE (inverse rotation `-sin`) before grouped low-rank output projection
         let attn = self.apply_rope(be, &attn, positions, n_h, d_h, layer, true)?;
 
-        // Grouped low-rank output projection: split [T, G*d_g] -> G slices of [T, d_g]
+        // Grouped low-rank output projection `[T, G*d_g]` -> `[T, G*r_o]` -> `[T, D]`
         let g_cnt = self.d41.output_group_count;
         let d_g = (n_h / g_cnt) * d_h;
-        let mut rem = attn;
-        let mut oa_parts: Vec<TensorHandle> = Vec::with_capacity(g_cnt);
-        for gi in 0..g_cnt {
-            let chunk = if gi + 1 < g_cnt {
-                let (head, tail) = be.split_cols(&rem, d_g)?;
-                rem = tail;
-                head
-            } else {
-                rem.clone()
-            };
-            let proj = be.linear(&chunk, &format!("blk.{layer}.attn_output_a.g{gi}"), p)?;
-            oa_parts.push(proj);
-        }
-        let mut oa = oa_parts.remove(0);
-        for part in oa_parts {
-            oa = be.concat_cols(&oa, &part)?;
-        }
+        let oa = be.dsv41_attn_output_a(&attn, layer, g_cnt, d_g, p)?;
         be.linear(&oa, &self.n(layer, "attn_output_b"), p)
     }
 
@@ -642,57 +629,13 @@ impl DeepSeek41ForCausalLM {
         layer: usize,
         p: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
-        let t = cur.shape()[0];
-        let e = self.cfg.num_experts;
         let k = self.cfg.num_experts_per_tok;
-
         let logits_t = be.linear(cur, &self.n(layer, "ffn_gate_inp"), p)?;
-        let logits = be.get_floats(&logits_t)?;
-        let bias = self.router_bias(be, layer, e);
         let normalize = self.cfg.normalize_expert_weights && k > 1;
         let scale = self.d41.expert_weights_scale;
-
-        let mut ids = Vec::with_capacity(t * k);
-        let mut weights = Vec::with_capacity(t * k);
-        for ti in 0..t {
-            let row = &logits[ti * e..(ti + 1) * e];
-            let mut probs = vec![0f32; e];
-            let mut sel_scores = vec![0f32; e];
-            for i in 0..e {
-                let z = row[i];
-                let sp = if z > 0.0 {
-                    z + (-z).exp().ln_1p()
-                } else {
-                    z.exp().ln_1p()
-                };
-                let pr = sp.max(0.0).sqrt();
-                probs[i] = pr;
-                sel_scores[i] = pr + bias.as_ref().map_or(0.0, |b| b[i]);
-            }
-            let mut idx: Vec<usize> = (0..e).collect();
-            idx.sort_unstable_by(|&a, &b| sel_scores[b].total_cmp(&sel_scores[a]).then(a.cmp(&b)));
-            idx.truncate(k);
-
-            let mut w_sum = 0f32;
-            let base = weights.len();
-            for &id in &idx {
-                let w = probs[id];
-                ids.push(id as u32);
-                weights.push(w);
-                w_sum += w;
-            }
-            if normalize {
-                let inv = 1.0 / (w_sum + 1e-20);
-                for w in &mut weights[base..base + k] {
-                    *w *= inv;
-                }
-            }
-            if scale != 1.0 {
-                for w in &mut weights[base..base + k] {
-                    *w *= scale;
-                }
-            }
-        }
+        let bias_name = self.n(layer, "exp_probs_b");
+        let (ids, weights) =
+            be.dsv41_route_topk(&logits_t, Some(&bias_name), layer, k, normalize, scale)?;
 
         if let Ok(mut usage) = self.last_usage.lock() {
             if layer < usage.len() {
@@ -722,23 +665,16 @@ impl DeepSeek41ForCausalLM {
             Ok(moe)
         }
     }
-}
-
-impl CausalLM for DeepSeek41ForCausalLM {
-    fn architecture(&self) -> &str {
-        "deepseek41"
-    }
-
-    fn config(&self) -> &ModelConfig {
-        &self.cfg
-    }
-
-    fn forward(
+    /// Shared forward pass supporting `ctx.logit_rows` / `export_rows` and
+    /// bit-exact final-layer early gather / skip for intermediate prefill chunks.
+    /// Returns `(logits, post_norm_hidden)`.
+    fn forward_inner(
         &self,
         input_ids: &[u32],
         positions: &[u32],
         ctx: &ForwardContext,
-    ) -> Result<TensorHandle> {
+        export_rows: Option<&[u32]>,
+    ) -> Result<(TensorHandle, TensorHandle)> {
         if input_ids.len() != positions.len() || positions.len() != ctx.slot_mapping.len() {
             return Err(EngineError::InvalidArgument(format!(
                 "deepseek41 forward: {} ids, {} positions, {} slots",
@@ -752,9 +688,22 @@ impl CausalLM for DeepSeek41ForCausalLM {
         let hc = self.d41.hc_count;
         let d = self.cfg.hidden_size;
         let eps = self.eps();
+        let t = input_ids.len();
+
+        let default_rows: Vec<u32>;
+        let rows: &[u32] = match export_rows.or(ctx.logit_rows) {
+            Some(r) => r,
+            None => {
+                default_rows = (0..ctx.seq_lens.len())
+                    .map(|s| (ctx.cu_seqlens_q[s + 1] - 1) as u32)
+                    .collect();
+                &default_rows
+            }
+        };
+        let all_rows = rows.len() == t && rows.iter().enumerate().all(|(i, &r)| r as usize == i);
 
         // Map each flat token to (seq, pos)
-        let mut tok_seq_pos = Vec::with_capacity(input_ids.len());
+        let mut tok_seq_pos = Vec::with_capacity(t);
         for seq in 0..ctx.seq_lens.len() {
             let qs = ctx.cu_seqlens_q[seq] as usize;
             let qe = ctx.cu_seqlens_q[seq + 1] as usize;
@@ -765,11 +714,42 @@ impl CausalLM for DeepSeek41ForCausalLM {
             }
         }
 
+        let dspark_cfg = if self.has_dspark_loaded(be) {
+            self.d41.dspark.as_ref()
+        } else {
+            None
+        };
+        let mut inject_rows: Vec<u32> = Vec::new();
+        let mut inject_seq_ids: Vec<u64> = Vec::new();
+        let mut inject_pos: Vec<u32> = Vec::new();
+        if let Some(ds) = dspark_cfg {
+            let win = ds.sliding_window;
+            for seq in 0..ctx.seq_lens.len() {
+                let qs = ctx.cu_seqlens_q[seq] as usize;
+                let qe = ctx.cu_seqlens_q[seq + 1] as usize;
+                let n_new = qe - qs;
+                let keep = n_new.min(win);
+                let skip = n_new - keep;
+                let kv_len = ctx.seq_lens[seq] as usize;
+                let sid = ctx.seq_ids.get(seq).copied().unwrap_or(seq as u64);
+                for j in skip..n_new {
+                    inject_rows.push((qs + j) as u32);
+                    inject_seq_ids.push(sid);
+                    inject_pos.push((kv_len - n_new + j) as u32);
+                }
+            }
+        }
+        let mut dspark_feats: Vec<Option<TensorHandle>> = dspark_cfg
+            .map(|ds| vec![None; ds.target_layers.len()])
+            .unwrap_or_default();
+        let mut dspark_captured = 0usize;
+
         let emb = be.embedding(input_ids, "token_embd")?;
         let mut x = be.repeat_groups(&emb, hc)?; // [T, H * D]
         let mut pre_prev: Option<TensorHandle> = None;
-        let mut topk_by_src: HashMap<usize, Vec<Vec<i32>>> = HashMap::new();
-        let mut cand_blocks: Option<Vec<Vec<usize>>> = None;
+        let mut topk_by_src: HashMap<usize, Dsv41Selection> = HashMap::new();
+        let mut cand_blocks: Option<Dsv41CandBlocks> = None;
+        let mut gathered_early = false;
 
         for l in 0..self.cfg.num_layers {
             // (a) Engram
@@ -777,11 +757,53 @@ impl CausalLM for DeepSeek41ForCausalLM {
                 x = self.engram(be, &x, input_ids, ctx, l, module, p)?;
             }
 
+            // (a') DSpark target feature tap: stream-mean AFTER Engram and BEFORE
+            // Attention mHC (and BEFORE final-layer post-attention early skip/gather).
+            if let Some(ds) = dspark_cfg {
+                if !inject_rows.is_empty() {
+                    if let Some(slot_idx) = ds.target_layers.iter().position(|&tl| tl == l) {
+                        let x_sub = if inject_rows.len() == t
+                            && inject_rows
+                                .iter()
+                                .enumerate()
+                                .all(|(i, &r)| r as usize == i)
+                        {
+                            x.clone()
+                        } else {
+                            be.gather_rows(&x, &inject_rows)?
+                        };
+                        let f_mean = be.group_mean(&x_sub, hc)?;
+                        if dspark_feats[slot_idx].is_none() {
+                            dspark_captured += 1;
+                        }
+                        dspark_feats[slot_idx] = Some(f_mean);
+                        if dspark_captured == ds.target_layers.len() {
+                            let mut parts: Vec<TensorHandle> = dspark_feats
+                                .iter_mut()
+                                .map(|opt| opt.take().expect("dspark target feature"))
+                                .collect();
+                            let mut feat_cat = parts.remove(0);
+                            for part in parts {
+                                feat_cat = be.concat_cols(&feat_cat, &part)?;
+                            }
+                            crate::dspark::inject_dspark_target_features(
+                                be,
+                                ds,
+                                &feat_cat,
+                                &inject_seq_ids,
+                                &inject_pos,
+                                p,
+                            )?;
+                        }
+                    }
+                }
+            }
+
             // (b) Single-Pass mHC (Attention)
             let residual = x.clone();
             let flat_norm = be.rmsnorm_plain(&x, eps)?;
             let attn_mixes_raw = be.linear(&flat_norm, &self.n(l, "hc_attn_fn"), p)?;
-            let (attn_pre, attn_post, attn_comb) = be.dsv41_hc_mixes(
+            let (mut attn_pre, attn_post, attn_comb) = be.dsv41_hc_mixes(
                 &attn_mixes_raw,
                 &self.n(l, "hc_attn_scale"),
                 &self.n(l, "hc_attn_base"),
@@ -807,7 +829,22 @@ impl CausalLM for DeepSeek41ForCausalLM {
                 &mut cand_blocks,
                 p,
             )?;
+
+            // Bit-exact final-layer early skip / gather: after layer `L - 1`'s attention has
+            // populated KV / compressed KV caches for all tokens, FFN + head are strictly
+            // token-independent.
+            if l + 1 == self.cfg.num_layers && rows.is_empty() {
+                return Ok((
+                    TensorHandle::matrix(0, self.cfg.vocab_size, Arc::new(Vec::<f32>::new())),
+                    TensorHandle::matrix(0, d, Arc::new(Vec::<f32>::new())),
+                ));
+            }
             x = be.dsv41_hc_post(&y_a, &residual, &attn_post, &attn_comb, hc)?;
+            if l + 1 == self.cfg.num_layers && !all_rows {
+                x = be.gather_rows(&x, rows)?;
+                attn_pre = be.gather_rows(&attn_pre, rows)?;
+                gathered_early = true;
+            }
 
             // (d) Single-Pass mHC (FFN / MoE)
             let residual = x.clone();
@@ -829,18 +866,130 @@ impl CausalLM for DeepSeek41ForCausalLM {
             x = be.dsv41_hc_post(&y_f, &residual, &ffn_post, &ffn_comb, hc)?;
         }
 
+        if rows.is_empty() {
+            return Ok((
+                TensorHandle::matrix(0, self.cfg.vocab_size, Arc::new(Vec::<f32>::new())),
+                TensorHandle::matrix(0, d, Arc::new(Vec::<f32>::new())),
+            ));
+        }
+
         // Final output head: collapse with last FFN's `pre_prev` (no output_hc_fn in V4.1)
-        let rows: Vec<u32> = (0..ctx.seq_lens.len())
-            .map(|s| (ctx.cu_seqlens_q[s + 1] - 1) as u32)
-            .collect();
-        let x_last = be.gather_rows(&x, &rows)?;
-        let pre_last = match pre_prev {
-            Some(ref pp) => be.gather_rows(pp, &rows)?,
-            None => be.host_tensor(rows.len(), hc, vec![1.0 / hc as f32; rows.len() * hc])?,
+        let (x_last, pre_last) = if gathered_early || all_rows {
+            let pre_l = match pre_prev {
+                Some(ref pp) => pp.clone(),
+                None => be.host_tensor(rows.len(), hc, vec![1.0 / hc as f32; rows.len() * hc])?,
+            };
+            (x, pre_l)
+        } else {
+            let xl = be.gather_rows(&x, rows)?;
+            let pl = match pre_prev {
+                Some(ref pp) => be.gather_rows(pp, rows)?,
+                None => be.host_tensor(rows.len(), hc, vec![1.0 / hc as f32; rows.len() * hc])?,
+            };
+            (xl, pl)
         };
         let cur = self.hc_collapse(be, &x_last, &pre_last)?;
-        let cur = be.rmsnorm(&cur, "output_norm", eps)?;
-        be.linear(&cur, "output", p)
+        let hidden = be.rmsnorm(&cur, "output_norm", eps)?;
+        let logits = be.linear(&hidden, "output", p)?;
+        Ok((logits, hidden))
+    }
+}
+
+impl CausalLM for DeepSeek41ForCausalLM {
+    fn architecture(&self) -> &str {
+        "deepseek41"
+    }
+
+    fn config(&self) -> &ModelConfig {
+        &self.cfg
+    }
+
+    fn forward(
+        &self,
+        input_ids: &[u32],
+        positions: &[u32],
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        Ok(self.forward_inner(input_ids, positions, ctx, None)?.0)
+    }
+
+    fn supports_export_forward(&self) -> bool {
+        true
+    }
+
+    fn supports_dfly2(&self, backend: &dyn ComputeBackend) -> bool {
+        self.has_dspark_loaded(backend)
+    }
+
+    fn dfly2_max_draft_tokens(&self) -> usize {
+        self.d41
+            .dspark
+            .as_ref()
+            .map(engine_core::DsparkConfig::max_draft_tokens)
+            .unwrap_or(0)
+    }
+
+    fn draft_block_device(
+        &self,
+        backend: &dyn ComputeBackend,
+        seq_ids: &[u64],
+        seeds: &[u32],
+        positions: &[u32],
+        _target_hidden: &TensorHandle,
+        _prefix_lens: &[i32],
+        _block_tables: &[i32],
+        _max_blocks_per_seq: usize,
+        _block_size: usize,
+        _target_selections: &[Vec<Vec<i32>>],
+        _target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
+        max_k: usize,
+        conf_threshold: f32,
+        early_stop: Option<DraftEarlyStop<'_>>,
+    ) -> Result<DraftProposal> {
+        let Some(ds) = self.d41.dspark.as_ref() else {
+            return Err(EngineError::UnsupportedArchitecture(
+                "deepseek41: no DSpark drafter configured".into(),
+            ));
+        };
+        let mask_emb = {
+            let mut guard = self.dspark_mask_emb.lock().expect("dspark_mask_emb");
+            if let Some(ref emb) = *guard {
+                emb.clone()
+            } else {
+                let emb = backend.embedding(&[ds.mask_token_id], "token_embd")?;
+                *guard = Some(emb.clone());
+                emb
+            }
+        };
+        crate::dspark::propose_dspark(
+            backend,
+            ds,
+            seq_ids,
+            seeds,
+            positions,
+            &mask_emb,
+            max_k,
+            conf_threshold,
+            early_stop,
+        )
+    }
+
+    fn forward_export(
+        &self,
+        input_ids: &[u32],
+        positions: &[u32],
+        ctx: &ForwardContext,
+        logit_rows: &[u32],
+    ) -> Result<VerifyForwardOutput> {
+        let (logits, hidden) = self.forward_inner(input_ids, positions, ctx, Some(logit_rows))?;
+        Ok(VerifyForwardOutput {
+            logits,
+            hidden,
+            target_selections: Vec::new(),
+            target_selections_device: Vec::new(),
+            mtp_all_hidden: None,
+            greedy_argmax_keys: None,
+        })
     }
 
     fn get_input_embeddings(
@@ -855,30 +1004,47 @@ impl CausalLM for DeepSeek41ForCausalLM {
         format!("blk.{layer}.attn")
     }
 
+    fn layer_kv_window(&self, _layer: usize) -> usize {
+        self.d41.sliding_window
+    }
+
     fn allocate_aux_kv_caches(
         &self,
         backend: &dyn ComputeBackend,
         num_blocks: usize,
         block_size: usize,
     ) -> Result<()> {
-        let comp_width = self.d41.head_dim + self.d41.indexer_key_length;
         for layer in 0..self.cfg.num_layers {
             let ratio = self.d41.compress_ratio(layer);
-            if ratio > 0 {
-                backend.allocate_kv_cache(
+            // Only KV-source layers (`[2, 8, 14, 20]` in 1214) own `.comp` / `.comp_pending`;
+            // downstream consumer layers read `blk.{kv_src}.comp`.
+            if ratio > 0 && self.d41.kv_source(layer) == Some(layer) {
+                let comp_bs = Self::comp_block_size(block_size, ratio);
+                backend.allocate_dsv41_comp_cache(
                     &format!("blk.{layer}.comp"),
                     num_blocks,
-                    block_size,
-                    1,
-                    comp_width,
+                    comp_bs,
+                    self.d41.head_dim,
+                    self.d41.indexer_key_length,
                 )?;
                 if ratio == 2 {
-                    backend.allocate_kv_cache(
+                    backend.allocate_dsv41_pending_cache(
                         &format!("blk.{layer}.comp_pending"),
                         num_blocks,
                         block_size,
-                        1,
-                        2 * self.d41.head_dim,
+                        self.d41.head_dim,
+                    )?;
+                }
+            }
+        }
+        if let Some(ds) = &self.d41.dspark {
+            if backend.has_weight("dspark.fc") {
+                for s in 0..ds.num_stages {
+                    backend.allocate_dspark_kv_cache(
+                        &format!("dspark.blk.{s}.attn"),
+                        self.max_num_seqs,
+                        ds.sliding_window,
+                        ds.head_dim,
                     )?;
                 }
             }

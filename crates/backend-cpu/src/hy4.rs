@@ -238,6 +238,39 @@ pub(crate) fn kv_write_rows(
     let layer_arc = kv_layer(be, layer_prefix)?;
     let mut layer = layer_arc.write().expect("layer poisoned");
     let r = be.tensor(rows)?;
+    let dt = be.effective_kv_dtype();
+    let comp_dims = be
+        .dsv41_comp_dims
+        .read()
+        .expect("dsv41_comp_dims")
+        .get(layer_prefix)
+        .copied();
+    if let Some((d_h, d_idx)) = comp_dims {
+        let width = d_h + d_idx;
+        if matches!(dt, engine_core::KvDtype::Fp4 | engine_core::KvDtype::Int8)
+            && d_h.is_multiple_of(16)
+            && d_idx.is_multiple_of(32)
+            && r.len() == slots.len() * width
+        {
+            let mut rounded = r.to_vec();
+            for row in rounded.chunks_exact_mut(width) {
+                gguf::dequant::roundtrip_nvfp4_slice(&mut row[..d_h]);
+                gguf::dequant::roundtrip_mxfp4_slice(&mut row[d_h..]);
+            }
+            return write_rows(&mut layer, &rounded, slots);
+        } else if dt == engine_core::KvDtype::F16 {
+            let mut rounded = r.to_vec();
+            crate::roundtrip_f16_slice(&mut rounded);
+            return write_rows(&mut layer, &rounded, slots);
+        }
+    } else if layer_prefix.ends_with(".attn")
+        && matches!(dt, engine_core::KvDtype::Fp4 | engine_core::KvDtype::Int8)
+        && layer.head_dim.is_multiple_of(32)
+    {
+        let mut rounded = r.to_vec();
+        gguf::dequant::roundtrip_mxfp8_slice(&mut rounded);
+        return write_rows(&mut layer, &rounded, slots);
+    }
     write_rows(&mut layer, r, slots)
 }
 
@@ -440,7 +473,20 @@ pub(crate) fn dsv41_single_kv_attention(
     let k_f = be.tensor(k_raw)?;
     {
         let mut raw_w = raw_arc.write().expect("layer poisoned");
-        write_rows(&mut raw_w, k_f, ctx.slot_mapping)?;
+        let dt = be.effective_kv_dtype();
+        if matches!(dt, engine_core::KvDtype::Fp4 | engine_core::KvDtype::Int8)
+            && head_dim.is_multiple_of(32)
+        {
+            let mut k_rounded = k_f.to_vec();
+            gguf::dequant::roundtrip_mxfp8_slice(&mut k_rounded);
+            write_rows(&mut raw_w, &k_rounded, ctx.slot_mapping)?;
+        } else if dt == engine_core::KvDtype::F16 {
+            let mut k_rounded = k_f.to_vec();
+            crate::roundtrip_f16_slice(&mut k_rounded);
+            write_rows(&mut raw_w, &k_rounded, ctx.slot_mapping)?;
+        } else {
+            write_rows(&mut raw_w, k_f, ctx.slot_mapping)?;
+        }
     }
     let raw_layer = raw_arc.read().expect("layer poisoned");
     let comp_arc = match comp_prefix {

@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use bytes::Bytes;
 use engine_core::{EngineError, Result};
@@ -96,6 +96,54 @@ pub enum ExpertBackingSource {
     },
 }
 
+#[cfg(target_os = "linux")]
+fn release_file_mmap_pages(addr: usize, len: usize) {
+    const PAGE: usize = 4096;
+    let start = (addr + PAGE - 1) & !(PAGE - 1);
+    let end = (addr + len) & !(PAGE - 1);
+    if end > start {
+        unsafe {
+            libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_DONTNEED);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_numa_node_cpus(node: usize) -> Vec<usize> {
+    let Ok(txt) = std::fs::read_to_string(format!("/sys/devices/system/node/node{node}/cpulist"))
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for part in txt.trim().split(',') {
+        if let Some((a, b)) = part.split_once('-') {
+            if let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                out.extend(s..=e);
+            }
+        } else if let Ok(c) = part.parse::<usize>() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+fn pin_current_thread_to_cpus(cpus: &[usize]) {
+    if cpus.is_empty() {
+        return;
+    }
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &c in cpus {
+            if c < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(c, &mut set);
+            }
+        }
+        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
 impl ExpertBackingSource {
     pub fn byte_len(&self) -> usize {
         match self {
@@ -117,6 +165,10 @@ impl ExpertBackingSource {
             Self::Contiguous { data, file_hint } => {
                 dst[..data.len()].copy_from_slice(data);
                 if let Some(h) = file_hint {
+                    // Only unmap PTEs when `file_hint` confirms `data` is file-backed mmap,
+                    // otherwise `posix_fadvise(DONTNEED)` is a no-op on Linux for mapped pages!
+                    #[cfg(target_os = "linux")]
+                    release_file_mmap_pages(data.as_ptr() as usize, data.len());
                     h.advise_dontneed();
                 }
             }
@@ -132,8 +184,16 @@ impl ExpertBackingSource {
                 dst[..g].copy_from_slice(gate);
                 dst[g..g + u].copy_from_slice(up);
                 dst[g + u..g + u + d].copy_from_slice(down);
-                for h in file_hints {
-                    h.advise_dontneed();
+                if !file_hints.is_empty() {
+                    #[cfg(target_os = "linux")]
+                    {
+                        release_file_mmap_pages(gate.as_ptr() as usize, g);
+                        release_file_mmap_pages(up.as_ptr() as usize, u);
+                        release_file_mmap_pages(down.as_ptr() as usize, d);
+                    }
+                    for h in file_hints {
+                        h.advise_dontneed();
+                    }
                 }
             }
         }
@@ -238,11 +298,44 @@ pub struct HostCacheStats {
     pub evictions: u64,
 }
 
+/// Immutable tightly-packed anonymous RAM arena populated once during startup
+/// (`warm_exclusive_tight`) for variable-width STQ / mixed-quant experts.
+/// Zero fragmentation (4 KiB-aligned exact lengths), lock-free lookups, never evicted.
+struct StaticWarmArena {
+    buffer: HostSlotBuffer,
+    /// Flat lookup table indexed by `layer * GRID_EXPERTS + expert`: `(offset, byte_len)`,
+    /// with `byte_len == 0` meaning absent.
+    grid: Vec<(usize, usize)>,
+    /// Fallback map for indices outside `GRID_LAYERS x GRID_EXPERTS`.
+    overflow: HashMap<(usize, usize), (usize, usize)>,
+    count: usize,
+}
+
+impl StaticWarmArena {
+    #[inline]
+    fn get(&self, layer: usize, expert: usize) -> Option<(*const u8, usize)> {
+        let (off, len) = if layer < GRID_LAYERS && expert < GRID_EXPERTS {
+            self.grid[layer * GRID_EXPERTS + expert]
+        } else {
+            self.overflow
+                .get(&(layer, expert))
+                .copied()
+                .unwrap_or((0, 0))
+        };
+        if len > 0 {
+            Some((unsafe { self.buffer.as_ptr().add(off) }, len))
+        } else {
+            None
+        }
+    }
+}
+
 /// Bounded Tier-2 RAM LRU/heat cache backed by Tier-3 file/mmap sources.
 pub struct HostExpertCache {
     pub slot_bytes: usize,
     capacity: usize,
     buffer: HostSlotBuffer,
+    static_arena: OnceLock<StaticWarmArena>,
     resident_grid: Vec<AtomicI32>,
     resident: Mutex<HashMap<(usize, usize), usize>>,
     slot_owner: Mutex<Vec<Option<(usize, usize)>>>,
@@ -277,6 +370,7 @@ impl HostExpertCache {
             slot_bytes,
             capacity,
             buffer,
+            static_arena: OnceLock::new(),
             resident_grid,
             resident: Mutex::new(HashMap::with_capacity(capacity)),
             slot_owner: Mutex::new(vec![None; capacity]),
@@ -320,6 +414,14 @@ impl HostExpertCache {
 
     pub fn buffer_len(&self) -> usize {
         self.buffer.len
+    }
+
+    /// Lock-free permanent lookup in the immutable `warm_exclusive_tight` arena.
+    /// Returned pointer stays valid for the entire lifetime of `HostExpertCache`
+    /// (safe for async `FillWorker` background H2D transfers after `unpin_all`).
+    #[inline]
+    pub fn static_get(&self, layer: usize, expert: usize) -> Option<(*const u8, usize)> {
+        self.static_arena.get()?.get(layer, expert)
     }
 
     /// Register the Tier-3 backing source for `(layer, expert)`.
@@ -444,6 +546,109 @@ impl HostExpertCache {
         Ok(loaded)
     }
 
+    /// Pack as many non-VRAM experts as fit inside `ram_budget_bytes` tightly
+    /// (4 KiB-aligned exact byte lengths, no padding to `max_slot_bytes`) into
+    /// an immutable lock-free Tier-2 RAM arena. Returns `(warmed_count, arena_bytes)`.
+    pub fn warm_exclusive_tight(
+        &self,
+        ordered_candidates: &[(usize, usize)],
+        skip_vram: &HashSet<(usize, usize)>,
+        ram_budget_bytes: usize,
+    ) -> Result<(usize, usize)> {
+        if ram_budget_bytes == 0 || self.static_arena.get().is_some() {
+            return Ok((0, 0));
+        }
+        let sources = self.sources.read().expect("host cache sources");
+        let mut plan: Vec<(usize, usize, usize, usize, ExpertBackingSource)> = Vec::new();
+        let mut seen: HashSet<(usize, usize)> = HashSet::new();
+        let mut cur_off = 0usize;
+        for &(l, e) in ordered_candidates {
+            if skip_vram.contains(&(l, e)) || !seen.insert((l, e)) {
+                continue;
+            }
+            let Some(src) = sources.get(&(l, e)) else {
+                continue;
+            };
+            let blen = src.byte_len();
+            if blen == 0 {
+                continue;
+            }
+            let aligned = blen.div_ceil(4096) * 4096;
+            if cur_off.saturating_add(aligned) > ram_budget_bytes {
+                break;
+            }
+            plan.push((l, e, cur_off, blen, src.clone()));
+            cur_off += aligned;
+        }
+        drop(sources);
+        let count = plan.len();
+        if count == 0 {
+            return Ok((0, 0));
+        }
+        let buffer = HostSlotBuffer::alloc(cur_off)?;
+        let base_addr = buffer.as_mut_ptr() as usize;
+        let nthr = std::thread::available_parallelism()
+            .map(|n| n.get().min(24))
+            .unwrap_or(4)
+            .min(count);
+        #[cfg(target_os = "linux")]
+        let (node0_cpus, node1_cpus) = (parse_numa_node_cpus(0), parse_numa_node_cpus(1));
+        let err: Mutex<Option<EngineError>> = Mutex::new(None);
+        std::thread::scope(|s| {
+            for t in 0..nthr {
+                let plan_ref = &plan;
+                let err_ref = &err;
+                #[cfg(target_os = "linux")]
+                let cpus: Option<&[usize]> = if !node0_cpus.is_empty() && !node1_cpus.is_empty() {
+                    Some(if t % 2 == 0 { &node0_cpus } else { &node1_cpus })
+                } else {
+                    None
+                };
+                s.spawn(move || {
+                    // Pin even/odd workers 50/50 across dual NUMA sockets and stripe
+                    // round-robin so both memory controllers hold ~50% of the arena
+                    // (eliminates single-node kswapd pressure & doubles CPU DRAM BW!).
+                    #[cfg(target_os = "linux")]
+                    if let Some(c) = cpus {
+                        pin_current_thread_to_cpus(c);
+                    }
+                    for idx in (t..count).step_by(nthr) {
+                        let (_, _, off, blen, ref src) = plan_ref[idx];
+                        let dst = unsafe {
+                            std::slice::from_raw_parts_mut((base_addr + off) as *mut u8, blen)
+                        };
+                        if let Err(e) = src.copy_into(dst) {
+                            let mut g = err_ref.lock().expect("warm tight err");
+                            if g.is_none() {
+                                *g = Some(e);
+                            }
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(e) = err.into_inner().expect("warm tight err") {
+            return Err(e);
+        }
+        let mut grid = vec![(0usize, 0usize); GRID_LAYERS * GRID_EXPERTS];
+        let mut overflow = HashMap::new();
+        for &(l, e, off, blen, _) in &plan {
+            if l < GRID_LAYERS && e < GRID_EXPERTS {
+                grid[l * GRID_EXPERTS + e] = (off, blen);
+            } else {
+                overflow.insert((l, e), (off, blen));
+            }
+        }
+        let _ = self.static_arena.set(StaticWarmArena {
+            buffer,
+            grid,
+            overflow,
+            count,
+        });
+        Ok((count, cur_off))
+    }
+
     /// Pin slot `slot` against eviction until [`Self::unpin_all`] is called at
     /// the end of the current layer.
     pub fn pin(&self, slot: usize) {
@@ -451,6 +656,16 @@ impl HostExpertCache {
         if slot < p.0.len() && !p.0[slot] {
             p.0[slot] = true;
             p.1.push(slot);
+        }
+    }
+
+    fn unpin_slot(&self, slot: usize) {
+        let mut p = self.pinned.lock().expect("host cache pin");
+        if slot < p.0.len() && p.0[slot] {
+            p.0[slot] = false;
+            if let Some(pos) = p.1.iter().rposition(|&x| x == slot) {
+                p.1.swap_remove(pos);
+            }
         }
     }
 
@@ -470,6 +685,11 @@ impl HostExpertCache {
 
     /// True if `(layer, expert)` is currently resident in Tier-2 RAM.
     pub fn is_resident(&self, layer: usize, expert: usize) -> bool {
+        if let Some(arena) = self.static_arena.get() {
+            if arena.get(layer, expert).is_some() {
+                return true;
+            }
+        }
         match self.grid_lookup(layer, expert) {
             Some(s) => s >= 0,
             None => self
@@ -484,7 +704,15 @@ impl HostExpertCache {
     /// storage into a pinned Tier-2 slot. Returns `(ptr, byte_len)` guaranteed
     /// valid and un-evictable until [`Self::unpin_all`].
     pub fn get_or_load_pinned(&self, layer: usize, expert: usize) -> Result<(*const u8, usize)> {
-        // 1. Lock-free fast path on Tier-2 hit
+        // 0. Lock-free immutable tight warm arena (never evicted, zero TOCTOU)
+        if let Some(arena) = self.static_arena.get() {
+            if let Some(hit) = arena.get(layer, expert) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(hit);
+            }
+        }
+
+        // 1. Lock-free fast path on dynamic Tier-2 hit (verified post-pin against eviction race)
         if self.capacity > 0 {
             let hit_slot = match self.grid_lookup(layer, expert) {
                 Some(s) if s >= 0 => Some(s as usize),
@@ -498,14 +726,30 @@ impl HostExpertCache {
             };
             if let Some(slot) = hit_slot {
                 self.pin(slot);
-                let clock = self.clock.fetch_add(1, Ordering::Relaxed);
-                {
-                    let mut lru = self.lru.lock().expect("host cache lru");
-                    lru[slot] = (clock, (lru[slot].1 + 1).min(15));
+                // Re-verify owner AFTER pinning so a concurrent eviction that cleared the grid
+                // just before our pin cannot leave us reading a recycled slot's data.
+                let still_valid = match self.grid_lookup(layer, expert) {
+                    Some(s) => s == slot as i32,
+                    None => {
+                        self.resident
+                            .lock()
+                            .expect("host cache resident")
+                            .get(&(layer, expert))
+                            .copied()
+                            == Some(slot)
+                    }
+                };
+                if still_valid {
+                    let clock = self.clock.fetch_add(1, Ordering::Relaxed);
+                    {
+                        let mut lru = self.lru.lock().expect("host cache lru");
+                        lru[slot] = (clock, (lru[slot].1 + 1).min(15));
+                    }
+                    let blen = self.slot_len.lock().expect("host cache len")[slot];
+                    self.hits.fetch_add(1, Ordering::Relaxed);
+                    return Ok((self.slot_ptr(slot) as *const u8, blen));
                 }
-                let blen = self.slot_len.lock().expect("host cache len")[slot];
-                self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok((self.slot_ptr(slot) as *const u8, blen));
+                self.unpin_slot(slot);
             }
         }
 
@@ -549,17 +793,19 @@ impl HostExpertCache {
             let mut slot_owner = self.slot_owner.lock().expect("host cache owner");
             let mut lru = self.lru.lock().expect("host cache lru");
             let chosen = match self.free.lock().expect("host cache free").pop_front() {
-                Some(s) => s,
+                Some(s) => {
+                    self.pin(s);
+                    s
+                }
                 None => {
-                    let pinned = self.pinned.lock().expect("host cache pin");
-                    let flags = &pinned.0;
+                    let mut pinned = self.pinned.lock().expect("host cache pin");
                     let n_slots = self.capacity;
                     let sample = n_slots.min(64);
                     let start = self.evict_hand.fetch_add(sample, Ordering::Relaxed) % n_slots;
                     let mut best: Option<(usize, (u32, u64))> = None;
                     for off in 0..sample {
                         let idx = (start + off) % n_slots;
-                        if flags[idx] {
+                        if pinned.0[idx] {
                             continue;
                         }
                         let (used, heat) = lru[idx];
@@ -570,7 +816,7 @@ impl HostExpertCache {
                     }
                     let s = match best {
                         Some((idx, _)) => idx,
-                        None => match (0..n_slots).find(|&idx| !flags[idx]) {
+                        None => match (0..n_slots).find(|&idx| !pinned.0[idx]) {
                             Some(idx) => idx,
                             None => {
                                 // All RAM slots are currently pinned by this layer (e.g. wide prefill);
@@ -590,24 +836,35 @@ impl HostExpertCache {
                             }
                         },
                     };
+                    // Hold `pinned` lock across grid removal + pin mark so fast-path readers
+                    // cannot observe the old owner after we claim `s`.
                     if let Some(old_key) = slot_owner[s].take() {
                         resident.remove(&old_key);
                         self.set_grid(old_key.0, old_key.1, -1);
                         self.evictions.fetch_add(1, Ordering::Relaxed);
                     }
+                    pinned.0[s] = true;
+                    pinned.1.push(s);
                     s
                 }
             };
-            // Pin immediately BEFORE releasing locks so a concurrent fill cannot steal it
-            self.pin(chosen);
             slot_owner[chosen] = Some((layer, expert));
             lru[chosen] = (clock, 2);
             chosen
         };
 
-        // Perform the actual Tier-3 copy into our pinned RAM slot without holding map locks
+        // Perform the actual Tier-3 copy into our pinned RAM slot without holding map locks.
+        // On error, unpin and recycle the slot so it never leaks permanently.
         let dst = unsafe { std::slice::from_raw_parts_mut(self.slot_ptr(slot), self.slot_bytes) };
-        let written = src.copy_into(dst)?;
+        let written = match src.copy_into(dst) {
+            Ok(w) => w,
+            Err(e) => {
+                self.slot_owner.lock().expect("host cache owner")[slot] = None;
+                self.unpin_slot(slot);
+                self.free.lock().expect("host cache free").push_back(slot);
+                return Err(e);
+            }
+        };
 
         // Publish into resident map + lock-free grid
         {
@@ -621,9 +878,10 @@ impl HostExpertCache {
     }
 
     pub fn stats(&self) -> HostCacheStats {
+        let static_cnt = self.static_arena.get().map_or(0, |a| a.count);
         HostCacheStats {
-            capacity: self.capacity,
-            resident: self.resident.lock().map(|m| m.len()).unwrap_or(0),
+            capacity: self.capacity + static_cnt,
+            resident: self.resident.lock().map(|m| m.len()).unwrap_or(0) + static_cnt,
             hits: self.hits.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
             ssd_reads: self.ssd_reads.load(Ordering::Relaxed),

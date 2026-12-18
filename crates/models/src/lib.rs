@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 pub mod deepseek41;
 pub mod dfly2;
+pub mod dspark;
 pub mod hy4;
 pub mod qwen4;
 

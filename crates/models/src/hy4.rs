@@ -1485,6 +1485,10 @@ impl CausalLM for Hy4ForCausalLM {
             .unwrap_or(0)
     }
 
+    fn supports_export_forward(&self) -> bool {
+        true
+    }
+
     fn forward_export(
         &self,
         input_ids: &[u32],

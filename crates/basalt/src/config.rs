@@ -270,24 +270,32 @@ fn pack_config_deepseek41(p: &Pack) -> Result<EngineConfig> {
     };
 
     let dspark = if p.file.section("dspark/gguf").is_some() {
-        let dm = p.meta.get("dspark");
-        Some(DsparkConfig {
-            num_stages: dm.and_then(|d| int(d.get("stages"))).unwrap_or(3) as usize,
-            mask_token_id: dm.and_then(|d| int(d.get("mask_token_id"))).unwrap_or(0) as u32,
-            block_size: dm.and_then(|d| int(d.get("block_size"))).unwrap_or(6) as usize,
-            target_layers: dm
-                .and_then(|d| u64s(d.get("target_layers")))
-                .map(|v| v.into_iter().map(|x| x as usize).collect())
-                .unwrap_or_default(),
-            sliding_window: dm
-                .and_then(|d| int(d.get("sliding_window")))
-                .unwrap_or(sliding_window as u64) as usize,
-            markov_rank: dm.and_then(|d| int(d.get("markov_rank"))).unwrap_or(64) as usize,
-            num_experts: dm.and_then(|d| int(d.get("expert_count"))).unwrap_or(128) as usize,
-            experts_per_tok: dm
-                .and_then(|d| int(d.get("expert_used_count")))
-                .unwrap_or(32) as usize,
-        })
+        let bytes = p.file.section_slice("dspark/gguf")?;
+        if bytes.len() >= 24 {
+            let gf = gguf::GgufFile::from_bytes("dspark/gguf", bytes)?;
+            Some(gguf::dspark::read_dspark_config(&gf)?)
+        } else {
+            // Preserve compatibility with compact synthetic test fixtures (e.g. `b"GGUFdummy"`).
+            let dm = p.meta.get("dspark");
+            Some(DsparkConfig {
+                num_stages: dm.and_then(|d| int(d.get("stages"))).unwrap_or(3) as usize,
+                mask_token_id: dm.and_then(|d| int(d.get("mask_token_id"))).unwrap_or(0) as u32,
+                block_size: dm.and_then(|d| int(d.get("block_size"))).unwrap_or(5) as usize,
+                target_layers: dm
+                    .and_then(|d| u64s(d.get("target_layers")))
+                    .map(|v| v.into_iter().map(|x| x as usize).collect())
+                    .unwrap_or_default(),
+                sliding_window: dm
+                    .and_then(|d| int(d.get("sliding_window")))
+                    .unwrap_or(sliding_window as u64) as usize,
+                markov_rank: dm.and_then(|d| int(d.get("markov_rank"))).unwrap_or(256) as usize,
+                num_experts: dm.and_then(|d| int(d.get("expert_count"))).unwrap_or(128) as usize,
+                experts_per_tok: dm
+                    .and_then(|d| int(d.get("expert_used_count")))
+                    .unwrap_or(3) as usize,
+                ..DsparkConfig::default()
+            })
+        }
     } else {
         None
     };

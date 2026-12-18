@@ -5,6 +5,7 @@
 
 pub mod deepseek41;
 pub mod dequant;
+pub mod dspark;
 pub mod file;
 pub mod hy4;
 pub mod iq_grids;

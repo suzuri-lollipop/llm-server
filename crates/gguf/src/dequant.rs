@@ -622,6 +622,212 @@ pub fn e4m3_to_f32(x: u8) -> f32 {
     f32::from_bits(value.to_bits() | ((x & 0x80) as u32) << 24)
 }
 
+/// Round-to-nearest-even conversion to OCP FP8 E4M3 (bias 7, max finite `±448.0`,
+/// never emits `0x7f`/`0xff` NaN). Bit-exact with `dsv41_f32_to_e4m3_rne` in `lk_cuda.cu`.
+#[inline]
+pub fn f32_to_e4m3_rne(x: f32) -> u8 {
+    if !x.is_finite() {
+        return 0;
+    }
+    let bits = x.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let ax = bits & 0x7fff_ffff;
+    if ax >= 0x43e0_0000 {
+        return sign | 0x7e;
+    }
+    let f_exp = ((ax >> 23) & 0xff) as i32;
+    let f_man = ax & 0x7f_ffff;
+    let e4 = f_exp - 120;
+    if e4 <= 0 {
+        if e4 < -3 {
+            return sign;
+        }
+        let full_man = 0x80_0000u32 | f_man;
+        let shift = (21 - e4) as u32;
+        let mut m = full_man >> shift;
+        let rem = full_man & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        if rem > half || (rem == half && (m & 1) == 1) {
+            m += 1;
+        }
+        return sign | (m as u8);
+    }
+    let mut m = f_man >> 20;
+    let rem = f_man & 0x0f_ffff;
+    if rem > 0x08_0000 || (rem == 0x08_0000 && (m & 1) == 1) {
+        m += 1;
+    }
+    let code = (((e4 as u32) << 3) + m).min(0x7e);
+    sign | (code as u8)
+}
+
+/// Exact power-of-two `ceil(log2(r)) + 127` E8M0 byte from positive ratio `r`,
+/// using pure IEEE-754 bit extraction (bit-exact across CPU and CUDA).
+#[inline]
+pub fn ceil_e8m0_from_ratio(r: f32, max_e: i32) -> u8 {
+    if !r.is_finite() || r <= 0.0 {
+        return 0;
+    }
+    let bits = r.to_bits();
+    let f_exp = ((bits >> 23) & 0xff) as i32;
+    let f_man = bits & 0x7f_ffff;
+    if f_exp == 0 {
+        0
+    } else {
+        (f_exp + i32::from(f_man != 0)).clamp(0, max_e) as u8
+    }
+}
+
+/// Exact round-to-nearest-even E2M1 code (in `KVALUES_FP4` units `[0,1,2,3,4,6,8,12]`)
+/// for value `v` with inverse scale `inv_d = 1.0 / d`.
+#[inline]
+pub fn f32_to_e2m1_rne(v: f32, inv_d: f32) -> u8 {
+    if !v.is_finite() || inv_d <= 0.0 {
+        return 0;
+    }
+    let ax = v.abs() * inv_d;
+    let mag: u8 = if ax <= 0.5 {
+        0
+    } else if ax < 1.5 {
+        1
+    } else if ax <= 2.5 {
+        2
+    } else if ax < 3.5 {
+        3
+    } else if ax <= 5.0 {
+        4
+    } else if ax < 7.0 {
+        5
+    } else if ax <= 10.0 {
+        6
+    } else {
+        7
+    };
+    if mag == 0 {
+        0
+    } else if v.to_bits() & 0x8000_0000 != 0 {
+        mag | 8
+    } else {
+        mag
+    }
+}
+
+/// Quantize one 32-element block into 33 bytes of MXFP8 (`1 UE8M0 scale + 32 E4M3 codes`).
+#[inline]
+pub fn quantize_block32_mxfp8(src: &[f32], dst: &mut [u8]) {
+    debug_assert_eq!(src.len(), 32);
+    debug_assert_eq!(dst.len(), 33);
+    let mut amax = 0.0f32;
+    for &v in src {
+        if v.is_finite() {
+            amax = amax.max(v.abs());
+        }
+    }
+    if amax == 0.0 {
+        dst[0] = 0xff;
+        dst[1..33].fill(0);
+        return;
+    }
+    let e = ceil_e8m0_from_ratio(amax * (1.0f32 / 448.0f32), 254);
+    let d = ue8m0_to_f32_zero_nan(e);
+    let inv_d = 1.0f32 / d;
+    dst[0] = e;
+    for j in 0..32 {
+        let v = if src[j].is_finite() { src[j] } else { 0.0 };
+        dst[1 + j] = f32_to_e4m3_rne((v * inv_d).clamp(-448.0, 448.0));
+    }
+}
+
+/// In-place MXFP8 quantize-dequantize roundtrip on a slice whose length is a multiple of 32.
+pub fn roundtrip_mxfp8_slice(buf: &mut [f32]) {
+    let mut blk = [0u8; 33];
+    for chunk in buf.as_chunks_mut::<32>().0 {
+        quantize_block32_mxfp8(chunk, &mut blk);
+        let d = ue8m0_to_f32_zero_nan(blk[0]);
+        for j in 0..32 {
+            let v = e4m3_to_f32(blk[1 + j]);
+            chunk[j] = if v.is_nan() { 0.0 } else { v * d };
+        }
+    }
+}
+
+/// Quantize one 16-element sub-block into NVFP4 `(ue4m3_scale, 8 packed E2M1 nibble bytes)`.
+#[inline]
+pub fn quantize_subblock16_nvfp4(src: &[f32]) -> (u8, [u8; 8]) {
+    debug_assert_eq!(src.len(), 16);
+    let mut amax = 0.0f32;
+    for &v in src {
+        if v.is_finite() {
+            amax = amax.max(v.abs());
+        }
+    }
+    if amax == 0.0 {
+        return (0, [0u8; 8]);
+    }
+    let sc = (f32_to_e4m3_rne(amax * (1.0f32 / 6.0f32)) & 0x7f).clamp(1, 0x7e);
+    let d = ue4m3_to_f32(sc);
+    let inv_d = 1.0f32 / d;
+    let mut nib = [0u8; 8];
+    for j in 0..8 {
+        let lo = f32_to_e2m1_rne(src[j], inv_d);
+        let hi = f32_to_e2m1_rne(src[j + 8], inv_d);
+        nib[j] = lo | (hi << 4);
+    }
+    (sc, nib)
+}
+
+/// In-place NVFP4 quantize-dequantize roundtrip on a slice whose length is a multiple of 16.
+pub fn roundtrip_nvfp4_slice(buf: &mut [f32]) {
+    for chunk in buf.as_chunks_mut::<16>().0 {
+        let (sc, nib) = quantize_subblock16_nvfp4(chunk);
+        let d = ue4m3_to_f32(sc);
+        for j in 0..8 {
+            let b = nib[j];
+            chunk[j] = KVALUES_FP4[(b & 0x0f) as usize] as f32 * d;
+            chunk[j + 8] = KVALUES_FP4[(b >> 4) as usize] as f32 * d;
+        }
+    }
+}
+
+/// Quantize one 32-element block into MXFP4 `(e8m0_scale, 16 packed E2M1 nibble bytes)`
+/// using bit-exact IEEE-754 scale extraction and RNE E2M1 rounding.
+#[inline]
+pub fn quantize_block32_mxfp4_rne(src: &[f32]) -> (u8, [u8; 16]) {
+    debug_assert_eq!(src.len(), 32);
+    let mut amax = 0.0f32;
+    for &v in src {
+        if v.is_finite() {
+            amax = amax.max(v.abs());
+        }
+    }
+    if amax == 0.0 {
+        return (0, [0u8; 16]);
+    }
+    let e = ceil_e8m0_from_ratio(amax * (1.0f32 / 6.0f32), 254);
+    let d = e8m0_to_f32_half(e);
+    let inv_d = 1.0f32 / d;
+    let mut nib = [0u8; 16];
+    for j in 0..16 {
+        let lo = f32_to_e2m1_rne(src[j], inv_d);
+        let hi = f32_to_e2m1_rne(src[j + 16], inv_d);
+        nib[j] = lo | (hi << 4);
+    }
+    (e, nib)
+}
+
+/// In-place MXFP4 quantize-dequantize roundtrip on a slice whose length is a multiple of 32.
+pub fn roundtrip_mxfp4_slice(buf: &mut [f32]) {
+    for chunk in buf.as_chunks_mut::<32>().0 {
+        let (e, nib) = quantize_block32_mxfp4_rne(chunk);
+        let d = e8m0_to_f32_half(e);
+        for j in 0..16 {
+            let b = nib[j];
+            chunk[j] = KVALUES_FP4[(b & 0x0f) as usize] as f32 * d;
+            chunk[j + 16] = KVALUES_FP4[(b >> 4) as usize] as f32 * d;
+        }
+    }
+}
+
 /// Unpack the 6-bit scale/min pair `j` from the 12 packed bytes of Q4_K/Q5_K.
 #[inline]
 fn scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
@@ -822,5 +1028,65 @@ mod tests {
         let mut y = vec![0f32; 32];
         assert!(dequantize_into(QuantType::Q4_0, &[0u8; 17], &mut y).is_err());
         assert!(dequantize_into(QuantType::Q4_0, &[0u8; 18], &mut y[..16]).is_err());
+    }
+
+    #[test]
+    fn dsv41_mxfp8_nvfp4_mxfp4_roundtrips() {
+        // Exact E4M3 boundaries & RNE midpoints
+        assert_eq!(f32_to_e4m3_rne(0.0), 0x00);
+        assert_eq!(e4m3_to_f32(f32_to_e4m3_rne(448.0)), 448.0);
+        assert_eq!(e4m3_to_f32(f32_to_e4m3_rne(-500.0)), -448.0);
+        assert_eq!(e4m3_to_f32(f32_to_e4m3_rne(1.0)), 1.0);
+        assert_eq!(
+            e4m3_to_f32(f32_to_e4m3_rne(2.0f32.powi(-9))),
+            2.0f32.powi(-9)
+        );
+        // E2M1 RNE midpoint checks (in KVALUES_FP4 units, d=1.0 -> inv_d=1.0)
+        assert_eq!(KVALUES_FP4[f32_to_e2m1_rne(0.5, 1.0) as usize], 0);
+        assert_eq!(KVALUES_FP4[f32_to_e2m1_rne(1.5, 1.0) as usize], 2);
+        assert_eq!(KVALUES_FP4[f32_to_e2m1_rne(2.5, 1.0) as usize], 2);
+        assert_eq!(KVALUES_FP4[f32_to_e2m1_rne(3.5, 1.0) as usize], 4);
+        assert_eq!(KVALUES_FP4[f32_to_e2m1_rne(5.0, 1.0) as usize], 4);
+        assert_eq!(KVALUES_FP4[f32_to_e2m1_rne(7.0, 1.0) as usize], 8);
+        assert_eq!(KVALUES_FP4[f32_to_e2m1_rne(10.0, 1.0) as usize], 8);
+        assert_eq!(KVALUES_FP4[f32_to_e2m1_rne(-10.1, 1.0) as usize], -12);
+
+        // Zero blocks stay exact zero
+        let mut z = vec![0.0f32; 64];
+        roundtrip_mxfp8_slice(&mut z);
+        assert!(z.iter().all(|&v| v == 0.0));
+        roundtrip_nvfp4_slice(&mut z);
+        assert!(z.iter().all(|&v| v == 0.0));
+        roundtrip_mxfp4_slice(&mut z);
+        assert!(z.iter().all(|&v| v == 0.0));
+
+        // Non-zero signal accuracy checks
+        let orig: Vec<f32> = (0..64).map(|i| ((i as f32) - 31.5) * 0.19).collect();
+        let mut a = orig.clone();
+        roundtrip_mxfp8_slice(&mut a);
+        let err8 = orig
+            .iter()
+            .zip(&a)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err8 < 0.35, "mxfp8 max err {err8}");
+
+        let mut b = orig.clone();
+        roundtrip_nvfp4_slice(&mut b);
+        let err_nv = orig
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err_nv < 1.2, "nvfp4 max err {err_nv}");
+
+        let mut c = orig.clone();
+        roundtrip_mxfp4_slice(&mut c);
+        let err_mx = orig
+            .iter()
+            .zip(&c)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max);
+        assert!(err_mx < 1.6, "mxfp4 max err {err_mx}");
     }
 }

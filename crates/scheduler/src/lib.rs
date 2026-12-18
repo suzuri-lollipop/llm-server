@@ -23,7 +23,10 @@ use engine_core::{EngineError, Result, SchedulerConfig, SequenceRequest, StopRea
 use kv_cache::{BlockPool, KvBlockTable, RadixCache};
 
 /// Block-aligned prefix lengths where SWA ring layers save and probe tail snapshots.
-pub const SWA_SNAPSHOT_LANDMARKS: &[usize] = &[256, 512, 1024, 1536, 2048, 3072, 4096, 6144, 8192];
+pub const SWA_SNAPSHOT_LANDMARKS: &[usize] = &[
+    16, 32, 48, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 480, 512, 640, 768,
+    896, 1024, 1536, 2048, 3072, 4096, 6144, 8192,
+];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum AdmitOutcome {

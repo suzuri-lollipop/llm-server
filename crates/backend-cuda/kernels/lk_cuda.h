@@ -38,8 +38,9 @@ int lk_dsv41_hc_mixes(const float * mixes, const float * scale, const float * ba
                       float * pre, float * post, float * comb, int n_tokens, int hc, float eps, int sinkhorn_iters);
 int lk_dsv41_hc_post(const float * x, const float * residual, const float * post, const float * comb,
                      float * out, int n_tokens, int hc, int d);
-int lk_dsv41_attention(const float * q, const void * raw_kc, int raw_fp16,
-                       const void * comp_kc, int comp_fp16, int comp_stride,
+int lk_dsv41_attention(const float * q, const void * raw_kc, int raw_mode, int raw_row_bytes,
+                       const int * raw_ring_bases, int raw_ring_cap,
+                       const void * comp_kc, int comp_mode, int comp_row_bytes,
                        const float * sinks, const int * cu_seqlens, const int * seq_lens, int n_seqs,
                        const int * tables, int max_blocks, int block_size,
                        int n_heads, int head_dim, float scale, int window,
@@ -113,6 +114,7 @@ int lk_peer_moe_tc_prefill_exec(int main_dev, int peer_dev, int m, int hidden, i
                                 const int * pair_tokens, const float * pair_weights, int n_pairs);
 /* FP16 & Grouped-64 INT8 MLA KV cache write & attention (paged or SWA ring) */
 int lk_kv_write_single_f16(const float * k, void * kc_f16, const int * slots, int n_tokens, int row_len);
+int lk_gather_rows_f16_to_f32(const void * table_f16, const int * indices, float * out, int n_indices, int cols);
 int lk_kv_write_single_i8_mla(const float * k, void * kc_i8, const int * slots, int n_tokens, int kv_lora, int rope);
 int lk_mla_attention_f16(const float * q, const void * kc_f16, const float * sinks, const int * cu_seqlens, const int * seq_lens,
                          const int * tables, int max_blocks, int block_size, int n_heads, int kv_lora, int rope, float scale, int window,
@@ -346,6 +348,66 @@ int lk_gdn_prep_batched(const float * qkv, float * const * hists, float * const 
                         const float * beta_p, const float * alpha, const float * dt_bias, const float * a_log,
                         float * q_out, float * k_out, float * v_out, float * g_out, float * beta_out,
                         int n_seqs, int taps, int hk, int hv, int d, float eps);
+/* DeepSeek-V4.1 zero-sync GPU ops & dual-GPU fused STQ PAIR1 MoE */
+int lk_dsv41_hc_collapse(const float * x, const float * pre, float * out, int n_tokens, int hc, int d);
+int lk_dsv41_pool_ratio2(const void * pend_kc, int pend_fp16, const int * prev_slots,
+                         const float * state_kv, const float * state_score,
+                         const int * odd_rows, float * out, int n_blocks, int head_dim);
+int lk_dsv41_route_topk(const float * logits, const float * bias, const uint8_t * held,
+                        float route_prior, int n_tokens, int n_experts, int top_k,
+                        int normalize, float weights_scale,
+                        uint32_t * out_ids, float * out_wts);
+int lk_dsv41_kv_write_mxfp8(const float * src, void * kc, const int * slots,
+                            int n_rows, int head_dim, int row_bytes);
+int lk_dsv41_kv_read_mxfp8(const void * kc, const int * slots, float * dst,
+                           int n_rows, int head_dim, int row_bytes);
+int lk_dsv41_kv_write_comp_fp4(const float * src, void * kc, const int * slots,
+                               int n_rows, int d_h, int d_idx, int row_bytes);
+int lk_dsv41_kv_read_comp_fp4(const void * kc, const int * slots, float * dst,
+                              int n_rows, int d_h, int d_idx, int row_bytes);
+int lk_dsv41_round_mxfp4(const float * src, float * dst, int n_blocks32);
+int lk_dsv41_indexer_run(const float * iq, const float * iw,
+                         const void * comp_kc, int comp_mode, int comp_row_bytes,
+                         int d_h, int d_idx, int n_idx_h, int ratio, int top_k,
+                         const int * cu_seqlens, const int * seq_lens, int n_seqs,
+                         const int * tables, int max_blocks, int raw_block_size, int comp_block_size,
+                         int n_tokens, int max_vis_all,
+                         int pick_blk, int use_blk, int cand_bs, int cand_kb,
+                         const uint8_t * prev_cand_mask, int prev_max_blks,
+                         uint8_t * out_cand_mask, int out_max_blks,
+                         int * out_sel, int * out_nsel);
+int lk_dsv41_permute_groups_in(const float * src, float * dst, int t, int g, int d_g);
+int lk_dsv41_permute_groups_out(const float * src, float * dst, int t, int g, int r_o);
+int lk_dspark_write_kv(uint16_t * ring_fp16, int32_t * ring_pos,
+                       const float * kv, const int32_t * slots, const int32_t * positions,
+                       int n_rows, int ring_cap, int head_dim);
+int lk_dspark_block_attention(const float * q, const float * k_block,
+                              const uint16_t * ring_fp16, const int32_t * ring_pos,
+                              const float * sinks, const int32_t * slots,
+                              const int32_t * anchor_pos, float * out,
+                              int B, int W, int H, int D, int window, int ring_cap);
+int lk_cuda_stq_moe_local_exec(int main_dev, const float * d_x, float * d_out,
+                               int m, int hidden, int ffn, float limit,
+                               const void * const * blob_ptrs, const uint8_t * is_host,
+                               const size_t * blob_bytes,
+                               const int * gu_rates, const int * up_rates, const int * d_rates,
+                               const int * exp_first, const int * exp_len, int n_experts,
+                               const int * pair_tokens, const float * pair_weights, int n_pairs);
+int lk_cuda_stq_moe_peer_prep(int main_dev, int peer_dev, const float * d0_x, int m, int hidden);
+int lk_cuda_stq_moe_peer_exec(int main_dev, int peer_dev,
+                              int m, int hidden, int ffn, float limit,
+                              const void * const * blob_ptrs, const uint8_t * is_host,
+                              const size_t * blob_bytes,
+                              const int * gu_rates, const int * up_rates, const int * d_rates,
+                              const int * exp_first, const int * exp_len, int n_experts,
+                              const int * pair_tokens, const float * pair_weights, int n_pairs);
+int lk_cuda_stq_moe_peer_launch(int main_dev, int peer_dev, const float * d0_x,
+                                int m, int hidden, int ffn, float limit,
+                                const void * const * blob_ptrs, const uint8_t * is_host,
+                                const size_t * blob_bytes,
+                                const int * gu_rates, const int * up_rates, const int * d_rates,
+                                const int * exp_first, const int * exp_len, int n_experts,
+                                const int * pair_tokens, const float * pair_weights, int n_pairs);
 
 #ifdef __cplusplus
 }

@@ -92,6 +92,14 @@ struct QsaCpuLayer {
     raw_pos: Vec<u32>,
 }
 
+struct DsparkRingCpu {
+    window: usize,
+    ring_cap: usize,
+    head_dim: usize,
+    /// Per-sequence `(data [ring_cap * head_dim], slot_pos [ring_cap] init -1)`.
+    seqs: HashMap<u64, (Vec<f32>, Vec<i32>)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct CpuBackendOptions {
     /// Rayon worker threads; `0` = rayon default (logical CPUs).
@@ -115,6 +123,8 @@ pub struct CpuBackend {
     weights: RwLock<HashMap<String, Arc<Weight>>>,
     kv: RwLock<HashMap<String, Arc<RwLock<KvLayer>>>>,
     kv_dtype: RwLock<engine_core::KvDtype>,
+    dsv41_comp_dims: RwLock<HashMap<String, (usize, usize)>>,
+    dspark_rings: Mutex<HashMap<String, DsparkRingCpu>>,
     qsa_raw: Mutex<HashMap<String, QsaCpuLayer>>,
     recurrent: Mutex<HashMap<String, RecurrentLayer>>,
     spec_recording: Mutex<HashSet<u64>>,
@@ -270,6 +280,8 @@ impl CpuBackend {
             weights: RwLock::new(HashMap::new()),
             kv: RwLock::new(HashMap::new()),
             kv_dtype: RwLock::new(engine_core::KvDtype::Auto),
+            dsv41_comp_dims: RwLock::new(HashMap::new()),
+            dspark_rings: Mutex::new(HashMap::new()),
             qsa_raw: Mutex::new(HashMap::new()),
             recurrent: Mutex::new(HashMap::new()),
             spec_recording: Mutex::new(HashSet::new()),
@@ -1309,6 +1321,19 @@ impl ComputeBackend for CpuBackend {
         hy4::kv_read_rows(self, layer_prefix, slots)
     }
 
+    fn dsv41_round_indexer_q(&self, iq: &TensorHandle, d_idx: usize) -> Result<TensorHandle> {
+        if matches!(
+            self.effective_kv_dtype(),
+            engine_core::KvDtype::Fp4 | engine_core::KvDtype::Int8
+        ) && d_idx.is_multiple_of(32)
+        {
+            let mut vals = self.tensor(iq)?.to_vec();
+            gguf::dequant::roundtrip_mxfp4_slice(&mut vals);
+            return Ok(TensorHandle::new(iq.shape().to_vec(), Arc::new(vals)));
+        }
+        Ok(iq.clone())
+    }
+
     fn dsv41_single_kv_attention(
         &self,
         q: &TensorHandle,
@@ -1724,6 +1749,10 @@ impl ComputeBackend for CpuBackend {
             l.verify_conv.remove(&request_id);
             l.verify_gdn.remove(&request_id);
         }
+        let mut dr = self.dspark_rings.lock().expect("dspark_rings");
+        for ring in dr.values_mut() {
+            ring.seqs.remove(&request_id);
+        }
     }
 
     fn begin_recurrent_spec_verify(&self, request_id: u64) -> Result<()> {
@@ -2040,6 +2069,204 @@ impl ComputeBackend for CpuBackend {
         );
         self.qsa_raw.lock().expect("qsa_raw").remove(layer_prefix);
         Ok(())
+    }
+
+    fn allocate_dsv41_comp_cache(
+        &self,
+        layer_prefix: &str,
+        num_blocks: usize,
+        comp_block_size: usize,
+        d_h: usize,
+        d_idx: usize,
+    ) -> Result<()> {
+        self.dsv41_comp_dims
+            .write()
+            .expect("dsv41_comp_dims")
+            .insert(layer_prefix.to_string(), (d_h, d_idx));
+        self.allocate_kv_cache(layer_prefix, num_blocks, comp_block_size, 1, d_h + d_idx)
+    }
+
+    fn allocate_dspark_kv_cache(
+        &self,
+        stage_prefix: &str,
+        _max_seqs: usize,
+        window: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        let ring_cap = (window + 64).next_power_of_two();
+        self.dspark_rings.lock().expect("dspark_rings").insert(
+            stage_prefix.to_string(),
+            DsparkRingCpu {
+                window,
+                ring_cap,
+                head_dim,
+                seqs: HashMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    fn dspark_write_kv(
+        &self,
+        stage_prefix: &str,
+        kv: &TensorHandle,
+        seq_ids: &[u64],
+        positions: &[u32],
+    ) -> Result<()> {
+        let (n_rows, head_dim) = kv.try_dims2("dspark_write_kv")?;
+        if seq_ids.len() != n_rows || positions.len() != n_rows {
+            return Err(EngineError::InvalidArgument(format!(
+                "dspark_write_kv: row count {n_rows} mismatches seq_ids ({}) / positions ({})",
+                seq_ids.len(),
+                positions.len()
+            )));
+        }
+        let kv_f = self.tensor(kv)?;
+        let mut rings = self.dspark_rings.lock().expect("dspark_rings");
+        let ring = rings.get_mut(stage_prefix).ok_or_else(|| {
+            EngineError::Backend(format!(
+                "dspark_write_kv: no DSpark KV cache allocated for {stage_prefix}"
+            ))
+        })?;
+        if ring.head_dim != head_dim {
+            return Err(EngineError::TensorShape(format!(
+                "dspark_write_kv: expected head_dim={}, got {head_dim}",
+                ring.head_dim
+            )));
+        }
+        let cap = ring.ring_cap;
+        for i in 0..n_rows {
+            let sid = seq_ids[i];
+            let pos = positions[i] as usize;
+            let entry = ring
+                .seqs
+                .entry(sid)
+                .or_insert_with(|| (vec![0.0f32; cap * head_dim], vec![-1i32; cap]));
+            let slot = pos % cap;
+            let dst = &mut entry.0[slot * head_dim..(slot + 1) * head_dim];
+            dst.copy_from_slice(&kv_f[i * head_dim..(i + 1) * head_dim]);
+            entry.1[slot] = pos as i32;
+        }
+        Ok(())
+    }
+
+    fn dspark_block_attention(
+        &self,
+        stage_prefix: &str,
+        q: &TensorHandle,
+        k_block: &TensorHandle,
+        sinks_weight: &str,
+        seq_ids: &[u64],
+        anchor_positions: &[u32],
+        block_width: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<TensorHandle> {
+        let bsz = seq_ids.len();
+        if anchor_positions.len() != bsz {
+            return Err(EngineError::InvalidArgument(
+                "dspark_block_attention: seq_ids and anchor_positions length mismatch".into(),
+            ));
+        }
+        let bw = bsz * block_width;
+        let q_f = self.tensor(q)?;
+        let kb_f = self.tensor(k_block)?;
+        if q.shape() != [bw, num_heads * head_dim] || k_block.shape() != [bw, head_dim] {
+            return Err(EngineError::TensorShape(format!(
+                "dspark_block_attention: expected q=[{bw}, {}] k_block=[{bw}, {head_dim}], got q={:?} k_block={:?}",
+                num_heads * head_dim,
+                q.shape(),
+                k_block.shape()
+            )));
+        }
+        let sinks = self
+            .weight_f32(sinks_weight)
+            .ok_or_else(|| EngineError::MissingWeight(sinks_weight.to_string()))?;
+        if sinks.len() < num_heads {
+            return Err(EngineError::Format(format!(
+                "dspark_block_attention: {sinks_weight} has {} entries, need {num_heads}",
+                sinks.len()
+            )));
+        }
+        let rings = self.dspark_rings.lock().expect("dspark_rings");
+        let ring = rings.get(stage_prefix).ok_or_else(|| {
+            EngineError::Backend(format!(
+                "dspark_block_attention: no DSpark KV cache allocated for {stage_prefix}"
+            ))
+        })?;
+        let window = ring.window;
+        let cap = ring.ring_cap;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let mut out = vec![0.0f32; bw * num_heads * head_dim];
+
+        for bi in 0..bsz {
+            let sid = seq_ids[bi];
+            let p_anchor = anchor_positions[bi] as usize;
+            let p_lo = p_anchor.saturating_sub(window);
+            let seq_ring = ring.seqs.get(&sid);
+            for r in 0..block_width {
+                let row = bi * block_width + r;
+                for h in 0..num_heads {
+                    let q_slice = &q_f[(row * num_heads + h) * head_dim..][..head_dim];
+                    let mut m = sinks[h];
+                    let mut l = 1.0f32;
+                    let mut acc = vec![0.0f32; head_dim];
+
+                    // 1. Attend over valid target-injected ring rows `[max(0, P - W) .. P)`.
+                    if let Some((rdata, rpos)) = seq_ring {
+                        for p in p_lo..p_anchor {
+                            let slot = p % cap;
+                            if rpos[slot] != p as i32 {
+                                continue;
+                            }
+                            let k = &rdata[slot * head_dim..(slot + 1) * head_dim];
+                            let mut dot = 0.0f32;
+                            for d in 0..head_dim {
+                                dot += q_slice[d] * k[d];
+                            }
+                            let s = dot * scale;
+                            let m_new = m.max(s);
+                            let alpha = (m - m_new).exp();
+                            let beta = (s - m_new).exp();
+                            l = l * alpha + beta;
+                            for d in 0..head_dim {
+                                acc[d] = acc[d] * alpha + beta * k[d];
+                            }
+                            m = m_new;
+                        }
+                    }
+
+                    // 2. Attend non-causally over all `W` block rows of sequence `bi`.
+                    for r2 in 0..block_width {
+                        let k = &kb_f[(bi * block_width + r2) * head_dim..][..head_dim];
+                        let mut dot = 0.0f32;
+                        for d in 0..head_dim {
+                            dot += q_slice[d] * k[d];
+                        }
+                        let s = dot * scale;
+                        let m_new = m.max(s);
+                        let alpha = (m - m_new).exp();
+                        let beta = (s - m_new).exp();
+                        l = l * alpha + beta;
+                        for d in 0..head_dim {
+                            acc[d] = acc[d] * alpha + beta * k[d];
+                        }
+                        m = m_new;
+                    }
+
+                    let inv_l = 1.0f32 / l;
+                    let out_slice = &mut out[(row * num_heads + h) * head_dim..][..head_dim];
+                    for d in 0..head_dim {
+                        out_slice[d] = acc[d] * inv_l;
+                    }
+                }
+            }
+        }
+        Ok(TensorHandle::matrix(
+            bw,
+            num_heads * head_dim,
+            Arc::new(out),
+        ))
     }
 
     fn kv_num_blocks(&self, layer_prefix: &str) -> Option<usize> {

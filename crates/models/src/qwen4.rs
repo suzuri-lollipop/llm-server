@@ -754,6 +754,10 @@ impl CausalLM for Qwen4ForCausalLM {
         be.lm_head(&cur, p)
     }
 
+    fn supports_export_forward(&self) -> bool {
+        true
+    }
+
     fn forward_export(
         &self,
         input_ids: &[u32],

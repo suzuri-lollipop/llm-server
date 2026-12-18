@@ -383,6 +383,10 @@ pub struct Pack {
     /// The experts section copied into anonymous host memory (see
     /// [`Pack::stage_experts_in_ram`]), when staged.
     pub experts_ram: Option<Bytes>,
+    /// Per-layer, per-expert byte offsets into [`Self::experts_ram`] when staged
+    /// (`staged_expert_offsets[layer_idx][expert]`). Supports both uniform and
+    /// variable-width `# experts v8` packs without padding to `max_blob_bytes`.
+    pub staged_expert_offsets: Vec<Vec<usize>>,
     /// The Engram table copied into anonymous host memory: its rows are read
     /// at random, which through the file mapping is a disk read per page.
     pub engram_ram: Option<Bytes>,
@@ -465,6 +469,7 @@ impl Pack {
             arch: arch.to_string(),
             n_expert_hint,
             experts_ram: None,
+            staged_expert_offsets: Vec::new(),
             engram_ram: None,
             meta,
             tensors,
@@ -599,13 +604,38 @@ impl Pack {
         let (rel_in_layer, blob_bytes, gu_type, _, _) = l.expert_spec(expert);
         let has_tail = gu_type == 40;
         let body = blob_bytes - if has_tail { 16 } else { 0 };
-        let rel = (l.offset + rel_in_layer) as usize;
-        if rel + blob_bytes as usize > sec.bytes as usize {
-            return Err(EngineError::Format(format!(
-                "layer {layer} expert {expert}: [{rel}, +{blob_bytes}) leaves experts section"
-            )));
-        }
-        let all = self.file.section_slice("experts")?;
+        let (all, rel) = if let Some(ram) = self.experts_ram.as_ref() {
+            let li = self
+                .experts_layout
+                .iter()
+                .position(|x| x.layer == layer)
+                .ok_or_else(|| EngineError::MissingWeight(format!("experts of layer {layer}")))?;
+            let off = self
+                .staged_expert_offsets
+                .get(li)
+                .and_then(|v| v.get(expert))
+                .copied()
+                .ok_or_else(|| {
+                    EngineError::Format(format!(
+                        "layer {layer} expert {expert}: missing staged_expert_offsets entry"
+                    ))
+                })?;
+            if off + blob_bytes as usize > ram.len() {
+                return Err(EngineError::Format(format!(
+                    "layer {layer} expert {expert}: staged [{off}, +{blob_bytes}) leaves staged RAM ({})",
+                    ram.len()
+                )));
+            }
+            (ram.clone(), off)
+        } else {
+            let rel = (l.offset + rel_in_layer) as usize;
+            if rel + blob_bytes as usize > sec.bytes as usize {
+                return Err(EngineError::Format(format!(
+                    "layer {layer} expert {expert}: [{rel}, +{blob_bytes}) leaves experts section"
+                )));
+            }
+            (self.file.section_slice("experts")?, rel)
+        };
         let blob = all.slice(rel..rel + body as usize);
         let mut scales = [1.0f32; 4];
         if has_tail {

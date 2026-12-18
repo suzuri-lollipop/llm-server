@@ -888,12 +888,15 @@ impl DraftPolicy {
         let w = (1 + confs.len()).min(8);
         if round_ms > 0.5 && round_ms < 5000.0 {
             let shape = *self.prior_shape();
+            let any_seen = self.cost_seen.iter().any(|&c| c > 0);
             if self.cost_seen[w] == 0 {
-                // Cold-spike protection: if the very first sample for window `w`
-                // is an extreme cold-cache outlier (> 1.8x anchor prior), blend
-                // gently instead of poisoning `cost_ms[w]` permanently.
+                // Cold-spike protection: once we already have a hardware timescale
+                // observation (`any_seen`), guard a newly-probed window `w` against
+                // a >1.8x cold-cache spike. On the very first observation (`!any_seen`),
+                // lock directly onto the machine's true round timescale (e.g. ~250ms on
+                // host-offloaded DeepSeek-V4.1 vs ~26ms on Hy4-flash).
                 let prior_w = self.anchor_base_ms() * shape[w];
-                if round_ms > prior_w * 1.8 {
+                if any_seen && round_ms > prior_w * 1.8 {
                     self.cost_ms[w] = prior_w * 0.75 + (prior_w * 1.8) * 0.25;
                 } else {
                     self.cost_ms[w] = round_ms;

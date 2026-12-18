@@ -30,7 +30,7 @@ struct Args {
     /// CUDA device index.
     #[arg(long, default_value_t = 0)]
     device: i32,
-    /// KV cache storage dtype: auto, f32, f16, or int8 (grouped-64 symmetric).
+    /// KV cache storage dtype: auto, fp4 (DeepSeek-V4.1 native MXFP8+NVFP4+MXFP4), int8, f16, or f32.
     #[arg(long, alias = "kv-cache-dtype", default_value = "auto")]
     kv: String,
     /// KV blocks (tokens = blocks * block-size).
@@ -137,13 +137,19 @@ struct Args {
     /// Run forwards on a dedicated stream thread (overlap scheduler).
     #[arg(long, default_value_t = true)]
     overlap: bool,
-    /// Maximum DFly2 / in-file MTP speculative draft tokens per round (default: 5
-    /// for `.basalt` DFly2, 4 for Qwen4 MTP; pass `--spec 0` to disable).
+    /// Maximum DFly2 / DSpark / in-file MTP speculative draft tokens per round (default: 5
+    /// for DFly2 / DSpark, 4 for Qwen4 MTP or standalone DeepSeek41 SuffixDrafter; pass `--spec 0` to disable).
     #[arg(long)]
     spec: Option<usize>,
     /// Disable n-gram SuffixDrafter lookup/hybrid speculative extension.
     #[arg(long)]
     no_suffix_draft: bool,
+    /// DSpark drafter experts kept per stage on DeepSeek-V4.1-Flash (default: 32; pass 0 for all 128).
+    #[arg(long)]
+    draft_experts: Option<usize>,
+    /// Optional 3x128 Basalt routing profile (.prof) overriding the built-in DSpark expert ranking.
+    #[arg(long)]
+    dspark_profile: Option<String>,
 }
 
 fn apply_scheduler_overrides(
@@ -152,6 +158,15 @@ fn apply_scheduler_overrides(
 ) -> anyhow::Result<()> {
     config.kv_cache_dtype = args.kv.clone();
     let _ = engine_core::KvDtype::parse(&config.kv_cache_dtype)?;
+    if config.model.deepseek41.is_some()
+        && (config.kv_cache_dtype.trim().is_empty()
+            || config.kv_cache_dtype.eq_ignore_ascii_case("auto"))
+    {
+        // DeepSeek-V4.1-Flash is trained with native MXFP8 window + NVFP4 compressed KV
+        // + MXFP4 sparse indexer rounding (920 B/tok vs 3,200 B/tok FP16); pass `--kv f16`
+        // for unrounded FP16 KV.
+        config.kv_cache_dtype = "fp4".to_string();
+    }
     if let Some(b) = args.block_size {
         config.scheduler.block_size = b;
     }
@@ -163,6 +178,12 @@ fn apply_scheduler_overrides(
     }
     if let Some(b) = args.kv_blocks {
         config.scheduler.num_kv_blocks = b;
+    } else if args.context_len.is_none() && config.model.deepseek41.is_some() {
+        // Avoid advertising 1M context_len against 1,024 default KV blocks (16K tokens)
+        // when neither --context-len nor --kv-blocks is explicitly specified.
+        let default_ctx = 32768usize.min(config.model.max_position_embeddings);
+        config.scheduler.context_len = default_ctx;
+        config.scheduler.num_kv_blocks = default_ctx.div_ceil(config.scheduler.block_size);
     }
     if let Some(m) = args.max_seqs {
         config.scheduler.max_num_seqs = m;
@@ -201,6 +222,25 @@ fn apply_scheduler_overrides(
         if args.max_batched_tokens.is_none() {
             config.scheduler.max_num_batched_tokens =
                 config.scheduler.max_num_batched_tokens.max(solo_chunk);
+        }
+    }
+    if config.model.deepseek41.is_some() && args.host_experts {
+        // DeepSeek-V4.1 has wide 64x512=32768 query/output activations (128 KB/tok
+        // per tensor vs 24 KB/tok on Hy4-flash); cap default prefill chunks to 1024
+        // so peak VRAM stays < 1.0 GiB while 1024*6/384=16 tok/expert still saturates
+        // cuBLAS FP16 Tensor Cores.
+        let dsv_chunk = 1024usize;
+        if args.max_prefill_tokens.is_none() {
+            config.scheduler.max_prefill_tokens =
+                config.scheduler.max_prefill_tokens.min(dsv_chunk);
+        }
+        if args.chunk_cap.is_none() {
+            config.scheduler.per_request_chunk_cap =
+                config.scheduler.per_request_chunk_cap.min(dsv_chunk);
+        }
+        if args.max_batched_tokens.is_none() {
+            config.scheduler.max_num_batched_tokens =
+                config.scheduler.max_num_batched_tokens.min(dsv_chunk);
         }
     }
     if let Some(iv) = args.decode_prefill_interval {
@@ -246,22 +286,55 @@ fn host_mem_total_bytes() -> u64 {
 }
 
 #[cfg(feature = "cuda")]
-fn estimate_hy4_kv_bytes(config: &engine_core::EngineConfig) -> u64 {
-    let Some(hy4) = &config.model.hy4 else {
-        return 0;
-    };
+fn estimate_model_kv_bytes(config: &engine_core::EngineConfig) -> u64 {
     let pool_tokens = (config.scheduler.num_kv_blocks * config.scheduler.block_size) as u64;
-    let sparse_layers = hy4.is_swa.iter().filter(|&&swa| !swa).count() as u64;
-    // Per sparse-layer token: MLA KV row + FP16 pooled sparse indexer entry (64 B/tok).
-    let row_bytes: u64 = match config.kv_cache_dtype.to_ascii_lowercase().as_str() {
-        "int8" => 736,
-        "f32" => 2368,
-        _ => 1216,
-    };
-    sparse_layers
-        .saturating_mul(pool_tokens)
-        .saturating_mul(row_bytes)
-        .saturating_add(256 << 20)
+    if let Some(hy4) = &config.model.hy4 {
+        let sparse_layers = hy4.is_swa.iter().filter(|&&swa| !swa).count() as u64;
+        // Per sparse-layer token: MLA KV row + FP16 pooled sparse indexer entry (64 B/tok).
+        let row_bytes: u64 = match config.kv_cache_dtype.to_ascii_lowercase().as_str() {
+            "int8" => 736,
+            "f32" => 2368,
+            _ => 1216,
+        };
+        return sparse_layers
+            .saturating_mul(pool_tokens)
+            .saturating_mul(row_bytes)
+            .saturating_add(256 << 20);
+    }
+    if let Some(d41) = &config.model.deepseek41 {
+        let kv_low = config.kv_cache_dtype.to_ascii_lowercase();
+        let comp_row_b: u64 = match kv_low.as_str() {
+            "f32" | "fp32" | "float32" => ((d41.head_dim + d41.indexer_key_length) * 4) as u64,
+            "f16" | "fp16" | "float16" => ((d41.head_dim + d41.indexer_key_length) * 2) as u64,
+            // Native FP4 compressed KV (NVFP4 comp + MXFP4 k_idx, 16B aligned = 368 B for 512+128)
+            _ => {
+                let d_h = d41.head_dim;
+                let d_idx = d41.indexer_key_length;
+                ((d_h / 16).div_ceil(16) * 16
+                    + (d_h / 2).div_ceil(16) * 16
+                    + (d_idx / 32).div_ceil(16) * 16
+                    + (d_idx / 2).div_ceil(16) * 16) as u64
+            }
+        };
+        let bs = config.scheduler.block_size.max(1) as u64;
+        let num_blocks = config.scheduler.num_kv_blocks as u64;
+        let mut comp_total = 0u64;
+        for l in 0..config.model.num_layers {
+            let ratio = d41.compress_ratio(l) as u64;
+            if ratio > 0 && d41.kv_source(l) == Some(l) {
+                let comp_bs = if ratio > 1 && bs.is_multiple_of(ratio) {
+                    bs / ratio
+                } else {
+                    bs
+                };
+                comp_total = comp_total.saturating_add(num_blocks * comp_bs * comp_row_b);
+            }
+        }
+        // Compact SWA-128 per-sequence rings (40 layers ~25-47 MiB) + 192 KiB comp_pending
+        // + 256 MiB workspace headroom.
+        return comp_total.saturating_add(320 << 20);
+    }
+    0
 }
 
 fn main() -> anyhow::Result<()> {
@@ -337,7 +410,7 @@ fn main() -> anyhow::Result<()> {
     // a .basalt pack (Hy4-flash) carries its own metadata; GGUF files go
     // through the GGUF loader
     let is_basalt = args.model.ends_with(".basalt");
-    let (config, model, mut tokenizer, basalt_pack, experts_staged) = if is_basalt {
+    let (config, model, mut tokenizer, basalt_pack, _experts_staged) = if is_basalt {
         let mut pack = basalt::Pack::open(&args.model)?;
         let mut config = pack.config()?;
         apply_scheduler_overrides(&mut config, &args)?;
@@ -346,21 +419,41 @@ fn main() -> anyhow::Result<()> {
             #[cfg(feature = "cuda")]
             {
                 let mut skip = args.no_stage_experts;
-                // Check host RAM budget above --ram-reserve-mib: if the full experts
-                // section doesn't fit, fall back to exclusive VRAM/RAM + 3-tier SSD offload.
+                let engram_bytes = pack.section_len("engram");
+                // Non-NVFP4 packs (e.g. DeepSeek-V4.1 STQ PAIR1 / MXFP4 / IQ*) benefit
+                // strictly from exclusive VRAM + tightly-packed Tier-2 HostExpertCache
+                // placement rather than duplicating ~35 GiB of VRAM-resident experts in RAM.
+                if !skip
+                    && experts_bytes > 0
+                    && !pack.has_nvfp4_experts()
+                    && std::env::var_os("LK_FORCE_STAGE_EXPERTS").is_none()
+                {
+                    skip = true;
+                    tracing::info!(
+                        experts_gib = experts_bytes as f64 / 1073741824.0,
+                        engram_gib = engram_bytes as f64 / 1073741824.0,
+                        "non-NVFP4 .basalt pack: preferring exclusive VRAM + tight Tier-2 RAM placement over full expert duplication"
+                    );
+                }
+                // Check host RAM budget above --ram-reserve-mib + Engram page-cache floor:
+                // if the full experts section doesn't comfortably fit, fall back to exclusive VRAM/RAM + 3-tier SSD offload.
                 if !skip && experts_bytes > 0 {
                     let avail = backend_cuda::host_cache::mem_available_bytes();
                     let reserve = args.ram_reserve_mib.saturating_mul(1048576);
-                    let budget = avail.saturating_sub(reserve);
+                    let engram_floor = if engram_bytes > 0 && !args.stage_engram {
+                        ((engram_bytes / 4) as usize).clamp(16 << 30, 32 << 30)
+                    } else {
+                        0
+                    };
+                    let budget = avail.saturating_sub(reserve.saturating_add(engram_floor));
                     if avail > 0 && budget < experts_bytes {
                         skip = true;
                     }
                 }
                 if let Some(cuda) = &cuda_backend {
                     let experts_bytes_u64 = experts_bytes as u64;
-                    let engram_bytes = pack.section_len("engram");
                     let (free_vram, _total_vram) = cuda.memory_info()?;
-                    let est_kv = estimate_hy4_kv_bytes(&config);
+                    let est_kv = estimate_model_kv_bytes(&config);
                     let vram_for_experts =
                         (free_vram as u64).saturating_sub(est_kv.saturating_add(9 << 30));
                     let all_experts_fit_vram =
@@ -427,9 +520,34 @@ fn main() -> anyhow::Result<()> {
                 secs = t.elapsed().as_secs_f64(),
                 "engram table staged in RAM"
             );
-        } else if args.backend == "cuda" && !args.no_warm_engram {
-            pack.spawn_engram_warmer();
         }
+        let dspark_rank_override: Option<Vec<(usize, usize)>> =
+            if let Some(ref prof_path) = args.dspark_profile {
+                Some(
+                    engine_core::profile::parse_expert_profile(std::path::Path::new(prof_path), 0)?
+                        .ranked,
+                )
+            } else {
+                None
+            };
+        let want_dspark = args.spec != Some(0) && config.model.deepseek41.is_some();
+        let ext_dspark = if want_dspark {
+            if let Some(ref dspark_path) = args.dspark {
+                if !std::path::Path::new(dspark_path).exists() {
+                    anyhow::bail!("--dspark file not found: {dspark_path}");
+                }
+                let gf = gguf::GgufFile::open(dspark_path)?;
+                let dcfg = gguf::dspark::read_dspark_config(&gf)?;
+                if let Some(d41) = config.model.deepseek41.as_mut() {
+                    d41.dspark = Some(dcfg.clone());
+                }
+                Some((gf, dcfg))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let model = engine_core::registry::build_global(&config, "")?;
         let report = pack.load_weights(backend.as_ref())?;
         let want_spec = args
@@ -446,11 +564,44 @@ fn main() -> anyhow::Result<()> {
                 "DFly2 speculative drafter loaded (Q8_0/Q4_0 projections)"
             );
         }
-        if pack.has_dspark() {
+        if want_dspark {
+            let draft_exp = args.draft_experts.unwrap_or(32);
+            if let Some((ref gf, ref dcfg)) = ext_dspark {
+                let td = std::time::Instant::now();
+                let (dtensors, dbytes) = gguf::dspark::load_dspark_weights(
+                    gf,
+                    dcfg,
+                    backend.as_ref(),
+                    draft_exp,
+                    dspark_rank_override.as_deref(),
+                )?;
+                tracing::info!(
+                    tensors = dtensors,
+                    gib = dbytes as f64 / 1073741824.0,
+                    secs = td.elapsed().as_secs_f64(),
+                    draft_experts = draft_exp,
+                    "external DSpark 3-stage speculative drafter loaded"
+                );
+            } else if pack.has_dspark() {
+                let td = std::time::Instant::now();
+                let (dtensors, dbytes) = pack.load_dspark_weights(
+                    backend.as_ref(),
+                    draft_exp,
+                    dspark_rank_override.as_deref(),
+                )?;
+                tracing::info!(
+                    tensors = dtensors,
+                    gib = dbytes as f64 / 1073741824.0,
+                    secs = td.elapsed().as_secs_f64(),
+                    draft_experts = draft_exp,
+                    "embedded DSpark 3-stage speculative drafter loaded"
+                );
+            }
+        } else if pack.has_dspark() {
             let dlen = pack.dspark_gguf_bytes().map(|b| b.len()).unwrap_or(0);
             tracing::info!(
                 gib = dlen as f64 / 1073741824.0,
-                "embedded dspark/gguf drafter section detected in .basalt pack"
+                "embedded dspark/gguf drafter section skipped (--spec 0)"
             );
         }
         tracing::info!(
@@ -485,8 +636,52 @@ fn main() -> anyhow::Result<()> {
         let info = loader.inspect()?;
         let mut config = info.config.clone();
         apply_scheduler_overrides(&mut config, &args)?;
+        let dspark_rank_override: Option<Vec<(usize, usize)>> =
+            if let Some(ref prof_path) = args.dspark_profile {
+                Some(
+                    engine_core::profile::parse_expert_profile(std::path::Path::new(prof_path), 0)?
+                        .ranked,
+                )
+            } else {
+                None
+            };
+        let ext_dspark = if args.spec != Some(0) && config.model.deepseek41.is_some() {
+            if let Some(ref dspark_path) = args.dspark {
+                if !std::path::Path::new(dspark_path).exists() {
+                    anyhow::bail!("--dspark file not found: {dspark_path}");
+                }
+                let gf = gguf::GgufFile::open(dspark_path)?;
+                let dcfg = gguf::dspark::read_dspark_config(&gf)?;
+                if let Some(d41) = config.model.deepseek41.as_mut() {
+                    d41.dspark = Some(dcfg.clone());
+                }
+                Some((gf, dcfg))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let model = engine_core::registry::build_global(&config, "")?;
         let n = loader.load(&info, backend.as_ref())?;
+        if let Some((ref gf, ref dcfg)) = ext_dspark {
+            let draft_exp = args.draft_experts.unwrap_or(32);
+            let td = std::time::Instant::now();
+            let (dtensors, dbytes) = gguf::dspark::load_dspark_weights(
+                gf,
+                dcfg,
+                backend.as_ref(),
+                draft_exp,
+                dspark_rank_override.as_deref(),
+            )?;
+            tracing::info!(
+                tensors = dtensors,
+                gib = dbytes as f64 / 1073741824.0,
+                secs = td.elapsed().as_secs_f64(),
+                draft_experts = draft_exp,
+                "external DSpark 3-stage speculative drafter loaded"
+            );
+        }
         tracing::info!(arch = %config.model.architecture, weights = n, "model loaded from {}", args.model);
         // Warm Qwen4 host-resident PLE table (20.7 GiB) into the OS page cache in
         // the background so cold-boot decode does not stall on NVMe major faults.
@@ -529,9 +724,11 @@ fn main() -> anyhow::Result<()> {
     );
     let eos = tokenizer.eos_token_id;
     let spec_k = args.spec.unwrap_or_else(|| {
-        if is_basalt && model.supports_dfly2(backend.as_ref()) {
-            5
-        } else if model.supports_mtp(backend.as_ref()) {
+        if model.supports_dfly2(backend.as_ref()) {
+            model.dfly2_max_draft_tokens().min(5)
+        } else if model.supports_mtp(backend.as_ref())
+            || (config.model.deepseek41.is_some() && !args.no_suffix_draft)
+        {
             4
         } else {
             0
@@ -541,12 +738,11 @@ fn main() -> anyhow::Result<()> {
         if !std::path::Path::new(dspark_path).exists() {
             anyhow::bail!("--dspark file not found: {dspark_path}");
         }
-        tracing::info!(path = %dspark_path, "external DSpark drafter configured");
     }
     // Build the engine synchronously BEFORE sizing the expert tier and BEFORE
     // binding HTTP so all main KV, SWA rings, Hy4 FP16 indexer pools, DeepSeek41
-    // compressed KV caches, and MTP KV caches are already allocated in VRAM
-    // (fail-closed on KV OOM, exact post-KV headroom for the expert tier).
+    // compressed KV caches, DSpark KV rings, and MTP KV caches are already allocated
+    // in VRAM (fail-closed on KV OOM, exact post-KV headroom for the expert tier).
     let mut engine = engines::HighThroughputEngine::new(
         config.clone(),
         Arc::clone(&model),
@@ -557,10 +753,10 @@ fn main() -> anyhow::Result<()> {
         let stream = Arc::new(engines::ForwardStream::new(Arc::clone(&backend)));
         engine = engine.with_stream(stream);
     }
+    engine = engine.with_suffix_draft(!args.no_suffix_draft);
     if spec_k > 0 {
         engine = engine.with_spec_k(spec_k);
     }
-    engine = engine.with_suffix_draft(!args.no_suffix_draft);
     engine.scheduler_mut().eos_token_id = eos;
 
     // Now that all KV caches are resident, fill the remaining GPU VRAM above
@@ -583,12 +779,14 @@ fn main() -> anyhow::Result<()> {
                 .max_expert_blob_bytes()
                 .max(cuda.expert_slot_bytes(first_moe));
             if slot_bytes > 0 {
-                let min_reserve_mib =
-                    if config.model.hy4.is_some() && config.scheduler.max_prefill_tokens >= 2048 {
-                        2048usize
-                    } else {
-                        960usize
-                    };
+                let min_reserve_mib = if config.model.deepseek41.is_some() {
+                    2400usize
+                } else if config.model.hy4.is_some() && config.scheduler.max_prefill_tokens >= 2048
+                {
+                    2048usize
+                } else {
+                    960usize
+                };
                 let reserve_bytes = (args.vram_reserve_mib.max(min_reserve_mib)) * 1048576;
                 let (free, total) = cuda.memory_info()?;
                 tracing::info!(
@@ -633,7 +831,7 @@ fn main() -> anyhow::Result<()> {
                         })?;
                         warmed = w;
                         tracing::info!(warmed = w, "expert tier warmed from the routing profile");
-                    } else if !experts_staged {
+                    } else if !_experts_staged {
                         // Tight RAM without a .prof: claim VRAM homes first (interleaved across layers)
                         // so exclusive RAM staging never duplicates VRAM-resident experts.
                         ordered_candidates =
@@ -674,7 +872,7 @@ fn main() -> anyhow::Result<()> {
                         warmed,
                         "all routed experts resident in GPU VRAM; full-VRAM speculative draft policy active"
                     );
-                    if !experts_staged {
+                    if !_experts_staged {
                         if let Some(pack) = basalt_pack.as_ref() {
                             let freed = pack.release_experts_page_cache();
                             if freed > 0 {
@@ -686,7 +884,13 @@ fn main() -> anyhow::Result<()> {
                         }
                     }
                 }
-                if !experts_staged && !args.no_stage_experts && num_experts > 0 {
+                if !_experts_staged && !args.no_stage_experts && num_experts > 0 {
+                    // Drop any stale file page cache (experts + prior-run engram) before
+                    // allocating the exclusive Tier-2 anonymous arena across NUMA sockets.
+                    pack.advise_experts_dontneed();
+                    if !args.stage_engram {
+                        pack.advise_engram_dontneed();
+                    }
                     if ordered_candidates.is_empty() {
                         if let Some(prof) = &args.expert_profile {
                             ordered_candidates = engine_core::profile::parse_expert_profile(
@@ -708,18 +912,36 @@ fn main() -> anyhow::Result<()> {
                     let vram_homes = cuda.resident_experts();
                     let total_experts = num_layers.saturating_sub(first_moe) * num_experts;
                     let non_vram = total_experts.saturating_sub(vram_homes.len());
+                    let engram_bytes = pack.section_len("engram");
+                    let engram_reserve = if engram_bytes > 0 && !args.stage_engram {
+                        ((engram_bytes / 6) as usize).clamp(8 << 30, 24 << 30)
+                    } else {
+                        0
+                    };
+                    let total_reserve = args
+                        .ram_reserve_mib
+                        .saturating_mul(1048576)
+                        .saturating_add(engram_reserve);
                     let ram_budget = backend_cuda::host_cache::mem_available_bytes()
-                        .saturating_sub(args.ram_reserve_mib.saturating_mul(1048576));
-                    let ram_slots = backend_cuda::host_cache::HostExpertCache::plan_capacity(
-                        non_vram, slot_bytes, ram_budget,
-                    );
-                    let cache = Arc::new(backend_cuda::host_cache::HostExpertCache::new(
-                        slot_bytes, ram_slots,
-                    )?);
+                        .saturating_sub(total_reserve);
+                    // Estimate tight byte totals for (a) ALL experts and (b) non-VRAM experts.
+                    // When ALL experts fit inside `ram_budget`, keep 100% of experts in the
+                    // immutable dual-NUMA `StaticWarmArena` so dynamic Tier-1 VRAM promotion
+                    // can evict initial VRAM homes with ZERO cold SSD reads forever!
+                    // On smaller-RAM hosts, keep exclusive placement + a non-zero dynamic LRU
+                    // spill pool so evicted initial VRAM homes stay cached in RAM.
+                    let mut all_tight_bytes = 0usize;
+                    let mut non_vram_tight_bytes = 0usize;
                     let backing_file = std::fs::File::open(pack.file.path()).ok().map(Arc::new);
+                    let mut sources_to_reg = Vec::with_capacity(total_experts);
                     for l in first_moe..num_layers {
                         for e in 0..num_experts {
                             if let Ok(b) = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob")) {
+                                let aligned = b.len().div_ceil(4096) * 4096;
+                                all_tight_bytes += aligned;
+                                if !vram_homes.contains(&(l, e)) {
+                                    non_vram_tight_bytes += aligned;
+                                }
                                 let hint = backing_file.as_ref().and_then(|f| {
                                     pack.expert_file_range(l, e).map(|(offset, len)| {
                                         backend_cuda::host_cache::FileRangeHint {
@@ -729,27 +951,53 @@ fn main() -> anyhow::Result<()> {
                                         }
                                     })
                                 });
-                                cache.register(
+                                sources_to_reg.push((
                                     l,
                                     e,
                                     backend_cuda::host_cache::ExpertBackingSource::Contiguous {
                                         data: b,
                                         file_hint: hint,
                                     },
-                                );
+                                ));
                             }
                         }
                     }
+                    let all_experts_fit_tight = all_tight_bytes <= ram_budget;
+                    let empty_skip = std::collections::HashSet::new();
+                    let (dyn_slots, tight_budget, skip_set) = if all_experts_fit_tight {
+                        (0usize, ram_budget, &empty_skip)
+                    } else {
+                        // Exclusive VRAM/RAM placement + dynamic LRU spill pool (so evicted
+                        // initial VRAM homes & cold misses never fall through to repeated SSD reads).
+                        let max_dyn_half = (ram_budget / 2) / slot_bytes.max(1);
+                        let want_dyn = (ram_budget / 10 / slot_bytes.max(1))
+                            .clamp(32, 128)
+                            .min(max_dyn_half);
+                        let dyn_bytes = want_dyn.saturating_mul(slot_bytes);
+                        (want_dyn, ram_budget.saturating_sub(dyn_bytes), &vram_homes)
+                    };
+                    let _ = non_vram_tight_bytes;
+                    let cache = Arc::new(backend_cuda::host_cache::HostExpertCache::new(
+                        slot_bytes, dyn_slots,
+                    )?);
+                    for (l, e, src) in sources_to_reg {
+                        cache.register(l, e, src);
+                    }
                     let t_ram = std::time::Instant::now();
-                    let warmed_ram = cache.warm_exclusive(&ordered_candidates, &vram_homes)?;
+                    let (warmed_ram, arena_bytes) =
+                        cache.warm_exclusive_tight(&ordered_candidates, skip_set, tight_budget)?;
                     pack.advise_experts_dontneed();
                     cuda.init_host_expert_cache(cache);
-                    let ssd_cold = non_vram.saturating_sub(warmed_ram);
+                    let ssd_cold = if all_experts_fit_tight {
+                        total_experts.saturating_sub(warmed_ram)
+                    } else {
+                        non_vram.saturating_sub(warmed_ram)
+                    };
                     tracing::info!(
                         vram_homes = vram_homes.len(),
-                        ram_slots,
+                        dyn_ram_slots = dyn_slots,
                         ram_warmed = warmed_ram,
-                        ram_gib = (warmed_ram * slot_bytes) as f64 / 1073741824.0,
+                        ram_gib = arena_bytes as f64 / 1073741824.0,
                         ssd_cold_experts = ssd_cold,
                         secs = t_ram.elapsed().as_secs_f64(),
                         "exclusive VRAM/RAM + 3-tier SSD expert cache ready"
@@ -760,7 +1008,7 @@ fn main() -> anyhow::Result<()> {
             if let Some(moe) = engine.model().as_moe() {
                 let first_moe = moe.first_moe_layer();
                 let num_experts = moe.num_experts();
-                let slot_bytes = cuda.expert_slot_bytes(first_moe);
+                let slot_bytes = cuda.max_expert_slot_bytes(first_moe, num_layers, num_experts);
                 if slot_bytes > 0 && num_experts > 0 {
                     let (free, total) = cuda.memory_info()?;
                     tracing::info!(
@@ -862,7 +1110,7 @@ fn main() -> anyhow::Result<()> {
         }
     }
     if let Some(pack) = basalt_pack.as_ref() {
-        if args.backend == "cuda" && !experts_staged && !args.stage_engram && !args.no_warm_engram {
+        if args.backend == "cuda" && !args.stage_engram && !args.no_warm_engram {
             pack.spawn_engram_warmer();
         }
     }

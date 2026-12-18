@@ -91,10 +91,21 @@
 
 ## 5. DSpark 3 段ドラフタ (`dflash`)
 
-- 3 ステージ ($E = 128, K_e = 3, W_{\text{swa}} = 128, B = 5, R_m = 256$)。`token_embd` / `output` をターゲットモデルと共有。
-- ターゲット特徴抽出: `target_layers` の Engram 後・Attn HC 前のストリーム平均 $f_p^{(\ell)}$ を結合 → $W_{\text{fc}}$ → `enc.output_norm` → 各ステージ $W_{kv}^{(s)}$ → 窓キャッシュへ注入。
-- ドラフト実行: `[anchor, mask, mask, mask, mask]` ($B = 5$) を non-causal ブロックマスク（過去 $W_{\text{swa}}$ + ブロック内 5 トークン双方向）で 3 ステージ通し、最終 pre-norm 状態 $h_i^{\text{pre}}$ とベース logits $\ell_i^{\text{base}}$ を取得。
-- 連鎖 Markov バイアス & 信頼度ヘッド: $m_i = W_{\text{markov\_1}}[\text{prev}_i]$、$\ell_i = \ell_i^{\text{base}} + W_{\text{markov\_2}} m_i (+ b)$、$c_i = \sigma(\langle w_{\text{conf}}, [h_i^{\text{pre}}; m_i] \rangle + b_{\text{conf}})$。
+- **GGUF メタデータ (`general.architecture = "dflash"`)**:
+  - 3 ステージ (`dflash.block_count = 3`, $D = 5120$, $d_{\text{ff}} = 2304$, $N_h = 64$, $N_{kv} = 1$, $d_h = 512$, $d_r = 64$, $\theta = 10000$, $\varepsilon_{\text{rms}} = 10^{-20}$, $r_q = 1280$, $W_{\text{swa}} = 128$, $G = 8$, $r_o = 1024$, `compress_ratios = [0, 0, 0]` により全段通常 RoPE / YaRN なし)。
+  - mHC: $H = 4$, $I_{\text{sk}} = 20$, $\varepsilon_{\text{hc}} = 10^{-6}$, `single_pass = true`（`hc_{attn,ffn}_fn.weight` は `F32` / `Q8_0` 等の任意量子化を `be.linear` で直接実行）。
+  - MoE: $E = 128$, $K_e = 3$, $E_{\text{sh}} = 1$, `expert_weights_scale = 1.5`, `expert_weights_norm = true`, `expert_gating_func = 4` (`sqrt_softplus`), `swiglu_clamp_{exp,shexp} = [10, 10, 10]`。
+  - ドラフト設定: `dflash.block_size = 5`, `dflash.target_layers = [37, 38, 39]`, `dflash.sample_from_anchor = true`, `dflash.has_confidence_head = true`, `tokenizer.ggml.mask_token_id = 128799`, $R_m = 256$ (`markov_w1.weight.dims[0]`)。`token_embd` / `output` をターゲットモデルと共有。
+- **Top-$K_{\text{keep}}$ エキスパート常駐制限 (`--draft-experts`, 既定 32)**:
+  - 各ステージでルーティング頻度上位 $K_{\text{keep}}$ 個のエキスパートのみ GPU 0 VRAM にロードし、非採用エキスパートの `dspark.blk.{s}.exp_probs_b` へ $-10^{30}$ を焼き込む（`sqrt(softplus(z)) >= 0` のためルータ raw logits ではなくバイアス側でマスクする）。ステージルータは `layer = usize::MAX` としてターゲットの `route_prior` を無効化する。
+- **ターゲット特徴注入 (`inject_dspark_target_features`)**:
+  - ターゲット各層 $\ell \in \text{target\_layers}$ の Engram 適用後・Attention mHC 適用前（最終層の post-attention early return/gather より前）で、各系列の末尾 $\min(n_{\text{new}}, W_{\text{swa}})$ トークンについてストリーム平均 $f_p^{(\ell)} = \frac{1}{H}\sum_{s=0}^{H-1} X_p^{(\ell)}[s]$ を採取して結合 $[f^{(37)}, f^{(38)}, f^{(39)}] \in \mathbb{R}^{N_{\text{inj}} \times 3D}$ を構成する。
+  - $e_p = \text{RMSNorm}(W_{\text{fc}} \operatorname{cat}(f_p), w_{\text{enc}}^{\text{norm}})$ → 各ステージ $s$ で $k_p^{(s)} = \operatorname{RoPE}_p(\text{RMSNorm}(W_{kv}^{(s)} e_p, w_{kv,\text{norm}}^{(s)}))$ を系列別 DSpark SWA リング（容量 $C_{\text{ring}} = 256 \ge W_{\text{swa}} + 8$、スロット毎に `slot_pos: i32` タグを保持、初期値 `-1`）へ書込む。検証失敗行 $[P+a+1..P+k]$ は $C_{\text{ring}} > W_{\text{swa}} + 8$ により有効窓 $[P-W_{\text{swa}}..P)$ を決して上書きしないためロールバック不要。`RadixCache` SWA スナップショットにも DSpark リング＋`slot_pos` を同梱する。
+- **ブロックドラフト実行 (`propose_dspark`)**:
+  - $i_{\text{beg}} = \mathbb{I}[\neg\text{sample\_from\_anchor}]$（1214 は `0`）、ブロック幅 $W = \min(i_{\text{beg}} + \text{max\_k}, B)$。入力列 $[\text{anchor}, \text{MASK}, \dots, \text{MASK}]$（位置 $[P, P+1, \dots, P+W-1]$）を 3 ステージ通す。
+  - ブロック Attention はブロック内 $W$ 行に対し**非因果（双方向）**：各クエリ $(b, r)$ が「リング内の $p \in [\max(0, P_b - W_{\text{swa}}), P_b)$ かつ `slot_pos[p % C_ring] == p` の行」と「ブロック内全 $r' \in [0, W)$ 行」を $K = V$, scale $d_h^{-1/2}$, sink $s_h$ で参照し、De-RoPE とグループ射影 $W_{o,a}[g] \to W_{o,b}$ を適用する。
+  - 最終ヘッド: $h^{\text{pre}} = \sum_s p_{\text{prev}}[s] X^{(3)}[s]$（未正規化、信頼度ヘッド入力）、$h^{\text{norm}} = \text{RMSNorm}(h^{\text{pre}}, w_{\text{out}}^{\text{norm}})$、ベース logits $\ell^{\text{base}} = W_{\text{output}} h^{\text{norm}}$ をブロック全体 $(B \cdot W)$ 行に対して **1 回** で計算する。
+  - 連鎖 Markov & 信頼度ヘッド ($i = i_{\text{beg}}..W-1$): $\text{prev}_{i_{\text{beg}}} = \text{anchor}$、$m_i = W_{\text{markov\_1}}[\text{prev}_i]$、$c_i = \sigma(W_{\text{conf}} [h_i^{\text{pre}}; m_i])$（1-D `conf_proj.weight` `[5376]` はロード時に `[1, 5376]` へ整形）。しきい値と `early_stop` を満たす系列のみ $\ell_i = \ell_i^{\text{base}} + W_{\text{markov\_2}} m_i$ の $\arg\max$ を採択し次ステップへ連鎖する。
 
 ---
 

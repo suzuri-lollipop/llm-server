@@ -118,6 +118,9 @@ pub struct HighThroughputEngine {
     has_swa_ring: bool,
     /// Enable n-gram SuffixDrafter lookup bypass + hybrid DFly2 continuation.
     suffix_draft_enabled: bool,
+    /// True when speculative verification is driven solely by the 0-VRAM
+    /// n-gram `SuffixDrafter` (no neural DFly2/DSpark/MTP drafter loaded).
+    suffix_only_spec: bool,
     /// Per-sequence incremental n-gram suffix drafters (cleaned up on finish/abort).
     suffix_drafters: HashMap<u64, SuffixDrafter>,
 }
@@ -225,7 +228,9 @@ impl HighThroughputEngine {
         scheduler.recurrent = models::model_is_recurrent(model.as_ref());
         // When SWA ring KV layers are active, keep prefix cache enabled and validate
         // hits fail-closed via `restore_swa_snapshot` in `submit_step`.
-        scheduler.disable_prefix_cache = false;
+        // For DeepSeek-V4.1 `ratio == 2`, compressed pairs align to block boundaries iff `block_size` is even.
+        scheduler.disable_prefix_cache =
+            config.model.deepseek41.is_some() && !config.scheduler.block_size.is_multiple_of(2);
         scheduler.set_num_blocks(blocks);
         let spec_max_batch = std::env::var("LK_SPEC_MAX_BATCH")
             .ok()
@@ -260,6 +265,7 @@ impl HighThroughputEngine {
             rng_state: seed,
             has_swa_ring,
             suffix_draft_enabled,
+            suffix_only_spec: false,
             suffix_drafters: HashMap::new(),
         })
     }
@@ -271,6 +277,10 @@ impl HighThroughputEngine {
     /// Enable or disable n-gram SuffixDrafter lookup bypass / hybrid DFly2 extension.
     pub fn with_suffix_draft(mut self, enabled: bool) -> Self {
         self.suffix_draft_enabled = enabled;
+        if !enabled && self.suffix_only_spec {
+            self.suffix_only_spec = false;
+            self.spec_k = 0;
+        }
         self
     }
 
@@ -306,13 +316,16 @@ impl HighThroughputEngine {
     pub fn set_spec_k(&mut self, spec_k: usize) {
         if spec_k == 0 {
             self.spec_k = 0;
+            self.suffix_only_spec = false;
             return;
         }
         let dfly_cap = self.model.dfly2_max_draft_tokens();
         let mtp_cap = self.model.mtp_max_draft_tokens();
         if self.model.supports_dfly2(self.backend.as_ref()) && dfly_cap > 0 {
+            self.suffix_only_spec = false;
             self.spec_k = spec_k.min(dfly_cap);
         } else if self.model.supports_mtp(self.backend.as_ref()) && mtp_cap > 0 {
+            self.suffix_only_spec = false;
             let extra = self.model.extra_kv_cache_layers(self.backend.as_ref());
             let mut ok = true;
             if !self.mtp_kv_allocated && !extra.is_empty() {
@@ -360,7 +373,11 @@ impl HighThroughputEngine {
                 }
             }
             self.spec_k = if ok { spec_k.min(mtp_cap) } else { 0 };
+        } else if self.suffix_draft_enabled && self.model.supports_export_forward() {
+            self.suffix_only_spec = true;
+            self.spec_k = spec_k.min(7);
         } else {
+            self.suffix_only_spec = false;
             self.spec_k = 0;
         }
     }
@@ -408,7 +425,10 @@ impl HighThroughputEngine {
     }
 
     fn spec_active(&self) -> bool {
-        self.spec_k > 0 && (self.dfly_active() || self.mtp_active())
+        self.spec_k > 0
+            && (self.dfly_active()
+                || self.mtp_active()
+                || (self.suffix_only_spec && self.suffix_draft_enabled))
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -478,6 +498,7 @@ impl HighThroughputEngine {
         self.mtp_num_slots = 0;
         self.clear_mtp_states();
         self.suffix_drafters.clear();
+        self.suffix_only_spec = false;
         self.model = model;
         let prev_k = self.spec_k;
         self.set_spec_k(prev_k);
@@ -518,21 +539,26 @@ impl HighThroughputEngine {
                 .iter()
                 .any(|e| !e.seq.is_finished() && e.seq.remaining_prefill_tokens() > 0))
             && self.scheduler.next_step_allows_piggyback_prefill();
-        if any_prefill && (!self.dfly_active() || std::env::var_os("LK_NO_MIXED_SPEC").is_some()) {
+        if any_prefill
+            && (!(self.dfly_active() || self.suffix_only_spec)
+                || std::env::var_os("LK_NO_MIXED_SPEC").is_some())
+        {
             return Ok((draft_map, meta_map));
         }
         if self.mtp_active() {
             return self.draft_mtp_for_decode_step();
         }
-        // Collect eligible decoding sequences that have carried DFly2 hidden state.
+        // Collect eligible decoding sequences that have carried DFly2 hidden state
+        // (not needed in standalone 0-VRAM `suffix_only_spec` mode).
         let ctx_len = self.scheduler.config.context_len;
         let pool_cap = self.scheduler.pool.num_blocks() * self.scheduler.config.block_size;
         let mut eligible: Vec<usize> = Vec::new();
+        let need_dfly_state = self.dfly_active();
         for (idx, e) in self.scheduler.running.iter().enumerate() {
             if !e.seq.is_decoding() || e.seq.is_finished() {
                 continue;
             }
-            if !self.dfly_states.contains_key(&e.seq.request_id) {
+            if need_dfly_state && !self.dfly_states.contains_key(&e.seq.request_id) {
                 continue;
             }
             let start = e.seq.num_computed_tokens;
@@ -554,7 +580,7 @@ impl HighThroughputEngine {
         if total_bsz == 0 {
             return Ok((draft_map, meta_map));
         }
-        let allow_dfly = total_bsz <= self.spec_max_batch;
+        let allow_dfly = self.dfly_active() && total_bsz <= self.spec_max_batch;
         // Scale draft window with concurrent decode batch size so total verify
         // tokens stay in the sweet spot of GPU/CPU MoE amortization (<= 32 rows).
         let k_cap = match total_bsz {
@@ -569,12 +595,15 @@ impl HighThroughputEngine {
         if k_cap == 0 {
             return Ok((draft_map, meta_map));
         }
-        let suffix_max_cap = match total_bsz {
+        let mut suffix_max_cap = match total_bsz {
             1 => 7usize,
             2 => 5usize,
             3 | 4 => k_cap,
             _ => self.spec_k.min(3),
         };
+        if self.suffix_only_spec {
+            suffix_max_cap = suffix_max_cap.min(self.spec_k);
+        }
         let fixed_k = std::env::var_os("LK_SPEC_FIXED_K").is_some();
 
         // Phase A: Sync per-sequence SuffixDrafter and check pure-lookup bypass
@@ -604,8 +633,10 @@ impl HighThroughputEngine {
                     .or_insert_with(|| SuffixDrafter::new(&e.seq.prompt_tokens));
                 drafter.sync_tokens(&e.seq.prompt_tokens, &e.seq.generated_tokens);
                 let min_lookup_drafts = if allow_dfly { 4 } else { 2 };
+                let min_match = if allow_dfly { 5 } else { 3 };
                 if seq_suffix_cap >= min_lookup_drafts {
-                    if let Some((mut l_toks, mlen)) = drafter.draft(&[], 5, seq_suffix_cap) {
+                    if let Some((mut l_toks, mlen)) = drafter.draft(&[], min_match, seq_suffix_cap)
+                    {
                         if l_toks.len() >= min_lookup_drafts {
                             if total_bsz == 1 && !fixed_k {
                                 let pol = if is_greedy {
@@ -739,6 +770,7 @@ impl HighThroughputEngine {
             None => max_k,
         };
         let model = Arc::clone(&self.model);
+        let req_ids_for_draft = req_ids.clone();
         let proposal = self.run_on_backend(move |be| {
             let target_hidden = if hiddens.len() == 1 {
                 hiddens[0].clone()
@@ -754,8 +786,9 @@ impl HighThroughputEngine {
             let stop_ref: Option<engine_core::DraftEarlyStop<'_>> = stop_cb
                 .as_ref()
                 .map(|f| f as engine_core::DraftEarlyStop<'_>);
-            model.draft_dfly2_device(
+            model.draft_block_device(
                 be,
+                &req_ids_for_draft,
                 &seeds,
                 &positions,
                 &target_hidden,
@@ -1828,7 +1861,7 @@ impl HighThroughputEngine {
                             }
                         }
                     }
-                } else {
+                } else if self.dfly_active() {
                     // Extract per-request carried DFly2 hidden state and sparse selections
                     // for sequences that are still running after this step (single batched
                     // ForwardStream call instead of B separate round-trips).
@@ -1878,6 +1911,13 @@ impl HighThroughputEngine {
                             },
                         );
                     }
+                } else {
+                    // Standalone SuffixDrafter mode does not carry per-sequence hidden states.
+                    let h = export.hidden;
+                    self.run_on_backend(move |_be| {
+                        drop(h);
+                        Ok(())
+                    })?;
                 }
                 results
             }

@@ -88,7 +88,13 @@ pub trait CausalLM: Send + Sync {
         None
     }
 
-    /// True when the model has a checkpoint-native DFly2 speculative drafter loaded.
+    /// True when the model implements [`CausalLM::forward_export`] for
+    /// multi-token speculative verification (e.g. `deepseek41`, `hy4flash`, `qwen4`).
+    fn supports_export_forward(&self) -> bool {
+        false
+    }
+
+    /// True when the model has a checkpoint-native DFly2/DSpark block speculative drafter loaded.
     fn supports_dfly2(&self, _backend: &dyn ComputeBackend) -> bool {
         false
     }
@@ -192,6 +198,43 @@ pub trait CausalLM: Send + Sync {
         Err(crate::EngineError::UnsupportedArchitecture(
             "this model does not support DFly2 drafting".into(),
         ))
+    }
+
+    /// Block-drafter entry point carrying per-sequence `seq_ids` (used by DSpark
+    /// to address per-sequence KV rings; defaults to [`Self::draft_dfly2_device`]).
+    #[allow(clippy::too_many_arguments)]
+    fn draft_block_device(
+        &self,
+        backend: &dyn ComputeBackend,
+        _seq_ids: &[u64],
+        seeds: &[u32],
+        positions: &[u32],
+        target_hidden: &TensorHandle,
+        prefix_lens: &[i32],
+        block_tables: &[i32],
+        max_blocks_per_seq: usize,
+        block_size: usize,
+        target_selections: &[Vec<Vec<i32>>],
+        target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
+        max_k: usize,
+        conf_threshold: f32,
+        early_stop: Option<DraftEarlyStop<'_>>,
+    ) -> Result<DraftProposal> {
+        self.draft_dfly2_device(
+            backend,
+            seeds,
+            positions,
+            target_hidden,
+            prefix_lens,
+            block_tables,
+            max_blocks_per_seq,
+            block_size,
+            target_selections,
+            target_selections_device,
+            max_k,
+            conf_threshold,
+            early_stop,
+        )
     }
 
     /// Zero-sync variant of [`Self::draft_dfly2`] accepting device-resident

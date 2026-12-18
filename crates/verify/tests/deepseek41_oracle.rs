@@ -632,3 +632,1371 @@ fn deepseek41_basalt_v8_stq_pair1_and_mxfp8_engram_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Regression suite covering:
+/// 1. `ctx.logit_rows` mixed chunked-prefill (`emits=false`) + decode (`emits=true`)
+///    under both greedy and seeded `temperature=0.7` sampling.
+/// 2. `RadixCache` `ratio == 2` compressed KV shared 16-token prefix + diverging suffixes
+///    (verifying no prefix-block slot collision on odd positions).
+/// 3. `.basalt` v8 variable-stride `stage_experts_in_ram()` tight packing, `expert_count()`,
+///    bit-identical staged vs unstaged parity, and CUDA CPU-STQ-miss vs GPU-STQ-miss parity.
+#[test]
+fn deepseek41_logit_rows_radix_ratio2_and_basalt_v8_staging_parity() {
+    use engine_core::{SamplingParams, SequenceRequest};
+    use engines::HighThroughputEngine;
+
+    // -------------------------------------------------------------------------
+    // 1. Mixed chunked-prefill + decode (`ctx.logit_rows`) + RadixCache ratio=2
+    // -------------------------------------------------------------------------
+    let sh = DeepSeek41Shape::default(); // compress_ratios = [0, 2, 2, 1, 1, 1]
+    let dir = std::env::temp_dir().join(format!("dsv41reg-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("reg.gguf");
+    write_deepseek41(&gguf_path, &sh, QuantType::F32, 123).unwrap();
+
+    // Shared 16-token prefix + diverging 15-token suffixes (total 31 tokens: odd, crosses block=16 & ratio=2!)
+    let shared_prefix: Vec<u32> = (3..19).collect();
+    let mut prompt_a = shared_prefix.clone();
+    prompt_a.extend(20..35);
+    let mut prompt_b = shared_prefix.clone();
+    prompt_b.extend(35..50);
+    assert_eq!(prompt_a.len(), 31);
+    assert_eq!(prompt_b.len(), 31);
+
+    let cpu = verify::load_model(&gguf_path, verify::cpu_backend()).unwrap();
+    let ref_a = verify::low_latency_logits(&cpu, &prompt_a, 3, |c| {
+        c.scheduler.num_kv_blocks = 256;
+        c.scheduler.block_size = 16;
+    })
+    .unwrap();
+    let ref_b = verify::low_latency_logits(&cpu, &prompt_b, 3, |c| {
+        c.scheduler.num_kv_blocks = 256;
+        c.scheduler.block_size = 16;
+    })
+    .unwrap();
+
+    // Helper: run one request through an existing HighThroughputEngine with prefix caching
+    // and collect its emitted logit rows.
+    let run_one_cached = |engine: &mut HighThroughputEngine,
+                          be: &std::sync::Arc<dyn engine_core::ComputeBackend>,
+                          req_id: u64,
+                          prompt: &[u32],
+                          steps: usize|
+     -> Vec<Vec<f32>> {
+        let req = SequenceRequest::new(req_id, prompt.to_vec())
+            .with_sampling(SamplingParams::greedy(steps));
+        engine.enqueue(req).unwrap();
+        let mut got = Vec::new();
+        for _ in 0..200 {
+            if got.len() >= steps {
+                break;
+            }
+            let Some(ticket) = engine.submit_step().unwrap() else {
+                break;
+            };
+            let rows = engine.last_logits_rows.clone();
+            let outputs = engine.collect_step(ticket).unwrap();
+            let logits = engine.last_logits.clone().unwrap();
+            for (r, &id) in rows.iter().enumerate() {
+                if id == req_id
+                    && outputs.iter().any(|o| {
+                        matches!(
+                            o,
+                            scheduler::StepOutput::Token { request_id, .. }
+                                | scheduler::StepOutput::Finished { request_id, .. }
+                            if *request_id == req_id
+                        )
+                    })
+                {
+                    got.push(verify::logits_row(be, &logits, r).unwrap());
+                }
+            }
+        }
+        assert_eq!(got.len(), steps, "req {req_id} expected {steps} steps");
+        got
+    };
+
+    // 1a. CPU: RadixCache ratio==2 shared prefix + diverging suffix + re-run req A uncorrupted
+    {
+        let mut cfg = cpu.info.config.clone();
+        cfg.scheduler.num_kv_blocks = 256;
+        cfg.scheduler.block_size = 16;
+        cfg.scheduler.per_request_chunk_cap = 5;
+        cfg.scheduler.max_prefill_tokens = 7;
+        cfg.scheduler.max_num_batched_tokens = 10;
+        let mut engine = HighThroughputEngine::new(
+            cfg,
+            std::sync::Arc::clone(&cpu.model),
+            std::sync::Arc::clone(&cpu.backend),
+        )
+        .unwrap();
+
+        let got_a1 = run_one_cached(&mut engine, &cpu.backend, 1, &prompt_a, 3);
+        let got_b = run_one_cached(&mut engine, &cpu.backend, 2, &prompt_b, 3);
+        let got_a2 = run_one_cached(&mut engine, &cpu.backend, 3, &prompt_a, 3);
+        let da1 = verify::compare_logits(&ref_a, &got_a1);
+        let db = verify::compare_logits(&ref_b, &got_b);
+        let da2 = verify::compare_logits(&ref_a, &got_a2);
+        eprintln!(
+            "radix ratio=2 cpu: A1 max={:.3e} mm={}, B max={:.3e} mm={}, A2 max={:.3e} mm={}",
+            da1.max_abs,
+            da1.argmax_mismatches,
+            db.max_abs,
+            db.argmax_mismatches,
+            da2.max_abs,
+            da2.argmax_mismatches
+        );
+        assert!(da1.passes(1e-5), "radix cpu A1: {:?}", da1);
+        assert!(
+            db.passes(1e-5),
+            "radix cpu B (shared prefix + diverging odd pos): {:?}",
+            db
+        );
+        assert!(
+            da2.passes(1e-5),
+            "radix cpu A2 (prefix block must remain uncorrupted): {:?}",
+            da2
+        );
+    }
+
+    // 1b. CPU: Staggered mixed chunked-prefill (emits=false) + emitting decode (emits=true)
+    //     under non-greedy temperature=0.7 seeded sampling!
+    {
+        let mut cfg = cpu.info.config.clone();
+        cfg.scheduler.num_kv_blocks = 256;
+        cfg.scheduler.block_size = 16;
+        cfg.scheduler.per_request_chunk_cap = 5;
+        cfg.scheduler.max_prefill_tokens = 7;
+        cfg.scheduler.max_num_batched_tokens = 10;
+        let mut engine = HighThroughputEngine::new(
+            cfg,
+            std::sync::Arc::clone(&cpu.model),
+            std::sync::Arc::clone(&cpu.backend),
+        )
+        .unwrap();
+        let samp = SamplingParams {
+            max_tokens: 4,
+            temperature: 0.7,
+            top_p: 0.9,
+            top_k: 8,
+            seed: Some(42),
+            stop: Vec::new(),
+            ignore_eos: true,
+        };
+        engine
+            .enqueue(SequenceRequest::new(10, prompt_a[..19].to_vec()).with_sampling(samp.clone()))
+            .unwrap();
+        let mut emitted_10 = 0usize;
+        let mut emitted_11 = 0usize;
+        let mut enqueued_11 = false;
+        for step in 0..100 {
+            if step == 4 && !enqueued_11 {
+                engine
+                    .enqueue(SequenceRequest::new(11, prompt_b.clone()).with_sampling(samp.clone()))
+                    .unwrap();
+                enqueued_11 = true;
+            }
+            let Some(ticket) = engine.submit_step().unwrap() else {
+                break;
+            };
+            let outs = engine.collect_step(ticket).unwrap();
+            for o in outs {
+                match o {
+                    scheduler::StepOutput::Token { request_id: 10, .. }
+                    | scheduler::StepOutput::Finished { request_id: 10, .. } => emitted_10 += 1,
+                    scheduler::StepOutput::Token { request_id: 11, .. }
+                    | scheduler::StepOutput::Finished { request_id: 11, .. } => emitted_11 += 1,
+                    _ => {}
+                }
+            }
+            if emitted_10 >= 4 && emitted_11 >= 4 {
+                break;
+            }
+        }
+        assert_eq!(
+            emitted_10, 4,
+            "mixed chunked+decode req 10 must emit 4 tokens"
+        );
+        assert_eq!(
+            emitted_11, 4,
+            "mixed chunked+decode req 11 must emit 4 tokens"
+        );
+    }
+
+    // 1c. CUDA: RadixCache ratio==2 + mixed chunked-prefill/decode parity vs CPU
+    #[cfg(feature = "cuda")]
+    if let Ok(cuda_be) = backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+        packed: true,
+        ..Default::default()
+    }) {
+        let cuda_loaded = verify::load_model(&gguf_path, std::sync::Arc::new(cuda_be)).unwrap();
+        let mut cfg = cuda_loaded.info.config.clone();
+        cfg.scheduler.num_kv_blocks = 256;
+        cfg.scheduler.block_size = 16;
+        cfg.scheduler.per_request_chunk_cap = 5;
+        cfg.scheduler.max_prefill_tokens = 7;
+        cfg.scheduler.max_num_batched_tokens = 10;
+        let mut engine = HighThroughputEngine::new(
+            cfg,
+            std::sync::Arc::clone(&cuda_loaded.model),
+            std::sync::Arc::clone(&cuda_loaded.backend),
+        )
+        .unwrap();
+        let got_a1 = run_one_cached(&mut engine, &cuda_loaded.backend, 1, &prompt_a, 3);
+        let got_b = run_one_cached(&mut engine, &cuda_loaded.backend, 2, &prompt_b, 3);
+        let got_a2 = run_one_cached(&mut engine, &cuda_loaded.backend, 3, &prompt_a, 3);
+        let da1 = verify::compare_logits(&ref_a, &got_a1);
+        let db = verify::compare_logits(&ref_b, &got_b);
+        let da2 = verify::compare_logits(&ref_a, &got_a2);
+        eprintln!(
+            "radix ratio=2 cuda: A1 max={:.3e} mm={}, B max={:.3e} mm={}, A2 max={:.3e} mm={}",
+            da1.max_abs,
+            da1.argmax_mismatches,
+            db.max_abs,
+            db.argmax_mismatches,
+            da2.max_abs,
+            da2.argmax_mismatches
+        );
+        assert!(da1.passes(1e-2), "radix cuda A1: {:?}", da1);
+        assert!(db.passes(1e-2), "radix cuda B: {:?}", db);
+        assert!(da2.passes(1e-2), "radix cuda A2: {:?}", da2);
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. `.basalt` v8 variable-stride `stage_experts_in_ram()` + CPU/GPU STQ parity
+    // -------------------------------------------------------------------------
+    let sh_v8 = DeepSeek41Shape {
+        layers: 2,
+        n: 128,
+        expert_ffn: 128,
+        experts: 4,
+        used: 2,
+        engram_layers: vec![1],
+        compress_ratios: vec![0, 2],
+        kv_source_layers: vec![1],
+        idx_source_layers: vec![1],
+        cand_source_layer: None,
+        ..Default::default()
+    };
+    let src_v8 = dir.join("src_v8.gguf");
+    let pack_path = dir.join("v8_staged.basalt");
+    write_deepseek41(&src_v8, &sh_v8, QuantType::F32, 321).unwrap();
+    let gf = gguf::GgufFile::open(&src_v8).unwrap();
+    let mut gguf_kv = serde_json::Map::new();
+    for (k, v) in &gf.metadata {
+        let jv = match v {
+            gguf::GgufValue::U8(x) => serde_json::json!(x),
+            gguf::GgufValue::I8(x) => serde_json::json!(x),
+            gguf::GgufValue::U16(x) => serde_json::json!(x),
+            gguf::GgufValue::I16(x) => serde_json::json!(x),
+            gguf::GgufValue::U32(x) => serde_json::json!(x),
+            gguf::GgufValue::I32(x) => serde_json::json!(x),
+            gguf::GgufValue::U64(x) => serde_json::json!(x),
+            gguf::GgufValue::I64(x) => serde_json::json!(x),
+            gguf::GgufValue::F32(x) => serde_json::json!(x),
+            gguf::GgufValue::F64(x) => serde_json::json!(x),
+            gguf::GgufValue::Bool(x) => serde_json::json!(x),
+            gguf::GgufValue::String(x) => serde_json::json!(x),
+            gguf::GgufValue::Array(arr) => serde_json::Value::Array(
+                arr.iter()
+                    .map(|e| match e {
+                        gguf::GgufValue::U32(x) => serde_json::json!(x),
+                        gguf::GgufValue::I32(x) => serde_json::json!(x),
+                        gguf::GgufValue::U64(x) => serde_json::json!(x),
+                        gguf::GgufValue::F32(x) => serde_json::json!(x),
+                        gguf::GgufValue::String(x) => serde_json::json!(x),
+                        _ => serde_json::json!(0),
+                    })
+                    .collect(),
+            ),
+        };
+        gguf_kv.insert(k.clone(), jv);
+    }
+    let mut gguf_sec: Vec<u8> = Vec::new();
+    let mut tensors_meta = serde_json::Map::new();
+    for t in &gf.tensors {
+        if t.name.ends_with("_exps.weight") {
+            continue;
+        }
+        let w = gf.weight(t).unwrap();
+        let off = gguf_sec.len();
+        gguf_sec.extend_from_slice(&w.data);
+        tensors_meta.insert(
+            t.name.clone(),
+            serde_json::json!({
+                "type_id": t.ggml_type.to_u32(),
+                "shape": t.dims,
+                "offset": off,
+                "bytes": w.data.len()
+            }),
+        );
+    }
+    // Deliberately wide spread of rates (0 vs 20) so max_blob_bytes >> avg_blob_bytes!
+    let mut experts_sec: Vec<u8> = Vec::new();
+    let mut layout_txt = format!(
+        "# experts v8: layer gu d off max_blob up (n_expert {})\n",
+        sh_v8.experts
+    );
+    let mut rng_state = 0x1234_5678_ABCD_EF01u64;
+    let mut next_u8 = || -> u8 {
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (rng_state >> 33) as u8
+    };
+    let rate_triples: [(u8, u8, u8); 4] = [(0, 0, 0), (1, 2, 1), (3, 3, 2), (20, 20, 20)];
+    for l in 0..sh_v8.layers {
+        let layer_off = experts_sec.len();
+        let mut elines = String::new();
+        let mut max_blob = 0usize;
+        for (e, &(gu_r, up_r, d_r)) in rate_triples.iter().enumerate() {
+            let g_b = gguf::stq::stq_pair1_trellis_bytes(sh_v8.expert_ffn, sh_v8.n, gu_r);
+            let u_b = gguf::stq::stq_pair1_trellis_bytes(sh_v8.expert_ffn, sh_v8.n, up_r);
+            let d_b = gguf::stq::stq_pair1_trellis_bytes(sh_v8.n, sh_v8.expert_ffn, d_r);
+            let total =
+                gguf::stq::stq_pair1_expert_blob_bytes(sh_v8.n, sh_v8.expert_ffn, gu_r, up_r, d_r);
+            max_blob = max_blob.max(total);
+            let mut blob = vec![0u8; total];
+            for b in &mut blob[..g_b + u_b + d_b] {
+                *b = next_u8();
+            }
+            for (idx, ch) in blob[g_b + u_b + d_b..]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
+                let v = (if idx % 2 == 0 { 1.0f32 } else { -1.0f32 }) * 0.03;
+                ch.copy_from_slice(&gguf::dequant::f32_to_f16(v).to_le_bytes());
+            }
+            experts_sec.extend_from_slice(&blob);
+            elines.push_str(&format!(
+                "e {l} {e} {} {} {} {total}\n",
+                192 + gu_r as u32,
+                192 + d_r as u32,
+                192 + up_r as u32,
+            ));
+        }
+        layout_txt.push_str(&format!("{l} 212 212 {layer_off} {max_blob} 212\n"));
+        layout_txt.push_str(&elines);
+    }
+    let meta = serde_json::json!({
+        "arch": "deepseek41",
+        "name": "Synthetic v8 Variable-Stride Staging Test",
+        "gguf_kv": gguf_kv,
+        "tensors": tensors_meta,
+    });
+    write_basalt_v2(
+        &pack_path,
+        &[
+            ("meta", serde_json::to_vec(&meta).unwrap()),
+            ("gguf", gguf_sec),
+            ("experts", experts_sec),
+            ("experts.layout", layout_txt.into_bytes()),
+        ],
+    );
+
+    let pack_unstaged = basalt::Pack::open(&pack_path).unwrap();
+    assert_eq!(pack_unstaged.expert_count(), sh_v8.experts);
+    assert!(!pack_unstaged.has_nvfp4_experts());
+
+    let mut pack_staged = basalt::Pack::open(&pack_path).unwrap();
+    let staged_bytes = pack_staged.stage_experts_in_ram().unwrap();
+    let inflated_bytes = pack_staged.max_expert_blob_bytes() * sh_v8.layers * sh_v8.experts;
+    assert!(
+        staged_bytes < inflated_bytes,
+        "staged_bytes ({staged_bytes}) must stay tightly packed below inflated max_blob*L*E ({inflated_bytes})"
+    );
+
+    models::install_global();
+    let cfg_v8 = pack_unstaged.config().unwrap();
+    let make_info = |c: &engine_core::EngineConfig| gguf::GgufModelInfo {
+        path: pack_path.clone(),
+        shard_paths: vec![pack_path.clone()],
+        arch: "deepseek41".to_string(),
+        config: c.clone(),
+        tokenizer: gguf::TokenizerMeta::default(),
+        weights: std::collections::HashMap::new(),
+        num_expert_tensors_split: 0,
+    };
+    let v8_prompt: Vec<u32> = (3..17).collect();
+
+    let cpu_u = verify::cpu_backend();
+    pack_unstaged.load_weights(cpu_u.as_ref()).unwrap();
+    let loaded_u = verify::LoadedModel {
+        info: make_info(&cfg_v8),
+        model: engine_core::registry::build_global(&cfg_v8, "").unwrap(),
+        backend: cpu_u,
+        num_weights: 0,
+    };
+    let logits_u = verify::low_latency_logits(&loaded_u, &v8_prompt, 3, |c| {
+        c.scheduler.num_kv_blocks = 128;
+    })
+    .unwrap();
+
+    let cpu_s = verify::cpu_backend();
+    pack_staged.load_weights(cpu_s.as_ref()).unwrap();
+    let loaded_s = verify::LoadedModel {
+        info: make_info(&cfg_v8),
+        model: engine_core::registry::build_global(&cfg_v8, "").unwrap(),
+        backend: cpu_s,
+        num_weights: 0,
+    };
+    let logits_s = verify::low_latency_logits(&loaded_s, &v8_prompt, 3, |c| {
+        c.scheduler.num_kv_blocks = 128;
+    })
+    .unwrap();
+    let diff_stage = verify::compare_logits(&logits_u, &logits_s);
+    eprintln!(
+        "basalt v8 stage_experts_in_ram cpu parity: max={:.3e} mm={} (staged={}B < inflated={}B)",
+        diff_stage.max_abs, diff_stage.argmax_mismatches, staged_bytes, inflated_bytes
+    );
+    assert_eq!(
+        diff_stage.max_abs, 0.0,
+        "staged vs unstaged must be bit-identical"
+    );
+
+    // CUDA: compare staged CPU-STQ-miss (`cpu_experts: true`) vs GPU-STQ-miss (`cpu_experts: false`)
+    #[cfg(feature = "cuda")]
+    {
+        let run_cuda_v8 = |cpu_experts: bool| -> Option<Vec<Vec<f32>>> {
+            let be = backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+                packed: true,
+                host_experts: true,
+                cpu_experts,
+                stq_cpu_misses: cpu_experts,
+                ..Default::default()
+            })
+            .ok()?;
+            let arc = std::sync::Arc::new(be);
+            pack_staged.load_weights(arc.as_ref()).unwrap();
+            let sb = pack_staged.max_expert_blob_bytes();
+            arc.init_expert_tier(sb, Some(2), 64 << 20).unwrap();
+            let loaded = verify::LoadedModel {
+                info: make_info(&cfg_v8),
+                model: engine_core::registry::build_global(&cfg_v8, "").unwrap(),
+                backend: arc,
+                num_weights: 0,
+            };
+            Some(
+                verify::low_latency_logits(&loaded, &v8_prompt, 3, |c| {
+                    c.scheduler.num_kv_blocks = 128;
+                })
+                .unwrap(),
+            )
+        };
+        if let (Some(g_cpu_miss), Some(g_gpu_miss)) = (run_cuda_v8(true), run_cuda_v8(false)) {
+            let d_miss = verify::compare_logits(&g_cpu_miss, &g_gpu_miss);
+            let d_ref = verify::compare_logits(&logits_u, &g_cpu_miss);
+            eprintln!(
+                "basalt v8 cuda cpu-miss vs gpu-miss: max={:.3e} mm={} | vs cpu ref: max={:.3e} mm={}",
+                d_miss.max_abs, d_miss.argmax_mismatches, d_ref.max_abs, d_ref.argmax_mismatches
+            );
+            assert!(
+                d_miss.passes(1e-4),
+                "STQ cpu-miss vs gpu-miss: {:?}",
+                d_miss
+            );
+            assert!(d_ref.passes(1e-3), "STQ staged cuda vs cpu: {:?}", d_ref);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Verifies DeepSeek-V4.1 checkpoint-native FP4/FP8 KV cache (`KvDtype::Fp4`:
+/// MXFP8 SWA-ring window + NVFP4 compressed KV + MXFP4 indexer keys & queries),
+/// compact `block_size / ratio` `.comp` packing, 16-row per-sequence `comp_pending`,
+/// and `HighThroughputEngine` `RadixCache` + SWA snapshot restoration.
+#[test]
+fn deepseek41_fp4_kv_and_swa_ring_parity() {
+    #[cfg(feature = "cuda")]
+    use engine_core::{ComputeBackend, KvDtype, SamplingParams, SequenceRequest};
+    #[cfg(feature = "cuda")]
+    use engines::HighThroughputEngine;
+
+    let sh = DeepSeek41Shape::default(); // head_dim=32, idx_dim=32, window=8, ratios=[0,2,2,1,1,1]
+    let dir = std::env::temp_dir().join(format!("dsv41fp4-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("fp4.gguf");
+    write_deepseek41(&gguf_path, &sh, QuantType::F32, 777).unwrap();
+
+    // 1. Bit-exact `kv_write_rows` -> `kv_read_rows` roundtrip parity (CPU vs CUDA)
+    #[cfg(feature = "cuda")]
+    if let Ok(cuda_be) = backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+        packed: true,
+        ..Default::default()
+    }) {
+        let cuda_loaded = verify::load_model(&gguf_path, std::sync::Arc::new(cuda_be)).unwrap();
+        let cpu_loaded = verify::load_model(&gguf_path, verify::cpu_backend()).unwrap();
+        let cpu = &cpu_loaded.backend;
+        let gpu = &cuda_loaded.backend;
+        cpu.set_kv_cache_dtype(KvDtype::Fp4).unwrap();
+        gpu.set_kv_cache_dtype(KvDtype::Fp4).unwrap();
+
+        // 1a. MXFP8 raw window rows (`blk.0.attn`, width 32)
+        cpu.allocate_kv_cache("blk.0.attn", 4, 16, 1, 32).unwrap();
+        gpu.allocate_kv_cache("blk.0.attn", 4, 16, 1, 32).unwrap();
+        let raw_vals: Vec<f32> = (0..4 * 32)
+            .map(|i| {
+                if i / 32 == 2 {
+                    0.0
+                } else {
+                    ((i as f32) * 0.317 - 17.5) * 0.43
+                }
+            })
+            .collect();
+        let slots = [0i32, 5, 19, 31];
+        let h_cpu = cpu.host_tensor(4, 32, raw_vals.clone()).unwrap();
+        let h_gpu = gpu.host_tensor(4, 32, raw_vals).unwrap();
+        cpu.kv_write_rows("blk.0.attn", &h_cpu, &slots).unwrap();
+        gpu.kv_write_rows("blk.0.attn", &h_gpu, &slots).unwrap();
+        let r_cpu = cpu
+            .get_floats(&cpu.kv_read_rows("blk.0.attn", &slots).unwrap())
+            .unwrap();
+        let r_gpu = gpu
+            .get_floats(&gpu.kv_read_rows("blk.0.attn", &slots).unwrap())
+            .unwrap();
+        let max_mxfp8 = r_cpu
+            .iter()
+            .zip(&r_gpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            max_mxfp8, 0.0,
+            "MXFP8 kv_write/kv_read CUDA vs CPU must be bit-exact"
+        );
+
+        // 1b. NVFP4+MXFP4 compressed rows (`blk.1.comp`, d_h=32, d_idx=32, comp_bs=8)
+        cpu.allocate_dsv41_comp_cache("blk.1.comp", 4, 8, 32, 32)
+            .unwrap();
+        gpu.allocate_dsv41_comp_cache("blk.1.comp", 4, 8, 32, 32)
+            .unwrap();
+        let comp_vals: Vec<f32> = (0..4 * 64)
+            .map(|i| {
+                if i / 64 == 1 {
+                    0.0
+                } else {
+                    ((i as f32) * 0.213 - 21.1) * 0.27
+                }
+            })
+            .collect();
+        let cslots = [0i32, 3, 11, 27];
+        let hc_cpu = cpu.host_tensor(4, 64, comp_vals.clone()).unwrap();
+        let hc_gpu = gpu.host_tensor(4, 64, comp_vals).unwrap();
+        cpu.kv_write_rows("blk.1.comp", &hc_cpu, &cslots).unwrap();
+        gpu.kv_write_rows("blk.1.comp", &hc_gpu, &cslots).unwrap();
+        let rc_cpu = cpu
+            .get_floats(&cpu.kv_read_rows("blk.1.comp", &cslots).unwrap())
+            .unwrap();
+        let rc_gpu = gpu
+            .get_floats(&gpu.kv_read_rows("blk.1.comp", &cslots).unwrap())
+            .unwrap();
+        let max_fp4 = rc_cpu
+            .iter()
+            .zip(&rc_gpu)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert_eq!(
+            max_fp4, 0.0,
+            "NVFP4+MXFP4 kv_write/kv_read CUDA vs CPU must be bit-exact"
+        );
+    }
+
+    // 2. End-to-end `LowLatencyEngine` + `HighThroughputEngine` `KvDtype::Fp4` parity
+    //    (31-token prompt > 3.8x window=8 -> exercises SWA ring wrap-around + RadixCache snapshots!)
+    let shared_prefix: Vec<u32> = (3..19).collect();
+    let mut prompt_a = shared_prefix.clone();
+    prompt_a.extend(20..35);
+    let mut prompt_b = shared_prefix.clone();
+    prompt_b.extend(35..50);
+    let steps = 3;
+
+    let cpu = verify::load_model(&gguf_path, verify::cpu_backend()).unwrap();
+    let cpu_fp4_a = verify::low_latency_logits(&cpu, &prompt_a, steps, |c| {
+        c.kv_cache_dtype = "fp4".to_string();
+        c.scheduler.num_kv_blocks = 256;
+        c.scheduler.block_size = 16;
+    })
+    .unwrap();
+    let cpu_fp4_b = verify::low_latency_logits(&cpu, &prompt_b, steps, |c| {
+        c.kv_cache_dtype = "fp4".to_string();
+        c.scheduler.num_kv_blocks = 256;
+        c.scheduler.block_size = 16;
+    })
+    .unwrap();
+    assert!(cpu_fp4_a.iter().flatten().all(|v| v.is_finite()));
+    assert!(cpu_fp4_b.iter().flatten().all(|v| v.is_finite()));
+
+    #[cfg(feature = "cuda")]
+    if let Ok(cuda_be) = backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+        packed: true,
+        ..Default::default()
+    }) {
+        let cuda_loaded = verify::load_model(&gguf_path, std::sync::Arc::new(cuda_be)).unwrap();
+        let gpu_fp4_a = verify::low_latency_logits(&cuda_loaded, &prompt_a, steps, |c| {
+            c.kv_cache_dtype = "fp4".to_string();
+            c.scheduler.num_kv_blocks = 256;
+            c.scheduler.block_size = 16;
+        })
+        .unwrap();
+        assert!(
+            cuda_loaded.backend.has_swa_ring(),
+            "deepseek41 on CUDA must activate compact SWA ring on blk.0..L.attn"
+        );
+        let d_ll = verify::compare_logits(&cpu_fp4_a, &gpu_fp4_a);
+        eprintln!(
+            "fp4 kv low_latency cuda-vs-cpu (swa_ring=true): max={:.3e} mean={:.3e} mm={}",
+            d_ll.max_abs, d_ll.mean_abs, d_ll.argmax_mismatches
+        );
+        assert!(
+            d_ll.passes(5e-3),
+            "fp4 kv low_latency cuda-vs-cpu: {:?}",
+            d_ll
+        );
+
+        // HighThroughputEngine RadixCache + SWA snapshot reuse under KvDtype::Fp4
+        let cuda_ht_be = backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+            packed: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let cuda_ht = verify::load_model(&gguf_path, std::sync::Arc::new(cuda_ht_be)).unwrap();
+        let mut cfg = cuda_ht.info.config.clone();
+        cfg.kv_cache_dtype = "fp4".to_string();
+        cfg.scheduler.num_kv_blocks = 256;
+        cfg.scheduler.block_size = 16;
+        cfg.scheduler.per_request_chunk_cap = 5;
+        cfg.scheduler.max_prefill_tokens = 7;
+        cfg.scheduler.max_num_batched_tokens = 10;
+        let mut engine = HighThroughputEngine::new(
+            cfg,
+            std::sync::Arc::clone(&cuda_ht.model),
+            std::sync::Arc::clone(&cuda_ht.backend),
+        )
+        .unwrap();
+        assert!(engine.has_swa_ring());
+
+        let run_one = |eng: &mut HighThroughputEngine,
+                       be: &std::sync::Arc<dyn ComputeBackend>,
+                       req_id: u64,
+                       prompt: &[u32]|
+         -> Vec<Vec<f32>> {
+            let req = SequenceRequest::new(req_id, prompt.to_vec())
+                .with_sampling(SamplingParams::greedy(steps));
+            eng.enqueue(req).unwrap();
+            let mut got = Vec::new();
+            for _ in 0..200 {
+                if got.len() >= steps {
+                    break;
+                }
+                let Some(ticket) = eng.submit_step().unwrap() else {
+                    break;
+                };
+                let rows = eng.last_logits_rows.clone();
+                let outs = eng.collect_step(ticket).unwrap();
+                let logits = eng.last_logits.clone().unwrap();
+                for (r, &id) in rows.iter().enumerate() {
+                    if id == req_id
+                        && outs.iter().any(|o| {
+                            matches!(
+                                o,
+                                scheduler::StepOutput::Token { request_id, .. }
+                                    | scheduler::StepOutput::Finished { request_id, .. }
+                                if *request_id == req_id
+                            )
+                        })
+                    {
+                        got.push(verify::logits_row(be, &logits, r).unwrap());
+                    }
+                }
+            }
+            assert_eq!(got.len(), steps);
+            got
+        };
+
+        let ht_a1 = run_one(&mut engine, &cuda_ht.backend, 1, &prompt_a);
+        let ht_b = run_one(&mut engine, &cuda_ht.backend, 2, &prompt_b);
+        let ht_a2 = run_one(&mut engine, &cuda_ht.backend, 3, &prompt_a);
+        assert!(
+            engine.scheduler().metrics.cache_hit_tokens >= 16,
+            "expected RadixCache + SWA snapshot prefix cache hit >= 16 tokens, got {}",
+            engine.scheduler().metrics.cache_hit_tokens
+        );
+        let da1 = verify::compare_logits(&cpu_fp4_a, &ht_a1);
+        let db = verify::compare_logits(&cpu_fp4_b, &ht_b);
+        let da2 = verify::compare_logits(&cpu_fp4_a, &ht_a2);
+        eprintln!(
+            "fp4 kv radix+swa_ring cuda: hits={} A1 max={:.3e} mm={}, B max={:.3e} mm={}, A2 max={:.3e} mm={}",
+            engine.scheduler().metrics.cache_hit_tokens,
+            da1.max_abs, da1.argmax_mismatches,
+            db.max_abs, db.argmax_mismatches,
+            da2.max_abs, da2.argmax_mismatches
+        );
+        assert!(da1.passes(5e-3), "fp4 kv radix A1: {:?}", da1);
+        assert!(db.passes(5e-3), "fp4 kv radix B: {:?}", db);
+        assert!(da2.passes(5e-3), "fp4 kv radix A2: {:?}", da2);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn build_synthetic_dspark_gguf(sh: &DeepSeek41Shape, seed: u64) -> Vec<u8> {
+    use gguf::{GgmlType, GgufValue, GgufWriter};
+    use verify::synthetic::Rng;
+
+    let mut rng = Rng::new(seed);
+    let mut w = GgufWriter::new();
+    let stages = 3usize;
+    let markov_rank = 32usize;
+    let n_exp = 4usize;
+    let used = 2usize;
+    let d_g = (sh.heads / sh.o_groups) * sh.head_dim;
+    let m_hc = (2 + sh.hc) * sh.hc;
+    let mask_id = (sh.vocab - 1) as u32;
+
+    w.add_str("general.architecture", "dflash");
+    w.add_u32("dflash.block_count", stages as u32);
+    w.add_u32("dflash.embedding_length", sh.n as u32);
+    w.add_u32("dflash.feed_forward_length", sh.expert_ffn as u32);
+    w.add_u32("dflash.attention.head_count", sh.heads as u32);
+    w.add_u32("dflash.attention.head_count_kv", 1);
+    w.add_u32("dflash.attention.key_length", sh.head_dim as u32);
+    w.add_u32("dflash.attention.value_length", sh.head_dim as u32);
+    w.add_u32("dflash.rope.dimension_count", sh.rope as u32);
+    w.add_f32("dflash.rope.freq_base", 10000.0);
+    w.add_f32("dflash.attention.layer_norm_rms_epsilon", 1e-20);
+    w.add_u32("dflash.attention.q_lora_rank", sh.q_lora as u32);
+    w.add_u32("dflash.attention.sliding_window", sh.window as u32);
+    w.add_u32("dflash.attention.output_group_count", sh.o_groups as u32);
+    w.add_u32("dflash.attention.output_lora_rank", sh.o_lora as u32);
+    w.add_metadata(
+        "dflash.attention.compress_ratios",
+        GgufValue::Array(vec![GgufValue::U32(0); stages]),
+    );
+    w.add_u32("dflash.hyper_connection.count", sh.hc as u32);
+    w.add_u32(
+        "dflash.hyper_connection.sinkhorn_iterations",
+        sh.sinkhorn_iters as u32,
+    );
+    w.add_f32("dflash.hyper_connection.epsilon", 1e-6);
+    w.add_metadata("dflash.hyper_connection.single_pass", GgufValue::Bool(true));
+    w.add_u32("dflash.expert_count", n_exp as u32);
+    w.add_u32("dflash.expert_used_count", used as u32);
+    w.add_u32("dflash.expert_feed_forward_length", sh.expert_ffn as u32);
+    w.add_u32("dflash.expert_shared_count", 1);
+    w.add_f32("dflash.expert_weights_scale", 1.5);
+    w.add_metadata("dflash.expert_weights_norm", GgufValue::Bool(true));
+    w.add_u32("dflash.expert_gating_func", 4);
+    w.add_metadata(
+        "dflash.swiglu_clamp_exp",
+        GgufValue::Array(vec![GgufValue::F32(10.0); stages]),
+    );
+    w.add_metadata(
+        "dflash.swiglu_clamp_shexp",
+        GgufValue::Array(vec![GgufValue::F32(10.0); stages]),
+    );
+    w.add_u32("dflash.block_size", 5);
+    w.add_metadata(
+        "dflash.target_layers",
+        GgufValue::Array(
+            (sh.layers - 3..sh.layers)
+                .map(|l| GgufValue::U32(l as u32))
+                .collect(),
+        ),
+    );
+    w.add_metadata("dflash.sample_from_anchor", GgufValue::Bool(true));
+    w.add_metadata("dflash.has_confidence_head", GgufValue::Bool(true));
+    w.add_u32("tokenizer.ggml.mask_token_id", mask_id);
+
+    let add_f32 = |w: &mut GgufWriter, name: &str, dims: Vec<u64>, vals: &[f32]| {
+        let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        w.add_tensor(name, dims, GgmlType::F32, bytes);
+    };
+    let add_q = |w: &mut GgufWriter,
+                 rng: &mut Rng,
+                 name: &str,
+                 dims: Vec<u64>,
+                 qt: QuantType,
+                 fan_in: f32| {
+        let n: usize = dims.iter().product::<u64>() as usize;
+        let vals: Vec<f32> = (0..n).map(|_| rng.normal() / fan_in.sqrt()).collect();
+        let (ty, data) = match qt {
+            QuantType::Q8_0 => (
+                GgmlType::Q8_0,
+                gguf::writer::quantize_matrix(&vals, QuantType::Q8_0).unwrap(),
+            ),
+            QuantType::Mxfp4 => (
+                GgmlType::Mxfp4,
+                gguf::writer::quantize_matrix(&vals, QuantType::Mxfp4).unwrap(),
+            ),
+            _ => (
+                GgmlType::F32,
+                vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            ),
+        };
+        w.add_tensor(name, dims, ty, data);
+    };
+
+    // Global tensors (note 1-D F32 `conf_proj.weight` matching Xylolabs pack!)
+    let conf_v: Vec<f32> = (0..sh.n + markov_rank)
+        .map(|_| rng.normal() * 0.05)
+        .collect();
+    add_f32(
+        &mut w,
+        "conf_proj.weight",
+        vec![(sh.n + markov_rank) as u64],
+        &conf_v,
+    );
+    add_f32(
+        &mut w,
+        "enc.output_norm.weight",
+        vec![sh.n as u64],
+        &vec![1.0f32; sh.n],
+    );
+    add_f32(
+        &mut w,
+        "output_norm.weight",
+        vec![sh.n as u64],
+        &vec![1.0f32; sh.n],
+    );
+    add_q(
+        &mut w,
+        &mut rng,
+        "fc.weight",
+        vec![(3 * sh.n) as u64, sh.n as u64],
+        QuantType::Q8_0,
+        (3 * sh.n) as f32,
+    );
+    add_q(
+        &mut w,
+        &mut rng,
+        "markov_w1.weight",
+        vec![markov_rank as u64, sh.vocab as u64],
+        QuantType::Q8_0,
+        markov_rank as f32,
+    );
+    add_q(
+        &mut w,
+        &mut rng,
+        "markov_w2.weight",
+        vec![markov_rank as u64, sh.vocab as u64],
+        QuantType::Q8_0,
+        markov_rank as f32,
+    );
+
+    for s in 0..stages {
+        let p = |tail: &str| format!("blk.{s}.{tail}");
+        add_f32(
+            &mut w,
+            &p("attn_norm.weight"),
+            vec![sh.n as u64],
+            &vec![1.0f32; sh.n],
+        );
+        add_f32(
+            &mut w,
+            &p("attn_q_a_norm.weight"),
+            vec![sh.q_lora as u64],
+            &vec![1.0f32; sh.q_lora],
+        );
+        add_f32(
+            &mut w,
+            &p("attn_kv_a_norm.weight"),
+            vec![sh.head_dim as u64],
+            &vec![1.0f32; sh.head_dim],
+        );
+        add_f32(
+            &mut w,
+            &p("ffn_norm.weight"),
+            vec![sh.n as u64],
+            &vec![1.0f32; sh.n],
+        );
+        let sinks: Vec<f32> = (0..sh.heads).map(|_| -1.5 + rng.normal() * 0.2).collect();
+        add_f32(
+            &mut w,
+            &p("attn_sinks.weight"),
+            vec![sh.heads as u64],
+            &sinks,
+        );
+        let bias: Vec<f32> = (0..n_exp).map(|_| rng.normal() * 0.1).collect();
+        add_f32(&mut w, &p("exp_probs_b.bias"), vec![n_exp as u64], &bias);
+        let base_a: Vec<f32> = (0..m_hc).map(|_| rng.normal() * 0.1).collect();
+        let base_f: Vec<f32> = (0..m_hc).map(|_| rng.normal() * 0.1).collect();
+        add_f32(
+            &mut w,
+            &p("hc_attn_base.weight"),
+            vec![m_hc as u64],
+            &base_a,
+        );
+        add_f32(&mut w, &p("hc_ffn_base.weight"), vec![m_hc as u64], &base_f);
+        add_f32(
+            &mut w,
+            &p("hc_attn_scale.weight"),
+            vec![3],
+            &[0.1, 0.1, 0.1],
+        );
+        add_f32(&mut w, &p("hc_ffn_scale.weight"), vec![3], &[0.1, 0.1, 0.1]);
+
+        // Q8_0 mHC fn weights (matching Xylolabs STQ-2.7bpw.basalt!)
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("hc_attn_fn.weight"),
+            vec![(sh.hc * sh.n) as u64, m_hc as u64],
+            QuantType::Q8_0,
+            (sh.hc * sh.n) as f32,
+        );
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("hc_ffn_fn.weight"),
+            vec![(sh.hc * sh.n) as u64, m_hc as u64],
+            QuantType::Q8_0,
+            (sh.hc * sh.n) as f32,
+        );
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("attn_q_a.weight"),
+            vec![sh.n as u64, sh.q_lora as u64],
+            QuantType::Q8_0,
+            sh.n as f32,
+        );
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("attn_q_b.weight"),
+            vec![sh.q_lora as u64, (sh.heads * sh.head_dim) as u64],
+            QuantType::Q8_0,
+            sh.q_lora as f32,
+        );
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("attn_kv.weight"),
+            vec![sh.n as u64, sh.head_dim as u64],
+            QuantType::Q8_0,
+            sh.n as f32,
+        );
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("attn_output_a.weight"),
+            vec![d_g as u64, (sh.o_groups * sh.o_lora) as u64],
+            QuantType::Q8_0,
+            d_g as f32,
+        );
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("attn_output_b.weight"),
+            vec![(sh.o_groups * sh.o_lora) as u64, sh.n as u64],
+            QuantType::Q8_0,
+            (sh.o_groups * sh.o_lora) as f32,
+        );
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("ffn_gate_inp.weight"),
+            vec![sh.n as u64, n_exp as u64],
+            QuantType::F32,
+            sh.n as f32,
+        );
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("ffn_gate_shexp.weight"),
+            vec![sh.n as u64, sh.expert_ffn as u64],
+            QuantType::Q8_0,
+            sh.n as f32,
+        );
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("ffn_up_shexp.weight"),
+            vec![sh.n as u64, sh.expert_ffn as u64],
+            QuantType::Q8_0,
+            sh.n as f32,
+        );
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("ffn_down_shexp.weight"),
+            vec![sh.expert_ffn as u64, sh.n as u64],
+            QuantType::Q8_0,
+            sh.expert_ffn as f32,
+        );
+        // MXFP4 3-D routed experts (to exercise `draft_experts = 2` pruning + MXFP4 MoE)
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("ffn_gate_exps.weight"),
+            vec![sh.n as u64, sh.expert_ffn as u64, n_exp as u64],
+            QuantType::Mxfp4,
+            sh.n as f32,
+        );
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("ffn_up_exps.weight"),
+            vec![sh.n as u64, sh.expert_ffn as u64, n_exp as u64],
+            QuantType::Mxfp4,
+            sh.n as f32,
+        );
+        add_q(
+            &mut w,
+            &mut rng,
+            &p("ffn_down_exps.weight"),
+            vec![sh.expert_ffn as u64, sh.n as u64, n_exp as u64],
+            QuantType::Mxfp4,
+            sh.expert_ffn as f32,
+        );
+    }
+
+    w.to_bytes()
+}
+
+#[test]
+fn deepseek41_dspark_and_suffix_speculative_parity() {
+    use engine_core::{ComputeBackend, SamplingParams, SequenceRequest};
+    use engines::HighThroughputEngine;
+
+    models::install_global();
+    let dir = std::env::temp_dir().join(format!("dsv41-dspark-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("target.gguf");
+
+    let sh = DeepSeek41Shape {
+        layers: 4,
+        n: 64,
+        hc: 4,
+        sinkhorn_iters: 20,
+        heads: 4,
+        head_dim: 32,
+        rope: 8,
+        q_lora: 32,
+        o_groups: 2,
+        o_lora: 32,
+        window: 16,
+        idx_heads: 4,
+        idx_dim: 32,
+        top_k: 6,
+        cand_block_size: 4,
+        cand_top_k_blocks: 3,
+        experts: 4,
+        used: 2,
+        expert_ffn: 32,
+        vocab: 128,
+        engram_layers: vec![1],
+        compress_ratios: vec![0, 2, 1, 1],
+        kv_source_layers: vec![1, 2],
+        idx_source_layers: vec![1, 2],
+        cand_source_layer: None,
+    };
+    write_deepseek41(&gguf_path, &sh, QuantType::Q8_0, 777).unwrap();
+
+    let dspark_bytes = build_synthetic_dspark_gguf(&sh, 909);
+    let dspark_gf = gguf::GgufFile::from_bytes("dspark/gguf", dspark_bytes.clone().into()).unwrap();
+    let dspark_cfg = gguf::dspark::read_dspark_config(&dspark_gf).unwrap();
+    assert_eq!(dspark_cfg.num_stages, 3);
+    assert_eq!(dspark_cfg.target_layers, vec![1, 2, 3]);
+    assert_eq!(dspark_cfg.markov_rank, 32);
+    assert_eq!(dspark_cfg.max_draft_tokens(), 5);
+
+    let run_greedy_seq =
+        |eng: &mut HighThroughputEngine, req_id: u64, prompt: &[u32], steps: usize| -> Vec<u32> {
+            let req = SequenceRequest::new(req_id, prompt.to_vec())
+                .with_sampling(SamplingParams::greedy(steps));
+            eng.enqueue(req).unwrap();
+            let mut out_toks = Vec::new();
+            for _ in 0..400 {
+                if out_toks.len() >= steps {
+                    break;
+                }
+                let Some(ticket) = eng.submit_step().unwrap() else {
+                    break;
+                };
+                let outs = eng.collect_step(ticket).unwrap();
+                for o in outs {
+                    match o {
+                        scheduler::StepOutput::Token { request_id, token }
+                            if request_id == req_id =>
+                        {
+                            out_toks.push(token)
+                        }
+                        scheduler::StepOutput::Finished {
+                            request_id,
+                            token: Some(t),
+                            ..
+                        } if request_id == req_id => out_toks.push(t),
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(out_toks.len(), steps);
+            out_toks
+        };
+
+    // Helper to load target + optional DSpark (with `draft_experts = 2` pruning!) onto any backend
+    let load_pair = |be: std::sync::Arc<dyn ComputeBackend>, with_dspark: bool| {
+        let loader = gguf::GgufLoader::new(&gguf_path);
+        let info = loader.inspect().unwrap();
+        let mut cfg = info.config.clone();
+        cfg.kv_cache_dtype = "fp4".to_string();
+        cfg.scheduler.context_len = 2048;
+        cfg.scheduler.num_kv_blocks = 128;
+        cfg.scheduler.block_size = 16;
+        cfg.scheduler.per_request_chunk_cap = 5;
+        cfg.scheduler.max_prefill_tokens = 8;
+        cfg.scheduler.max_num_batched_tokens = 12;
+        if with_dspark {
+            cfg.model.deepseek41.as_mut().unwrap().dspark = Some(dspark_cfg.clone());
+        }
+        let model = engine_core::registry::build_global(&cfg, "").unwrap();
+        loader.load(&info, be.as_ref()).unwrap();
+        if with_dspark {
+            let gf =
+                gguf::GgufFile::from_bytes("dspark/gguf", dspark_bytes.clone().into()).unwrap();
+            let (nt, nb) =
+                gguf::dspark::load_dspark_weights(&gf, &dspark_cfg, be.as_ref(), 2, None).unwrap();
+            assert!(nt > 0 && nb > 0);
+            // Pruned experts (2, 3) must NOT be uploaded; kept experts (0, 1) must be present.
+            assert!(be.has_weight("dspark.blk.0.experts.0.gate"));
+            assert!(be.has_weight("dspark.blk.0.experts.1.gate"));
+            assert!(!be.has_weight("dspark.blk.0.experts.2.gate"));
+            assert!(!be.has_weight("dspark.blk.0.experts.3.gate"));
+        }
+        (cfg, model)
+    };
+
+    // Prompts sharing a 20-token prefix (triggers RadixCache + SWA + DSpark snapshot restore).
+    let shared_prefix: Vec<u32> = vec![
+        5, 11, 17, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61, 67, 71, 73, 79, 83, 89, 97,
+    ];
+    let mut prompt_1 = shared_prefix.clone();
+    prompt_1.extend_from_slice(&[12, 13, 14, 15, 16]);
+    let mut prompt_2 = shared_prefix.clone();
+    prompt_2.extend_from_slice(&[21, 22, 23, 24]);
+
+    let steps = 28usize;
+
+    // 1) CPU baseline (`spec_k = 0`) vs CPU DSpark (`spec_k = 5`) lossless greedy parity
+    let cpu_base_be = verify::cpu_backend();
+    let (cfg_b, model_b) = load_pair(std::sync::Arc::clone(&cpu_base_be), false);
+    let mut eng_cpu_base = HighThroughputEngine::new(cfg_b, model_b, cpu_base_be).unwrap();
+    let ref_cpu_1 = run_greedy_seq(&mut eng_cpu_base, 1, &prompt_1, steps);
+    let ref_cpu_2 = run_greedy_seq(&mut eng_cpu_base, 2, &prompt_2, steps);
+
+    let cpu_dsp_be = verify::cpu_backend();
+    let (cfg_d, model_d) = load_pair(std::sync::Arc::clone(&cpu_dsp_be), true);
+    assert!(model_d.supports_dfly2(cpu_dsp_be.as_ref()));
+    let mut eng_cpu_dsp = HighThroughputEngine::new(
+        cfg_d,
+        std::sync::Arc::clone(&model_d),
+        std::sync::Arc::clone(&cpu_dsp_be),
+    )
+    .unwrap()
+    .with_spec_k(5);
+    let got_cpu_1 = run_greedy_seq(&mut eng_cpu_dsp, 10, &prompt_1, steps);
+    let got_cpu_2 = run_greedy_seq(&mut eng_cpu_dsp, 11, &prompt_2, steps);
+    assert_eq!(
+        got_cpu_1, ref_cpu_1,
+        "CPU DSpark spec_k=5 must match spec_k=0 on prompt 1"
+    );
+    assert_eq!(
+        got_cpu_2, ref_cpu_2,
+        "CPU DSpark spec_k=5 must match spec_k=0 on prompt 2"
+    );
+    assert!(
+        eng_cpu_dsp.spec_metrics().drafted > 0,
+        "CPU DSpark must actively propose drafts"
+    );
+
+    // Capture direct CPU `propose_dspark` outputs at a deterministic anchor after prefill
+    let cpu_prop_be = verify::cpu_backend();
+    let (cfg_pc, model_pc) = load_pair(std::sync::Arc::clone(&cpu_prop_be), true);
+    let mut eng_pc = HighThroughputEngine::new(
+        cfg_pc,
+        std::sync::Arc::clone(&model_pc),
+        std::sync::Arc::clone(&cpu_prop_be),
+    )
+    .unwrap();
+    let _ = run_greedy_seq(&mut eng_pc, 42, &prompt_1, 1);
+    let dummy_h_cpu = cpu_prop_be
+        .host_tensor(1, sh.n, vec![0.0f32; sh.n])
+        .unwrap();
+    let prop_cpu = model_pc
+        .draft_block_device(
+            cpu_prop_be.as_ref(),
+            &[42],
+            &[prompt_1[prompt_1.len() - 1]],
+            &[prompt_1.len() as u32],
+            &dummy_h_cpu,
+            &[prompt_1.len() as i32],
+            &[],
+            0,
+            16,
+            &[],
+            &[],
+            5,
+            0.0,
+            None,
+        )
+        .unwrap();
+    assert_eq!(prop_cpu.tokens[0].len(), 5);
+    assert_eq!(prop_cpu.confidences[0].len(), 5);
+
+    // 2) Standalone 0-VRAM SuffixDrafter fallback (no DSpark weights loaded!)
+    // Cover every possible trigram `(a, b, v)` for `v in 0..sh.vocab` followed by
+    // deterministic continuation tokens, then end with `[..., a, b]` so WHATEVER
+    // first token `g0` greedy prefill emits, `(a, b, g0)` is 100% guaranteed to
+    // trigger a suffix draft on decode step 1 while verifying exact greedy parity!
+    let (a, b) = (17u32, 23u32);
+    let mut sfx_hit_prompt: Vec<u32> = Vec::with_capacity(sh.vocab * 3 + 4);
+    for v in 0..sh.vocab {
+        sfx_hit_prompt.push(a);
+        sfx_hit_prompt.push(b);
+        sfx_hit_prompt.push(v as u32);
+    }
+    sfx_hit_prompt.extend_from_slice(&[5, 9, a, b]);
+
+    let cpu_sfx_ref2_be = verify::cpu_backend();
+    let (mut cfg_sr2, model_sr2) = load_pair(std::sync::Arc::clone(&cpu_sfx_ref2_be), false);
+    cfg_sr2.scheduler.per_request_chunk_cap = 128;
+    cfg_sr2.scheduler.max_prefill_tokens = 128;
+    cfg_sr2.scheduler.max_num_batched_tokens = 256;
+    let mut eng_sfx_ref2 = HighThroughputEngine::new(cfg_sr2, model_sr2, cpu_sfx_ref2_be).unwrap();
+    let ref_sfx_hit = run_greedy_seq(&mut eng_sfx_ref2, 51, &sfx_hit_prompt, 20);
+
+    let cpu_sfx_be = verify::cpu_backend();
+    let (mut cfg_sx, model_sx) = load_pair(std::sync::Arc::clone(&cpu_sfx_be), false);
+    cfg_sx.scheduler.per_request_chunk_cap = 128;
+    cfg_sx.scheduler.max_prefill_tokens = 128;
+    cfg_sx.scheduler.max_num_batched_tokens = 256;
+    assert!(!model_sx.supports_dfly2(cpu_sfx_be.as_ref()));
+    let mut eng_sfx = HighThroughputEngine::new(cfg_sx, model_sx, cpu_sfx_be)
+        .unwrap()
+        .with_suffix_draft(true)
+        .with_spec_k(4);
+    let got_sfx = run_greedy_seq(&mut eng_sfx, 52, &sfx_hit_prompt, 20);
+    assert_eq!(
+        got_sfx, ref_sfx_hit,
+        "Standalone SuffixDrafter must be bit-identical to spec_k=0"
+    );
+    assert!(
+        eng_sfx.spec_metrics().suffix_drafted > 0,
+        "Standalone SuffixDrafter must record suffix_drafted > 0 on all-trigram prompt"
+    );
+
+    // 3) CUDA parity: direct `propose_dspark` vs CPU, plus full HighThroughputEngine
+    //    (chunked prefill + host_experts=true + KvDtype::Fp4 + RadixCache SWA+DSpark snapshot)
+    #[cfg(feature = "cuda")]
+    if let Ok(cuda_prop_raw) = backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+        packed: true,
+        host_experts: true,
+        ..Default::default()
+    }) {
+        let cuda_prop_be: std::sync::Arc<dyn ComputeBackend> = std::sync::Arc::new(cuda_prop_raw);
+        let (cfg_pg, model_pg) = load_pair(std::sync::Arc::clone(&cuda_prop_be), true);
+        let mut eng_pg = HighThroughputEngine::new(
+            cfg_pg,
+            std::sync::Arc::clone(&model_pg),
+            std::sync::Arc::clone(&cuda_prop_be),
+        )
+        .unwrap();
+        let _ = run_greedy_seq(&mut eng_pg, 42, &prompt_1, 1);
+        let dummy_h_gpu = cuda_prop_be
+            .host_tensor(1, sh.n, vec![0.0f32; sh.n])
+            .unwrap();
+        let prop_gpu = model_pg
+            .draft_block_device(
+                cuda_prop_be.as_ref(),
+                &[42],
+                &[prompt_1[prompt_1.len() - 1]],
+                &[prompt_1.len() as u32],
+                &dummy_h_gpu,
+                &[prompt_1.len() as i32],
+                &[],
+                0,
+                16,
+                &[],
+                &[],
+                5,
+                0.0,
+                None,
+            )
+            .unwrap();
+        let max_conf_diff = prop_cpu.confidences[0]
+            .iter()
+            .zip(&prop_gpu.confidences[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "dspark propose CPU vs CUDA: cpu_toks={:?} gpu_toks={:?} max_conf_diff={:.3e}",
+            prop_cpu.tokens[0], prop_gpu.tokens[0], max_conf_diff
+        );
+        assert_eq!(
+            prop_gpu.tokens[0], prop_cpu.tokens[0],
+            "CUDA DSpark drafted tokens must match CPU reference"
+        );
+        assert!(
+            max_conf_diff < 5e-3,
+            "CUDA DSpark confidence diff {max_conf_diff:.3e} >= 5e-3"
+        );
+
+        // CUDA HighThroughputEngine: spec_k=0 vs spec_k=5 with RadixCache + SWA + DSpark snapshot
+        let cuda_base_be: std::sync::Arc<dyn ComputeBackend> = std::sync::Arc::new(
+            backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+                packed: true,
+                host_experts: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let (cfg_gb, model_gb) = load_pair(std::sync::Arc::clone(&cuda_base_be), false);
+        let mut eng_gpu_base = HighThroughputEngine::new(cfg_gb, model_gb, cuda_base_be).unwrap();
+        let ref_gpu_1 = run_greedy_seq(&mut eng_gpu_base, 100, &prompt_1, steps);
+        let ref_gpu_2 = run_greedy_seq(&mut eng_gpu_base, 101, &prompt_2, steps);
+
+        let cuda_dsp_be: std::sync::Arc<dyn ComputeBackend> = std::sync::Arc::new(
+            backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+                packed: true,
+                host_experts: true,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
+        let (cfg_gd, model_gd) = load_pair(std::sync::Arc::clone(&cuda_dsp_be), true);
+        let mut eng_gpu_dsp = HighThroughputEngine::new(cfg_gd, model_gd, cuda_dsp_be)
+            .unwrap()
+            .with_spec_k(5);
+        assert!(eng_gpu_dsp.has_swa_ring());
+        let got_gpu_1 = run_greedy_seq(&mut eng_gpu_dsp, 200, &prompt_1, steps);
+        let got_gpu_2 = run_greedy_seq(&mut eng_gpu_dsp, 201, &prompt_2, steps);
+        assert_eq!(
+            got_gpu_1, ref_gpu_1,
+            "CUDA DSpark spec_k=5 must be bit-identical to spec_k=0 on prompt 1"
+        );
+        assert_eq!(
+            got_gpu_2, ref_gpu_2,
+            "CUDA DSpark spec_k=5 must be bit-identical to spec_k=0 on prompt 2 (RadixCache + DSpark snapshot hit)"
+        );
+        assert!(
+            eng_gpu_dsp.scheduler().metrics.cache_hit_tokens >= 16,
+            "expected RadixCache + SWA/DSpark snapshot hit >= 16 tokens, got {}",
+            eng_gpu_dsp.scheduler().metrics.cache_hit_tokens
+        );
+        assert!(
+            eng_gpu_dsp.spec_metrics().drafted > 0,
+            "CUDA DSpark must actively propose drafts"
+        );
+        eprintln!(
+            "CUDA DSpark + RadixCache parity PASS: hits={} drafted={} accepted={}",
+            eng_gpu_dsp.scheduler().metrics.cache_hit_tokens,
+            eng_gpu_dsp.spec_metrics().drafted,
+            eng_gpu_dsp.spec_metrics().accepted
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

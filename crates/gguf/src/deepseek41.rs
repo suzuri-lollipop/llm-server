@@ -20,6 +20,14 @@ use crate::GgufValue;
 
 pub const ARCH: &str = "deepseek41";
 
+pub fn is_deepseek41_arch(arch: &str) -> bool {
+    matches!(arch, "deepseek41" | "deepseek4" | "deepseek_v41")
+}
+
+fn blk_layer_index(stem: &str) -> Option<usize> {
+    stem.strip_prefix("blk.")?.split('.').next()?.parse().ok()
+}
+
 fn need<T>(v: Option<T>, key: &str) -> Result<T> {
     v.ok_or_else(|| EngineError::Format(format!("{ARCH}: missing {ARCH}.{key}")))
 }
@@ -402,6 +410,12 @@ pub fn weight_names(t: &crate::TensorInfo, cfg: &ModelConfig) -> Result<Vec<(Str
         .strip_suffix(".weight")
         .or_else(|| name.strip_suffix(".bias"))
         .unwrap_or(name);
+    // Skip trailing NextN/MTP blocks (e.g. blk.40..=42) beyond trunk `num_layers`.
+    if let Some(layer) = blk_layer_index(stem) {
+        if layer >= cfg.num_layers {
+            return Ok(Vec::new());
+        }
+    }
     let d = &t.dims;
     if name.starts_with("blk.") && name.ends_with("_exps.weight") {
         let (in_dim, out_dim, n_e) = (d[0] as usize, d[1] as usize, d[2] as usize);
@@ -461,12 +475,29 @@ pub fn load_tensor(
     cfg: &ModelConfig,
     backend: &dyn engine_core::ComputeBackend,
 ) -> Result<usize> {
-    let w = file.weight(t)?;
     let stem = t
         .name
         .strip_suffix(".weight")
         .or_else(|| t.name.strip_suffix(".bias"))
         .unwrap_or(&t.name);
+    // Skip trailing NextN/MTP blocks (e.g. blk.40..=42) beyond trunk `num_layers`.
+    if let Some(layer) = blk_layer_index(stem) {
+        if layer >= cfg.num_layers {
+            return Ok(0);
+        }
+    }
+    // DeepSeek-V4.1 GGUF Engram table stored as GGML type 43 is MXFP8 (33 B / 32 elem),
+    // not Hy4 scalar E4M3 (1 B / elem).
+    if stem == "per_layer_token_embd" && t.ggml_type.to_u32() == 43 && t.dims.len() == 2 {
+        let cols = t.dims[0] as usize;
+        let rows = t.dims[1] as usize;
+        let byte_len = rows * (cols / 32) * 33;
+        let raw = file.raw_slice(t.offset, byte_len)?;
+        let w = WeightData::new(vec![rows, cols], QuantType::Mxfp8, raw)?;
+        backend.load_weight(stem, w)?;
+        return Ok(1);
+    }
+    let w = file.weight(t)?;
     let mut n = 0;
 
     if stem.starts_with("blk.") && stem.ends_with("_exps") {

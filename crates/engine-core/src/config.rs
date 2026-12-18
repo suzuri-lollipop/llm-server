@@ -459,13 +459,93 @@ pub struct DeepSeek41Config {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DsparkConfig {
     pub num_stages: usize,
-    pub mask_token_id: u32,
-    pub block_size: usize,
-    pub target_layers: Vec<usize>,
+    pub hidden_size: usize,
+    pub ffn_size: usize,
+    pub num_heads: usize,
+    pub head_dim: usize,
+    pub rope_dim: usize,
+    pub rope_theta: f32,
+    pub rms_norm_eps: f32,
+    pub q_lora_rank: usize,
     pub sliding_window: usize,
-    pub markov_rank: usize,
+    pub output_group_count: usize,
+    pub output_lora_rank: usize,
+    pub hc_count: usize,
+    pub hc_sinkhorn_iters: usize,
+    pub hc_eps: f32,
     pub num_experts: usize,
     pub experts_per_tok: usize,
+    pub expert_shared_count: usize,
+    pub expert_weights_scale: f32,
+    pub normalize_expert_weights: bool,
+    pub swiglu_clamp_exp: Vec<f32>,
+    pub swiglu_clamp_shexp: Vec<f32>,
+    pub block_size: usize,
+    pub target_layers: Vec<usize>,
+    pub sample_from_anchor: bool,
+    pub has_confidence_head: bool,
+    pub mask_token_id: u32,
+    pub markov_rank: usize,
+}
+
+impl Default for DsparkConfig {
+    fn default() -> Self {
+        Self {
+            num_stages: 3,
+            hidden_size: 5120,
+            ffn_size: 2304,
+            num_heads: 64,
+            head_dim: 512,
+            rope_dim: 64,
+            rope_theta: 10000.0,
+            rms_norm_eps: 1e-20,
+            q_lora_rank: 1280,
+            sliding_window: 128,
+            output_group_count: 8,
+            output_lora_rank: 1024,
+            hc_count: 4,
+            hc_sinkhorn_iters: 20,
+            hc_eps: 1e-6,
+            num_experts: 128,
+            experts_per_tok: 3,
+            expert_shared_count: 1,
+            expert_weights_scale: 1.5,
+            normalize_expert_weights: true,
+            swiglu_clamp_exp: vec![10.0; 3],
+            swiglu_clamp_shexp: vec![10.0; 3],
+            block_size: 5,
+            target_layers: vec![37, 38, 39],
+            sample_from_anchor: true,
+            has_confidence_head: true,
+            mask_token_id: 128799,
+            markov_rank: 256,
+        }
+    }
+}
+
+impl DsparkConfig {
+    pub fn swiglu_clamp_exp_at(&self, stage: usize) -> f32 {
+        self.swiglu_clamp_exp
+            .get(stage)
+            .copied()
+            .or_else(|| self.swiglu_clamp_exp.first().copied())
+            .unwrap_or(0.0)
+    }
+
+    pub fn swiglu_clamp_shexp_at(&self, stage: usize) -> f32 {
+        self.swiglu_clamp_shexp
+            .get(stage)
+            .copied()
+            .or_else(|| self.swiglu_clamp_shexp.first().copied())
+            .unwrap_or_else(|| self.swiglu_clamp_exp_at(stage))
+    }
+
+    /// Maximum draft tokens proposed in one block pass (`block_size` when
+    /// `sample_from_anchor == true`, else `block_size - 1`).
+    pub fn max_draft_tokens(&self) -> usize {
+        self.block_size
+            .saturating_sub(usize::from(!self.sample_from_anchor))
+    }
 }
 
 impl DeepSeek41Config {
@@ -956,18 +1036,22 @@ pub enum KvDtype {
     F16,
     /// Grouped-64 symmetric INT8 KV cache (+ FP16 RoPE tail for MLA).
     Int8,
+    /// DeepSeek-V4.1 checkpoint-native FP8/FP4 KV cache: MXFP8 sliding window,
+    /// NVFP4 compressed KV rows, and MXFP4 sparse indexer keys/queries.
+    Fp4,
 }
 
 impl KvDtype {
-    /// Parse a CLI or config string (`"auto"`, `"f32"`, `"f16"`, `"int8"`).
+    /// Parse a CLI or config string (`"auto"`, `"f32"`, `"f16"`, `"int8"`, `"fp4"`, `"fp8"`).
     pub fn parse(s: &str) -> crate::Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Ok(Self::Auto),
             "f32" | "fp32" | "float32" => Ok(Self::F32),
             "f16" | "fp16" | "float16" => Ok(Self::F16),
             "int8" | "i8" | "q8" | "q8_0" => Ok(Self::Int8),
+            "fp4" | "nvfp4" | "mxfp4" | "fp8" | "f8" => Ok(Self::Fp4),
             other => Err(crate::EngineError::InvalidArgument(format!(
-                "unsupported kv cache dtype '{other}' (expected auto, f32, f16, or int8)"
+                "unsupported kv cache dtype '{other}' (expected auto, f32, f16, int8, or fp4)"
             ))),
         }
     }
@@ -980,6 +1064,7 @@ impl std::fmt::Display for KvDtype {
             Self::F32 => f.write_str("f32"),
             Self::F16 => f.write_str("f16"),
             Self::Int8 => f.write_str("int8"),
+            Self::Fp4 => f.write_str("fp4"),
         }
     }
 }

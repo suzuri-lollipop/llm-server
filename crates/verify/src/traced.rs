@@ -413,6 +413,137 @@ impl ComputeBackend for Traced {
         tr!(self, "dsv41_hc_post", x, residual, post, comb, hc =>
             self.inner.dsv41_hc_post(x, residual, post, comb, hc))
     }
+    fn dsv41_hc_collapse(
+        &self,
+        x: &TensorHandle,
+        pre: &TensorHandle,
+        hc: usize,
+    ) -> Result<TensorHandle> {
+        tr!(self, "dsv41_hc_collapse", x, pre, hc =>
+            self.inner.dsv41_hc_collapse(x, pre, hc))
+    }
+    fn dsv41_pool_ratio2(
+        &self,
+        pend_prefix: &str,
+        prev_slots: &[i32],
+        state_kv: &TensorHandle,
+        state_score: &TensorHandle,
+        odd_rows: &[u32],
+        head_dim: usize,
+    ) -> Result<TensorHandle> {
+        tr!(self, "dsv41_pool_ratio2", state_kv, state_score, head_dim =>
+            self.inner.dsv41_pool_ratio2(pend_prefix, prev_slots, state_kv, state_score, odd_rows, head_dim))
+    }
+    fn dsv41_route_topk(
+        &self,
+        logits: &TensorHandle,
+        bias_prefix: Option<&str>,
+        layer: usize,
+        k: usize,
+        normalize: bool,
+        scale: f32,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.inner
+            .dsv41_route_topk(logits, bias_prefix, layer, k, normalize, scale)
+    }
+    fn dsv41_pool_and_stage_ratio2(
+        &self,
+        pend_prefix: &str,
+        state_kv: &TensorHandle,
+        state_score: &TensorHandle,
+        tok_seq_pos: &[(usize, usize)],
+        ctx: &ForwardContext,
+        head_dim: usize,
+    ) -> Result<Option<TensorHandle>> {
+        self.inner.dsv41_pool_and_stage_ratio2(
+            pend_prefix,
+            state_kv,
+            state_score,
+            tok_seq_pos,
+            ctx,
+            head_dim,
+        )
+    }
+    fn dsv41_round_indexer_q(&self, iq: &TensorHandle, d_idx: usize) -> Result<TensorHandle> {
+        self.inner.dsv41_round_indexer_q(iq, d_idx)
+    }
+    fn dsv41_sparse_indexer(
+        &self,
+        iq: &TensorHandle,
+        iw: &TensorHandle,
+        comp_prefix: &str,
+        d_h: usize,
+        d_idx: usize,
+        n_idx_h: usize,
+        ratio: usize,
+        top_k: usize,
+        pick_blk: bool,
+        use_blk: bool,
+        cand_bs: usize,
+        cand_kb: usize,
+        prev_cands: Option<&engine_core::Dsv41CandBlocks>,
+        ctx: &ForwardContext,
+    ) -> Result<
+        Option<(
+            engine_core::Dsv41Selection,
+            Option<engine_core::Dsv41CandBlocks>,
+        )>,
+    > {
+        self.inner.dsv41_sparse_indexer(
+            iq,
+            iw,
+            comp_prefix,
+            d_h,
+            d_idx,
+            n_idx_h,
+            ratio,
+            top_k,
+            pick_blk,
+            use_blk,
+            cand_bs,
+            cand_kb,
+            prev_cands,
+            ctx,
+        )
+    }
+    fn dsv41_attn_output_a_prefixed(
+        &self,
+        attn: &TensorHandle,
+        weight_prefix: &str,
+        g_cnt: usize,
+        d_g: usize,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        tr!(self, "dsv41_attn_output_a_prefixed", attn, weight_prefix, g_cnt, d_g =>
+            self.inner.dsv41_attn_output_a_prefixed(attn, weight_prefix, g_cnt, d_g, profile))
+    }
+    fn dsv41_attn_output_a(
+        &self,
+        attn: &TensorHandle,
+        layer: usize,
+        g_cnt: usize,
+        d_g: usize,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        tr!(self, "dsv41_attn_output_a", attn, layer, g_cnt, d_g =>
+            self.inner.dsv41_attn_output_a(attn, layer, g_cnt, d_g, profile))
+    }
+    fn dsv41_single_kv_attention_sel(
+        &self,
+        q: &TensorHandle,
+        k_raw: &TensorHandle,
+        raw_layer_prefix: &str,
+        sinks_prefix: &str,
+        window: usize,
+        comp_prefix: Option<&str>,
+        comp_selected: Option<&engine_core::Dsv41Selection>,
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        tr!(self, "dsv41_single_kv_attention_sel", q, k_raw, raw_layer_prefix =>
+        self.inner.dsv41_single_kv_attention_sel(
+            q, k_raw, raw_layer_prefix, sinks_prefix, window, comp_prefix, comp_selected, ctx,
+        ))
+    }
     fn dsv41_single_kv_attention(
         &self,
         q: &TensorHandle,
@@ -507,6 +638,70 @@ impl ComputeBackend for Traced {
     ) -> Result<()> {
         self.inner
             .allocate_hy4_indexer_pool(p, nb, bs, kpool, idx_dim)
+    }
+    fn allocate_dsv41_comp_cache(
+        &self,
+        p: &str,
+        nb: usize,
+        comp_bs: usize,
+        d_h: usize,
+        d_idx: usize,
+    ) -> Result<()> {
+        self.inner
+            .allocate_dsv41_comp_cache(p, nb, comp_bs, d_h, d_idx)
+    }
+    fn allocate_dsv41_pending_cache(
+        &self,
+        p: &str,
+        nb: usize,
+        bs: usize,
+        d_h: usize,
+    ) -> Result<()> {
+        self.inner.allocate_dsv41_pending_cache(p, nb, bs, d_h)
+    }
+    fn allocate_dspark_kv_cache(
+        &self,
+        stage_prefix: &str,
+        max_seqs: usize,
+        window: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        self.inner
+            .allocate_dspark_kv_cache(stage_prefix, max_seqs, window, head_dim)
+    }
+    fn dspark_write_kv(
+        &self,
+        stage_prefix: &str,
+        kv: &TensorHandle,
+        seq_ids: &[u64],
+        positions: &[u32],
+    ) -> Result<()> {
+        self.inner
+            .dspark_write_kv(stage_prefix, kv, seq_ids, positions)
+    }
+    fn dspark_block_attention(
+        &self,
+        stage_prefix: &str,
+        q: &TensorHandle,
+        k_block: &TensorHandle,
+        sinks_weight: &str,
+        seq_ids: &[u64],
+        anchor_positions: &[u32],
+        block_width: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<TensorHandle> {
+        self.inner.dspark_block_attention(
+            stage_prefix,
+            q,
+            k_block,
+            sinks_weight,
+            seq_ids,
+            anchor_positions,
+            block_width,
+            num_heads,
+            head_dim,
+        )
     }
     fn has_swa_ring(&self) -> bool {
         self.inner.has_swa_ring()

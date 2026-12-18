@@ -177,6 +177,33 @@ impl<'a> ForwardContext<'a> {
 ///
 /// Implementations: `backend-cpu` (pure Rust FP32 reference + SIMD), and
 /// `backend-cuda` (C ABI over nvcc-compiled kernels).
+/// Sparse compressed-KV selection produced by [`ComputeBackend::dsv41_sparse_indexer`].
+/// CPU backends return `Host`, while CUDA keeps indices device-resident (`Device`)
+/// to avoid per-layer D2H/H2D transfers across all 38 consumer layers.
+#[derive(Clone)]
+pub enum Dsv41Selection {
+    Host(Vec<Vec<i32>>),
+    Device {
+        /// `[T, max_sel]` `i32` compressed cache slot indices (opaque backend buffer).
+        slots: TensorHandle,
+        /// `[T]` `i32` valid selection counts per token (opaque backend buffer).
+        counts: TensorHandle,
+        max_sel: usize,
+    },
+}
+
+/// Optional level-1 candidate block mask passed from `candidate_source_layer` (layer 20)
+/// to subsequent indexer layers (`24, 28, 32, 36`).
+#[derive(Clone)]
+pub enum Dsv41CandBlocks {
+    Host(Vec<Vec<usize>>),
+    Device {
+        /// `[T, max_blocks]` `u8` mask (opaque backend buffer).
+        mask: TensorHandle,
+        max_blocks: usize,
+    },
+}
+
 pub trait ComputeBackend: Send + Sync {
     fn name(&self) -> &'static str;
 
@@ -566,6 +593,295 @@ pub trait ComputeBackend: Send + Sync {
             }
         }
         self.host_tensor(t, hc * d, out)
+    }
+
+    /// DeepSeek-V4.1 mHC pre-mix collapse:
+    /// `out[t, j] = sum_{s=0..hc-1} pre[t, s] * x[t, s * d + j]`.
+    fn dsv41_hc_collapse(
+        &self,
+        x: &TensorHandle,
+        pre: &TensorHandle,
+        hc: usize,
+    ) -> Result<TensorHandle> {
+        let weighted = self.mul_group_scale(x, pre, hc)?;
+        self.scale(&self.group_mean(&weighted, hc)?, hc as f32)
+    }
+
+    /// DeepSeek-V4.1 `ratio == 2` compressed-KV pooling on odd token positions:
+    /// reads partner `(pos - 1)` `[prev_kv | prev_score]` from `pend_prefix` at `prev_slots`
+    /// and computes numerically-stable 2-way softmax weighted average with `state_kv` / `state_score`
+    /// at `odd_rows`. Returns `[odd_rows.len(), head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    fn dsv41_pool_ratio2(
+        &self,
+        pend_prefix: &str,
+        prev_slots: &[i32],
+        state_kv: &TensorHandle,
+        state_score: &TensorHandle,
+        odd_rows: &[u32],
+        head_dim: usize,
+    ) -> Result<TensorHandle> {
+        let prev_packed = self.get_floats(&self.kv_read_rows(pend_prefix, prev_slots)?)?;
+        let cur_kv = self.get_floats(&self.gather_rows(state_kv, odd_rows)?)?;
+        let cur_sc = self.get_floats(&self.gather_rows(state_score, odd_rows)?)?;
+        let n_blocks = odd_rows.len();
+        let mut pooled = vec![0f32; n_blocks * head_dim];
+        for b in 0..n_blocks {
+            let pv = &prev_packed[b * 2 * head_dim..b * 2 * head_dim + head_dim];
+            let ps = &prev_packed[b * 2 * head_dim + head_dim..(b + 1) * 2 * head_dim];
+            let cv = &cur_kv[b * head_dim..(b + 1) * head_dim];
+            let cs = &cur_sc[b * head_dim..(b + 1) * head_dim];
+            let dst = &mut pooled[b * head_dim..(b + 1) * head_dim];
+            for c in 0..head_dim {
+                let m = ps[c].max(cs[c]);
+                let w0 = (ps[c] - m).exp();
+                let w1 = (cs[c] - m).exp();
+                dst[c] = (w0 * pv[c] + w1 * cv[c]) / (w0 + w1);
+            }
+        }
+        self.host_tensor(n_blocks, head_dim, pooled)
+    }
+
+    /// DeepSeek-V4.1 `ratio == 2` compressed-KV staging + pooling: persists pending
+    /// even-position rows in `pend_prefix` and returns `[n_odd, head_dim]` pooled rows
+    /// for all odd positions in `tok_seq_pos` (or `None` if no odd positions completed).
+    #[allow(clippy::too_many_arguments)]
+    fn dsv41_pool_and_stage_ratio2(
+        &self,
+        pend_prefix: &str,
+        state_kv: &TensorHandle,
+        state_score: &TensorHandle,
+        tok_seq_pos: &[(usize, usize)],
+        ctx: &ForwardContext,
+        head_dim: usize,
+    ) -> Result<Option<TensorHandle>> {
+        let bs = if ctx.block_size > 0 {
+            ctx.block_size
+        } else {
+            16
+        };
+        let slot_of = |seq: usize, pos: usize| -> i32 {
+            let tbl = &ctx.block_tables[seq * ctx.max_blocks_per_seq..];
+            tbl[pos / bs] * bs as i32 + (pos % bs) as i32
+        };
+        let mut even_rows: Vec<u32> = Vec::new();
+        let mut even_slots: Vec<i32> = Vec::new();
+        let mut prev_slots: Vec<i32> = Vec::new();
+        let mut odd_rows: Vec<u32> = Vec::new();
+        for (ti, &(seq, pos)) in tok_seq_pos.iter().enumerate() {
+            if pos.is_multiple_of(2) {
+                even_rows.push(ti as u32);
+                even_slots.push(slot_of(seq, pos));
+            } else {
+                prev_slots.push(slot_of(seq, pos - 1));
+                odd_rows.push(ti as u32);
+            }
+        }
+        if !even_rows.is_empty() {
+            let ev_kv = self.gather_rows(state_kv, &even_rows)?;
+            let ev_sc = self.gather_rows(state_score, &even_rows)?;
+            let ev_packed = self.concat_cols(&ev_kv, &ev_sc)?;
+            self.kv_write_rows(pend_prefix, &ev_packed, &even_slots)?;
+        }
+        if odd_rows.is_empty() {
+            return Ok(None);
+        }
+        self.dsv41_pool_ratio2(
+            pend_prefix,
+            &prev_slots,
+            state_kv,
+            state_score,
+            &odd_rows,
+            head_dim,
+        )
+        .map(Some)
+    }
+
+    /// DeepSeek-V4.1 `sqrt(softplus(z))` MoE top-`k` routing with selection-only bias.
+    /// Returns flat `(ids [T * k], weights [T * k])`.
+    #[allow(clippy::too_many_arguments)]
+    fn dsv41_route_topk(
+        &self,
+        logits: &TensorHandle,
+        bias_prefix: Option<&str>,
+        layer: usize,
+        k: usize,
+        normalize: bool,
+        scale: f32,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        let _ = layer;
+        let (t, e) = logits.try_dims2("dsv41_route_topk")?;
+        let lf = self.get_floats(logits)?;
+        let bias = bias_prefix
+            .filter(|p| self.has_weight(p))
+            .and_then(|p| {
+                self.embedding(&[0], p)
+                    .and_then(|x| self.get_floats(&x))
+                    .ok()
+            })
+            .filter(|b| b.len() == e);
+        let mut ids = Vec::with_capacity(t * k);
+        let mut weights = Vec::with_capacity(t * k);
+        let mut probs = vec![0f32; e];
+        let mut sel_scores = vec![0f32; e];
+        let mut idx: Vec<usize> = Vec::with_capacity(e);
+        for ti in 0..t {
+            let row = &lf[ti * e..(ti + 1) * e];
+            for i in 0..e {
+                let z = row[i];
+                let sp = if z > 0.0 {
+                    z + (-z).exp().ln_1p()
+                } else {
+                    z.exp().ln_1p()
+                };
+                let pr = sp.max(0.0).sqrt();
+                probs[i] = pr;
+                sel_scores[i] = pr + bias.as_ref().map_or(0.0, |b| b[i]);
+            }
+            idx.clear();
+            idx.extend(0..e);
+            idx.sort_unstable_by(|&a, &b| sel_scores[b].total_cmp(&sel_scores[a]).then(a.cmp(&b)));
+            idx.truncate(k);
+            let mut w_sum = 0f32;
+            let base = weights.len();
+            for &id in &idx {
+                let w = probs[id];
+                ids.push(id as u32);
+                weights.push(w);
+                w_sum += w;
+            }
+            if normalize {
+                let inv = 1.0 / (w_sum + 1e-20);
+                for w in &mut weights[base..base + k] {
+                    *w *= inv;
+                }
+            }
+            if scale != 1.0 {
+                for w in &mut weights[base..base + k] {
+                    *w *= scale;
+                }
+            }
+        }
+        Ok((ids, weights))
+    }
+
+    /// DeepSeek-V4.1 2-level sparse compressed-KV indexer.
+    /// Default implementation returns `None` so caller falls back to CPU reference.
+    #[allow(clippy::too_many_arguments)]
+    fn dsv41_sparse_indexer(
+        &self,
+        _iq: &TensorHandle,
+        _iw: &TensorHandle,
+        _comp_prefix: &str,
+        _d_h: usize,
+        _d_idx: usize,
+        _n_idx_h: usize,
+        _ratio: usize,
+        _top_k: usize,
+        _pick_blk: bool,
+        _use_blk: bool,
+        _cand_bs: usize,
+        _cand_kb: usize,
+        _prev_cands: Option<&Dsv41CandBlocks>,
+        _ctx: &ForwardContext,
+    ) -> Result<Option<(Dsv41Selection, Option<Dsv41CandBlocks>)>> {
+        Ok(None)
+    }
+
+    /// Round DeepSeek-V4.1 indexer queries (`[T, n_idx_h * d_idx]`) according to the
+    /// active KV cache quantization (e.g. MXFP4 when `KvDtype::Fp4` is active on CPU).
+    fn dsv41_round_indexer_q(&self, iq: &TensorHandle, _d_idx: usize) -> Result<TensorHandle> {
+        Ok(iq.clone())
+    }
+
+    /// Grouped low-rank output projection with an explicit weight prefix
+    /// (`{weight_prefix}.g{gi}`): splits `[T, G * d_g]` into `G` groups,
+    /// multiplies each by `{weight_prefix}.g{gi}` (`[r_o, d_g]`), and
+    /// concatenates into `[T, G * r_o]`.
+    #[allow(clippy::too_many_arguments)]
+    fn dsv41_attn_output_a_prefixed(
+        &self,
+        attn: &TensorHandle,
+        weight_prefix: &str,
+        g_cnt: usize,
+        d_g: usize,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        let mut rem = attn.clone();
+        let mut oa_parts: Vec<TensorHandle> = Vec::with_capacity(g_cnt);
+        for gi in 0..g_cnt {
+            let chunk = if gi + 1 < g_cnt {
+                let (head, tail) = self.split_cols(&rem, d_g)?;
+                rem = tail;
+                head
+            } else {
+                rem.clone()
+            };
+            let proj = self.linear(&chunk, &format!("{weight_prefix}.g{gi}"), profile)?;
+            oa_parts.push(proj);
+        }
+        let mut oa = oa_parts.remove(0);
+        for part in oa_parts {
+            oa = self.concat_cols(&oa, &part)?;
+        }
+        Ok(oa)
+    }
+
+    /// Grouped low-rank output projection `attn_output_a`: splits `[T, G * d_g]`
+    /// into `G` groups, multiplies each by `blk.{layer}.attn_output_a.g{gi}` (`[r_o, d_g]`),
+    /// and concatenates into `[T, G * r_o]`.
+    #[allow(clippy::too_many_arguments)]
+    fn dsv41_attn_output_a(
+        &self,
+        attn: &TensorHandle,
+        layer: usize,
+        g_cnt: usize,
+        d_g: usize,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        self.dsv41_attn_output_a_prefixed(
+            attn,
+            &format!("blk.{layer}.attn_output_a"),
+            g_cnt,
+            d_g,
+            profile,
+        )
+    }
+
+    /// DeepSeek-V4.1 single-KV MQA (`K = V`, `N_kv = 1`, `scale = 1/sqrt(head_dim)`)
+    /// accepting either host- or device-resident sparse selections.
+    #[allow(clippy::too_many_arguments)]
+    fn dsv41_single_kv_attention_sel(
+        &self,
+        q: &TensorHandle,
+        k_raw: &TensorHandle,
+        raw_layer_prefix: &str,
+        sinks_prefix: &str,
+        window: usize,
+        comp_prefix: Option<&str>,
+        comp_selected: Option<&Dsv41Selection>,
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        let host_slice = match comp_selected {
+            Some(Dsv41Selection::Host(v)) => Some(v.as_slice()),
+            Some(Dsv41Selection::Device { .. }) => {
+                return Err(crate::EngineError::Backend(format!(
+                    "{}: Device Dsv41Selection not supported by default dsv41_single_kv_attention_sel",
+                    self.name()
+                )));
+            }
+            None => None,
+        };
+        self.dsv41_single_kv_attention(
+            q,
+            k_raw,
+            raw_layer_prefix,
+            sinks_prefix,
+            window,
+            comp_prefix,
+            host_slice,
+            ctx,
+        )
     }
 
     /// DeepSeek-V4.1 single-KV MQA (`K = V`, `N_kv = 1`, `scale = 1/sqrt(head_dim)`)
@@ -1768,6 +2084,83 @@ pub trait ComputeBackend: Send + Sync {
         idx_dim: usize,
     ) -> Result<()> {
         self.allocate_kv_cache(layer_prefix, num_blocks, block_size, 1, 2 * idx_dim)
+    }
+
+    /// Pre-allocate a DeepSeek-V4.1 compressed KV + indexer key cache (`blk.L.comp`)
+    /// with `comp_block_size` rows per KV block and split `(d_h, d_idx)`.
+    fn allocate_dsv41_comp_cache(
+        &self,
+        layer_prefix: &str,
+        num_blocks: usize,
+        comp_block_size: usize,
+        d_h: usize,
+        d_idx: usize,
+    ) -> Result<()> {
+        self.allocate_kv_cache(layer_prefix, num_blocks, comp_block_size, 1, d_h + d_idx)
+    }
+
+    /// Pre-allocate a DeepSeek-V4.1 `ratio == 2` pending even-token cache (`blk.L.comp_pending`).
+    /// Backends with per-sequence staging rings allocate O(active_seqs) memory instead of
+    /// `num_blocks * block_size`.
+    fn allocate_dsv41_pending_cache(
+        &self,
+        layer_prefix: &str,
+        num_blocks: usize,
+        block_size: usize,
+        d_h: usize,
+    ) -> Result<()> {
+        self.allocate_kv_cache(layer_prefix, num_blocks, block_size, 1, 2 * d_h)
+    }
+
+    /// Pre-allocate a per-sequence DSpark sliding-window KV ring (`dspark.blk.{s}.attn`)
+    /// storing target-injected RoPE'd keys (`head_dim` floats per row) tagged with
+    /// their exact sequence position so rejected verify rows never corrupt `[P-W..P)`.
+    fn allocate_dspark_kv_cache(
+        &self,
+        _stage_prefix: &str,
+        _max_seqs: usize,
+        _window: usize,
+        _head_dim: usize,
+    ) -> Result<()> {
+        Err(crate::EngineError::Backend(
+            "allocate_dspark_kv_cache not implemented for this backend".into(),
+        ))
+    }
+
+    /// Write target-injected DSpark KV rows (`[N, head_dim]`) into each sequence's
+    /// sliding-window ring at `positions[i]`.
+    fn dspark_write_kv(
+        &self,
+        _stage_prefix: &str,
+        _kv: &TensorHandle,
+        _seq_ids: &[u64],
+        _positions: &[u32],
+    ) -> Result<()> {
+        Err(crate::EngineError::Backend(
+            "dspark_write_kv not implemented for this backend".into(),
+        ))
+    }
+
+    /// DSpark non-causal block single-KV MQA (`K = V`, `scale = 1/sqrt(head_dim)`,
+    /// per-head attention sinks): each query `(b, r in 0..W, h)` attends to all
+    /// valid ring rows `p in max(0, anchor_pos[b] - window)..anchor_pos[b]` AND
+    /// all `W` block rows `k_block[b*W .. (b+1)*W]` bidirectionally.
+    #[allow(clippy::too_many_arguments)]
+    fn dspark_block_attention(
+        &self,
+        _stage_prefix: &str,
+        _q: &TensorHandle,
+        _k_block: &TensorHandle,
+        _sinks_weight: &str,
+        _seq_ids: &[u64],
+        _anchor_positions: &[u32],
+        _block_width: usize,
+        _num_heads: usize,
+        _head_dim: usize,
+    ) -> Result<TensorHandle> {
+        Err(crate::EngineError::Backend(
+            "dspark_block_attention not implemented for this backend".into(),
+        ))
     }
 
     /// True when this backend has at least one sliding-window ring KV layer active.

@@ -82,6 +82,13 @@ void lk_nvfp4_down_rows_q8(const uint8_t * down, float s_down,
 /* STQ-Trellis PAIR1 (pair1-w16-v1, type_id = 192 + rate_idx, rate_idx in 0..=20).
  *   out[t, :] = svh_f16 * H_128(W_inner @ H_128(suh_f16 * x[t, :]))
  * k and n must be multiples of 128. */
+void lk_stq_pair1_pre_quant(const uint8_t * suh_f16, const float * x,
+                            int m, int k, int16_t * xq, double * xscale);
+void lk_stq_pair1_matvec_rows(const uint8_t * trellis, int rate_idx,
+                              const int16_t * xq, const double * xscale,
+                              int m, int k, int n,
+                              int nt_start, int nt_end, float * out_acc);
+void lk_stq_pair1_post(const uint8_t * svh_f16, float * out, int m, int n);
 void lk_stq_pair1_matvec(const uint8_t * trellis, int rate_idx,
                          const uint8_t * suh_f16, const uint8_t * svh_f16,
                          const float * x, int m, int k, int n, float * out);

@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use bytes::Bytes;
 use engine_core::{EngineError, QuantType, WeightData};
@@ -275,8 +274,6 @@ impl TensorInfo {
     }
 }
 
-struct MmapOwner(Arc<Mmap>);
-
 /// `stem-NNNNN-of-NNNNN.gguf` -> `(stem, number)`. The file number is
 /// 1-based; the `split.no` key of that shard is `number - 1`.
 pub fn split_stem_and_no(path: &Path) -> Option<(String, u64)> {
@@ -339,17 +336,12 @@ pub fn open_shards(path: impl AsRef<Path>) -> Result<Vec<GgufFile>, EngineError>
     Ok(shards)
 }
 
-impl AsRef<[u8]> for MmapOwner {
-    fn as_ref(&self) -> &[u8] {
-        &self.0[..]
-    }
-}
-
-/// A memory-mapped GGUF file.
+/// A memory-mapped or in-memory (`Bytes`) GGUF container.
 ///
 /// # Safety
-/// Like every mmap-based loader, the file must not be truncated while the
-/// file (or any `WeightData` derived from it) is alive.
+/// Like every mmap-based loader, when opened from a file via [`GgufFile::open`],
+/// the file must not be truncated while the file (or any `WeightData` derived
+/// from it) is alive.
 #[derive(Debug)]
 pub struct GgufFile {
     pub path: PathBuf,
@@ -360,7 +352,7 @@ pub struct GgufFile {
     pub tensors: Vec<TensorInfo>,
     pub alignment: u64,
     pub data_offset: u64,
-    map: Arc<Mmap>,
+    map: Bytes,
 }
 
 impl GgufFile {
@@ -375,7 +367,21 @@ impl GgufFile {
             )));
         }
         // SAFETY: we never mutate the file while mapped; the caller owns it.
-        let map = unsafe { Mmap::map(&file)? };
+        let mmap = unsafe { Mmap::map(&file)? };
+        Self::from_bytes(path, Bytes::from_owner(mmap))
+    }
+
+    /// Parse a GGUF v2/v3 container from an existing zero-copy `Bytes` buffer
+    /// (e.g. an embedded `dspark/gguf` section inside a `.basalt` pack).
+    pub fn from_bytes(label: impl Into<PathBuf>, map: Bytes) -> Result<Self, EngineError> {
+        let path = label.into();
+        let len = map.len() as u64;
+        if len < 24 {
+            return Err(EngineError::Format(format!(
+                "{}: too small for a GGUF header",
+                path.display()
+            )));
+        }
         let bytes: &[u8] = &map;
         let mut r = Reader { b: bytes, pos: 0 };
         if &bytes[0..4] != GGUF_MAGIC {
@@ -467,7 +473,7 @@ impl GgufFile {
             tensors,
             alignment,
             data_offset,
-            map: Arc::new(map),
+            map,
         })
     }
 
@@ -538,8 +544,29 @@ impl GgufFile {
     /// Zero-copy `WeightData` for a tensor (logical shape, GGUF dtype).
     pub fn weight(&self, info: &TensorInfo) -> Result<WeightData, EngineError> {
         let (dtype, start, end) = self.tensor_span(info)?;
-        let data = Bytes::from_owner(MmapOwner(Arc::clone(&self.map))).slice(start..end);
+        let data = self.map.slice(start..end);
         WeightData::new(info.logical_shape(), dtype, data)
+    }
+
+    /// Zero-copy raw byte slice from the tensor data section starting at `rel_offset`.
+    pub fn raw_slice(&self, rel_offset: u64, byte_len: usize) -> Result<Bytes, EngineError> {
+        let start_u64 = self
+            .data_offset
+            .checked_add(rel_offset)
+            .ok_or_else(|| EngineError::Format("raw_slice offset overflow".into()))?;
+        let start = usize::try_from(start_u64).map_err(|_| {
+            EngineError::Format("raw_slice offset exceeds addressable memory".into())
+        })?;
+        let end = start
+            .checked_add(byte_len)
+            .ok_or_else(|| EngineError::Format("raw_slice end overflow".into()))?;
+        if end > self.map.len() {
+            return Err(EngineError::Format(format!(
+                "raw_slice [{start}, {end}) exceeds file size ({})",
+                self.map.len()
+            )));
+        }
+        Ok(self.map.slice(start..end))
     }
 
     /// Iterate over all tensors as `(name, WeightData)`.

@@ -379,7 +379,7 @@ pub fn read_model_config_shards(shards: &[GgufFile]) -> Result<ModelConfig> {
     if arch == crate::hy4::ARCH {
         return Ok(crate::hy4::read_config(file)?.model);
     }
-    if arch == crate::deepseek41::ARCH {
+    if crate::deepseek41::is_deepseek41_arch(&arch) {
         return Ok(crate::deepseek41::read_config(file)?.model);
     }
     let ak = |name: &str| file.arch_key(name);
@@ -700,7 +700,7 @@ impl GgufLoader {
         if arch == crate::hy4::ARCH {
             return inspect_hy4(&self.path, &shards);
         }
-        if arch == crate::deepseek41::ARCH {
+        if crate::deepseek41::is_deepseek41_arch(&arch) {
             return inspect_deepseek41(&shards);
         }
         let scheduler = default_scheduler_config(&model);
@@ -780,7 +780,7 @@ impl GgufLoader {
                 }
                 continue;
             }
-            if _info.arch == crate::deepseek41::ARCH {
+            if crate::deepseek41::is_deepseek41_arch(&_info.arch) {
                 for t in &file.tensors {
                     n += crate::deepseek41::load_tensor(file, t, &_info.config.model, backend)?;
                 }

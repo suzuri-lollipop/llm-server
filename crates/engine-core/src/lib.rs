@@ -22,8 +22,8 @@ pub mod tensor;
 pub mod weights;
 
 pub use backend::{
-    dfly_mla_block_generic, mla_block_generic, AttentionMetadata, ComputeBackend, ForwardContext,
-    KernelDispatchProfile, MatmulKernel, SparseSelectionDevice,
+    dfly_mla_block_generic, mla_block_generic, AttentionMetadata, ComputeBackend, Dsv41CandBlocks,
+    Dsv41Selection, ForwardContext, KernelDispatchProfile, MatmulKernel, SparseSelectionDevice,
 };
 pub use config::{
     DeepSeek41Config, Dfly2Config, DsparkConfig, EngineConfig, EngramConfig, Hy4Config, KvDtype,
