@@ -99,6 +99,7 @@ pub fn propose_dspark(
         return Ok(DraftProposal {
             tokens: vec![Vec::new(); bsz],
             confidences: vec![Vec::new(); bsz],
+            distributions: Vec::new(),
         });
     }
 
@@ -339,5 +340,6 @@ pub fn propose_dspark(
     Ok(DraftProposal {
         tokens: out_tokens,
         confidences: out_confs,
+        distributions: Vec::new(),
     })
 }

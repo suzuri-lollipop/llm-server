@@ -974,6 +974,43 @@ impl CausalLM for DeepSeek41ForCausalLM {
         )
     }
 
+    fn draft_block_stochastic(
+        &self,
+        backend: &dyn ComputeBackend,
+        seq_ids: &[u64],
+        seeds: &[u32],
+        positions: &[u32],
+        target_hidden: &TensorHandle,
+        prefix_lens: &[i32],
+        block_tables: &[i32],
+        max_blocks_per_seq: usize,
+        block_size: usize,
+        target_selections: &[Vec<Vec<i32>>],
+        target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
+        max_k: usize,
+        conf_threshold: f32,
+        early_stop: Option<DraftEarlyStop<'_>>,
+        _sampling: Option<&[engine_core::SamplingParams]>,
+        _step_seeds: Option<&[u64]>,
+    ) -> Result<DraftProposal> {
+        self.draft_block_device(
+            backend,
+            seq_ids,
+            seeds,
+            positions,
+            target_hidden,
+            prefix_lens,
+            block_tables,
+            max_blocks_per_seq,
+            block_size,
+            target_selections,
+            target_selections_device,
+            max_k,
+            conf_threshold,
+            early_stop,
+        )
+    }
+
     fn forward_export(
         &self,
         input_ids: &[u32],

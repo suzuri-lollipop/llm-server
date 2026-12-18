@@ -251,6 +251,10 @@ impl LowLatencyEngine {
             seq_ids,
             history,
             logit_rows: None,
+            vision_embeds: &[],
+            mrope_positions: None,
+            seq_mrope: None,
+            mrope_sections: [0, 0, 0],
         }
     }
 

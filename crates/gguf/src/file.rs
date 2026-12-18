@@ -336,7 +336,7 @@ pub fn open_shards(path: impl AsRef<Path>) -> Result<Vec<GgufFile>, EngineError>
     Ok(shards)
 }
 
-/// A memory-mapped or in-memory (`Bytes`) GGUF container.
+/// A memory-mapped or in-memory zero-copy (`Bytes`) GGUF container.
 ///
 /// # Safety
 /// Like every mmap-based loader, when opened from a file via [`GgufFile::open`],
@@ -371,8 +371,9 @@ impl GgufFile {
         Self::from_bytes(path, Bytes::from_owner(mmap))
     }
 
-    /// Parse a GGUF v2/v3 container from an existing zero-copy `Bytes` buffer
-    /// (e.g. an embedded `dspark/gguf` section inside a `.basalt` pack).
+    /// Parse a GGUF v2/v3 container from an existing zero-copy shared [`Bytes`]
+    /// buffer (e.g. an embedded `dspark/gguf` or `vision/mmproj` section inside
+    /// a `.basalt` pack).
     pub fn from_bytes(label: impl Into<PathBuf>, map: Bytes) -> Result<Self, EngineError> {
         let path = label.into();
         let len = map.len() as u64;

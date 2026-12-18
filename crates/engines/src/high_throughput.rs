@@ -15,8 +15,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use engine_core::{
-    CausalLM, ComputeBackend, EngineConfig, Result, SamplingParams, SequenceRequest,
-    SparseSelectionDevice, TensorHandle, VerifyForwardOutput,
+    BatchVisionSlice, CausalLM, ComputeBackend, DraftSparseDist, EngineConfig, Result,
+    SamplingParams, SequenceRequest, SparseSelectionDevice, SpecVerifyRowOut, SpecVerifyRowSpec,
+    TensorHandle, VerifyForwardOutput,
 };
 use models::dfly2::DraftPolicy;
 use scheduler::{Scheduler, SchedulerOutput, StepOutput};
@@ -128,6 +129,7 @@ pub struct HighThroughputEngine {
 #[derive(Clone, Debug, Default)]
 struct DraftPlanMeta {
     dfly_confs: Vec<f32>,
+    draft_dists: Vec<DraftSparseDist>,
     lookup_match_len: usize,
     lookup_count: usize,
 }
@@ -194,7 +196,8 @@ fn allocate_model_kv_caches(
 enum ForwardResult {
     Standard(StreamTicket<(TensorHandle, Vec<u32>)>),
     Export {
-        ticket: StreamTicket<(VerifyForwardOutput, Vec<u32>)>,
+        #[allow(clippy::type_complexity)]
+        ticket: StreamTicket<(VerifyForwardOutput, Vec<u32>, Option<Vec<SpecVerifyRowOut>>)>,
         /// For each scheduled sequence: `(start_row_in_logits, num_rows_in_logits)`.
         row_ranges: Vec<(usize, usize)>,
         /// Per-request DFly2 confidences + SuffixDrafter lookup metadata.
@@ -649,11 +652,16 @@ impl HighThroughputEngine {
                             }
                             if !l_toks.is_empty() {
                                 let lcnt = l_toks.len();
+                                let dists: Vec<DraftSparseDist> = l_toks
+                                    .iter()
+                                    .map(|&t| DraftSparseDist::deterministic(t))
+                                    .collect();
                                 draft_map.insert(req_id, l_toks);
                                 meta_map.insert(
                                     req_id,
                                     DraftPlanMeta {
                                         dfly_confs: Vec::new(),
+                                        draft_dists: dists,
                                         lookup_match_len: mlen,
                                         lookup_count: lcnt,
                                     },
@@ -687,7 +695,8 @@ impl HighThroughputEngine {
             let start = e.seq.num_computed_tokens;
             req_ids.push(e.seq.request_id);
             seeds.push(e.seq.last_token());
-            positions.push(start as u32);
+            let rot_pos = (start as i64 + e.seq.rope_delta as i64).max(0) as u32;
+            positions.push(rot_pos);
             prefix_lens.push(start as i32);
             max_blocks = max_blocks.max(e.blocks.len());
             let rem_ctx = ctx_len.saturating_sub(start + 1);
@@ -769,6 +778,29 @@ impl HighThroughputEngine {
             Some(pol) => pol.effective_max_k(max_k),
             None => max_k,
         };
+        let seq_sampling: Vec<SamplingParams> = dfly_eligible
+            .iter()
+            .map(|&idx| self.scheduler.running[idx].seq.sampling.clone())
+            .collect();
+        let any_stochastic = seq_sampling
+            .iter()
+            .any(|sp| !sp.is_greedy() && sp.top_k != 1);
+        let step_seeds: Option<Vec<u64>> = if any_stochastic {
+            let mut ss = Vec::with_capacity(bsz * eff_max_k);
+            for (b, sp) in seq_sampling.iter().enumerate() {
+                let anchor_pos = positions[b] as u64;
+                for step in 0..eff_max_k {
+                    let s = match sp.seed {
+                        Some(seed) => mix_seed(seed ^ 0xDF17_2026_u64, anchor_pos + step as u64),
+                        None => self.next_u64(),
+                    };
+                    ss.push(s);
+                }
+            }
+            Some(ss)
+        } else {
+            None
+        };
         let model = Arc::clone(&self.model);
         let req_ids_for_draft = req_ids.clone();
         let proposal = self.run_on_backend(move |be| {
@@ -786,22 +818,43 @@ impl HighThroughputEngine {
             let stop_ref: Option<engine_core::DraftEarlyStop<'_>> = stop_cb
                 .as_ref()
                 .map(|f| f as engine_core::DraftEarlyStop<'_>);
-            model.draft_block_device(
-                be,
-                &req_ids_for_draft,
-                &seeds,
-                &positions,
-                &target_hidden,
-                &prefix_lens,
-                &block_tables,
-                max_blocks,
-                bs,
-                &target_selections,
-                &target_selections_device,
-                eff_max_k,
-                conf_threshold,
-                stop_ref,
-            )
+            if any_stochastic {
+                model.draft_block_stochastic(
+                    be,
+                    &req_ids_for_draft,
+                    &seeds,
+                    &positions,
+                    &target_hidden,
+                    &prefix_lens,
+                    &block_tables,
+                    max_blocks,
+                    bs,
+                    &target_selections,
+                    &target_selections_device,
+                    eff_max_k,
+                    conf_threshold,
+                    stop_ref,
+                    Some(&seq_sampling),
+                    step_seeds.as_deref(),
+                )
+            } else {
+                model.draft_block_device(
+                    be,
+                    &req_ids_for_draft,
+                    &seeds,
+                    &positions,
+                    &target_hidden,
+                    &prefix_lens,
+                    &block_tables,
+                    max_blocks,
+                    bs,
+                    &target_selections,
+                    &target_selections_device,
+                    eff_max_k,
+                    conf_threshold,
+                    stop_ref,
+                )
+            }
         })?;
 
         // Phase B: Optionally extend DFly2 drafts with SuffixDrafter hybrid continuation
@@ -810,10 +863,22 @@ impl HighThroughputEngine {
             let id = req_ids[b];
             let mut toks = proposal.tokens[b].clone();
             let mut confs = proposal.confidences[b].clone();
+            let mut dists: Vec<DraftSparseDist> =
+                proposal.distributions.get(b).cloned().unwrap_or_else(|| {
+                    toks.iter()
+                        .map(|&t| DraftSparseDist::deterministic(t))
+                        .collect()
+                });
+            if dists.len() < toks.len() {
+                for &t in &toks[dists.len()..] {
+                    dists.push(DraftSparseDist::deterministic(t));
+                }
+            }
             let cap_b = per_seq_k[b];
             if toks.len() > cap_b {
                 toks.truncate(cap_b);
                 confs.truncate(cap_b);
+                dists.truncate(cap_b);
             }
             let mut lookup_match_len = 0usize;
             let mut lookup_count = 0usize;
@@ -827,6 +892,9 @@ impl HighThroughputEngine {
                     if let Some((ext, mlen)) = drafter.draft(&toks, 4, ext_budget) {
                         lookup_match_len = mlen;
                         lookup_count = ext.len();
+                        for &t in &ext {
+                            dists.push(DraftSparseDist::deterministic(t));
+                        }
                         toks.extend_from_slice(&ext);
                     }
                 }
@@ -843,6 +911,7 @@ impl HighThroughputEngine {
                     pol.choose_k(&confs)
                 };
                 toks.truncate(pick);
+                dists.truncate(pick);
                 let kept_dfly = confs.len().min(pick);
                 confs.truncate(kept_dfly);
                 lookup_count = pick.saturating_sub(kept_dfly);
@@ -856,6 +925,7 @@ impl HighThroughputEngine {
                     id,
                     DraftPlanMeta {
                         dfly_confs: confs,
+                        draft_dists: dists,
                         lookup_match_len,
                         lookup_count,
                     },
@@ -1090,20 +1160,44 @@ impl HighThroughputEngine {
             seq_ids: Vec::new(),
             history: Vec::new(),
             logit_rows: None,
+            vision_embeds: Vec::new(),
+            mrope_positions: None,
+            seq_mrope: None,
         };
-        // Per-sequence batch context: request ids and only the small trailing
-        // window of prior tokens needed by n-gram modules (Engram / PLE look
-        // back at most `ngram_size - 1`, <= 8 tokens). Avoids O(L^2) cloning
-        // of full multi-K prompts on every decode step.
+        // Per-sequence batch context: request ids, small trailing window of
+        // prior tokens for n-gram modules (Engram / PLE), multimodal vision
+        // slices intersecting the scheduled chunk, and 3D M-RoPE positions.
         const HISTORY_WINDOW: usize = 16;
         let mut seq_ids = Vec::with_capacity(out.scheduled.len());
         let mut history: Vec<Vec<u32>> = Vec::with_capacity(out.scheduled.len());
+        let mut vision_embeds: Vec<BatchVisionSlice> = Vec::new();
+        let mut any_mrope = false;
         for s in &out.scheduled {
             seq_ids.push(s.request_id);
             let hist = self
                 .scheduler
                 .running_entry(s.running_index)
                 .map(|e| {
+                    if e.seq.has_mrope() {
+                        any_mrope = true;
+                    }
+                    if !s.is_decode && !e.seq.vision_embeds.is_empty() && s.num_new_tokens > 0 {
+                        let c0 = out.positions[s.batch_offset] as usize;
+                        let c1 = c0 + s.num_new_tokens;
+                        for span in &e.seq.vision_embeds {
+                            let lo = c0.max(span.start_token_idx);
+                            let hi = c1.min(span.start_token_idx + span.num_rows);
+                            if lo < hi {
+                                vision_embeds.push(BatchVisionSlice {
+                                    batch_row_offset: s.batch_offset + (lo - c0),
+                                    data: Arc::clone(&span.data),
+                                    span_row_offset: lo - span.start_token_idx,
+                                    num_rows: hi - lo,
+                                    hidden_size: span.hidden_size,
+                                });
+                            }
+                        }
+                    }
                     let n = e.seq.num_computed_tokens;
                     let start = n.saturating_sub(HISTORY_WINDOW);
                     let plen = e.seq.prompt_tokens.len();
@@ -1120,6 +1214,28 @@ impl HighThroughputEngine {
                 .unwrap_or_default();
             history.push(hist);
         }
+        let (mrope_positions, seq_mrope) = if any_mrope {
+            let mut mp = Vec::with_capacity(out.input_ids.len());
+            let mut sm = Vec::with_capacity(out.scheduled.len());
+            for s in &out.scheduled {
+                if let Some(e) = self.scheduler.running_entry(s.running_index) {
+                    for j in 0..s.num_new_tokens {
+                        let cell = out.positions[s.batch_offset + j] as usize;
+                        mp.push(e.seq.mrope_at(cell));
+                    }
+                    sm.push((e.seq.prompt_mrope.clone(), e.seq.rope_delta));
+                } else {
+                    for j in 0..s.num_new_tokens {
+                        let p = out.positions[s.batch_offset + j];
+                        mp.push([p, p, p]);
+                    }
+                    sm.push((None, 0));
+                }
+            }
+            (Some(mp), Some(sm))
+        } else {
+            (None, None)
+        };
         // A preempted sequence recomputes from position 0: always drop its
         // recurrent state UNLESS SWA ring KV is active AND the scheduler already
         // re-admitted it with a restored cached prefix (`num_cached_tokens > 0`,
@@ -1155,6 +1271,9 @@ impl HighThroughputEngine {
         let mut attn = attn;
         attn.seq_ids = seq_ids;
         attn.history = history;
+        attn.vision_embeds = vision_embeds;
+        attn.mrope_positions = mrope_positions;
+        attn.seq_mrope = seq_mrope;
 
         let forward = if self.spec_active() {
             // Compute which flattened rows need logits + exported hidden/selections:
@@ -1225,6 +1344,40 @@ impl HighThroughputEngine {
             } else {
                 Vec::new()
             };
+            let any_spec_drafts = out
+                .scheduled
+                .iter()
+                .any(|s| s.emits && !s.spec_drafts.is_empty());
+            let verify_specs: Option<Vec<SpecVerifyRowSpec>> =
+                if any_emit && !all_greedy_emit && any_spec_drafts {
+                    let n_rows = logit_rows.len();
+                    let mut specs = Vec::with_capacity(n_rows);
+                    for r in 0..n_rows {
+                        specs.push(SpecVerifyRowSpec {
+                            draft: None,
+                            params: row_params.get(r).cloned().unwrap_or_default(),
+                        });
+                    }
+                    for (seq_i, s) in out.scheduled.iter().enumerate() {
+                        if !s.emits || s.spec_drafts.is_empty() {
+                            continue;
+                        }
+                        let (r0, _) = row_ranges[seq_i];
+                        let meta_dists = draft_meta.get(&s.request_id).map(|m| &m.draft_dists);
+                        for (j, &dtok) in s.spec_drafts.iter().enumerate() {
+                            let dist = meta_dists
+                                .and_then(|v| v.get(j))
+                                .cloned()
+                                .unwrap_or_else(|| DraftSparseDist::deterministic(dtok));
+                            if r0 + j < specs.len() {
+                                specs[r0 + j].draft = Some((dtok, dist));
+                            }
+                        }
+                    }
+                    Some(specs)
+                } else {
+                    None
+                };
             let graph_tag = if single_decode && self.mtp_active() {
                 let base = if greedy_export { 200u32 } else { 100u32 };
                 Some((
@@ -1246,6 +1399,7 @@ impl HighThroughputEngine {
                     greedy_export,
                     all_greedy_emit,
                     row_params,
+                    verify_specs,
                     spec_verify_ids,
                     graph_tag,
                 ),
@@ -1288,6 +1442,17 @@ impl HighThroughputEngine {
                                 r
                             };
                             export_res.and_then(|export| {
+                                if let Some(specs) = verify_specs {
+                                    let n_rows =
+                                        export.logits.shape().first().copied().unwrap_or(0);
+                                    let verified = if n_rows == 0 || specs.is_empty() {
+                                        Vec::new()
+                                    } else {
+                                        self.backend
+                                            .verify_speculative_tokens(&export.logits, &specs)?
+                                    };
+                                    return Ok((export, Vec::new(), Some(verified)));
+                                }
                                 let sampled = if logit_rows.is_empty() {
                                     Vec::new()
                                 } else if let Some(ref keys) = export.greedy_argmax_keys {
@@ -1307,7 +1472,7 @@ impl HighThroughputEngine {
                                         )?
                                     }
                                 };
-                                Ok((export, sampled))
+                                Ok((export, sampled, None))
                             })
                         }
                     };
@@ -1557,7 +1722,7 @@ impl HighThroughputEngine {
                 draft_batch_size,
             }) => {
                 let fw0 = Instant::now();
-                let (export, sampled_ids) = ticket.wait()?;
+                let (export, sampled_ids, verify_out) = ticket.wait()?;
                 let forward_ms = fw0.elapsed().as_secs_f64() * 1000.0;
                 if std::env::var_os("LK_SPEC_TIMING").is_some() {
                     let round_ms = round_start.elapsed().as_secs_f64() * 1000.0;
@@ -1605,7 +1770,11 @@ impl HighThroughputEngine {
                     }
                     let (r0, rcnt) = row_ranges[seq_i];
                     if s.spec_drafts.is_empty() {
-                        committed.push(vec![sampled_ids[r0]]);
+                        let tok = match &verify_out {
+                            Some(ver) => ver[r0].token,
+                            None => sampled_ids[r0],
+                        };
+                        committed.push(vec![tok]);
                         keep_rows.push((s.request_id, r0));
                         if s.is_decode
                             && !has_prefill
@@ -1622,18 +1791,26 @@ impl HighThroughputEngine {
                     } else {
                         let k = s.spec_drafts.len();
                         debug_assert_eq!(rcnt, 1 + k);
-                        // Exact lossless verification for both greedy and stochastic
-                        // draws: each row `r0 + j` is an independent sample `y_j ~ p_j`
-                        // from the target distribution conditioned on `d_0..d_{j-1}`.
-                        // Accepting iff `y_j == d_j` and emitting `y_j` in both cases
-                        // matches the exact autoregressive target distribution!
+                        // Exact lossless verification:
+                        // - Stochastic: Leviathan-Chen rejection sampling (`ver[r0+a].accepted`,
+                        //   emitting residual sample `ver[r0+a].token` on first rejection or bonus
+                        //   sample `ver[r0+k].token` if all `k` drafts accepted).
+                        // - Greedy: exact argmax match (`sampled_ids[r0+a] == spec_drafts[a]`).
                         let mut a = 0usize;
                         let mut toks = Vec::with_capacity(1 + k);
-                        while a < k && sampled_ids[r0 + a] == s.spec_drafts[a] {
-                            toks.push(s.spec_drafts[a]);
-                            a += 1;
+                        if let Some(ref ver) = verify_out {
+                            while a < k && ver[r0 + a].accepted {
+                                toks.push(s.spec_drafts[a]);
+                                a += 1;
+                            }
+                            toks.push(ver[r0 + a].token);
+                        } else {
+                            while a < k && sampled_ids[r0 + a] == s.spec_drafts[a] {
+                                toks.push(s.spec_drafts[a]);
+                                a += 1;
+                            }
+                            toks.push(sampled_ids[r0 + a]);
                         }
-                        toks.push(sampled_ids[r0 + a]);
                         let accepted = a;
                         self.spec_metrics.rounds += 1;
                         self.spec_metrics.drafted += k as u64;

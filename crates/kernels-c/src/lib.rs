@@ -143,6 +143,8 @@ extern "C" {
         out_acc: *mut f32,
     );
     fn lk_nvfp4_quant_act(src: *const f32, dst_bytes: *mut u8, len: i32);
+    fn lk_nvfp4_quant_act_f16(src_f16: *const u16, dst_bytes: *mut u8, len: i32);
+    fn lk_f32_to_f16_row(src: *const f32, dst_f16: *mut u16, len: i32);
     fn lk_nvfp4_gate_up_rows_q8(
         gate: *const u8,
         up: *const u8,
@@ -896,6 +898,67 @@ pub unsafe fn nvfp4_quant_act(src: *const f32, dst: *mut u8, len: usize) {
     }
 }
 
+/// Quantize `len` FP16 values (`u16` bits, multiple of 64) directly into `(len / 64) * 128`
+/// bytes of pre-packed Q8_0 activation blocks using AVX2+F16C when available.
+///
+/// # Safety
+/// `src_f16` must hold `len` `u16`s, `dst` `(len / 64) * 128` writable bytes, `len % 64 == 0`, AVX2+FMA.
+pub unsafe fn nvfp4_quant_act_f16(src_f16: *const u16, dst: *mut u8, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        lk_nvfp4_quant_act_f16(src_f16, dst, len as i32);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (src_f16, dst, len);
+        unreachable!("x86_64 C kernel called on non-x86_64");
+    }
+}
+
+/// Convert `len` FP32 values to IEEE-754 binary16 bits (clamped to `[-65504, 65504]`).
+///
+/// # Safety
+/// `src` must hold `len` readable `f32`s and `dst_f16` `len` writable `u16`s.
+pub unsafe fn f32_to_f16_row(src: *const f32, dst_f16: *mut u16, len: usize) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if c_kernels_enabled() {
+            lk_f32_to_f16_row(src, dst_f16, len as i32);
+            return;
+        }
+    }
+    let s = std::slice::from_raw_parts(src, len);
+    let d = std::slice::from_raw_parts_mut(dst_f16, len);
+    for (dst, &f) in d.iter_mut().zip(s.iter()) {
+        let clamped = f.clamp(-65504.0, 65504.0);
+        let bits = clamped.to_bits();
+        let sign = ((bits >> 16) & 0x8000) as u16;
+        let mag = bits & 0x7fff_ffff;
+        *dst = if mag > 0x477f_e000 {
+            sign | 0x7bff
+        } else if mag < 0x3880_0000 {
+            let mant = (bits & 0x007f_ffff) | 0x0080_0000;
+            let shift = 113i32 - (mag >> 23) as i32;
+            if shift > 24 {
+                sign
+            } else {
+                let sft = shift as u32;
+                let rounded = mant + (1u32 << (sft - 1)) - 1 + ((mant >> sft) & 1);
+                sign | ((rounded >> sft) as u16)
+            }
+        } else {
+            let h = (mag - 0x3800_0000) >> 13;
+            let rem = (mag - 0x3800_0000) & 0x1fff;
+            let rounded = if rem > 0x1000 || (rem == 0x1000 && (h & 1) != 0) {
+                h + 1
+            } else {
+                h
+            };
+            sign | (rounded as u16)
+        };
+    }
+}
+
 /// Batched Q8_0-activation AVX2 NVFP4 gate+up+SwiGLU (`vpmaddubsw` + `vpmaddwd`).
 /// When `act_q8_out` is non-null and `row_start, row_end, n` are multiples of 64,
 /// also quantizes the computed `[row_start..row_end)` SwiGLU slice while L1-hot.
@@ -1236,6 +1299,197 @@ mod nvfp4_tests {
             assert!(
                 max_diff / max_ref < 5e-3,
                 "PAIR1 ({gu_r},{up_r},{d_r}): max_diff={max_diff:.3e} max_ref={max_ref:.3e}"
+            );
+        }
+    }
+
+    #[test]
+    fn nvfp4_q8_batched_m_ge_5_matches_m1_bit_exact() {
+        if !cpu_supported() {
+            return;
+        }
+        let k = 256usize;
+        let n = 128usize;
+        let row_bytes = (k / 64) * 36;
+        let d_row_bytes = (n / 64) * 36;
+        let mut rng = 0x517c_c1b7_2722_0a95u64;
+        let mut next_u8 = || -> u8 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as u8
+        };
+        let mut make_mat = |rows: usize, rb: usize| {
+            let mut v = vec![0u8; rows * rb];
+            for chunk in v.chunks_mut(36) {
+                for sc in &mut chunk[..4] {
+                    *sc = 0x20 + (next_u8() & 0x1f);
+                }
+                for b in &mut chunk[4..] {
+                    *b = next_u8();
+                }
+            }
+            v
+        };
+        let gate = make_mat(n, row_bytes);
+        let up = make_mat(n, row_bytes);
+        let down = make_mat(k, d_row_bytes);
+        let (s_gate, s_up, s_down, limit) = (0.05f32, 0.04f32, 0.03f32, 10.0f32);
+        let x_q8_stride = (k / 64) * NVFP4_Q8_BLOCK_BYTES;
+        let act_q8_stride = (n / 64) * NVFP4_Q8_BLOCK_BYTES;
+
+        // Exercise mc = 4, 3, 2, 1 in nvfp4_q8_dot_2r_mc and odd row_end tails.
+        for m in [5usize, 7, 9, 13] {
+            let x_mat: Vec<f32> = (0..m * k)
+                .map(|i| ((i as f32) * 0.023 + 0.17).sin() * 1.1)
+                .collect();
+            let weights: Vec<f32> = (0..m).map(|t| 0.25 + 0.07 * t as f32).collect();
+            let tok_idx: Vec<i32> = (0..m as i32).collect();
+
+            let mut x_q8 = vec![0u8; m * x_q8_stride];
+            let mut x_ptrs = Vec::with_capacity(m);
+            for t in 0..m {
+                unsafe {
+                    nvfp4_quant_act(
+                        x_mat.as_ptr().add(t * k),
+                        x_q8.as_mut_ptr().add(t * x_q8_stride),
+                        k,
+                    );
+                }
+                x_ptrs.push(unsafe { x_q8.as_ptr().add(t * x_q8_stride) });
+            }
+
+            // 1) gate+up with fused Q8 re-quantization over even [0..n) rows,
+            //    followed by down over odd [0..k-1) rows (covers 1-row odd tail!).
+            let mut act_batched = vec![0.0f32; m * n];
+            let mut act_q8_batched = vec![0u8; m * act_q8_stride];
+            let mut out_batched = vec![0.0f32; m * k];
+            let mut act_single = vec![0.0f32; m * n];
+            let mut act_q8_single = vec![0u8; m * act_q8_stride];
+            let mut out_single = vec![0.0f32; m * k];
+
+            unsafe {
+                nvfp4_gate_up_rows_q8(
+                    gate.as_ptr(),
+                    up.as_ptr(),
+                    s_gate,
+                    s_up,
+                    limit,
+                    x_ptrs.as_ptr(),
+                    m,
+                    k,
+                    n,
+                    0,
+                    n,
+                    act_batched.as_mut_ptr(),
+                    act_q8_batched.as_mut_ptr(),
+                );
+                nvfp4_down_rows_q8(
+                    down.as_ptr(),
+                    s_down,
+                    weights.as_ptr(),
+                    act_q8_batched.as_ptr(),
+                    m,
+                    n,
+                    k,
+                    0,
+                    k - 1,
+                    tok_idx.as_ptr(),
+                    out_batched.as_mut_ptr(),
+                );
+
+                for (t, &xp) in x_ptrs.iter().enumerate() {
+                    let tp = [xp];
+                    nvfp4_gate_up_rows_q8(
+                        gate.as_ptr(),
+                        up.as_ptr(),
+                        s_gate,
+                        s_up,
+                        limit,
+                        tp.as_ptr(),
+                        1,
+                        k,
+                        n,
+                        0,
+                        n,
+                        act_single.as_mut_ptr().add(t * n),
+                        act_q8_single.as_mut_ptr().add(t * act_q8_stride),
+                    );
+                    nvfp4_down_rows_q8(
+                        down.as_ptr(),
+                        s_down,
+                        &weights[t],
+                        act_q8_single.as_ptr().add(t * act_q8_stride),
+                        1,
+                        n,
+                        k,
+                        0,
+                        k - 1,
+                        &tok_idx[t],
+                        out_single.as_mut_ptr(),
+                    );
+                }
+            }
+
+            assert_eq!(
+                act_batched, act_single,
+                "m={m}: fused gate_up act_out mismatch vs m=1"
+            );
+            assert_eq!(
+                act_q8_batched, act_q8_single,
+                "m={m}: fused gate_up act_q8_out mismatch vs m=1"
+            );
+            let max_down_diff = out_batched
+                .iter()
+                .zip(&out_single)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_down_diff < 1e-6,
+                "m={m}: batched down mismatch vs m=1: max_diff={max_down_diff}"
+            );
+
+            // 2) gate+up with act_q8_out = NULL over odd [0..n-1) rows.
+            let mut act_null_batched = vec![0.0f32; m * n];
+            let mut act_null_single = vec![0.0f32; m * n];
+            unsafe {
+                nvfp4_gate_up_rows_q8(
+                    gate.as_ptr(),
+                    up.as_ptr(),
+                    s_gate,
+                    s_up,
+                    limit,
+                    x_ptrs.as_ptr(),
+                    m,
+                    k,
+                    n,
+                    0,
+                    n - 1,
+                    act_null_batched.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                );
+                for (t, &xp) in x_ptrs.iter().enumerate() {
+                    let tp = [xp];
+                    nvfp4_gate_up_rows_q8(
+                        gate.as_ptr(),
+                        up.as_ptr(),
+                        s_gate,
+                        s_up,
+                        limit,
+                        tp.as_ptr(),
+                        1,
+                        k,
+                        n,
+                        0,
+                        n - 1,
+                        act_null_single.as_mut_ptr().add(t * n),
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+            assert_eq!(
+                act_null_batched, act_null_single,
+                "m={m}: null-q8 odd gate_up mismatch vs m=1"
             );
         }
     }

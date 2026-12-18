@@ -613,6 +613,23 @@ fn pack_config_hy4(p: &Pack) -> Result<EngineConfig> {
         engram,
         dense_layers: n_dense,
         dfly2,
+        mrope_sections: p
+            .meta
+            .get("rope")
+            .and_then(|r| r.get("mrope_section"))
+            .and_then(|v| v.as_array())
+            .and_then(|a| {
+                if a.len() >= 3 {
+                    Some([
+                        a[0].as_u64()? as usize,
+                        a[1].as_u64()? as usize,
+                        a[2].as_u64()? as usize,
+                    ])
+                } else {
+                    None
+                }
+            })
+            .unwrap_or([0, 0, 0]),
     };
     let max_heads = head_counts.iter().copied().max().unwrap_or(1);
     let model = ModelConfig {

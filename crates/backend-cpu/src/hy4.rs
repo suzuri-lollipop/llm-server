@@ -95,6 +95,15 @@ pub(crate) fn mla_attention(
                 crate::roundtrip_f16_slice(&mut dst[kv_lora..]);
             }
         }
+    } else if kv_dt == engine_core::KvDtype::Fp8 && kv_lora.is_multiple_of(16) {
+        for &slot in ctx.slot_mapping {
+            if slot >= 0 {
+                let r = layer.row(slot as usize);
+                let dst = &mut layer.k[r];
+                crate::roundtrip_e4m3_slice(&mut dst[..kv_lora]);
+                crate::roundtrip_f16_slice(&mut dst[kv_lora..]);
+            }
+        }
     } else if kv_dt == engine_core::KvDtype::F16 {
         for &slot in ctx.slot_mapping {
             if slot >= 0 {

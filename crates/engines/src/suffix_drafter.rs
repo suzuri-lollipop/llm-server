@@ -18,6 +18,8 @@ use std::collections::HashMap;
 const MAX_BUCKET_POS: usize = 32;
 /// Maximum backward match verification depth.
 const MAX_MATCH_DEPTH: usize = 32;
+/// High bit marking synthetic multimodal placeholder tokens (never drafted or indexed).
+const SYNTHETIC_TOKEN_BIT: u32 = 0x8000_0000;
 
 #[inline]
 fn hash_trigram(a: u32, b: u32, c: u32) -> u64 {
@@ -56,7 +58,12 @@ impl SuffixDrafter {
         let idx = self.tokens.len();
         self.tokens.push(tok);
         if idx >= 2 {
-            let h = hash_trigram(self.tokens[idx - 2], self.tokens[idx - 1], tok);
+            let a = self.tokens[idx - 2];
+            let b = self.tokens[idx - 1];
+            if ((a | b | tok) & SYNTHETIC_TOKEN_BIT) != 0 {
+                return;
+            }
+            let h = hash_trigram(a, b, tok);
             let entry = self.index.entry(h).or_default();
             if entry.len() >= MAX_BUCKET_POS {
                 entry.remove(0);
@@ -122,6 +129,9 @@ impl SuffixDrafter {
         let a = tok_at(full_len - 3);
         let b = tok_at(full_len - 2);
         let c = tok_at(full_len - 1);
+        if ((a | b | c) & SYNTHETIC_TOKEN_BIT) != 0 {
+            return None;
+        }
         let h = hash_trigram(a, b, c);
         let candidates = self.index.get(&h)?;
 
@@ -156,7 +166,11 @@ impl SuffixDrafter {
         }
         let pos = best_pos?;
         let avail = base_len - (pos + 1);
-        let take = avail.min(max_drafts);
+        let mut take = avail.min(max_drafts);
+        let slice = &self.tokens[pos + 1..pos + 1 + take];
+        if let Some(first_syn) = slice.iter().position(|&t| (t & SYNTHETIC_TOKEN_BIT) != 0) {
+            take = first_syn;
+        }
         if take == 0 {
             return None;
         }

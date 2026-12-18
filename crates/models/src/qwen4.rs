@@ -984,6 +984,10 @@ impl CausalLM for Qwen4ForCausalLM {
             seq_ids: &seq_ids,
             history: &[],
             logit_rows: None,
+            vision_embeds: &[],
+            mrope_positions: None,
+            seq_mrope: None,
+            mrope_sections: [0, 0, 0],
         };
         let res_hc = self.mtp_step(be, tokens_eff, &h0_eff, &positions0, &ctx0, p)?;
         if max_k == 0 || seed_token.is_none() {
@@ -1019,6 +1023,10 @@ impl CausalLM for Qwen4ForCausalLM {
                 seq_ids: &seq_ids,
                 history: &[],
                 logit_rows: None,
+                vision_embeds: &[],
+                mrope_positions: None,
+                seq_mrope: None,
+                mrope_sections: [0, 0, 0],
             };
             h_cur = self.mtp_step(
                 be,

@@ -22,8 +22,9 @@ pub mod tensor;
 pub mod weights;
 
 pub use backend::{
-    dfly_mla_block_generic, mla_block_generic, AttentionMetadata, ComputeBackend, Dsv41CandBlocks,
-    Dsv41Selection, ForwardContext, KernelDispatchProfile, MatmulKernel, SparseSelectionDevice,
+    dfly_mla_block_generic, mla_block_generic, mrope_axis, AttentionMetadata, BatchVisionSlice,
+    ComputeBackend, Dsv41CandBlocks, Dsv41Selection, ForwardContext, KernelDispatchProfile,
+    MatmulKernel, SeqMropeEntry, SparseSelectionDevice, SpecVerifyRowOut, SpecVerifyRowSpec,
 };
 pub use config::{
     DeepSeek41Config, Dfly2Config, DsparkConfig, EngineConfig, EngramConfig, Hy4Config, KvDtype,
@@ -32,11 +33,11 @@ pub use config::{
 };
 pub use error::EngineError;
 pub use model::{
-    CausalLM, DraftEarlyStop, DraftProposal, SupportsMTP, SupportsMoE, SupportsRecurrentState,
-    SupportsVision, VerifyForwardOutput,
+    CausalLM, DraftEarlyStop, DraftProposal, DraftSparseDist, SupportsMTP, SupportsMoE,
+    SupportsRecurrentState, SupportsVision, VerifyForwardOutput, MAX_DRAFT_SUPP,
 };
 pub use registry::{ModelFactory, ModelRegistry};
-pub use sequence::{SequenceRequest, SequenceStatus, StopReason};
+pub use sequence::{ImageEmbeddingSpan, SequenceRequest, SequenceStatus, StopReason};
 pub use tensor::{TensorHandle, TensorId};
 pub use weights::WeightData;
 

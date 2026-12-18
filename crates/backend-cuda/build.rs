@@ -97,6 +97,8 @@ fn main() {
     let mut cmd = Command::new(&nvcc);
     cmd.arg("-O3")
         .arg("-std=c++17")
+        .arg("--threads")
+        .arg("0")
         .arg("--compiler-options")
         .arg("-fPIC")
         .arg("-c")

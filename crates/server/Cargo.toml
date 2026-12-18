@@ -30,6 +30,8 @@ clap.workspace = true
 anyhow.workspace = true
 futures.workspace = true
 bytes.workspace = true
+base64.workspace = true
+ureq.workspace = true
 
 [[bin]]
 name = "llm-server"
