@@ -251,6 +251,9 @@ impl DsparkRingCuda {
     }
 }
 
+/// Per-stage DSpark snapshot entry: `(stage_prefix, saved_rows, head_dim, fp16_buf, pos_buf)`.
+pub(crate) type DsparkSnapshotLayer = (String, usize, usize, DeviceBuffer, DeviceBuffer);
+
 /// Tail-window snapshot of all SWA ring layers (and optional DSpark KV rings)
 /// for one cached prompt prefix.
 pub(crate) struct SwaSnapshot {
@@ -259,8 +262,8 @@ pub(crate) struct SwaSnapshot {
     /// Per SWA layer: `(layer_prefix, saved_rows, row_bytes, DeviceBuffer)` storing
     /// the tail `[prefix_tokens - saved_rows .. prefix_tokens)` rows in logical order.
     pub(crate) layers: Vec<(String, usize, usize, DeviceBuffer)>,
-    /// Per DSpark stage ring: `(stage_prefix, saved_rows, head_dim, fp16_buf, pos_buf)`.
-    pub(crate) dspark_layers: Vec<(String, usize, usize, DeviceBuffer, DeviceBuffer)>,
+    /// Per DSpark stage ring snapshots.
+    pub(crate) dspark_layers: Vec<DsparkSnapshotLayer>,
 }
 
 /// Per-sequence 16-row FP32 staging ring for DeepSeek-V4.1 `ratio == 2` pending even tokens.
