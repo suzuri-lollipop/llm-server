@@ -216,6 +216,12 @@ pub struct StepTicket {
     forward: Option<ForwardResult>,
 }
 
+impl StepTicket {
+    pub fn scheduled(&self) -> &[scheduler::ScheduledSequence] {
+        &self.out.scheduled
+    }
+}
+
 impl HighThroughputEngine {
     /// Build the engine and allocate the paged KV cache on the backend.
     pub fn new(

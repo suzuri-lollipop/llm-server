@@ -7888,6 +7888,32 @@ extern "C" int lk_cuda_peer_free(int device, size_t * free_bytes, size_t * total
     if (e != cudaSuccess) cudaGetLastError();
     return e == cudaSuccess ? 0 : 1;
 }
+extern "C" int lk_cuda_device_info(int device, char * name, int name_len, char * uuid, int uuid_len) {
+    cudaDeviceProp prop;
+    cudaError_t e = cudaGetDeviceProperties(&prop, device);
+    if (e != cudaSuccess) {
+        cudaGetLastError();
+        return 1;
+    }
+    if (name && name_len > 0) {
+        strncpy(name, prop.name, static_cast<size_t>(name_len - 1));
+        name[name_len - 1] = 0;
+    }
+    if (uuid && uuid_len > 0) {
+        const unsigned char * u = reinterpret_cast<const unsigned char *>(prop.uuid.bytes);
+        snprintf(
+            uuid,
+            static_cast<size_t>(uuid_len),
+            "GPU-%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+            u[0], u[1], u[2], u[3],
+            u[4], u[5],
+            u[6], u[7],
+            u[8], u[9],
+            u[10], u[11], u[12], u[13], u[14], u[15]
+        );
+    }
+    return 0;
+}
 // Copy host -> a peer device buffer (staged through the work device's stream).
 extern "C" int lk_cuda_memcpy_to_peer(void * dst, const void * src, size_t bytes) {
     return cudaMemcpy(dst, src, bytes, cudaMemcpyDefault) == cudaSuccess ? 0 : 1;

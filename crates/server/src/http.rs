@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use crate::engine_thread::{EngineHandle, GenerationRequest, StreamEvent};
 use crate::output_parser::{extract_tool_schemas, OutputEvent, OutputParser, ParsedToolCall};
+use crate::telemetry::{MemReporter, ServerTelemetry};
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{header, StatusCode};
@@ -34,18 +35,26 @@ pub struct AppState {
     pub model_id: String,
     pub next_id: AtomicU64,
     pub vision: Option<Arc<basalt::Hy4VisionEncoder>>,
+    pub telemetry: Arc<ServerTelemetry>,
+    pub mem_reporter: Arc<MemReporter>,
 }
 
-pub fn serve(state: Arc<AppState>, host: &str, port: u16) -> anyhow::Result<()> {
-    let app = Router::new()
+pub fn build_router(state: Arc<AppState>) -> Router {
+    Router::new()
         .route("/health", get(health))
         .route("/v1/models", get(list_models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
         .route("/v1/messages", post(anthropic_messages))
         .route("/metrics", get(metrics))
+        .route("/slots", get(slots))
+        .route("/v1/meminfo", get(meminfo))
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
-        .with_state(state.clone());
+        .with_state(state)
+}
+
+pub fn serve(state: Arc<AppState>, host: &str, port: u16) -> anyhow::Result<()> {
+    let app = build_router(state);
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -69,18 +78,15 @@ async fn health(State(s): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn metrics(State(s): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    let m = &s.engine.config.scheduler;
-    Json(serde_json::json!({
-        "max_num_batched_tokens": m.max_num_batched_tokens,
-        "max_prefill_tokens": m.max_prefill_tokens,
-        "per_request_chunk_cap": m.per_request_chunk_cap,
-        "decode_prefill_tokens": m.decode_prefill_tokens,
-        "decode_prefill_interval": m.decode_prefill_interval,
-        "block_size": m.block_size,
-        "num_kv_blocks": m.num_kv_blocks,
-        "model": s.model_id,
-        "vision": s.vision.is_some(),
-    }))
+    Json(s.telemetry.metrics_json(s.vision.is_some()))
+}
+
+async fn slots(State(s): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(s.telemetry.slots_json())
+}
+
+async fn meminfo(State(s): State<Arc<AppState>>) -> Json<serde_json::Value> {
+    Json(s.mem_reporter.meminfo_json())
 }
 
 #[allow(dead_code)]
@@ -2137,5 +2143,137 @@ mod tests {
                 .0,
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[test]
+    fn http_metrics_slots_meminfo_integration() {
+        let model_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../models/stories260K-f32.gguf");
+        if !model_path.exists() {
+            return;
+        }
+        models::install_global();
+        let cpu = Arc::new(backend_cpu::CpuBackend::default());
+        let backend: Arc<dyn engine_core::ComputeBackend> = cpu.clone();
+        let loader = gguf::GgufLoader::new(&model_path);
+        let info = loader.inspect().expect("inspect gguf");
+        let mut config = info.config.clone();
+        config.scheduler.num_kv_blocks = 32;
+        config.scheduler.context_len = 256;
+        let model = engine_core::registry::build_global(&config, "").expect("build model");
+        loader.load(&info, backend.as_ref()).expect("load weights");
+        let tokenizer = Arc::new(
+            llm_tokenizer::Tokenizer::from_gguf(&info.tokenizer, model_path.to_str().unwrap())
+                .expect("tokenizer"),
+        );
+        let mut engine =
+            engines::HighThroughputEngine::new(config.clone(), model, backend).expect("engine");
+        engine.scheduler_mut().eos_token_id = tokenizer.eos_token_id;
+        let telemetry = Arc::new(ServerTelemetry::new(
+            model_path.display().to_string(),
+            engine.config().scheduler.clone(),
+            engine.config().kv_cache_dtype.clone(),
+            engine.spec_k(),
+            Some(2),
+        ));
+        let mem_reporter = Arc::new(MemReporter::new(
+            model_path.display().to_string(),
+            crate::telemetry::MemStartupFacts::default(),
+            Some(cpu),
+            #[cfg(feature = "cuda")]
+            None,
+        ));
+        let handle =
+            EngineHandle::spawn(engine, Arc::clone(&tokenizer), None, Arc::clone(&telemetry))
+                .expect("spawn engine");
+        let state = Arc::new(AppState {
+            engine: handle,
+            tokenizer,
+            model_id: model_path.display().to_string(),
+            next_id: AtomicU64::new(1),
+            vision: None,
+            telemetry: Arc::clone(&telemetry),
+            mem_reporter,
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        let addr = rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let addr = listener.local_addr().expect("local addr");
+            let app = build_router(Arc::clone(&state));
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            addr
+        });
+        let base = format!("http://{addr}");
+
+        // Keep runtime driving the axum server on a helper thread while ureq calls it.
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let srv_thread = std::thread::spawn(move || {
+            let _ = rt.block_on(done_rx);
+        });
+
+        let get_json = |url: &str| -> serde_json::Value {
+            let body = ureq::get(url)
+                .call()
+                .unwrap_or_else(|e| panic!("GET {url} failed: {e}"))
+                .into_string()
+                .expect("read body");
+            serde_json::from_str(&body).expect("parse json")
+        };
+
+        // 1) Idle checks
+        let idle_m = get_json(&format!("{base}/metrics"));
+        assert_eq!(idle_m["live"]["state"], "idle");
+        assert_eq!(idle_m["live"]["slots"]["total"], 2);
+        assert!(idle_m["max_num_batched_tokens"].is_u64());
+
+        let idle_slots = get_json(&format!("{base}/slots"));
+        assert_eq!(idle_slots.as_array().unwrap().len(), 2);
+
+        let mi = get_json(&format!("{base}/v1/meminfo"));
+        assert_eq!(mi["tp_size"], 0);
+        let hr = &mi["host_ram"];
+        assert!(hr["parts"]["weights"].as_u64().unwrap() > 0);
+        assert!(hr["parts"]["kv"].as_u64().unwrap() > 0);
+
+        // 2) Run a real generation request
+        let req_body = serde_json::to_string(&serde_json::json!({
+            "prompt": "Once upon a time in a land far away",
+            "max_tokens": 12,
+            "temperature": 0.0
+        }))
+        .unwrap();
+        let comp_str = ureq::post(&format!("{base}/v1/completions"))
+            .set("Content-Type", "application/json")
+            .send_string(&req_body)
+            .expect("POST /v1/completions")
+            .into_string()
+            .expect("read comp body");
+        let comp: serde_json::Value = serde_json::from_str(&comp_str).expect("parse comp json");
+        assert!(comp["usage"]["completion_tokens"].as_u64().unwrap() >= 1);
+
+        // Trigger a 1 Hz sample and verify history + requests populated
+        telemetry.tick_1hz(std::time::Instant::now());
+        let after_m = get_json(&format!("{base}/metrics"));
+        assert_eq!(after_m["requests"].as_array().unwrap().len(), 1);
+        assert!(after_m["requests"][0]["prompt_tokens"].as_u64().unwrap() > 0);
+        assert_eq!(after_m["history"]["tok_s"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            after_m["history"]["prefill_tok_s"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let _ = done_tx.send(());
+        let _ = srv_thread.join();
     }
 }

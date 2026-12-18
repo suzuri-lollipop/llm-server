@@ -838,6 +838,14 @@ impl ExpertTier {
         self.lru.lock().map(|v| v.len()).unwrap_or(0)
     }
 
+    pub fn local_slots(&self) -> usize {
+        self.local_slots
+    }
+
+    pub fn peer_info(&self) -> Option<(i32, usize)> {
+        self.peer.as_ref().map(|p| (p.device, p.slots))
+    }
+
     /// Protect a slot from eviction until the layer's kernels are queued.
     pub fn pin(&self, slot: usize) {
         let mut p = self.pinned.lock().expect("pin");

@@ -119,6 +119,15 @@ impl Default for CpuBackendOptions {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CpuMemoryBreakdown {
+    pub weights_bytes: u64,
+    pub moe_bytes: u64,
+    pub engram_bytes: u64,
+    pub drafter_bytes: u64,
+    pub kv_bytes: u64,
+}
+
 pub struct CpuBackend {
     weights: RwLock<HashMap<String, Arc<Weight>>>,
     kv: RwLock<HashMap<String, Arc<RwLock<KvLayer>>>>,
@@ -364,6 +373,69 @@ impl CpuBackend {
             .get(prefix)
             .cloned()
             .ok_or_else(|| EngineError::MissingWeight(prefix.to_string()))
+    }
+
+    pub fn memory_breakdown(&self) -> CpuMemoryBreakdown {
+        let mut out = CpuMemoryBreakdown::default();
+        if let Ok(weights) = self.weights.read() {
+            for (name, w) in weights.iter() {
+                let bytes = w.nbytes() as u64;
+                if name == "per_layer_token_embd" || name.ends_with("ple_table") {
+                    out.engram_bytes += bytes;
+                } else if name.starts_with("dspark.")
+                    || name.starts_with("dfly.")
+                    || name.starts_with("mtp.")
+                {
+                    out.drafter_bytes += bytes;
+                } else if name.contains(".experts.") || name.contains(".mlp.experts.") {
+                    out.moe_bytes += bytes;
+                } else {
+                    out.weights_bytes += bytes;
+                }
+            }
+        }
+        if let Ok(kv) = self.kv.read() {
+            for (name, layer) in kv.iter() {
+                if let Ok(l) = layer.read() {
+                    let bytes = ((l.k.len() + l.v.len()) as u64) * 4;
+                    if name.starts_with("mtp.") {
+                        out.drafter_bytes += bytes;
+                    } else {
+                        out.kv_bytes += bytes;
+                    }
+                }
+            }
+        }
+        if let Ok(qsa) = self.qsa_raw.lock() {
+            for q in qsa.values() {
+                out.kv_bytes += ((q.raw_k.len() + q.raw_pos.len()) as u64) * 4;
+            }
+        }
+        if let Ok(rec) = self.recurrent.lock() {
+            for r in rec.values() {
+                let floats: usize = r.conv.values().map(Vec::len).sum::<usize>()
+                    + r.state.values().map(Vec::len).sum::<usize>()
+                    + r.snap_conv.values().map(Vec::len).sum::<usize>()
+                    + r.snap_state.values().map(Vec::len).sum::<usize>()
+                    + r.verify_conv
+                        .values()
+                        .map(|(x, _, _)| x.len())
+                        .sum::<usize>()
+                    + r.verify_gdn
+                        .values()
+                        .map(|g| g.k.len() + g.v.len() + g.g.len() + g.beta.len())
+                        .sum::<usize>();
+                out.kv_bytes += (floats as u64) * 4;
+            }
+        }
+        if let Ok(rings) = self.dspark_rings.lock() {
+            for ring in rings.values() {
+                for (data, slot_pos) in ring.seqs.values() {
+                    out.drafter_bytes += ((data.len() + slot_pos.len()) as u64) * 4;
+                }
+            }
+        }
+        out
     }
 
     pub(crate) fn effective_kv_dtype(&self) -> engine_core::KvDtype {

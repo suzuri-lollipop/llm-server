@@ -11,6 +11,13 @@ mod inner {
             name: *mut c_char,
             name_len: i32,
         ) -> i32;
+        pub fn lk_cuda_device_info(
+            device: i32,
+            name: *mut c_char,
+            name_len: i32,
+            uuid: *mut c_char,
+            uuid_len: i32,
+        ) -> i32;
         pub fn lk_cuda_get_device() -> i32;
         pub fn lk_cuda_set_device(device: i32) -> i32;
         pub fn lk_cuda_memory(device: i32, free: *mut usize, total: *mut usize) -> i32;
@@ -2201,6 +2208,15 @@ mod inner {
     use std::ffi::{c_char, c_void};
     pub unsafe fn lk_cuda_init(_: i32, _: *mut i32, _: *mut i32, _: *mut c_char, _: i32) -> i32 {
         -1
+    }
+    pub unsafe fn lk_cuda_device_info(
+        _: i32,
+        _: *mut c_char,
+        _: i32,
+        _: *mut c_char,
+        _: i32,
+    ) -> i32 {
+        1
     }
     pub unsafe fn lk_cuda_get_device() -> i32 {
         0

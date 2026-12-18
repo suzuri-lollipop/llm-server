@@ -193,6 +193,7 @@ int lk_q8_screen2_sample(const float * x, const uint8_t * w_q8, const uint32_t *
 #endif
 
 int lk_cuda_init(int device, int * cc_major, int * cc_minor, char * name, int name_len);
+int lk_cuda_device_info(int device, char * name, int name_len, char * uuid, int uuid_len);
 int lk_cuda_memory(int device, size_t * free_bytes, size_t * total_bytes);
 void * lk_cuda_malloc(size_t bytes);
 void lk_cuda_free(void * p);

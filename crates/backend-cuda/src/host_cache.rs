@@ -416,6 +416,19 @@ impl HostExpertCache {
         self.buffer.len
     }
 
+    pub fn allocated_bytes(&self) -> usize {
+        self.buffer.len + self.static_arena.get().map_or(0, |a| a.buffer.len)
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        self.static_arena.get().map_or(0, |a| a.buffer.len)
+            + self
+                .slot_len
+                .lock()
+                .map(|v| v.iter().copied().sum::<usize>())
+                .unwrap_or(0)
+    }
+
     /// Lock-free permanent lookup in the immutable `warm_exclusive_tight` arena.
     /// Returned pointer stays valid for the entire lifetime of `HostExpertCache`
     /// (safe for async `FillWorker` background H2D transfers after `unpin_all`).

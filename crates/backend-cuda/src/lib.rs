@@ -419,6 +419,41 @@ struct DflyGraphSlot {
     sparse_layers: Vec<Option<Arc<CudaSparseSel>>>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct GpuRankMemInfo {
+    pub device: i32,
+    pub name: String,
+    pub uuid: Option<String>,
+    pub device_total_bytes: u64,
+    pub live_bytes: Option<u64>,
+    pub weights_bytes: u64,
+    pub kv_bytes: u64,
+    pub swa_bytes: u64,
+    pub drafter_bytes: u64,
+    pub moe_bytes: u64,
+    pub mamba_bytes: u64,
+    pub nonpool_overhead_bytes: u64,
+    pub residual_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CudaMemorySnapshot {
+    pub gpus: Vec<GpuRankMemInfo>,
+    pub host_weights_bytes: u64,
+    pub host_engram_bytes: u64,
+    pub host_moe_allocated_bytes: u64,
+    pub host_moe_resident_bytes: u64,
+    pub vram_experts: usize,
+    pub ram_experts: usize,
+    pub tier_hits: u64,
+    pub tier_misses: u64,
+    pub ram_hits: u64,
+    pub ram_misses: u64,
+    pub ssd_reads: u64,
+}
+
+type VramProbeCache = HashMap<i32, (std::time::Instant, usize, usize)>;
+
 pub struct CudaBackend {
     options: CudaOptions,
     expert_tier: Mutex<Option<Arc<ExpertTier>>>,
@@ -521,6 +556,7 @@ pub struct CudaBackend {
     gpu_moe_dispatch: bool,
     q8_tc_min_m: usize,
     device_name: String,
+    vram_probe_cache: Mutex<VramProbeCache>,
 }
 
 struct LayerGpuMoeTable {
@@ -674,6 +710,7 @@ impl CudaBackend {
                 .map(|v| v.clamp(2, 64))
                 .unwrap_or(7),
             device_name: format!("{device_name} (sm_{maj}{min})"),
+            vram_probe_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -702,6 +739,396 @@ impl CudaBackend {
             "meminfo",
         )?;
         Ok((f, t))
+    }
+
+    fn probe_device_info(device: i32) -> (Option<String>, Option<String>) {
+        let mut name_buf = [0u8; 256];
+        let mut uuid_buf = [0u8; 64];
+        let rc = unsafe {
+            ffi::lk_cuda_device_info(
+                device,
+                name_buf.as_mut_ptr() as *mut std::ffi::c_char,
+                name_buf.len() as i32,
+                uuid_buf.as_mut_ptr() as *mut std::ffi::c_char,
+                uuid_buf.len() as i32,
+            )
+        };
+        if rc != 0 {
+            return (None, None);
+        }
+        let name_end = name_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(name_buf.len());
+        let uuid_end = uuid_buf
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(uuid_buf.len());
+        let name = String::from_utf8_lossy(&name_buf[..name_end])
+            .trim()
+            .to_string();
+        let uuid = String::from_utf8_lossy(&uuid_buf[..uuid_end])
+            .trim()
+            .to_string();
+        (
+            if name.is_empty() { None } else { Some(name) },
+            if uuid.is_empty() { None } else { Some(uuid) },
+        )
+    }
+
+    fn probe_device_vram_cached(&self, device: i32) -> Option<(usize, usize)> {
+        let capturing = memory::IS_CAPTURING.load(std::sync::atomic::Ordering::Acquire) > 0;
+        let now = std::time::Instant::now();
+        let ttl = std::time::Duration::from_millis(1500);
+        let prev = if let Ok(guard) = self.vram_probe_cache.lock() {
+            if let Some(&(ts, free, total)) = guard.get(&device) {
+                if capturing || now.duration_since(ts) < ttl {
+                    return Some((free, total));
+                }
+                Some((free, total))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if capturing {
+            return prev;
+        }
+        let (mut free, mut total) = (0usize, 0usize);
+        let rc = unsafe { ffi::lk_cuda_peer_free(device, &mut free, &mut total) };
+        if rc == 0 {
+            if let Ok(mut guard) = self.vram_probe_cache.lock() {
+                guard.insert(device, (now, free, total));
+            }
+            Some((free, total))
+        } else {
+            prev
+        }
+    }
+
+    pub fn memory_snapshot(&self) -> CudaMemorySnapshot {
+        let mut seen_dev: HashSet<(usize, usize)> = HashSet::new();
+        let mut record_dev = |buf: &DeviceBuffer| -> u64 {
+            if buf.ptr.is_null() || buf.len == 0 {
+                return 0;
+            }
+            if seen_dev.insert((buf.ptr as usize, buf.len)) {
+                (buf.len as u64) * 4
+            } else {
+                0
+            }
+        };
+
+        let mut weights_bytes = 0u64;
+        let mut kv_bytes = 0u64;
+        let mut swa_bytes = 0u64;
+        let mut drafter_bytes = 0u64;
+        let mut moe_bytes = 0u64;
+        let mut mamba_bytes = 0u64;
+        let mut nonpool_overhead_bytes = 0u64;
+        let mut host_weights_bytes = 0u64;
+        let mut host_engram_bytes = 0u64;
+
+        if let Ok(weights) = self.weights.read() {
+            for (name, w) in weights.iter() {
+                match &**w {
+                    CudaWeight::HostF32 { data, .. } => {
+                        if name.contains(".experts.") || name.contains(".mlp.experts.") {
+                            continue;
+                        }
+                        let bytes = (data.len() as u64) * 4;
+                        if name == "per_layer_token_embd" || name.ends_with("ple_table") {
+                            host_engram_bytes += bytes;
+                        } else {
+                            host_weights_bytes += bytes;
+                        }
+                    }
+                    CudaWeight::HostPacked { data, .. } => {
+                        if name.contains(".experts.") || name.contains(".mlp.experts.") {
+                            continue;
+                        }
+                        let bytes = data.len() as u64;
+                        if name == "per_layer_token_embd" || name.ends_with("ple_table") {
+                            host_engram_bytes += bytes;
+                        } else {
+                            host_weights_bytes += bytes;
+                        }
+                    }
+                    CudaWeight::F32 { data, .. }
+                    | CudaWeight::PackedQ8R { data, .. }
+                    | CudaWeight::Bf16 { data, .. } => {
+                        let bytes = record_dev(data);
+                        if name.starts_with("dspark.")
+                            || name.starts_with("dfly.")
+                            || name.starts_with("mtp.")
+                        {
+                            drafter_bytes += bytes;
+                        } else if name.contains(".experts.") || name.contains(".mlp.experts.") {
+                            moe_bytes += bytes;
+                        } else {
+                            weights_bytes += bytes;
+                        }
+                    }
+                    CudaWeight::Packed { data, .. } => {
+                        let bytes = record_dev(data);
+                        if name.starts_with("dspark.")
+                            || name.starts_with("dfly.")
+                            || name.starts_with("mtp.")
+                        {
+                            drafter_bytes += bytes;
+                        } else if name.contains(".experts.") || name.contains(".mlp.experts.") {
+                            moe_bytes += bytes;
+                        } else {
+                            weights_bytes += bytes;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(kv) = self.kv.read() {
+            for (name, layer) in kv.iter() {
+                let is_mtp = name.starts_with("mtp.");
+                if let Some(ref ring) = layer.ring {
+                    if let Ok(r) = ring.lock() {
+                        let bytes = record_dev(&r.buf);
+                        if is_mtp {
+                            drafter_bytes += bytes;
+                        } else {
+                            swa_bytes += bytes;
+                        }
+                    }
+                } else {
+                    let mut bytes = record_dev(&layer.k);
+                    if let Ok(v) = layer.v.lock() {
+                        if let Some(ref vb) = *v {
+                            bytes += record_dev(vb);
+                        }
+                    }
+                    if is_mtp {
+                        drafter_bytes += bytes;
+                    } else {
+                        kv_bytes += bytes;
+                    }
+                }
+            }
+        }
+
+        if let Ok(snaps) = self.swa_snapshots.lock() {
+            for snap in snaps.iter() {
+                for (_, _, _, buf) in &snap.layers {
+                    swa_bytes += record_dev(buf);
+                }
+                for (_, _, _, fp16_buf, pos_buf) in &snap.dspark_layers {
+                    drafter_bytes += record_dev(fp16_buf) + record_dev(pos_buf);
+                }
+            }
+        }
+
+        if let Ok(pools) = self.hy4_idx_pools.read() {
+            for pool in pools.values() {
+                kv_bytes += record_dev(&pool.pool_f16);
+                if let Ok(st) = pool.stage.lock() {
+                    kv_bytes += record_dev(&st.buf);
+                }
+            }
+        }
+
+        if let Ok(pools) = self.qsa_pools.read() {
+            for pool in pools.values() {
+                kv_bytes += record_dev(&pool.pooled);
+                if let Ok(st) = pool.stage.lock() {
+                    kv_bytes += record_dev(&st.raw_k) + record_dev(&st.raw_pos);
+                }
+            }
+        }
+
+        if let Ok(pend) = self.dsv41_pending.read() {
+            for p in pend.values() {
+                if let Ok(st) = p.stage.lock() {
+                    kv_bytes += record_dev(&st.buf);
+                }
+            }
+        }
+
+        if let Ok(rings) = self.dspark_rings.read() {
+            for ring in rings.values() {
+                if let Ok(r) = ring.lock() {
+                    drafter_bytes += record_dev(&r.buf) + record_dev(&r.slot_pos);
+                }
+            }
+        }
+
+        if let Ok(screens) = self.q8_screens.lock() {
+            for scr in screens.values().flatten() {
+                drafter_bytes += record_dev(&scr.codes) + record_dev(&scr.scales);
+            }
+        }
+
+        if let Ok(recs) = self.recurrent.lock() {
+            for rec in recs.values() {
+                for buf in [&rec.conv, &rec.state, &rec.snap_conv, &rec.snap_state]
+                    .into_iter()
+                    .flatten()
+                {
+                    mamba_bytes += record_dev(buf);
+                }
+            }
+        }
+
+        let mut vram_experts = 0usize;
+        let mut tier_hits = 0u64;
+        let mut tier_misses = 0u64;
+        let mut peer_spec: Option<(i32, usize, usize)> = None;
+
+        if let Ok(tier_guard) = self.expert_tier.lock() {
+            if let Some(ref tier) = *tier_guard {
+                moe_bytes += (tier.local_slots() as u64) * (tier.slot_bytes as u64);
+                vram_experts = tier.resident.lock().map(|m| m.len()).unwrap_or(0);
+                tier_hits = tier.hits.load(std::sync::atomic::Ordering::Relaxed);
+                tier_misses = tier.misses.load(std::sync::atomic::Ordering::Relaxed);
+                peer_spec = tier
+                    .peer_info()
+                    .map(|(dev, slots)| (dev, slots, tier.slot_bytes));
+            }
+        }
+
+        if let Ok(ps_guard) = self.peer_scratch.lock() {
+            if let Some(ref ps) = *ps_guard {
+                moe_bytes += record_dev(&ps.buf);
+            }
+        }
+
+        if let Ok(et) = self.expert_tables.lock() {
+            for t in et.values() {
+                moe_bytes += record_dev(&t.gate) + record_dev(&t.up) + record_dev(&t.down);
+            }
+        }
+
+        if let Ok(gmt) = self.gpu_moe_tables.lock() {
+            for t in gmt.values() {
+                moe_bytes += record_dev(&t.blobs) + record_dev(&t.scales);
+            }
+        }
+
+        if let Ok(arena) = self.weight_arena.lock() {
+            for (_, used, cap) in &arena.chunks {
+                nonpool_overhead_bytes += cap.saturating_sub(*used) as u64;
+            }
+        }
+
+        if let Ok(qs) = self.qsa_scratch.lock() {
+            for buf in [&qs.scores, &qs.sel_slots, &qs.n_sel, &qs.split_k]
+                .into_iter()
+                .flatten()
+            {
+                nonpool_overhead_bytes += record_dev(buf);
+            }
+        }
+
+        if let Ok(dgi) = self.dfly_graph_inputs.lock() {
+            for slot in dgi.values() {
+                nonpool_overhead_bytes += record_dev(&slot.hidden_buf);
+                for sel in slot.sparse_layers.iter().flatten() {
+                    nonpool_overhead_bytes += record_dev(&sel.d_sel) + record_dev(&sel.d_nsel);
+                }
+            }
+        }
+
+        if let Ok(ones) = self.ones.lock() {
+            if let Some((_, ref buf)) = *ones {
+                nonpool_overhead_bytes += record_dev(buf);
+            }
+        }
+
+        let mut host_moe_allocated_bytes = 0u64;
+        let mut host_moe_resident_bytes = 0u64;
+        let mut ram_experts = 0usize;
+        let mut ram_hits = 0u64;
+        let mut ram_misses = 0u64;
+        let mut ssd_reads = 0u64;
+
+        if let Ok(hc_guard) = self.host_expert_cache.lock() {
+            if let Some(ref cache) = *hc_guard {
+                host_moe_allocated_bytes = cache.allocated_bytes() as u64;
+                host_moe_resident_bytes = cache.resident_bytes() as u64;
+                let st = cache.stats();
+                ram_experts = st.resident;
+                ram_hits = st.hits;
+                ram_misses = st.misses;
+                ssd_reads = st.ssd_reads;
+            }
+        }
+
+        let dev0 = self.options.device;
+        let (info_name0, info_uuid0) = Self::probe_device_info(dev0);
+        let probed0 = self.probe_device_vram_cached(dev0);
+        let device_total_bytes0 = probed0.map_or(0, |(_, t)| t as u64);
+        let live_bytes0 = probed0.map(|(f, t)| t.saturating_sub(f) as u64);
+        let accounted0 = weights_bytes
+            .saturating_add(kv_bytes)
+            .saturating_add(swa_bytes)
+            .saturating_add(drafter_bytes)
+            .saturating_add(moe_bytes)
+            .saturating_add(mamba_bytes)
+            .saturating_add(nonpool_overhead_bytes);
+        let residual_bytes0 = live_bytes0.unwrap_or(0).saturating_sub(accounted0);
+
+        let mut gpus = vec![GpuRankMemInfo {
+            device: dev0,
+            name: info_name0.unwrap_or_else(|| self.device_name.clone()),
+            uuid: info_uuid0,
+            device_total_bytes: device_total_bytes0,
+            live_bytes: live_bytes0,
+            weights_bytes,
+            kv_bytes,
+            swa_bytes,
+            drafter_bytes,
+            moe_bytes,
+            mamba_bytes,
+            nonpool_overhead_bytes,
+            residual_bytes: residual_bytes0,
+        }];
+
+        if let Some((peer_dev, peer_slots, slot_bytes)) = peer_spec {
+            let (peer_name, peer_uuid) = Self::probe_device_info(peer_dev);
+            let peer_probed = self.probe_device_vram_cached(peer_dev);
+            let peer_total = peer_probed.map_or(0, |(_, t)| t as u64);
+            let peer_live = peer_probed.map(|(f, t)| t.saturating_sub(f) as u64);
+            let peer_moe = (peer_slots as u64) * (slot_bytes as u64);
+            let peer_residual = peer_live.unwrap_or(0).saturating_sub(peer_moe);
+            gpus.push(GpuRankMemInfo {
+                device: peer_dev,
+                name: peer_name.unwrap_or_else(|| format!("GPU {peer_dev}")),
+                uuid: peer_uuid,
+                device_total_bytes: peer_total,
+                live_bytes: peer_live,
+                weights_bytes: 0,
+                kv_bytes: 0,
+                swa_bytes: 0,
+                drafter_bytes: 0,
+                moe_bytes: peer_moe,
+                mamba_bytes: 0,
+                nonpool_overhead_bytes: 0,
+                residual_bytes: peer_residual,
+            });
+        }
+
+        CudaMemorySnapshot {
+            gpus,
+            host_weights_bytes,
+            host_engram_bytes,
+            host_moe_allocated_bytes,
+            host_moe_resident_bytes,
+            vram_experts,
+            ram_experts,
+            tier_hits,
+            tier_misses,
+            ram_hits,
+            ram_misses,
+            ssd_reads,
+        }
     }
 
     /// Release any cached DFly2 piecewise CUDA graph + fixed-address input slot so

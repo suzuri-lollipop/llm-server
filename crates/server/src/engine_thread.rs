@@ -8,8 +8,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::telemetry::{SchedulerSnap, ServerTelemetry, StepDecodeItem, StepPrefillItem};
 use engine_core::{EngineConfig, ImageEmbeddingSpan, SamplingParams, SequenceRequest, StopReason};
 use engines::HighThroughputEngine;
 use scheduler::StepOutput;
@@ -243,6 +244,7 @@ impl EngineHandle {
         engine: HighThroughputEngine,
         tokenizer: Arc<llm_tokenizer::Tokenizer>,
         record_profile: Option<String>,
+        telemetry: Arc<ServerTelemetry>,
     ) -> anyhow::Result<Self> {
         let (tx, rx) = std::sync::mpsc::channel::<GenerationRequest>();
         let cfg = engine.config().clone();
@@ -252,7 +254,7 @@ impl EngineHandle {
             .name("engine-core".into())
             .spawn(move || {
                 set_thread_tokenizer(tokenizer);
-                run(engine, rx, alive_bg, record_profile)
+                run(engine, rx, alive_bg, record_profile, telemetry)
             })?;
         Ok(Self {
             tx,
@@ -266,10 +268,41 @@ impl EngineHandle {
         self.alive.load(Ordering::Acquire)
     }
 
+    pub fn alive_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.alive)
+    }
+
     pub fn submit(&self, req: GenerationRequest) -> anyhow::Result<()> {
         self.tx
             .send(req)
             .map_err(|_| anyhow::anyhow!("engine thread stopped"))
+    }
+}
+
+fn snapshot_scheduler(engine: &HighThroughputEngine) -> SchedulerSnap {
+    let sched = engine.scheduler();
+    let total_blocks = sched.config.num_kv_blocks;
+    let used_blocks = total_blocks.saturating_sub(sched.num_free_blocks());
+    let cached_blocks = sched.cache.stats().cached_blocks;
+    let running_progress = sched
+        .running
+        .iter()
+        .map(|e| {
+            (
+                e.seq.request_id,
+                e.seq.num_computed_tokens,
+                e.seq.num_cached_tokens,
+            )
+        })
+        .collect();
+    SchedulerSnap {
+        running: sched.num_running(),
+        waiting: sched.num_waiting(),
+        used_blocks,
+        total_blocks,
+        cached_blocks,
+        block_size: sched.config.block_size,
+        running_progress,
     }
 }
 
@@ -278,6 +311,7 @@ fn run(
     rx: Receiver<GenerationRequest>,
     alive: Arc<AtomicBool>,
     record_profile: Option<String>,
+    telemetry: Arc<ServerTelemetry>,
 ) {
     let _alive_guard = AliveGuard(alive);
     if engine.spec_k() > 0 {
@@ -303,53 +337,121 @@ fn run(
     let tokenizer = tokio_tokenizer();
     let mut active: HashMap<u64, Active> = HashMap::new();
     let mut pending: VecDeque<GenerationRequest> = VecDeque::new();
-    let mut in_flight: Option<engines::StepTicket> = None;
+    let mut in_flight: Option<(engines::StepTicket, Instant)> = None;
     let mut pending_aborts: Vec<u64> = Vec::new();
     let mut next_id = 1u64;
     let mut idle_ticks = 0u32;
+    telemetry.update_scheduler_snap(snapshot_scheduler(&engine));
     loop {
         // 1) Collect step N-1 (when a forward was submitted on the previous tick)
         //    so `in_flight` is `None` before mutating scheduler state via abort/enqueue.
         let outputs = match in_flight.take() {
-            Some(t) => match engine.collect_step(t) {
-                Ok(o) => o,
-                Err(err) => {
-                    // The batch is lost: fail its requests instead of leaving
-                    // clients waiting for tokens that never come.
-                    tracing::error!("forward failed: {err}");
-                    let ids: Vec<u64> = engine
-                        .scheduler()
-                        .running
-                        .iter()
-                        .map(|e| e.seq.request_id)
-                        .collect();
-                    for id in ids {
-                        engine.abort(id);
-                        if let Some(a) = active.remove(&id) {
-                            let _ = try_emit(
-                                id,
-                                &a.reply,
-                                StreamEvent::Done {
-                                    reason: StopReason::Cancelled,
-                                    stop_sequence: None,
-                                    error: Some((500, format!("forward failed: {err}"))),
-                                    text: format!("error: {err}"),
-                                    prompt_tokens: a.prompt_len,
-                                    completion_tokens: a.generated_tokens,
-                                },
-                            );
+            Some((t, submitted_at)) => {
+                let sched_items: Vec<(u64, bool, usize, usize)> = t
+                    .scheduled()
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.request_id,
+                            s.is_decode,
+                            s.num_new_tokens,
+                            s.spec_drafts.len(),
+                        )
+                    })
+                    .collect();
+                match engine.collect_step(t) {
+                    Ok(o) => {
+                        let collect_now = Instant::now();
+                        let step_dt_s = collect_now
+                            .saturating_duration_since(submitted_at)
+                            .as_secs_f64();
+                        let mut emitted_by_req: HashMap<u64, usize> = HashMap::new();
+                        for ev in &o {
+                            match ev {
+                                StepOutput::Token { request_id, .. }
+                                | StepOutput::Finished {
+                                    request_id,
+                                    token: Some(_),
+                                    ..
+                                } => {
+                                    *emitted_by_req.entry(*request_id).or_insert(0) += 1;
+                                }
+                                StepOutput::Finished { token: None, .. } => {}
+                            }
                         }
+                        let mut pre_items = Vec::new();
+                        let mut dec_items = Vec::new();
+                        for (req_id, is_decode, num_new_tokens, drafts_offered) in sched_items {
+                            let emitted = emitted_by_req.get(&req_id).copied().unwrap_or(0);
+                            if is_decode {
+                                let accepted = emitted.saturating_sub(1).min(drafts_offered);
+                                dec_items.push(StepDecodeItem {
+                                    request_id: req_id,
+                                    emitted,
+                                    drafts_offered,
+                                    drafts_accepted: accepted,
+                                });
+                            } else {
+                                pre_items.push(StepPrefillItem {
+                                    request_id: req_id,
+                                    prefill_tokens: num_new_tokens,
+                                    emitted,
+                                });
+                            }
+                        }
+                        telemetry.on_step_collected(
+                            step_dt_s,
+                            &pre_items,
+                            &dec_items,
+                            snapshot_scheduler(&engine),
+                            collect_now,
+                        );
+                        o
                     }
-                    Vec::new()
+                    Err(err) => {
+                        // The batch is lost: fail its requests instead of leaving
+                        // clients waiting for tokens that never come.
+                        tracing::error!("forward failed: {err}");
+                        let ids: Vec<u64> = engine
+                            .scheduler()
+                            .running
+                            .iter()
+                            .map(|e| e.seq.request_id)
+                            .collect();
+                        for id in ids {
+                            engine.abort(id);
+                            telemetry.on_abort(id);
+                            if let Some(a) = active.remove(&id) {
+                                let _ = try_emit(
+                                    id,
+                                    &a.reply,
+                                    StreamEvent::Done {
+                                        reason: StopReason::Cancelled,
+                                        stop_sequence: None,
+                                        error: Some((500, format!("forward failed: {err}"))),
+                                        text: format!("error: {err}"),
+                                        prompt_tokens: a.prompt_len,
+                                        completion_tokens: a.generated_tokens,
+                                    },
+                                );
+                            }
+                        }
+                        telemetry.on_step_submitted(0, false);
+                        telemetry.update_scheduler_snap(snapshot_scheduler(&engine));
+                        Vec::new()
+                    }
                 }
-            },
+            }
             None => Vec::new(),
         };
 
         // 2) Mutate scheduler safely while `in_flight` is `None`:
         //    drain deferred aborts, abort disconnected HTTP clients, and admit new requests.
+        let mut sched_dirty = false;
         for id in pending_aborts.drain(..) {
             engine.abort(id);
+            telemetry.on_abort(id);
+            sched_dirty = true;
         }
         let disconnected: Vec<u64> = active
             .iter()
@@ -358,6 +460,8 @@ fn run(
         for id in disconnected {
             active.remove(&id);
             engine.abort(id);
+            telemetry.on_abort(id);
+            sched_dirty = true;
             tracing::debug!(req = id, "client disconnected; aborted active request");
         }
         while let Ok(req) = rx.try_recv() {
@@ -378,6 +482,8 @@ fn run(
             }
             match engine.enqueue(seq) {
                 Ok(()) => {
+                    telemetry.on_admit(id, prompt_len, 0, Instant::now());
+                    sched_dirty = true;
                     active.insert(
                         id,
                         Active {
@@ -417,11 +523,27 @@ fn run(
                 }
             }
         }
+        if sched_dirty {
+            telemetry.update_scheduler_snap(snapshot_scheduler(&engine));
+        }
 
         // 3) Submit step N asynchronously onto `ForwardStream` BEFORE host post-processing
         //    of step N-1 so detokenization, stop matching, and SSE enqueue overlap GPU work.
+        let submit_at = Instant::now();
         in_flight = match engine.submit_step() {
-            Ok(t) => t,
+            Ok(Some(t)) => {
+                let prefill_toks: usize = t
+                    .scheduled()
+                    .iter()
+                    .filter(|s| !s.is_decode)
+                    .map(|s| s.num_new_tokens)
+                    .sum();
+                let has_decode = t.scheduled().iter().any(|s| s.is_decode);
+                telemetry.on_step_submitted(prefill_toks, has_decode);
+                telemetry.update_scheduler_snap(snapshot_scheduler(&engine));
+                Some((t, submit_at))
+            }
+            Ok(None) => None,
             Err(err) => {
                 tracing::error!("schedule failed: {err}");
                 None
@@ -584,6 +706,7 @@ fn run(
         }
         for id in completed_ids {
             active.remove(&id);
+            telemetry.on_finish(id, Instant::now());
             let spec = engine.spec_metrics();
             if spec.rounds > 0 {
                 tracing::info!(
@@ -599,6 +722,7 @@ fn run(
         }
         for id in need_abort {
             active.remove(&id);
+            telemetry.on_abort(id);
             // CRITICAL: never call `engine.abort(id)` while `in_flight.is_some()`
             // because `Scheduler::abort` shifts `running_index` used by `collect_step`.
             if in_flight.is_some() {
@@ -607,6 +731,7 @@ fn run(
                 }
             } else {
                 engine.abort(id);
+                telemetry.update_scheduler_snap(snapshot_scheduler(&engine));
             }
             let spec = engine.spec_metrics();
             if spec.rounds > 0 {

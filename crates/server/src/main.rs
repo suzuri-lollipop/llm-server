@@ -3,6 +3,7 @@
 mod engine_thread;
 mod http;
 mod output_parser;
+mod telemetry;
 #[cfg(feature = "cuda")]
 mod tier_setup;
 
@@ -371,6 +372,8 @@ fn main() -> anyhow::Result<()> {
     models::install_global();
     #[cfg(feature = "cuda")]
     let mut cuda_backend: Option<Arc<backend_cuda::CudaBackend>> = None;
+    #[allow(unused_assignments)]
+    let mut cpu_backend: Option<Arc<backend_cpu::CpuBackend>> = None;
     let backend: Arc<dyn engine_core::ComputeBackend> = match args.backend.as_str() {
         "cuda" => {
             #[cfg(feature = "cuda")]
@@ -408,7 +411,9 @@ fn main() -> anyhow::Result<()> {
                 },
                 use_c_kernels: !args.no_c_kernels,
             };
-            Arc::new(backend_cpu::CpuBackend::new(opts))
+            let b = Arc::new(backend_cpu::CpuBackend::new(opts));
+            cpu_backend = Some(Arc::clone(&b));
+            b
         }
         other => anyhow::bail!("unknown backend {other}"),
     };
@@ -416,8 +421,14 @@ fn main() -> anyhow::Result<()> {
     // a .basalt pack (Hy4-flash) carries its own metadata; GGUF files go
     // through the GGUF loader
     let is_basalt = args.model.ends_with(".basalt");
+    let mut staged_experts_bytes = 0u64;
+    let mut staged_engram_bytes = 0u64;
+    let mut engram_disk_bytes = 0u64;
+    let mut vision_disk_bytes = 0u64;
     let (config, model, mut tokenizer, basalt_pack, _experts_staged) = if is_basalt {
         let mut pack = basalt::Pack::open(&args.model)?;
+        engram_disk_bytes = pack.section_len("engram");
+        vision_disk_bytes = pack.section_len("vision");
         let mut config = pack.config()?;
         apply_scheduler_overrides(&mut config, &args)?;
         let experts_bytes = pack.experts_section_bytes();
@@ -514,6 +525,7 @@ fn main() -> anyhow::Result<()> {
                 pinned = args.pin_experts,
                 "experts staged in NUMA-striped RAM"
             );
+            staged_experts_bytes = bytes as u64;
             staged = true;
         }
         // Decouple `--stage-engram` from expert staging so `--no-stage-experts --stage-engram`
@@ -521,6 +533,7 @@ fn main() -> anyhow::Result<()> {
         if args.backend == "cuda" && args.stage_engram {
             let t = std::time::Instant::now();
             let bytes = pack.stage_engram_in_ram()?;
+            staged_engram_bytes = bytes as u64;
             tracing::info!(
                 gib = bytes as f64 / 1073741824.0,
                 secs = t.elapsed().as_secs_f64(),
@@ -792,6 +805,31 @@ fn main() -> anyhow::Result<()> {
 
     let vision = load_vision_encoder(&args, basalt_pack.as_ref())?;
 
+    let total_routed_experts = basalt_pack
+        .as_ref()
+        .map(|p| p.total_routed_experts())
+        .unwrap_or_else(|| {
+            model
+                .as_moe()
+                .map(|m| {
+                    config
+                        .model
+                        .num_layers
+                        .saturating_sub(m.first_moe_layer())
+                        .saturating_mul(m.num_experts())
+                })
+                .unwrap_or(0)
+        });
+    let experts_all_vram = args.backend == "cuda" && !args.host_experts && total_routed_experts > 0;
+    let startup_facts = telemetry::MemStartupFacts {
+        staged_experts_bytes,
+        staged_engram_bytes,
+        engram_disk_bytes,
+        vision_disk_bytes,
+        total_routed_experts,
+        experts_all_vram,
+    };
+
     if let Some(pack) = basalt_pack.as_ref() {
         if args.backend == "cuda" && !args.stage_engram && !args.no_warm_engram {
             pack.spawn_engram_warmer();
@@ -799,17 +837,36 @@ fn main() -> anyhow::Result<()> {
     }
     drop(basalt_pack);
 
+    let telemetry = Arc::new(telemetry::ServerTelemetry::new(
+        args.model.clone(),
+        engine.config().scheduler.clone(),
+        engine.config().kv_cache_dtype.clone(),
+        engine.spec_k(),
+        args.max_seqs,
+    ));
+    let mem_reporter = Arc::new(telemetry::MemReporter::new(
+        args.model.clone(),
+        startup_facts,
+        cpu_backend,
+        #[cfg(feature = "cuda")]
+        cuda_backend,
+    ));
+
     let handle = engine_thread::EngineHandle::spawn(
         engine,
         Arc::clone(&tokenizer),
         args.record_expert_profile.clone(),
+        Arc::clone(&telemetry),
     )?;
+    let _sampler = telemetry.spawn_sampler(handle.alive_flag());
     let state = Arc::new(http::AppState {
         engine: handle,
         tokenizer,
         model_id: args.model.clone(),
         next_id: std::sync::atomic::AtomicU64::new(1),
         vision,
+        telemetry,
+        mem_reporter,
     });
     http::serve(state, &args.host, args.port)
 }
