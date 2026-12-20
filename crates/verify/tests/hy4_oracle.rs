@@ -14,40 +14,27 @@ fn oracle_dir() -> String {
 }
 
 fn check(name: &str, sh: &Hy4Shape, quant: QuantType, tokens: &[u32], steps: usize) {
+    let oracle = verify::Oracle::new(oracle_dir());
+    if !oracle.available() && !oracle.llama_cpp.join("build/src/libllama.a").exists() {
+        eprintln!("skipping {name}: llama.cpp oracle not built");
+        return;
+    }
     let dir = std::env::temp_dir().join(format!("hy4o-{}-{}", std::process::id(), name));
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("m.gguf");
-    if let Err(e) = write_hy4(&p, sh, quant, 7) {
-        eprintln!("{name:24}: writer: {e}");
-        return;
-    }
-    let oracle = verify::Oracle::new(oracle_dir());
+    write_hy4(&p, sh, quant, 7).unwrap_or_else(|e| panic!("{name}: writer: {e}"));
     // both engines decode greedily from the same prompt; the logits of step
     // k agree only while both picked the same tokens before it
-    let theirs = match oracle.run(&p, tokens, steps) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("{name:24}: oracle failed: {e}");
-            return;
-        }
-    };
-    let loaded = match verify::load_model(&p, verify::cpu_backend()) {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("{name:24}: load failed: {e}");
-            return;
-        }
-    };
-    let ours = match verify::low_latency_logits(&loaded, tokens, steps, |c| {
+    let theirs = oracle
+        .run(&p, tokens, steps)
+        .unwrap_or_else(|e| panic!("{name}: oracle failed: {e}"));
+    let loaded = verify::load_model(&p, verify::cpu_backend())
+        .unwrap_or_else(|e| panic!("{name}: load failed: {e}"));
+    let ours = verify::low_latency_logits(&loaded, tokens, steps, |c| {
         c.scheduler.num_kv_blocks = 256;
         c.scheduler.context_len = 256 * c.scheduler.block_size;
-    }) {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("{name:24}: forward failed: {e}");
-            return;
-        }
-    };
+    })
+    .unwrap_or_else(|e| panic!("{name}: forward failed: {e}"));
     let d = verify::compare_logits(&theirs[..steps], &ours[..steps]);
     eprintln!(
         "{name:28}: prompt {}, {} steps: max |dlogit| {:.3e}, argmax mismatches {}",

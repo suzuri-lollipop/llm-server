@@ -29,7 +29,11 @@ pub struct LogitDiff {
 
 impl LogitDiff {
     pub fn passes(&self, max_abs: f32) -> bool {
-        self.max_abs <= max_abs && self.argmax_mismatches == 0
+        self.rows > 0
+            && self.max_abs.is_finite()
+            && self.mean_abs.is_finite()
+            && self.max_abs <= max_abs
+            && self.argmax_mismatches == 0
     }
 }
 
@@ -39,14 +43,40 @@ pub fn compare_logits(reference: &[Vec<f32>], got: &[Vec<f32>]) -> LogitDiff {
         rows: reference.len().min(got.len()),
         ..Default::default()
     };
+    if reference.is_empty() || reference.len() != got.len() {
+        d.max_abs = f32::INFINITY;
+        d.mean_abs = f32::INFINITY;
+        d.argmax_mismatches = reference.len().max(got.len()).max(1);
+        return d;
+    }
     let mut sum = 0f64;
     let mut n = 0usize;
+    let mut non_finite = false;
     for (r, g) in reference.iter().zip(got) {
+        if r.is_empty() || r.len() != g.len() {
+            d.max_abs = f32::INFINITY;
+            d.mean_abs = f32::INFINITY;
+            d.argmax_mismatches += 1;
+            non_finite = true;
+            continue;
+        }
         let (mut br, mut bg, mut vr, mut vg) =
             (0usize, 0usize, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut row_max_abs = 0.0f32;
+        let mut row_non_finite = false;
         for (i, (&a, &b)) in r.iter().zip(g).enumerate() {
+            if !a.is_finite() || !b.is_finite() {
+                d.max_abs = f32::INFINITY;
+                d.mean_abs = f32::INFINITY;
+                row_max_abs = f32::INFINITY;
+                d.argmax_mismatches += 1;
+                non_finite = true;
+                row_non_finite = true;
+                break;
+            }
             let diff = (a - b).abs();
             d.max_abs = d.max_abs.max(diff);
+            row_max_abs = row_max_abs.max(diff);
             sum += diff as f64;
             n += 1;
             let scale = a.abs().max(b.abs());
@@ -62,8 +92,11 @@ pub fn compare_logits(reference: &[Vec<f32>], got: &[Vec<f32>]) -> LogitDiff {
                 bg = i;
             }
         }
+        if row_non_finite {
+            continue;
+        }
         // Only count an argmax mismatch when the reference's top-2 margin is
-        // larger than the deviation itself (a decisive disagreement).
+        // larger than this row's deviation (a decisive disagreement).
         if br != bg {
             let second = r
                 .iter()
@@ -71,16 +104,20 @@ pub fn compare_logits(reference: &[Vec<f32>], got: &[Vec<f32>]) -> LogitDiff {
                 .filter(|(i, _)| *i != br)
                 .map(|(_, v)| *v)
                 .fold(f32::NEG_INFINITY, f32::max);
-            if vr - second > d.max_abs {
+            if vr - second > row_max_abs {
                 d.argmax_mismatches += 1;
             }
         }
     }
-    d.mean_abs = if n > 0 {
-        (sum / n as u64 as f64) as f32
+    if non_finite {
+        d.mean_abs = f32::INFINITY;
     } else {
-        0.0
-    };
+        d.mean_abs = if n > 0 {
+            (sum / n as u64 as f64) as f32
+        } else {
+            0.0
+        };
+    }
     d
 }
 
@@ -92,10 +129,37 @@ pub struct LoadedModel {
     pub num_weights: usize,
 }
 
-/// Load a GGUF file into a backend through the global model registry.
+/// Load a GGUF file or `.basalt` pack into a backend through the global model registry.
 pub fn load_model(path: impl AsRef<Path>, backend: Arc<dyn ComputeBackend>) -> Result<LoadedModel> {
     models::install_global();
-    let loader = gguf::GgufLoader::new(path.as_ref());
+    let path = path.as_ref();
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
+    {
+        let pack = basalt::Pack::open(path)?;
+        let config = pack.config()?;
+        let tokenizer = pack.tokenizer_meta()?;
+        let model = engine_core::registry::build_global(&config, "")?;
+        let report = pack.load_weights(backend.as_ref())?;
+        let info = gguf::GgufModelInfo {
+            path: path.to_path_buf(),
+            shard_paths: vec![path.to_path_buf()],
+            arch: config.model.architecture.clone(),
+            config,
+            tokenizer,
+            weights: std::collections::HashMap::new(),
+            num_expert_tensors_split: report.expert_matrices,
+        };
+        return Ok(LoadedModel {
+            info,
+            model,
+            backend,
+            num_weights: report.tensors + report.expert_matrices,
+        });
+    }
+    let loader = gguf::GgufLoader::new(path);
     let info = loader.inspect()?;
     let model = engine_core::registry::build_global(&info.config, "")?;
     let num_weights = loader.load(&info, backend.as_ref())?;
@@ -359,5 +423,28 @@ mod tests {
         let r3 = vec![vec![1.0, 2.9999, 3.0]];
         let g3 = vec![vec![1.0, 3.0001, 3.0]];
         assert_eq!(compare_logits(&r3, &g3).argmax_mismatches, 0);
+    }
+
+    #[test]
+    fn diff_rejects_nan_inf_and_shape_mismatches() {
+        let r = vec![vec![1.0, 2.0, 3.0]];
+        let g_nan = vec![vec![f32::NAN, 2.0, 3.0]];
+        let d_nan = compare_logits(&r, &g_nan);
+        assert!(!d_nan.passes(1e-2));
+        assert!(!d_nan.max_abs.is_finite());
+
+        let g_inf = vec![vec![1.0, f32::INFINITY, 3.0]];
+        let d_inf = compare_logits(&r, &g_inf);
+        assert!(!d_inf.passes(1e-2));
+
+        let empty: Vec<Vec<f32>> = Vec::new();
+        assert!(!compare_logits(&r, &empty).passes(1e-2));
+        assert!(!compare_logits(&empty, &empty).passes(1e-2));
+
+        let short_row = vec![vec![1.0, 2.0]];
+        assert!(!compare_logits(&r, &short_row).passes(1e-2));
+
+        let g_close = vec![vec![1.0, 2.001, 2.999]];
+        assert!(compare_logits(&r, &g_close).passes(1e-2));
     }
 }

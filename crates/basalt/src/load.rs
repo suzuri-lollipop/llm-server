@@ -135,6 +135,37 @@ fn pin_thread_to_cpu(cpu: usize) {
     }
 }
 
+/// Detect the NUMA node attached to GPU0's PCIe root complex (`P-1e`) so
+/// single-socket / non-striped host expert staging pins pages locally for max DMA BW.
+#[cfg(target_os = "linux")]
+fn detect_gpu_numa_node() -> usize {
+    if let Ok(v) = std::env::var("LK_GPU_NUMA_NODE") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            return n;
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") {
+        let mut devs: Vec<std::path::PathBuf> =
+            entries.filter_map(|e| e.ok().map(|x| x.path())).collect();
+        devs.sort();
+        for p in devs {
+            let Ok(vendor) = std::fs::read_to_string(p.join("vendor")) else {
+                continue;
+            };
+            if vendor.trim().eq_ignore_ascii_case("0x10de") {
+                if let Ok(nn) = std::fs::read_to_string(p.join("numa_node")) {
+                    if let Ok(n) = nn.trim().parse::<i32>() {
+                        if n >= 0 {
+                            return n as usize;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
 impl Pack {
     /// Total byte size of the pack's `"experts"` section (`0` if absent).
     pub fn experts_section_bytes(&self) -> usize {
@@ -250,18 +281,18 @@ impl Pack {
                 });
                 let gu_type = self.experts_layout.first().map(|l| l.gu_type).unwrap_or(40);
                 let n_ff = self
-                    .kv(if self.arch == "deepseek41" {
-                        "deepseek41.expert_feed_forward_length"
-                    } else {
-                        "hy_v4_flash.expert_feed_forward_length"
+                    .kv(match self.arch.as_str() {
+                        "deepseek41" => "deepseek41.expert_feed_forward_length",
+                        "qwen4exp" => "qwen4exp.expert_feed_forward_length",
+                        _ => "hy_v4_flash.expert_feed_forward_length",
                     })
                     .and_then(|v| v.as_u64().or_else(|| v.as_array()?.first()?.as_u64()))
                     .unwrap_or(1536) as usize;
                 let n_in = self
-                    .kv(if self.arch == "deepseek41" {
-                        "deepseek41.embedding_length"
-                    } else {
-                        "hy_v4_flash.expert_latent_length"
+                    .kv(match self.arch.as_str() {
+                        "deepseek41" => "deepseek41.embedding_length",
+                        "qwen4exp" => "qwen4exp.embedding_length",
+                        _ => "hy_v4_flash.expert_latent_length",
                     })
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(1536) as usize;
@@ -388,16 +419,37 @@ impl Pack {
                             }
                         });
                     } else {
-                        let nthr = std::thread::available_parallelism()
-                            .map(|n| n.get().min(32))
-                            .unwrap_or(8);
+                        let gpu_node = detect_gpu_numa_node();
+                        let gpu_cpus = parse_node_cpus(gpu_node);
+                        let nthr = if !gpu_cpus.is_empty() {
+                            gpu_cpus.len().clamp(1, 32)
+                        } else {
+                            std::thread::available_parallelism()
+                                .map(|n| n.get().min(32))
+                                .unwrap_or(8)
+                        };
                         std::thread::scope(|s| {
                             for t in 0..nthr {
                                 let blobs = Arc::clone(&blobs);
+                                let cpu_opt = gpu_cpus.get(t % gpu_cpus.len().max(1)).copied();
                                 let total = blobs.len();
                                 let start = t * total / nthr;
                                 let end = (t + 1) * total / nthr;
                                 s.spawn(move || {
+                                    if let Some(cpu) = cpu_opt {
+                                        pin_thread_to_cpu(cpu);
+                                        if gpu_node < 64 {
+                                            let mask: libc::c_ulong = 1u64 << gpu_node;
+                                            unsafe {
+                                                libc::syscall(
+                                                    libc::SYS_set_mempolicy,
+                                                    2i32, // MPOL_BIND
+                                                    &mask as *const libc::c_ulong,
+                                                    64usize,
+                                                );
+                                            }
+                                        }
+                                    }
                                     for &(src_at, dst_at, bb) in &blobs[start..end] {
                                         unsafe {
                                             std::ptr::copy_nonoverlapping(
@@ -413,14 +465,35 @@ impl Pack {
                         });
                     }
                 } else {
-                    let nthr = std::thread::available_parallelism()
-                        .map(|n| n.get().min(32))
-                        .unwrap_or(8);
+                    let gpu_node = detect_gpu_numa_node();
+                    let gpu_cpus = parse_node_cpus(gpu_node);
+                    let nthr = if !gpu_cpus.is_empty() {
+                        gpu_cpus.len().clamp(1, 32)
+                    } else {
+                        std::thread::available_parallelism()
+                            .map(|n| n.get().min(32))
+                            .unwrap_or(8)
+                    };
                     std::thread::scope(|s| {
                         for t in 0..nthr {
+                            let cpu_opt = gpu_cpus.get(t % gpu_cpus.len().max(1)).copied();
                             let start = t * len / nthr;
                             let end = (t + 1) * len / nthr;
                             s.spawn(move || {
+                                if let Some(cpu) = cpu_opt {
+                                    pin_thread_to_cpu(cpu);
+                                    if gpu_node < 64 {
+                                        let mask: libc::c_ulong = 1u64 << gpu_node;
+                                        unsafe {
+                                            libc::syscall(
+                                                libc::SYS_set_mempolicy,
+                                                2i32, // MPOL_BIND
+                                                &mask as *const libc::c_ulong,
+                                                64usize,
+                                            );
+                                        }
+                                    }
+                                }
                                 const CHUNK: usize = 64 << 20;
                                 let mut cur = start;
                                 while cur < end {
@@ -476,12 +549,48 @@ impl Pack {
         Ok(dst_len)
     }
 
-    /// Copy the Engram table (59 GiB) into anonymous memory in parallel: its
+    /// File range `(abs_file_offset, tensor_rel_offset, byte_len)` of the pack's
+    /// Engram (`"engram"` section) or PLE (`per_layer_token_embd.weight` in `"gguf"`) table.
+    fn engram_or_ple_range(&self) -> Option<(u64, u64, usize)> {
+        if let Some(sec) = self.file.section("engram") {
+            if sec.bytes > 0 {
+                return Some((sec.offset, 0, sec.bytes as usize));
+            }
+        }
+        if let Some(t) = self.tensors.get("per_layer_token_embd.weight") {
+            if t.bytes > 0 {
+                let sec_name = t.section.as_deref().unwrap_or("gguf");
+                if let Some(sec) = self.file.section(sec_name) {
+                    if t.offset
+                        .checked_add(t.bytes)
+                        .is_some_and(|e| e <= sec.bytes)
+                    {
+                        return Some((sec.offset + t.offset, t.offset, t.bytes as usize));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Total disk byte size of the pack's Engram or PLE table (`0` if absent).
+    pub fn engram_or_ple_bytes(&self) -> u64 {
+        self.engram_or_ple_range()
+            .map(|(_, _, len)| len as u64)
+            .unwrap_or(0)
+    }
+
+    /// Copy the Engram / PLE table into anonymous memory in parallel: its
     /// rows are read at random, which through a cold file mapping is a disk
     /// read per page. Returns the bytes staged.
     pub fn stage_engram_in_ram(&mut self) -> Result<usize> {
-        let src = self.file.section_bytes("engram")?;
-        let len = src.len();
+        let Some((file_off, rel_off, len)) = self.engram_or_ple_range() else {
+            return Err(engine_core::EngineError::Format(
+                "pack has no engram or PLE table".into(),
+            ));
+        };
+        let mapped = self.file.mapped();
+        let src = &mapped[file_off as usize..file_off as usize + len];
         #[cfg(target_os = "linux")]
         {
             let ptr = unsafe {
@@ -495,7 +604,7 @@ impl Pack {
                 )
             };
             if ptr != libc::MAP_FAILED {
-                // Spread the 59 GiB Engram table evenly across all online NUMA nodes
+                // Spread the Engram / PLE table evenly across all online NUMA nodes
                 // before parallel copy threads fault in pages (doubles memory BW on
                 // dual-socket hosts; silently ignored if unsupported or single-node).
                 if let Ok(online) = std::fs::read_to_string("/sys/devices/system/node/online") {
@@ -559,18 +668,17 @@ impl Pack {
                     ptr: ptr as *mut u8,
                     len,
                 }));
+                self.engram_ram_offset = rel_off;
                 release_mapped_interior_pages(src_addr, len);
-                if let Some(sec) = self.file.section("engram") {
-                    if let Ok(f) = std::fs::File::open(self.file.path()) {
-                        use std::os::unix::io::AsRawFd;
-                        unsafe {
-                            libc::posix_fadvise(
-                                f.as_raw_fd(),
-                                sec.offset as libc::off_t,
-                                sec.bytes as libc::off_t,
-                                libc::POSIX_FADV_DONTNEED,
-                            );
-                        }
+                if let Ok(f) = std::fs::File::open(self.file.path()) {
+                    use std::os::unix::io::AsRawFd;
+                    unsafe {
+                        libc::posix_fadvise(
+                            f.as_raw_fd(),
+                            file_off as libc::off_t,
+                            len as libc::off_t,
+                            libc::POSIX_FADV_DONTNEED,
+                        );
                     }
                 }
                 return Ok(len);
@@ -579,22 +687,21 @@ impl Pack {
         let mut v = vec![0u8; len];
         v.copy_from_slice(src);
         self.engram_ram = Some(bytes::Bytes::from(v));
+        self.engram_ram_offset = rel_off;
         Ok(len)
     }
 
     /// Spawn a background thread that sequentially warms the mapped `"engram"`
-    /// section into Linux page cache while preserving global & per-NUMA-node free
-    /// RAM headroom, avoiding startup delay and preventing `kswapd` from swapping
-    /// anonymous Tier-2 expert RAM on dual-socket hosts.
+    /// (or Qwen4 PLE) range into Linux page cache while preserving global &
+    /// per-NUMA-node free RAM headroom, avoiding startup delay and preventing
+    /// `kswapd` from swapping anonymous Tier-2 expert RAM on dual-socket hosts.
     pub fn spawn_engram_warmer(&self) {
         if self.engram_ram.is_some() {
             return;
         }
-        let Some(sec) = self.file.section("engram") else {
+        let Some((sec_offset, _, sec_bytes)) = self.engram_or_ple_range() else {
             return;
         };
-        let sec_offset = sec.offset;
-        let sec_bytes = sec.bytes as usize;
         if sec_bytes == 0 {
             return;
         }
@@ -712,7 +819,7 @@ impl Pack {
         }
     }
 
-    /// Advise the OS to drop file page cache & mmap PTEs for the `"engram"` section
+    /// Advise the OS to drop file page cache & mmap PTEs for the `"engram"` (or PLE) range
     /// before allocating a large anonymous Tier-2 expert arena (prevents stale page
     /// cache from a prior run from starving a NUMA node and forcing swap-out).
     pub fn advise_engram_dontneed(&self) {
@@ -720,23 +827,21 @@ impl Pack {
             return;
         }
         #[cfg(target_os = "linux")]
-        {
-            if let Ok(slice) = self.file.section_slice("engram") {
-                if !slice.is_empty() {
-                    release_mapped_interior_pages(slice.as_ptr() as usize, slice.len());
-                }
+        if let Some((file_off, _, len)) = self.engram_or_ple_range() {
+            let mapped = self.file.mapped();
+            let slice = &mapped[file_off as usize..file_off as usize + len];
+            if !slice.is_empty() {
+                release_mapped_interior_pages(slice.as_ptr() as usize, slice.len());
             }
-            if let Some(sec) = self.file.section("engram") {
-                if let Ok(f) = std::fs::File::open(self.file.path()) {
-                    use std::os::unix::io::AsRawFd;
-                    unsafe {
-                        libc::posix_fadvise(
-                            f.as_raw_fd(),
-                            sec.offset as libc::off_t,
-                            sec.bytes as libc::off_t,
-                            libc::POSIX_FADV_DONTNEED,
-                        );
-                    }
+            if let Ok(f) = std::fs::File::open(self.file.path()) {
+                use std::os::unix::io::AsRawFd;
+                unsafe {
+                    libc::posix_fadvise(
+                        f.as_raw_fd(),
+                        file_off as libc::off_t,
+                        len as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
                 }
             }
         }
@@ -754,10 +859,10 @@ impl Pack {
         }
         self.n_expert_hint
             .or_else(|| {
-                let key = if self.arch == "deepseek41" {
-                    "deepseek41.expert_count"
-                } else {
-                    "hy_v4_flash.expert_count"
+                let key = match self.arch.as_str() {
+                    "deepseek41" => "deepseek41.expert_count",
+                    "qwen4exp" => "qwen4exp.expert_count",
+                    _ => "hy_v4_flash.expert_count",
                 };
                 self.kv(key)
                     .and_then(serde_json::Value::as_u64)
@@ -840,6 +945,525 @@ impl Pack {
         self.experts_ram.clone()
     }
 
+    /// Load all non-expert trunk weights of a `qwen4exp` `.basalt` pack into
+    /// `backend` using `Qwen4ForCausalLM`'s canonical HF-style names.
+    fn load_qwen4exp_non_expert_weights(
+        &self,
+        backend: &dyn ComputeBackend,
+        report: &mut LoadReport,
+    ) -> Result<()> {
+        use rayon::prelude::*;
+        use std::collections::HashSet;
+
+        let cfg = self.config()?;
+        let q4 = cfg.model.qwen4.as_ref().ok_or_else(|| {
+            engine_core::EngineError::Format("qwen4exp: missing qwen4 config".into())
+        })?;
+        let num_layers = cfg.model.num_layers;
+        let load_mtp = q4.mtp_block && std::env::var_os("LK_NO_MTP").is_none();
+        let head_dim = cfg.model.head_dim();
+        let mut consumed: HashSet<String> = HashSet::new();
+
+        // 1. Embeddings and PLE table (`gguf` section).
+        if self.tensors.contains_key("token_embd.weight")
+            || self
+                .dense_index
+                .get("token_embd.weight")
+                .is_some_and(|r| r.kind != 0)
+        {
+            let w = self.tensor("token_embd.weight")?;
+            report.bytes_mapped += w.data.len() as u64;
+            backend.load_weight("model.embed_tokens", w)?;
+            report.tensors += 1;
+            consumed.insert("token_embd.weight".to_string());
+        }
+        if self.tensors.contains_key("per_layer_token_embd.weight") {
+            let w = self.tensor("per_layer_token_embd.weight")?;
+            report.bytes_mapped += w.data.len() as u64;
+            backend.load_weight("model.ple_table", w)?;
+            report.tensors += 1;
+            consumed.insert("per_layer_token_embd.weight".to_string());
+        }
+
+        // 2. Output head (`head_i8` row-scaled int8 -> Q8_0, else dense/gguf `output.weight`).
+        if let Some(hi8) = self.meta.get("head_i8") {
+            if self.file.section("head_i8").is_some() {
+                let in_dim = hi8
+                    .get("in")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| engine_core::EngineError::Format("head_i8: missing in".into()))?
+                    as usize;
+                let out_dim = hi8
+                    .get("out")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| {
+                        engine_core::EngineError::Format("head_i8: missing out".into())
+                    })? as usize;
+                let scales_offset = hi8
+                    .get("scales_offset")
+                    .and_then(serde_json::Value::as_u64)
+                    .ok_or_else(|| {
+                        engine_core::EngineError::Format("head_i8: missing scales_offset".into())
+                    })? as usize;
+                if in_dim != cfg.model.hidden_size || out_dim != cfg.model.vocab_size {
+                    return Err(engine_core::EngineError::Format(format!(
+                        "head_i8: shape [{out_dim}, {in_dim}] != [{}, {}]",
+                        cfg.model.vocab_size, cfg.model.hidden_size
+                    )));
+                }
+                let sec = self.file.section_bytes("head_i8")?;
+                let codes_len = out_dim.checked_mul(in_dim).ok_or_else(|| {
+                    engine_core::EngineError::Format("head_i8: size overflow".into())
+                })?;
+                let scales_len = out_dim.checked_mul(4).ok_or_else(|| {
+                    engine_core::EngineError::Format("head_i8: scales overflow".into())
+                })?;
+                if codes_len > sec.len()
+                    || scales_offset
+                        .checked_add(scales_len)
+                        .is_none_or(|end| end > sec.len())
+                {
+                    return Err(engine_core::EngineError::Format(
+                        "head_i8: codes or scales exceed section bounds".into(),
+                    ));
+                }
+                let q8 = quantize_row_i8_f32scale_to_q8_0(
+                    &sec[..codes_len],
+                    &sec[scales_offset..scales_offset + scales_len],
+                    out_dim,
+                    in_dim,
+                )?;
+                report.bytes_mapped += q8.len() as u64;
+                backend.load_weight(
+                    "lm_head",
+                    WeightData::new(vec![out_dim, in_dim], QuantType::Q8_0, Bytes::from(q8))?,
+                )?;
+                report.tensors += 1;
+                consumed.insert("output.weight".to_string());
+            }
+        }
+
+        // 3. Hyper-connection matrices (`hc_fp8` E4M3FN + BF16 row scales, merged with `hc_*_inject` into Q8_0).
+        if let Some(hcf_map) = self
+            .meta
+            .get("hc_fp8")
+            .and_then(|v| v.get("tensors"))
+            .and_then(serde_json::Value::as_object)
+        {
+            if self.file.section("hc_fp8").is_some() {
+                let sec = self.file.section_bytes("hc_fp8")?;
+                struct HcJob {
+                    dst_name: String,
+                    rows: usize,
+                    cols: usize,
+                    codes_off: usize,
+                    scales_off: usize,
+                    extra_f32: Option<(Vec<f32>, usize)>,
+                }
+                let parse_hc = |key: &str| -> Result<Option<(usize, usize, usize, usize)>> {
+                    let Some(ent) = hcf_map.get(key) else {
+                        return Ok(None);
+                    };
+                    let rows = ent
+                        .get("rows")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| {
+                            engine_core::EngineError::Format(format!("hc_fp8[{key}]: missing rows"))
+                        })? as usize;
+                    let cols = ent
+                        .get("cols")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| {
+                            engine_core::EngineError::Format(format!("hc_fp8[{key}]: missing cols"))
+                        })? as usize;
+                    let codes = ent
+                        .get("codes")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| {
+                            engine_core::EngineError::Format(format!(
+                                "hc_fp8[{key}]: missing codes"
+                            ))
+                        })? as usize;
+                    let scales = ent
+                        .get("scales")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| {
+                            engine_core::EngineError::Format(format!(
+                                "hc_fp8[{key}]: missing scales"
+                            ))
+                        })? as usize;
+                    Ok(Some((rows, cols, codes, scales)))
+                };
+
+                let hc_layers = num_layers + usize::from(load_mtp);
+                let mut jobs: Vec<HcJob> = Vec::with_capacity(hc_layers * 4 + 5);
+                for (src_k, dst_k) in [
+                    ("output_hc_down.weight", "model.hc_head.down"),
+                    ("output_hc_up.weight", "model.hc_head.up"),
+                ] {
+                    if let Some((rows, cols, codes_off, scales_off)) = parse_hc(src_k)? {
+                        jobs.push(HcJob {
+                            dst_name: dst_k.to_string(),
+                            rows,
+                            cols,
+                            codes_off,
+                            scales_off,
+                            extra_f32: None,
+                        });
+                        consumed.insert(src_k.to_string());
+                    }
+                }
+                for l in 0..hc_layers {
+                    let mut specs: Vec<(&str, &str, &str, &str)> = vec![
+                        (
+                            "hc_attn",
+                            "hc_attn_down.weight",
+                            "hc_attn_inject.weight",
+                            "hc_attn_up.weight",
+                        ),
+                        (
+                            "hc_ffn",
+                            "hc_ffn_down.weight",
+                            "hc_ffn_inject.weight",
+                            "hc_ffn_up.weight",
+                        ),
+                    ];
+                    if load_mtp && l == num_layers {
+                        specs.push((
+                            "nextn.hc_head",
+                            "nextn.hc_head_down.weight",
+                            "nextn.hc_head_inject.weight",
+                            "nextn.hc_head_up.weight",
+                        ));
+                    }
+                    for (tag, down_s, inj_s, up_s) in specs {
+                        let down_k = format!("blk.{l}.{down_s}");
+                        let inj_k = format!("blk.{l}.{inj_s}");
+                        let up_k = format!("blk.{l}.{up_s}");
+                        if let Some((rows, cols, codes_off, scales_off)) = parse_hc(&down_k)? {
+                            let (dst_name, extra_f32) = if let Ok(inj_w) = self.tensor(&inj_k) {
+                                let inj_rows = inj_w.shape[0];
+                                let inj_cols = *inj_w.shape.get(1).unwrap_or(&0);
+                                if inj_cols != cols {
+                                    return Err(engine_core::EngineError::Format(format!(
+                                        "{inj_k}: cols {inj_cols} != {down_k} cols {cols}"
+                                    )));
+                                }
+                                let vals = gguf::dequant::dequantize_weight(&inj_w)?;
+                                consumed.insert(inj_k);
+                                (
+                                    format!("model.layers.{l}.{tag}.down_inject"),
+                                    Some((vals, inj_rows)),
+                                )
+                            } else {
+                                (format!("model.layers.{l}.{tag}.down"), None)
+                            };
+                            jobs.push(HcJob {
+                                dst_name,
+                                rows,
+                                cols,
+                                codes_off,
+                                scales_off,
+                                extra_f32,
+                            });
+                            consumed.insert(down_k);
+                        }
+                        if let Some((rows, cols, codes_off, scales_off)) = parse_hc(&up_k)? {
+                            jobs.push(HcJob {
+                                dst_name: format!("model.layers.{l}.{tag}.up"),
+                                rows,
+                                cols,
+                                codes_off,
+                                scales_off,
+                                extra_f32: None,
+                            });
+                            consumed.insert(up_k);
+                        }
+                    }
+                }
+
+                let converted: Result<Vec<(String, WeightData)>> = jobs
+                    .par_iter()
+                    .map(|job| {
+                        let extra_ref = job.extra_f32.as_ref().map(|(v, r)| (v.as_slice(), *r));
+                        let total_rows = job.rows + extra_ref.map_or(0, |(_, r)| r);
+                        let q8 = quantize_hc_fp8_to_q8_0(
+                            sec,
+                            job.codes_off,
+                            job.scales_off,
+                            job.rows,
+                            job.cols,
+                            extra_ref,
+                        )?;
+                        let w = WeightData::new(
+                            vec![total_rows, job.cols],
+                            QuantType::Q8_0,
+                            Bytes::from(q8),
+                        )?;
+                        Ok((job.dst_name.clone(), w))
+                    })
+                    .collect();
+                for (name, w) in converted? {
+                    report.bytes_mapped += w.data.len() as u64;
+                    backend.load_weight(&name, w)?;
+                    report.tensors += 1;
+                }
+            }
+        }
+
+        // 4. `dense_i8` trunk projections -> Q8_0 (prefer higher-precision `dense` pool when `kind != 0`).
+        if let Some(di8_map) = self
+            .meta
+            .get("dense_i8")
+            .and_then(|v| v.get("tensors"))
+            .and_then(serde_json::Value::as_object)
+        {
+            if self.file.section("dense_i8").is_some() {
+                let sec = self.file.section_bytes("dense_i8")?;
+                struct DenseI8Job {
+                    layer: usize,
+                    tail: String,
+                    offset: usize,
+                    in_dim: usize,
+                    out_dim: usize,
+                    scales_offset: usize,
+                }
+                let mut keys: Vec<&String> = di8_map.keys().collect();
+                keys.sort();
+                let mut jobs: Vec<DenseI8Job> = Vec::new();
+                for tname in keys {
+                    if consumed.contains(tname) {
+                        continue;
+                    }
+                    // Keep full-precision BF16/F32 copies in `dense` (e.g. QSA indexer projections).
+                    if self.dense_index.get(tname).is_some_and(|r| r.kind != 0) {
+                        continue;
+                    }
+                    let Some((layer, tail)) = parse_blk_layer_tail(tname) else {
+                        continue;
+                    };
+                    if layer >= num_layers + usize::from(load_mtp) {
+                        continue;
+                    }
+                    if load_mtp && layer == num_layers && tail.starts_with("indexer.") {
+                        continue;
+                    }
+                    let ent = &di8_map[tname];
+                    let scales_zero = ent
+                        .get("scales_zero")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    if scales_zero != 0 {
+                        return Err(engine_core::EngineError::UnsupportedArchitecture(format!(
+                            "dense_i8[{tname}]: nonzero scales_zero={scales_zero} is not supported"
+                        )));
+                    }
+                    let offset = ent
+                        .get("offset")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| {
+                            engine_core::EngineError::Format(format!(
+                                "dense_i8[{tname}]: missing offset"
+                            ))
+                        })? as usize;
+                    let in_dim = ent
+                        .get("in")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| {
+                            engine_core::EngineError::Format(format!(
+                                "dense_i8[{tname}]: missing in"
+                            ))
+                        })? as usize;
+                    let out_dim = ent
+                        .get("out")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| {
+                            engine_core::EngineError::Format(format!(
+                                "dense_i8[{tname}]: missing out"
+                            ))
+                        })? as usize;
+                    let scales_offset = ent
+                        .get("scales_offset")
+                        .and_then(serde_json::Value::as_u64)
+                        .ok_or_else(|| {
+                            engine_core::EngineError::Format(format!(
+                                "dense_i8[{tname}]: missing scales_offset"
+                            ))
+                        })? as usize;
+                    consumed.insert(tname.clone());
+                    jobs.push(DenseI8Job {
+                        layer,
+                        tail: tail.to_string(),
+                        offset,
+                        in_dim,
+                        out_dim,
+                        scales_offset,
+                    });
+                }
+
+                let converted: Result<Vec<Vec<(String, WeightData)>>> = jobs
+                    .par_iter()
+                    .map(|job| {
+                        let codes_len = job.out_dim.checked_mul(job.in_dim).ok_or_else(|| {
+                            engine_core::EngineError::Format("dense_i8: size overflow".into())
+                        })?;
+                        let scales_len = job.out_dim.checked_mul(4).ok_or_else(|| {
+                            engine_core::EngineError::Format("dense_i8: scales overflow".into())
+                        })?;
+                        if job
+                            .offset
+                            .checked_add(codes_len)
+                            .is_none_or(|end| end > sec.len())
+                            || job
+                                .scales_offset
+                                .checked_add(scales_len)
+                                .is_none_or(|end| end > sec.len())
+                        {
+                            return Err(engine_core::EngineError::Format(format!(
+                                "dense_i8 blk.{}.{}: exceeds section bounds",
+                                job.layer, job.tail
+                            )));
+                        }
+                        let q8 = quantize_row_i8_f32scale_to_q8_0(
+                            &sec[job.offset..job.offset + codes_len],
+                            &sec[job.scales_offset..job.scales_offset + scales_len],
+                            job.out_dim,
+                            job.in_dim,
+                        )?;
+                        let w = WeightData::new(
+                            vec![job.out_dim, job.in_dim],
+                            QuantType::Q8_0,
+                            Bytes::from(q8),
+                        )?;
+                        let is_rec = q4.is_recurrent(job.layer);
+                        if !is_rec && job.tail == "attn_q" {
+                            let exp_q = cfg.model.num_attention_heads * head_dim;
+                            if job.out_dim == 2 * exp_q {
+                                let (wq, wg) = split_interleaved_attn_q(&w, head_dim)?;
+                                let lp = format!("model.layers.{}", job.layer);
+                                return Ok(vec![
+                                    (format!("{lp}.self_attn.q_proj"), wq),
+                                    (format!("{lp}.self_attn.gate_proj"), wg),
+                                ]);
+                            } else if job.out_dim != exp_q {
+                                return Err(engine_core::EngineError::Format(format!(
+                                    "dense_i8 blk.{}.attn_q: out_dim {} is neither {exp_q} nor {}",
+                                    job.layer,
+                                    job.out_dim,
+                                    2 * exp_q
+                                )));
+                            }
+                        }
+                        let Some(dst) = qwen4_map_layer_tail(job.layer, &job.tail, is_rec) else {
+                            return Ok(Vec::new());
+                        };
+                        Ok(vec![(dst, w)])
+                    })
+                    .collect();
+                for group in converted? {
+                    for (name, w) in group {
+                        report.bytes_mapped += w.data.len() as u64;
+                        backend.load_weight(&name, w)?;
+                        report.tensors += 1;
+                    }
+                }
+            }
+        }
+
+        // 5. Remaining `dense.index` (`kind != 0`) and `meta.tensors` entries.
+        let mut remaining: Vec<String> = self
+            .dense_index
+            .iter()
+            .filter(|(k, r)| r.kind != 0 && !consumed.contains(*k))
+            .map(|(k, _)| k.clone())
+            .chain(
+                self.tensors
+                    .keys()
+                    .filter(|k| !consumed.contains(*k))
+                    .cloned(),
+            )
+            .collect();
+        remaining.sort();
+        remaining.dedup();
+        for name in remaining {
+            if let Some((layer, tail)) = parse_blk_layer_tail(&name) {
+                if layer >= num_layers + usize::from(load_mtp) {
+                    continue;
+                }
+                if load_mtp && layer == num_layers && tail.starts_with("indexer.") {
+                    continue;
+                }
+                let raw_shape = self.raw_tensor_shape(&name)?;
+                let w = self.tensor(&name)?;
+                let is_rec = q4.is_recurrent(layer);
+                let lp = format!("model.layers.{layer}");
+                if tail == "ple_conv1d" && raw_shape.len() == 3 && raw_shape[1] == 1 {
+                    let norm_w =
+                        WeightData::new(vec![raw_shape[0], raw_shape[2]], w.dtype, w.data.clone())?;
+                    report.bytes_mapped += norm_w.data.len() as u64;
+                    backend.load_weight(&format!("{lp}.ple.conv1d"), norm_w)?;
+                    report.tensors += 1;
+                    continue;
+                }
+                if !is_rec && tail == "attn_q" && w.shape.len() == 2 {
+                    let exp_q = cfg.model.num_attention_heads * head_dim;
+                    if w.shape[0] == 2 * exp_q {
+                        let (wq, wg) = split_interleaved_attn_q(&w, head_dim)?;
+                        report.bytes_mapped += (wq.data.len() + wg.data.len()) as u64;
+                        backend.load_weight(&format!("{lp}.self_attn.q_proj"), wq)?;
+                        backend.load_weight(&format!("{lp}.self_attn.gate_proj"), wg)?;
+                        report.tensors += 2;
+                        continue;
+                    } else if w.shape[0] != exp_q {
+                        return Err(engine_core::EngineError::Format(format!(
+                            "blk.{layer}.attn_q: rows {} is neither {exp_q} nor {}",
+                            w.shape[0],
+                            2 * exp_q
+                        )));
+                    }
+                }
+                if is_rec && tail == "attn_qkv_gate" && w.shape.len() == 2 {
+                    let n_qkv = q4.ssm_num_k_heads * q4.ssm_d_state * 2
+                        + q4.ssm_num_v_heads * q4.ssm_d_state;
+                    if w.shape[0] > n_qkv {
+                        let wqkv = w.rows(0, n_qkv)?;
+                        let wgate = w.rows(n_qkv, w.shape[0])?;
+                        report.bytes_mapped += (wqkv.data.len() + wgate.data.len()) as u64;
+                        backend.load_weight(&format!("{lp}.linear_attn.qkv_proj"), wqkv)?;
+                        backend.load_weight(&format!("{lp}.linear_attn.gate_proj"), wgate)?;
+                        report.tensors += 2;
+                        continue;
+                    }
+                }
+                if is_rec && tail == "ssm_beta_alpha" && w.shape.len() == 2 {
+                    let h = q4.ssm_num_v_heads;
+                    if w.shape[0] > h {
+                        let wb = w.rows(0, h)?;
+                        let wa = w.rows(h, w.shape[0])?;
+                        report.bytes_mapped += (wb.data.len() + wa.data.len()) as u64;
+                        backend.load_weight(&format!("{lp}.linear_attn.beta_proj"), wb)?;
+                        backend.load_weight(&format!("{lp}.linear_attn.alpha_proj"), wa)?;
+                        report.tensors += 2;
+                        continue;
+                    }
+                }
+                if let Some(dst) = qwen4_map_layer_tail(layer, tail, is_rec) {
+                    report.bytes_mapped += w.data.len() as u64;
+                    backend.load_weight(&dst, w)?;
+                    report.tensors += 1;
+                }
+                continue;
+            }
+            if let Some(dst) = qwen4_map_global_name(&name) {
+                let w = self.tensor(&name)?;
+                report.bytes_mapped += w.data.len() as u64;
+                backend.load_weight(dst, w)?;
+                report.tensors += 1;
+            }
+        }
+        Ok(())
+    }
+
     /// Load every engine weight of the pack into `backend`.
     pub fn load_weights(&self, backend: &dyn ComputeBackend) -> Result<LoadReport> {
         let mut report = LoadReport {
@@ -847,134 +1471,137 @@ impl Pack {
             expert_matrices: 0,
             bytes_mapped: 0,
         };
-        let mut names: Vec<&String> = self.tensors.keys().collect();
-        names.sort();
-        for name in names {
-            let t = &self.tensors[name];
-            let (stem, kind) = split_suffix(name);
-            if name == "per_layer_token_embd.weight" {
-                // Engram table (hy4flash: E4M3; deepseek41: IQ4_NL/Q5_K/Q6_K/MXFP4/MXFP8), mapped zero-copy
-                let w = self.tensor(name)?;
-                backend.load_weight("per_layer_token_embd", w)?;
-                report.tensors += 1;
-                continue;
-            }
-            if t.shape.len() == 3 {
-                // [innermost, middle, groups/heads]: one contiguous [middle, innermost] block per slice
-                let (d0, d1, n_grp) = (
-                    t.shape[0] as usize,
-                    t.shape[1] as usize,
-                    t.shape[2] as usize,
-                );
-                let base = self.tensor_bytes(name)?;
-                let dtype = crate::ggml_type_to_quant_for_tensor(t.type_id, &self.arch, name)
-                    .ok_or_else(|| {
+        if self.arch == "qwen4exp" {
+            self.load_qwen4exp_non_expert_weights(backend, &mut report)?;
+        } else {
+            let mut names: Vec<&String> = self.tensors.keys().collect();
+            names.sort();
+            for name in names {
+                let t = &self.tensors[name];
+                let (stem, kind) = split_suffix(name);
+                if name == "per_layer_token_embd.weight" {
+                    // Engram table (hy4flash: E4M3; deepseek41: IQ4_NL/Q5_K/Q6_K/MXFP4/MXFP8), mapped zero-copy
+                    let w = self.tensor(name)?;
+                    backend.load_weight("per_layer_token_embd", w)?;
+                    report.tensors += 1;
+                    continue;
+                }
+                if t.shape.len() == 3 {
+                    // [innermost, middle, groups/heads]: one contiguous [middle, innermost] block per slice
+                    let (d0, d1, n_grp) = (
+                        t.shape[0] as usize,
+                        t.shape[1] as usize,
+                        t.shape[2] as usize,
+                    );
+                    let base = self.tensor_bytes(name)?;
+                    let dtype = crate::ggml_type_to_quant_for_tensor(t.type_id, &self.arch, name)
+                        .ok_or_else(|| {
                         engine_core::EngineError::UnsupportedArchitecture(format!(
                             "{name}: type {}",
                             t.type_id
                         ))
                     })?;
-                let bpb = dtype.bytes_per_block().unwrap() * (d0 / dtype.block_size());
-                let block = d1 * bpb;
-                if self.arch == "deepseek41" && kind == "attn_output_a" {
-                    for g in 0..n_grp {
-                        let data = base.slice(g * block..(g + 1) * block);
-                        let w = WeightData::new(vec![d1, d0], dtype, data)?;
-                        backend.load_weight(&format!("{stem}.g{g}"), w)?;
-                        report.tensors += 1;
-                    }
-                } else {
-                    // the whole tensor as [heads * middle, innermost] rows (fused kernels)
-                    backend.load_weight(
-                        &stem,
-                        WeightData::new(vec![n_grp * d1, d0], dtype, base.clone())?,
-                    )?;
-                    for h in 0..n_grp {
-                        let data = base.slice(h * block..(h + 1) * block);
-                        let w = WeightData::new(vec![d1, d0], dtype, data)?;
-                        backend.load_weight(&format!("{stem}.h{h}"), w)?;
-                        report.tensors += 1;
-                    }
-                }
-                continue;
-            }
-            let w = self.tensor(name)?;
-            report.bytes_mapped += w.data.len() as u64;
-            if self.arch == "deepseek41" {
-                // Real DeepSeek-V4.1-Flash checkpoints store `blk.{l}.attn_output_a.weight`
-                // as a 2-D `[G * r_o, d_g]` matrix (`[8192, 4096]` row-major). Split it into
-                // `G` contiguous `[r_o, d_g]` group views `blk.{l}.attn_output_a.g{g}`.
-                if kind == "attn_output_a" && w.shape.len() == 2 {
-                    let n_grp = self
-                        .kv("deepseek41.attention.output_group_count")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(8) as usize;
-                    let r_o = w.shape[0] / n_grp.max(1);
-                    for g in 0..n_grp {
-                        let part = w.rows(g * r_o, (g + 1) * r_o)?;
-                        backend.load_weight(&format!("{stem}.g{g}"), part)?;
-                        report.tensors += 1;
+                    let bpb = dtype.bytes_per_block().unwrap() * (d0 / dtype.block_size());
+                    let block = d1 * bpb;
+                    if self.arch == "deepseek41" && kind == "attn_output_a" {
+                        for g in 0..n_grp {
+                            let data = base.slice(g * block..(g + 1) * block);
+                            let w = WeightData::new(vec![d1, d0], dtype, data)?;
+                            backend.load_weight(&format!("{stem}.g{g}"), w)?;
+                            report.tensors += 1;
+                        }
+                    } else {
+                        // the whole tensor as [heads * middle, innermost] rows (fused kernels)
+                        backend.load_weight(
+                            &stem,
+                            WeightData::new(vec![n_grp * d1, d0], dtype, base.clone())?,
+                        )?;
+                        for h in 0..n_grp {
+                            let data = base.slice(h * block..(h + 1) * block);
+                            let w = WeightData::new(vec![d1, d0], dtype, data)?;
+                            backend.load_weight(&format!("{stem}.h{h}"), w)?;
+                            report.tensors += 1;
+                        }
                     }
                     continue;
                 }
-                let force_f32 = kind == "engram_gate"
-                    || kind == "hc_attn_base"
-                    || kind == "hc_attn_scale"
-                    || kind == "hc_ffn_base"
-                    || kind == "hc_ffn_scale"
-                    || kind == "attn_sinks"
-                    || kind == "exp_probs_b"
-                    || kind == "exp_probs_b_vl"
-                    || kind.ends_with("_norm")
-                    || kind == "k_norm";
-                if force_f32 && w.dtype != QuantType::F32 {
-                    let f = gguf::dequant::dequantize_weight(&w)?;
-                    let bytes: Vec<u8> = f.iter().flat_map(|v| v.to_le_bytes()).collect();
-                    backend.load_weight(
-                        &stem,
-                        WeightData::new(w.shape, QuantType::F32, Bytes::from(bytes))?,
-                    )?;
-                } else {
-                    backend.load_weight(&stem, w)?;
+                let w = self.tensor(name)?;
+                report.bytes_mapped += w.data.len() as u64;
+                if self.arch == "deepseek41" {
+                    // Real DeepSeek-V4.1-Flash checkpoints store `blk.{l}.attn_output_a.weight`
+                    // as a 2-D `[G * r_o, d_g]` matrix (`[8192, 4096]` row-major). Split it into
+                    // `G` contiguous `[r_o, d_g]` group views `blk.{l}.attn_output_a.g{g}`.
+                    if kind == "attn_output_a" && w.shape.len() == 2 {
+                        let n_grp = self
+                            .kv("deepseek41.attention.output_group_count")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(8) as usize;
+                        let r_o = w.shape[0] / n_grp.max(1);
+                        for g in 0..n_grp {
+                            let part = w.rows(g * r_o, (g + 1) * r_o)?;
+                            backend.load_weight(&format!("{stem}.g{g}"), part)?;
+                            report.tensors += 1;
+                        }
+                        continue;
+                    }
+                    let force_f32 = kind == "engram_gate"
+                        || kind == "hc_attn_base"
+                        || kind == "hc_attn_scale"
+                        || kind == "hc_ffn_base"
+                        || kind == "hc_ffn_scale"
+                        || kind == "attn_sinks"
+                        || kind == "exp_probs_b"
+                        || kind == "exp_probs_b_vl"
+                        || kind.ends_with("_norm")
+                        || kind == "k_norm";
+                    if force_f32 && w.dtype != QuantType::F32 {
+                        let f = gguf::dequant::dequantize_weight(&w)?;
+                        let bytes: Vec<u8> = f.iter().flat_map(|v| v.to_le_bytes()).collect();
+                        backend.load_weight(
+                            &stem,
+                            WeightData::new(w.shape, QuantType::F32, Bytes::from(bytes))?,
+                        )?;
+                    } else {
+                        backend.load_weight(&stem, w)?;
+                    }
+                    report.tensors += 1;
+                    continue;
                 }
+                backend.load_weight(&stem, w.clone())?;
                 report.tensors += 1;
-                continue;
-            }
-            backend.load_weight(&stem, w.clone())?;
-            report.tensors += 1;
-            // hy4flash hyper-connection mixer bases are one vector for both gates
-            // ([pre | post]); hand each gate its half
-            if kind == "hc_attn_base" || kind == "hc_ffn_base" {
-                let hc = w.shape[0] / 2;
-                let half = hc * 4;
-                let pre = WeightData::new(vec![hc], w.dtype, w.data.slice(0..half))?;
-                let post = WeightData::new(vec![hc], w.dtype, w.data.slice(half..2 * half))?;
-                backend.load_weight(&format!("{stem}.pre"), pre)?;
-                backend.load_weight(&format!("{stem}.post"), post)?;
-                report.tensors += 2;
+                // hy4flash hyper-connection mixer bases are one vector for both gates
+                // ([pre | post]); hand each gate its half
+                if kind == "hc_attn_base" || kind == "hc_ffn_base" {
+                    let hc = w.shape[0] / 2;
+                    let half = hc * 4;
+                    let pre = WeightData::new(vec![hc], w.dtype, w.data.slice(0..half))?;
+                    let post = WeightData::new(vec![hc], w.dtype, w.data.slice(half..2 * half))?;
+                    backend.load_weight(&format!("{stem}.pre"), pre)?;
+                    backend.load_weight(&format!("{stem}.post"), post)?;
+                    report.tensors += 2;
+                }
             }
         }
         // experts (v5 / v6 / v7 uniform AND v8 per-expert variable-width STQ PAIR1)
         if self.file.section("experts").is_some() {
-            let is_dsv41 = self.arch == "deepseek41";
             let n_expert = self.expert_count();
             let all = match self.experts_ram.clone() {
                 Some(b) => b,
                 None => self.file.section_slice("experts")?,
             };
             let n_ff = self
-                .kv(if is_dsv41 {
-                    "deepseek41.expert_feed_forward_length"
-                } else {
-                    "hy_v4_flash.expert_feed_forward_length"
+                .kv(match self.arch.as_str() {
+                    "deepseek41" => "deepseek41.expert_feed_forward_length",
+                    "qwen4exp" => "qwen4exp.expert_feed_forward_length",
+                    _ => "hy_v4_flash.expert_feed_forward_length",
                 })
                 .and_then(|v| v.as_u64().or_else(|| v.as_array()?.first()?.as_u64()))
                 .unwrap_or(1536) as usize;
             let n_in = self
-                .kv(if is_dsv41 {
-                    "deepseek41.embedding_length"
-                } else {
-                    "hy_v4_flash.expert_latent_length"
+                .kv(match self.arch.as_str() {
+                    "deepseek41" => "deepseek41.embedding_length",
+                    "qwen4exp" => "qwen4exp.embedding_length",
+                    _ => "hy_v4_flash.expert_latent_length",
                 })
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(1536) as usize;
@@ -1000,7 +1627,6 @@ impl Pack {
             );
             let staged = self.experts_ram.is_some();
             for (li, layer) in self.experts_layout.iter().enumerate() {
-                let layer_rel = layer.offset as usize;
                 for e in 0..n_expert {
                     let (rel_in_layer, blob_bytes, gu_type, up_type, d_type) = layer.expert_spec(e);
                     let at = if staged {
@@ -1015,7 +1641,18 @@ impl Pack {
                                 ))
                             })?
                     } else {
-                        layer_rel + rel_in_layer as usize
+                        let off_u64 = layer.offset.checked_add(rel_in_layer).ok_or_else(|| {
+                            engine_core::EngineError::Format(format!(
+                                "blk.{}.experts.{e}: offset overflow",
+                                layer.layer
+                            ))
+                        })?;
+                        usize::try_from(off_u64).map_err(|_| {
+                            engine_core::EngineError::Format(format!(
+                                "blk.{}.experts.{e}: offset {off_u64} out of range",
+                                layer.layer
+                            ))
+                        })?
                     };
                     let g_dt = crate::ggml_type_to_quant(gu_type).ok_or_else(|| {
                         engine_core::EngineError::UnsupportedArchitecture(format!(
@@ -1047,6 +1684,16 @@ impl Pack {
                         return Err(engine_core::EngineError::Format(format!(
                             "blk.{}.experts.{e}: layout blob_bytes={blob_bytes} != computed {expected_blob}",
                             layer.layer
+                        )));
+                    }
+                    if at
+                        .checked_add(expected_blob)
+                        .is_none_or(|end| end > all.len())
+                    {
+                        return Err(engine_core::EngineError::Format(format!(
+                            "blk.{}.experts.{e}: [{at}, +{expected_blob}) exceeds buffer ({})",
+                            layer.layer,
+                            all.len()
                         )));
                     }
                     let prefix = format!("blk.{}.experts.{e}", layer.layer);
@@ -1155,6 +1802,12 @@ impl Pack {
                 engine_core::EngineError::Format("dfly2: missing hy4 config".into())
             })?;
         let kv_lora = hy4.kv_lora_rank;
+        if hy4.key_length_mla < hy4.rope_dim {
+            return Err(engine_core::EngineError::Format(format!(
+                "dfly2: key_length_mla ({}) < rope_dim ({})",
+                hy4.key_length_mla, hy4.rope_dim
+            )));
+        }
         let nope = hy4.key_length_mla - hy4.rope_dim;
         let val_dim = hy4.value_length_mla;
 
@@ -1162,32 +1815,72 @@ impl Pack {
             let t = tensors
                 .get(key)
                 .ok_or_else(|| engine_core::EngineError::MissingWeight(format!("dfly2.{key}")))?;
-            let off = t
+            let off_u64 = t
                 .get("offset")
                 .and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| {
                     engine_core::EngineError::Format(format!("dfly2.{key}: no offset"))
-                })? as usize;
-            let bytes = t
+                })?;
+            let bytes_u64 = t
                 .get("bytes")
                 .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| engine_core::EngineError::Format(format!("dfly2.{key}: no bytes")))?
-                as usize;
-            let shape: Vec<usize> = t
+                .ok_or_else(|| {
+                    engine_core::EngineError::Format(format!("dfly2.{key}: no bytes"))
+                })?;
+            let off = usize::try_from(off_u64).map_err(|_| {
+                engine_core::EngineError::Format(format!("dfly2.{key}: offset overflow"))
+            })?;
+            let bytes = usize::try_from(bytes_u64).map_err(|_| {
+                engine_core::EngineError::Format(format!("dfly2.{key}: bytes overflow"))
+            })?;
+            let shape_arr = t
                 .get("shape")
                 .and_then(serde_json::Value::as_array)
-                .ok_or_else(|| engine_core::EngineError::Format(format!("dfly2.{key}: no shape")))?
+                .ok_or_else(|| {
+                    engine_core::EngineError::Format(format!("dfly2.{key}: no shape"))
+                })?;
+            if shape_arr.is_empty() {
+                return Err(engine_core::EngineError::Format(format!(
+                    "dfly2.{key}: empty shape"
+                )));
+            }
+            let mut shape = Vec::with_capacity(shape_arr.len());
+            for dim in shape_arr {
+                let d_u64 = dim.as_u64().ok_or_else(|| {
+                    engine_core::EngineError::Format(format!(
+                        "dfly2.{key}: invalid shape element {dim}"
+                    ))
+                })?;
+                let d = usize::try_from(d_u64).map_err(|_| {
+                    engine_core::EngineError::Format(format!(
+                        "dfly2.{key}: shape dim {d_u64} out of range"
+                    ))
+                })?;
+                shape.push(d);
+            }
+            let expected_bf16 = shape
                 .iter()
-                .filter_map(serde_json::Value::as_u64)
-                .map(|v| v as usize)
-                .collect();
-            if off + bytes > sec.len() {
+                .try_fold(2usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| {
+                    engine_core::EngineError::Format(format!(
+                        "dfly2.{key}: byte size overflow for {shape:?}"
+                    ))
+                })?;
+            if expected_bf16 != bytes {
+                return Err(engine_core::EngineError::Format(format!(
+                    "dfly2.{key}: shape {shape:?} expects {expected_bf16} BF16 bytes, got {bytes}"
+                )));
+            }
+            let end = off.checked_add(bytes).ok_or_else(|| {
+                engine_core::EngineError::Format(format!("dfly2.{key}: offset overflow"))
+            })?;
+            if end > sec.len() {
                 return Err(engine_core::EngineError::Format(format!(
                     "dfly2.{key}: [{off}, +{bytes}) exceeds dfly section ({})",
                     sec.len()
                 )));
             }
-            Ok((&sec[off..off + bytes], shape))
+            Ok((&sec[off..end], shape))
         };
 
         #[derive(Clone, Copy)]
@@ -1354,12 +2047,22 @@ impl Pack {
                         Ok(vec![(dst_name.clone(), w)])
                     }
                     TargetKind::Q8_0 => {
+                        if shape.len() != 2 || shape[1] == 0 || !shape[1].is_multiple_of(32) {
+                            return Err(engine_core::EngineError::Format(format!(
+                                "dfly2.{src_key}: expected 2D shape with cols divisible by 32, got {shape:?}"
+                            )));
+                        }
                         let (rows, cols) = (shape[0], shape[1]);
                         let q = quantize_bf16_to_q8_0(raw, rows, cols);
                         let w = WeightData::new(vec![rows, cols], QuantType::Q8_0, Bytes::from(q))?;
                         Ok(vec![(dst_name.clone(), w)])
                     }
                     TargetKind::Q4_0 => {
+                        if shape.len() != 2 || shape[1] == 0 || !shape[1].is_multiple_of(32) {
+                            return Err(engine_core::EngineError::Format(format!(
+                                "dfly2.{src_key}: expected 2D shape with cols divisible by 32, got {shape:?}"
+                            )));
+                        }
                         let (rows, cols) = (shape[0], shape[1]);
                         let q = quantize_bf16_to_q4_0(raw, rows, cols);
                         let w = WeightData::new(vec![rows, cols], QuantType::Q4_0, Bytes::from(q))?;
@@ -1370,11 +2073,23 @@ impl Pack {
                         // Split per head h into:
                         //   k_b[h]: transpose of W_k_nope[h] ([nope, kv_lora] -> [kv_lora, nope]) -> Q8_0
                         //   v_b[h]: W_v[h] ([val_dim, kv_lora]) -> Q8_0
+                        if shape.len() != 2 {
+                            return Err(engine_core::EngineError::Format(format!(
+                                "dfly2.{src_key}: expected 2D kv_b shape, got {shape:?}"
+                            )));
+                        }
                         let (total_rows, cols) = (shape[0], shape[1]);
                         let per_head = nope + val_dim;
-                        if cols != kv_lora || !total_rows.is_multiple_of(per_head) {
+                        if per_head == 0
+                            || nope == 0
+                            || !nope.is_multiple_of(32)
+                            || kv_lora == 0
+                            || !kv_lora.is_multiple_of(32)
+                            || cols != kv_lora
+                            || !total_rows.is_multiple_of(per_head)
+                        {
                             return Err(engine_core::EngineError::Format(format!(
-                                "dfly2.{src_key}: unexpected kv_b shape {shape:?}"
+                                "dfly2.{src_key}: unexpected kv_b shape {shape:?} (nope={nope}, val_dim={val_dim}, kv_lora={kv_lora})"
                             )));
                         }
                         let heads = total_rows / per_head;
@@ -1494,7 +2209,15 @@ impl Pack {
             .section("tokenizer/chat_template.jinja")
             .and_then(|_| self.tokenizer_file("chat_template.jinja").ok())
             .and_then(|b| String::from_utf8(b.to_vec()).ok())
-            .or_else(|| kv("tokenizer.chat_template").and_then(|v| v.as_str().map(String::from)));
+            .or_else(|| kv("tokenizer.chat_template").and_then(|v| v.as_str().map(String::from)))
+            .or_else(|| {
+                let proto = kv("tokenizer.chat_protocol").and_then(|v| v.as_str());
+                if proto == Some("qwen4") || self.arch == "qwen4exp" {
+                    Some(DEFAULT_QWEN4_CHAT_TEMPLATE.to_string())
+                } else {
+                    None
+                }
+            });
         Ok(gguf::TokenizerMeta {
             model: kv("tokenizer.ggml.model")
                 .and_then(|v| v.as_str())
@@ -1523,6 +2246,310 @@ impl Pack {
             chat_template,
         })
     }
+}
+
+/// Clean-room Qwen4 ChatML Jinja2 template used when a `qwen4exp` `.basalt` pack
+/// declares `tokenizer.chat_protocol = "qwen4"` without embedding a `.jinja` section.
+const DEFAULT_QWEN4_CHAT_TEMPLATE: &str = r#"{%- if reasoning_effort is defined and reasoning_effort not in ['off', 'low', 'medium', 'high', 'xhigh'] -%}
+{{ raise_exception('Invalid reasoning_effort: ' ~ reasoning_effort) }}
+{%- endif -%}
+{%- set has_system = messages and messages[0]['role'] == 'system' -%}
+{%- if tools -%}
+{{- '<|im_start|>system\n' -}}
+{%- if has_system -%}
+{{- messages[0]['content'] ~ '\n\n' -}}
+{%- endif -%}
+{{- '# Tools\n\nYou have access to the following functions:\n\n<tools>\n' -}}
+{%- for tool in tools -%}
+{{- (tool | tojson(ensure_ascii=False)) ~ '\n' -}}
+{%- endfor -%}
+{{- '</tools>\n\nIf you choose to call a function ONLY reply in the following format with NO suffix:\n\n<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\nvalue_1\n</parameter>\n</function>\n</tool_call><|im_end|>\n' -}}
+{%- elif has_system -%}
+{{- '<|im_start|>system\n' ~ messages[0]['content'] ~ '<|im_end|>\n' -}}
+{%- endif -%}
+{%- set ns = namespace(in_tool=false) -%}
+{%- for message in messages -%}
+{%- if loop.first and message['role'] == 'system' -%}
+{%- elif message['role'] == 'tool' -%}
+{%- if not ns.in_tool -%}
+{{- '<|im_start|>user' -}}
+{%- set ns.in_tool = true -%}
+{%- endif -%}
+{{- '\n<tool_response>\n' ~ message['content'] ~ '\n</tool_response>' -}}
+{%- if loop.last or messages[loop.index0 + 1]['role'] != 'tool' -%}
+{{- '<|im_end|>\n' -}}
+{%- set ns.in_tool = false -%}
+{%- endif -%}
+{%- elif message['role'] == 'assistant' -%}
+{{- '<|im_start|>assistant\n' -}}
+{%- if message['reasoning_content'] is defined and message['reasoning_content'] -%}
+{{- '<think>\n' ~ message['reasoning_content'] ~ '\n</think>\n\n' -}}
+{%- endif -%}
+{{- message['content'] or '' -}}
+{%- if message['tool_calls'] is defined and message['tool_calls'] -%}
+{%- for tc in message['tool_calls'] -%}
+{%- set fn = tc['function'] if tc['function'] is defined else tc -%}
+{%- if (loop.first and (message['content'] or '')) or not loop.first -%}
+{{- '\n' -}}
+{%- endif -%}
+{{- '<tool_call>\n<function=' ~ fn['name'] ~ '>' -}}
+{%- if fn['arguments'] is mapping -%}
+{%- for k, v in fn['arguments'].items() -%}
+{{- '\n<parameter=' ~ k ~ '>\n' -}}
+{%- if v is string -%}
+{{- v -}}
+{%- else -%}
+{{- v | tojson(ensure_ascii=False) -}}
+{%- endif -%}
+{{- '\n</parameter>' -}}
+{%- endfor -%}
+{%- endif -%}
+{{- '\n</function>\n</tool_call>' -}}
+{%- endfor -%}
+{%- endif -%}
+{{- '<|im_end|>\n' -}}
+{%- else -%}
+{{- '<|im_start|>' ~ message['role'] ~ '\n' ~ message['content'] ~ '<|im_end|>\n' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}
+{{- '<|im_start|>assistant\n' -}}
+{%- if (enable_thinking is defined and not enable_thinking) or (reasoning_effort is defined and reasoning_effort == 'off') -%}
+{{- '<think>\n\n</think>\n\n' -}}
+{%- else -%}
+{{- '<think>\n' -}}
+{%- endif -%}
+{%- endif -%}"#;
+
+/// Parse `"blk.<layer>.<tail>[.weight|.bias]"` into `(layer, tail)`.
+fn parse_blk_layer_tail(name: &str) -> Option<(usize, &str)> {
+    let stem = name
+        .strip_suffix(".weight")
+        .or_else(|| name.strip_suffix(".bias"))
+        .unwrap_or(name);
+    let rest = stem.strip_prefix("blk.")?;
+    let (ls, tail) = rest.split_once('.')?;
+    let layer: usize = ls.parse().ok()?;
+    Some((layer, tail))
+}
+
+fn qwen4_map_global_name(name: &str) -> Option<&'static str> {
+    let stem = name
+        .strip_suffix(".weight")
+        .or_else(|| name.strip_suffix(".bias"))
+        .unwrap_or(name);
+    match stem {
+        "token_embd" => Some("model.embed_tokens"),
+        "per_layer_token_embd" => Some("model.ple_table"),
+        "output" => Some("lm_head"),
+        "output_norm" => Some("model.norm"),
+        "output_hc_norm" => Some("model.hc_head.norm"),
+        "output_hc_down" => Some("model.hc_head.down"),
+        "output_hc_up" => Some("model.hc_head.up"),
+        _ => None,
+    }
+}
+
+fn qwen4_map_layer_tail(layer: usize, tail: &str, is_recurrent: bool) -> Option<String> {
+    let p = format!("model.layers.{layer}");
+    let suffix = match tail {
+        "attn_qkv" if is_recurrent => "linear_attn.qkv_proj",
+        "attn_gate" if is_recurrent => "linear_attn.gate_proj",
+        "attn_qkv" => "self_attn.qkv_proj",
+        "attn_gate" => "self_attn.gate_proj",
+        "attn_q" => "self_attn.q_proj",
+        "attn_k" => "self_attn.k_proj",
+        "attn_v" => "self_attn.v_proj",
+        "attn_q_norm" => "self_attn.q_norm",
+        "attn_k_norm" => "self_attn.k_norm",
+        "attn_v_norm" => "self_attn.v_norm",
+        "attn_output" => "self_attn.o_proj",
+        "ssm_beta" => "linear_attn.beta_proj",
+        "ssm_alpha" => "linear_attn.alpha_proj",
+        "ssm_a" => "linear_attn.a_log",
+        "ssm_dt" => "linear_attn.dt_bias",
+        "ssm_conv1d" => "linear_attn.conv1d",
+        "ssm_norm" => "linear_attn.norm",
+        "ssm_out" => "linear_attn.out_proj",
+        "hc_attn_norm" => "hc_attn.norm",
+        "hc_attn_down_inject" => "hc_attn.down_inject",
+        "hc_attn_down" => "hc_attn.down",
+        "hc_attn_inject" => "hc_attn.inject",
+        "hc_attn_up" => "hc_attn.up",
+        "hc_ffn_norm" => "hc_ffn.norm",
+        "hc_ffn_down_inject" => "hc_ffn.down_inject",
+        "hc_ffn_down" => "hc_ffn.down",
+        "hc_ffn_inject" => "hc_ffn.inject",
+        "hc_ffn_up" => "hc_ffn.up",
+        "ple_key" => "ple.key_proj",
+        "ple_value" => "ple.value_proj",
+        "ple_norm_key" => "ple.norm_key",
+        "ple_norm_query" => "ple.norm_query",
+        "ple_norm_conv" => "ple.norm_conv",
+        "ple_conv1d" => "ple.conv1d",
+        "indexer.q_proj" => "self_attn.indexer.q_proj",
+        "indexer.k_proj" => "self_attn.indexer.k_proj",
+        "indexer.q_norm" => "self_attn.indexer.q_norm",
+        "indexer.k_norm" => "self_attn.indexer.k_norm",
+        "ffn_gate_inp" => "mlp.gate",
+        "ffn_gate_shexp" => "mlp.shared_expert.gate_proj",
+        "ffn_up_shexp" => "mlp.shared_expert.up_proj",
+        "ffn_down_shexp" => "mlp.shared_expert.down_proj",
+        "ffn_gate_inp_shexp" => "mlp.shared_expert_gate",
+        "ffn_gate" => "mlp.gate_proj",
+        "ffn_up" => "mlp.up_proj",
+        "ffn_down" => "mlp.down_proj",
+        "nextn.eh_proj" => "nextn.eh_proj",
+        "nextn.enorm" => "nextn.enorm",
+        "nextn.hnorm" => "nextn.hnorm",
+        "nextn.hc_head_norm" => "nextn.hc_head.norm",
+        "nextn.hc_head_down_inject" => "nextn.hc_head.down_inject",
+        "nextn.hc_head_down" => "nextn.hc_head.down",
+        "nextn.hc_head_inject" => "nextn.hc_head.inject",
+        "nextn.hc_head_up" => "nextn.hc_head.up",
+        _ => return None,
+    };
+    Some(format!("{p}.{suffix}"))
+}
+
+/// Split per-head interleaved `[q_h(head_dim) | gate_h(head_dim)]` packed rows
+/// into separate `q_proj` and `gate_proj` tensors without dequantization.
+fn split_interleaved_attn_q(w: &WeightData, head_dim: usize) -> Result<(WeightData, WeightData)> {
+    if w.shape.len() != 2 || head_dim == 0 {
+        return Err(engine_core::EngineError::Format(format!(
+            "attn_q split: invalid shape {:?} head_dim={head_dim}",
+            w.shape
+        )));
+    }
+    let (rows, cols) = (w.shape[0], w.shape[1]);
+    if !rows.is_multiple_of(2 * head_dim) {
+        return Err(engine_core::EngineError::Format(format!(
+            "attn_q split: rows {rows} not divisible by 2*head_dim ({})",
+            2 * head_dim
+        )));
+    }
+    let heads = rows / (2 * head_dim);
+    let bs = w.dtype.block_size();
+    let bpb = w.dtype.bytes_per_block().unwrap_or(0);
+    let row_bytes = if bpb > 0 { (cols / bs) * bpb } else { cols * 4 };
+    if w.data.len() < rows * row_bytes {
+        return Err(engine_core::EngineError::Format(
+            "attn_q split: weight buffer shorter than expected".into(),
+        ));
+    }
+    let src = &w.data[..rows * row_bytes];
+    let mut q = Vec::with_capacity(heads * head_dim * row_bytes);
+    let mut g = Vec::with_capacity(heads * head_dim * row_bytes);
+    for h in 0..heads {
+        let rq = h * 2 * head_dim;
+        q.extend_from_slice(&src[rq * row_bytes..(rq + head_dim) * row_bytes]);
+        g.extend_from_slice(&src[(rq + head_dim) * row_bytes..(rq + 2 * head_dim) * row_bytes]);
+    }
+    Ok((
+        WeightData::new(vec![heads * head_dim, cols], w.dtype, Bytes::from(q))?,
+        WeightData::new(vec![heads * head_dim, cols], w.dtype, Bytes::from(g))?,
+    ))
+}
+
+/// Decode one OCP FP8 `E4M3FN` byte to `f32`.
+#[inline]
+fn e4m3fn_to_f32(b: u8) -> f32 {
+    let exp = (b >> 3) & 0x0f;
+    let mant = b & 0x07;
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    if exp == 15 && mant == 7 {
+        return f32::NAN;
+    }
+    if exp == 0 {
+        return sign * (mant as f32) * (1.0f32 / 512.0f32);
+    }
+    let scale = ((1u32 << (exp - 1)) as f32) * (1.0f32 / 64.0f32);
+    sign * (1.0f32 + (mant as f32) * 0.125f32) * scale
+}
+
+/// Convert row-scaled `int8 [rows][cols]` + `fp32 [rows]` scales into ggml `Q8_0` blocks.
+fn quantize_row_i8_f32scale_to_q8_0(
+    codes: &[u8],
+    scales_bytes: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<u8>> {
+    use rayon::prelude::*;
+    if cols == 0 || !cols.is_multiple_of(32) {
+        return Err(engine_core::EngineError::Format(format!(
+            "row_i8 -> Q8_0: cols {cols} must be a positive multiple of 32"
+        )));
+    }
+    if codes.len() < rows * cols || scales_bytes.len() < rows * 4 {
+        return Err(engine_core::EngineError::Format(
+            "row_i8 -> Q8_0: buffer shorter than rows*cols / rows*4".into(),
+        ));
+    }
+    let row_out = (cols / 32) * 34;
+    let mut out = vec![0u8; rows * row_out];
+    out.par_chunks_mut(row_out)
+        .enumerate()
+        .for_each(|(r, dst)| {
+            let s = f32::from_le_bytes(scales_bytes[4 * r..4 * r + 4].try_into().unwrap());
+            let crow = &codes[r * cols..(r + 1) * cols];
+            let mut vals = vec![0f32; cols];
+            for (v, &c) in vals.iter_mut().zip(crow) {
+                *v = (c as i8 as f32) * s;
+            }
+            quantize_f32_row_q8_0(&vals, dst);
+        });
+    Ok(out)
+}
+
+/// Convert `hc_fp8` (`E4M3FN [rows][cols]` + `BF16 [rows]` scales) — optionally
+/// followed by extra FP32 rows (e.g. `hc_*_inject` `[hc, cols]`) — into ggml `Q8_0`.
+fn quantize_hc_fp8_to_q8_0(
+    sec: &[u8],
+    codes_off: usize,
+    scales_off: usize,
+    rows: usize,
+    cols: usize,
+    extra_f32: Option<(&[f32], usize)>,
+) -> Result<Vec<u8>> {
+    if cols == 0 || !cols.is_multiple_of(32) {
+        return Err(engine_core::EngineError::Format(format!(
+            "hc_fp8 -> Q8_0: cols {cols} must be a positive multiple of 32"
+        )));
+    }
+    let codes_len = rows
+        .checked_mul(cols)
+        .ok_or_else(|| engine_core::EngineError::Format("hc_fp8: size overflow".into()))?;
+    let scales_len = rows
+        .checked_mul(2)
+        .ok_or_else(|| engine_core::EngineError::Format("hc_fp8: scales overflow".into()))?;
+    if codes_off + codes_len > sec.len() || scales_off + scales_len > sec.len() {
+        return Err(engine_core::EngineError::Format(
+            "hc_fp8: codes or scales exceed section bounds".into(),
+        ));
+    }
+    let extra_rows = extra_f32.map_or(0, |(_, r)| r);
+    let total_rows = rows + extra_rows;
+    let row_out = (cols / 32) * 34;
+    let mut out = vec![0u8; total_rows * row_out];
+    let mut row_buf = vec![0f32; cols];
+    for r in 0..rows {
+        let s_bits = u16::from_le_bytes([sec[scales_off + 2 * r], sec[scales_off + 2 * r + 1]]);
+        let s = f32::from_bits((s_bits as u32) << 16);
+        let crow = &sec[codes_off + r * cols..codes_off + (r + 1) * cols];
+        for (v, &c) in row_buf.iter_mut().zip(crow) {
+            *v = e4m3fn_to_f32(c) * s;
+        }
+        quantize_f32_row_q8_0(&row_buf, &mut out[r * row_out..(r + 1) * row_out]);
+    }
+    if let Some((extra, erows)) = extra_f32 {
+        for r in 0..erows {
+            quantize_f32_row_q8_0(
+                &extra[r * cols..(r + 1) * cols],
+                &mut out[(rows + r) * row_out..(rows + r + 1) * row_out],
+            );
+        }
+    }
+    Ok(out)
 }
 
 /// Quantize one row of FP32 values (`len % 32 == 0`) to ggml Q8_0 blocks.

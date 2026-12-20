@@ -13046,7 +13046,7 @@ fn cuda_stq_pair1_matches_cpu() {
         )
         .unwrap();
 
-        for m in [1usize, 4, 20] {
+        for m in [1usize, 3, 4, 6, 20] {
             let x: Vec<f32> = (0..m * n_embd)
                 .map(|i| ((i as f32) * 0.053 + 0.1).sin() * 0.35)
                 .collect();
@@ -13085,6 +13085,3377 @@ fn cuda_stq_pair1_matches_cpu() {
                 rel < tol,
                 "cuda stq pair1 ({gu_r},{up_r},{d_r}) m={m}: rel={rel:.3e} >= {tol}"
             );
+        }
+    }
+
+    // Exercise grouped multi-expert Split-K paths: n_experts=2 (split_k=8) and n_experts=5 (split_k=4).
+    let (g_r, u_r, d_r) = (4u8, 12u8, 0u8);
+    let total = gguf::stq::stq_pair1_expert_blob_bytes(n_embd, n_ff, g_r, u_r, d_r);
+    let g_b = gguf::stq::stq_pair1_trellis_bytes(n_ff, n_embd, g_r);
+    let u_b = gguf::stq::stq_pair1_trellis_bytes(n_ff, n_embd, u_r);
+    let d_b = gguf::stq::stq_pair1_trellis_bytes(n_embd, n_ff, d_r);
+    let mut blobs: Vec<Vec<u8>> = Vec::new();
+    let mut dev_bufs: Vec<DeviceBuffer> = Vec::new();
+    for ei in 0..5usize {
+        let mut blob = vec![0u8; total];
+        for byte in &mut blob[..g_b + u_b + d_b] {
+            *byte = next_u8();
+        }
+        for (i, ch) in blob[g_b + u_b + d_b..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let sign = if (i + ei) % 3 == 0 { -1.0f32 } else { 1.0f32 };
+            let v = sign * (0.04 + 0.008 * (((i + ei) % 7) as f32));
+            ch.copy_from_slice(&gguf::dequant::f32_to_f16(v).to_le_bytes());
+        }
+        dev_bufs.push(DeviceBuffer::from_bytes(&blob).unwrap());
+        blobs.push(blob);
+    }
+    for (n_exp, m) in [(2usize, 1usize), (2usize, 3usize), (5usize, 6usize)] {
+        let x: Vec<f32> = (0..m * n_embd)
+            .map(|i| ((i as f32) * 0.041 - 0.2).cos() * 0.3)
+            .collect();
+        let d_x = DeviceBuffer::from_bytes(bytemuck_bytes_f32(&x)).unwrap();
+        let d_out = DeviceBuffer::zeroed(m * n_embd).unwrap();
+        let mut ptrs = Vec::with_capacity(n_exp);
+        let mut is_host = vec![0u8; n_exp];
+        let mut bbytes = vec![total; n_exp];
+        let mut gu_rates = vec![g_r as i32; n_exp];
+        let mut up_rates = vec![u_r as i32; n_exp];
+        let mut d_rates = vec![d_r as i32; n_exp];
+        let mut exp_first = Vec::with_capacity(n_exp);
+        let mut exp_len = Vec::with_capacity(n_exp);
+        let mut pair_tokens = Vec::new();
+        let mut pair_weights = Vec::new();
+        let mut ref_out = vec![0f32; m * n_embd];
+        for ei in 0..n_exp {
+            let me = (ei % m) + 1;
+            ptrs.push(dev_bufs[ei].as_ptr() as *const std::ffi::c_void);
+            exp_first.push(pair_tokens.len() as i32);
+            exp_len.push(me as i32);
+            let mut x_e = vec![0f32; me * n_embd];
+            let mut w_e = Vec::with_capacity(me);
+            for li in 0..me {
+                let tok = (ei + li) % m;
+                let wt = 0.2 + 0.1 * ((ei + li) as f32);
+                pair_tokens.push(tok as i32);
+                pair_weights.push(wt);
+                w_e.push((tok, wt));
+                x_e[li * n_embd..(li + 1) * n_embd]
+                    .copy_from_slice(&x[tok * n_embd..(tok + 1) * n_embd]);
+            }
+            let mut e_ref = vec![0f32; me * n_embd];
+            gguf::stq::stq_pair1_expert_ref(
+                &blobs[ei], g_r, u_r, d_r, &x_e, me, n_embd, n_ff, 10.0, &mut e_ref,
+            );
+            for (li, &(tok, wt)) in w_e.iter().enumerate() {
+                for c in 0..n_embd {
+                    ref_out[tok * n_embd + c] += wt * e_ref[li * n_embd + c];
+                }
+            }
+        }
+        let _ = (
+            &mut is_host,
+            &mut bbytes,
+            &mut gu_rates,
+            &mut up_rates,
+            &mut d_rates,
+        );
+        let rc = unsafe {
+            ffi::lk_cuda_stq_moe_local_exec(
+                0,
+                d_x.as_ptr(),
+                d_out.as_mut_ptr(),
+                m as i32,
+                n_embd as i32,
+                n_ff as i32,
+                10.0,
+                ptrs.as_ptr(),
+                is_host.as_ptr(),
+                bbytes.as_ptr(),
+                gu_rates.as_ptr(),
+                up_rates.as_ptr(),
+                d_rates.as_ptr(),
+                exp_first.as_ptr(),
+                exp_len.as_ptr(),
+                n_exp as i32,
+                pair_tokens.as_ptr(),
+                pair_weights.as_ptr(),
+                pair_tokens.len() as i32,
+            )
+        };
+        assert_eq!(rc, 0, "lk_cuda_stq_moe_local_exec rc={rc}");
+        let got = d_out.to_vec(m * n_embd).unwrap();
+        let max_ref = ref_out.iter().fold(1e-6f32, |a, v| a.max(v.abs()));
+        let rel = maxdiff(&got, &ref_out) / max_ref;
+        eprintln!("cuda stq grouped n_exp={n_exp} m={m}: rel={rel:.3e}");
+        assert!(
+            rel < 1e-5,
+            "cuda stq grouped n_exp={n_exp} m={m}: rel={rel:.3e} >= 1e-5"
+        );
+    }
+
+    // Exercise mixed Wave M path: nv_small=3 (grouped in DMA shadow) + nh=1 (host-staged) + nv_large=1 (me=10 FP16 TC).
+    {
+        let m = 12usize;
+        let x: Vec<f32> = (0..m * n_embd)
+            .map(|i| ((i as f32) * 0.037 + 0.25).sin() * 0.35)
+            .collect();
+        let d_x = DeviceBuffer::from_bytes(bytemuck_bytes_f32(&x)).unwrap();
+        let d_out = DeviceBuffer::zeroed(m * n_embd).unwrap();
+        let mut ptrs = Vec::with_capacity(5);
+        let mut is_host = vec![0u8, 0u8, 0u8, 1u8, 0u8];
+        let mut bbytes = vec![total; 5];
+        let mut gu_rates = vec![g_r as i32; 5];
+        let mut up_rates = vec![u_r as i32; 5];
+        let mut d_rates = vec![d_r as i32; 5];
+        let mes = [2usize, 3, 4, 2, 10];
+        let mut exp_first = Vec::with_capacity(5);
+        let mut exp_len = Vec::with_capacity(5);
+        let mut pair_tokens = Vec::new();
+        let mut pair_weights = Vec::new();
+        let mut ref_out = vec![0f32; m * n_embd];
+        for ei in 0..5usize {
+            let p = if is_host[ei] != 0 {
+                blobs[ei].as_ptr() as *const std::ffi::c_void
+            } else {
+                dev_bufs[ei].as_ptr() as *const std::ffi::c_void
+            };
+            ptrs.push(p);
+            let me = mes[ei];
+            exp_first.push(pair_tokens.len() as i32);
+            exp_len.push(me as i32);
+            let mut x_e = vec![0f32; me * n_embd];
+            let mut w_e = Vec::with_capacity(me);
+            for li in 0..me {
+                let tok = (ei * 3 + li) % m;
+                let wt = 0.15 + 0.07 * ((ei + li) as f32);
+                pair_tokens.push(tok as i32);
+                pair_weights.push(wt);
+                w_e.push((tok, wt));
+                x_e[li * n_embd..(li + 1) * n_embd]
+                    .copy_from_slice(&x[tok * n_embd..(tok + 1) * n_embd]);
+            }
+            let mut e_ref = vec![0f32; me * n_embd];
+            gguf::stq::stq_pair1_expert_ref(
+                &blobs[ei], g_r, u_r, d_r, &x_e, me, n_embd, n_ff, 10.0, &mut e_ref,
+            );
+            for (li, &(tok, wt)) in w_e.iter().enumerate() {
+                for c in 0..n_embd {
+                    ref_out[tok * n_embd + c] += wt * e_ref[li * n_embd + c];
+                }
+            }
+        }
+        let _ = (
+            &mut is_host,
+            &mut bbytes,
+            &mut gu_rates,
+            &mut up_rates,
+            &mut d_rates,
+        );
+        let rc = unsafe {
+            ffi::lk_cuda_stq_moe_local_exec(
+                0,
+                d_x.as_ptr(),
+                d_out.as_mut_ptr(),
+                m as i32,
+                n_embd as i32,
+                n_ff as i32,
+                10.0,
+                ptrs.as_ptr(),
+                is_host.as_ptr(),
+                bbytes.as_ptr(),
+                gu_rates.as_ptr(),
+                up_rates.as_ptr(),
+                d_rates.as_ptr(),
+                exp_first.as_ptr(),
+                exp_len.as_ptr(),
+                5,
+                pair_tokens.as_ptr(),
+                pair_weights.as_ptr(),
+                pair_tokens.len() as i32,
+            )
+        };
+        assert_eq!(rc, 0, "lk_cuda_stq_moe_local_exec mixed rc={rc}");
+        let got = d_out.to_vec(m * n_embd).unwrap();
+        let max_ref = ref_out.iter().fold(1e-6f32, |a, v| a.max(v.abs()));
+        let rel = maxdiff(&got, &ref_out) / max_ref;
+        eprintln!("cuda stq mixed (nv_small=3, nh=1, nv_large=1): rel={rel:.3e}");
+        assert!(
+            rel < 5e-3,
+            "cuda stq mixed (nv_small=3, nh=1, nv_large=1): rel={rel:.3e} >= 5e-3"
+        );
+    }
+}
+
+#[test]
+fn cuda_stq_peer_shexp_and_fp16_parity() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(b) = CudaBackend::new(CudaOptions {
+        packed: true,
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let (mut pfree, mut ptotal) = (0usize, 0usize);
+    if unsafe { ffi::lk_cuda_peer_free(1, &mut pfree, &mut ptotal) } != 0 || ptotal == 0 {
+        eprintln!("skipping cuda_stq_peer_shexp_and_fp16_parity: no peer GPU 1");
+        return;
+    }
+    assert_eq!(unsafe { ffi::lk_peer_init(0, 1) }, 0);
+    let cpu = backend_cpu::CpuBackend::default();
+
+    for (hidden, ffn) in [(256usize, 128usize), (2048usize, 1536usize)] {
+        let mut s = 0xD1B5_4A32_D192_ED03u64;
+        let mut next_u8 = || -> u8 {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 33) as u8
+        };
+        let pack_q8 = |rows: usize, cols: usize, seed_off: u32| -> Vec<u8> {
+            let nb = cols / 32;
+            let mut out = vec![0u8; rows * nb * 34];
+            for r in 0..rows {
+                for blk in 0..nb {
+                    let off = (r * nb + blk) * 34;
+                    let d = 0.008 + 0.001 * (((r + blk + seed_off as usize) % 7) as f32);
+                    out[off..off + 2].copy_from_slice(&gguf::dequant::f32_to_f16(d).to_le_bytes());
+                    for j in 0..32 {
+                        let v =
+                            (((r * 31 + blk * 17 + j * 13 + seed_off as usize) % 61) as i32) - 30;
+                        out[off + 2 + j] = (v as i8) as u8;
+                    }
+                }
+            }
+            out
+        };
+        let wg = pack_q8(ffn, hidden, 1);
+        let wu = pack_q8(ffn, hidden, 2);
+        let wd = pack_q8(hidden, ffn, 3);
+        let limit = 10.0f32;
+        let gate_name = format!("ref_shexp_{hidden}.gate");
+        let up_name = format!("ref_shexp_{hidden}.up");
+        let down_name = format!("ref_shexp_{hidden}.down");
+
+        // Load Q8_0 shared expert onto GPU 0 and CPU reference (bypass peer offload check via name).
+        let w_gate_data = WeightData::new(
+            vec![ffn, hidden],
+            QuantType::Q8_0,
+            bytes::Bytes::from(wg.clone()),
+        )
+        .unwrap();
+        let w_up_data = WeightData::new(
+            vec![ffn, hidden],
+            QuantType::Q8_0,
+            bytes::Bytes::from(wu.clone()),
+        )
+        .unwrap();
+        let w_down_data = WeightData::new(
+            vec![hidden, ffn],
+            QuantType::Q8_0,
+            bytes::Bytes::from(wd.clone()),
+        )
+        .unwrap();
+        cpu.load_weight(&gate_name, w_gate_data.clone()).unwrap();
+        cpu.load_weight(&up_name, w_up_data.clone()).unwrap();
+        cpu.load_weight(&down_name, w_down_data.clone()).unwrap();
+        b.load_weight(&gate_name, w_gate_data).unwrap();
+        b.load_weight(&up_name, w_up_data).unwrap();
+        b.load_weight(&down_name, w_down_data).unwrap();
+
+        // Upload the same Q8_0 shared expert onto Peer GPU 1.
+        let copy_to_peer = |bytes: &[u8]| -> PeerDevBuf {
+            let ptr = unsafe { ffi::lk_cuda_malloc_on(1, bytes.len() + 8) };
+            assert!(!ptr.is_null());
+            assert_eq!(
+                unsafe {
+                    ffi::lk_peer_copy_fill(
+                        1,
+                        ptr,
+                        bytes.as_ptr() as *const std::ffi::c_void,
+                        bytes.len(),
+                    )
+                },
+                0
+            );
+            assert_eq!(unsafe { ffi::lk_peer_copy_event_record(1) }, 0);
+            assert_eq!(unsafe { ffi::lk_peer_copy_event_sync(1) }, 0);
+            PeerDevBuf {
+                device: 1,
+                ptr,
+                bytes: bytes.len(),
+            }
+        };
+        let p_wg = copy_to_peer(&wg);
+        let p_wu = copy_to_peer(&wu);
+        let p_wd = copy_to_peer(&wd);
+
+        // Build 1 STQ PAIR1 expert on both GPU 0 and Peer GPU 1.
+        let (gu_r, up_r, d_r) = (4u8, 12u8, 0u8);
+        let total = gguf::stq::stq_pair1_expert_blob_bytes(hidden, ffn, gu_r, up_r, d_r);
+        let g_b = gguf::stq::stq_pair1_trellis_bytes(ffn, hidden, gu_r);
+        let u_b = gguf::stq::stq_pair1_trellis_bytes(ffn, hidden, up_r);
+        let d_b = gguf::stq::stq_pair1_trellis_bytes(hidden, ffn, d_r);
+        let mut blob = vec![0u8; total];
+        for byte in &mut blob[..g_b + u_b + d_b] {
+            *byte = next_u8();
+        }
+        for (i, ch) in blob[g_b + u_b + d_b..]
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .enumerate()
+        {
+            let sign = if i % 3 == 0 { -1.0f32 } else { 1.0f32 };
+            let v = sign * (0.04 + 0.008 * ((i % 7) as f32));
+            ch.copy_from_slice(&gguf::dequant::f32_to_f16(v).to_le_bytes());
+        }
+        let d0_blob = DeviceBuffer::from_bytes(&blob).unwrap();
+        let p_blob = copy_to_peer(&blob);
+
+        for (m, copyback_f16, with_exp) in [
+            (1usize, false, true),
+            (1usize, false, false),
+            (6usize, false, true),
+            (128usize, true, true),
+            (128usize, true, false),
+        ] {
+            let x: Vec<f32> = (0..m * hidden)
+                .map(|i| ((i as f32) * 0.037 - 0.3).sin() * 0.4)
+                .collect();
+            let gx = b.host_tensor(m, hidden, x.clone()).unwrap();
+            let dx = b.buf(&gx).unwrap();
+
+            // Reference shared expert: GPU 0 for m <= 8 (op-equivalence), exact CPU FP32 for copyback_f16 (m=128).
+            let mut ref_out = if copyback_f16 {
+                let cx = cpu.host_tensor(m, hidden, x.clone()).unwrap();
+                let gu = cpu
+                    .linears(
+                        &cx,
+                        &[gate_name.as_str(), up_name.as_str()],
+                        KernelDispatchProfile::HighThroughputBatched,
+                    )
+                    .unwrap();
+                let act = cpu.silu_mul_clamped(&gu[0], &gu[1], limit).unwrap();
+                let sh = cpu
+                    .linear(
+                        &act,
+                        &down_name,
+                        KernelDispatchProfile::HighThroughputBatched,
+                    )
+                    .unwrap();
+                cpu.get_floats(&sh).unwrap()
+            } else {
+                let gu = b
+                    .linears(
+                        &gx,
+                        &[gate_name.as_str(), up_name.as_str()],
+                        KernelDispatchProfile::HighThroughputBatched,
+                    )
+                    .unwrap();
+                let act = b.silu_mul_clamped(&gu[0], &gu[1], limit).unwrap();
+                let sh = b
+                    .linear(
+                        &act,
+                        &down_name,
+                        KernelDispatchProfile::HighThroughputBatched,
+                    )
+                    .unwrap();
+                b.get_floats(&sh).unwrap()
+            };
+            if with_exp {
+                let d_ref_e = DeviceBuffer::zeroed(m * hidden).unwrap();
+                let toks: Vec<i32> = (0..m as i32).collect();
+                let wts = vec![0.75f32; m];
+                let ptrs = [d0_blob.as_ptr() as *const std::ffi::c_void];
+                let ih = [0u8];
+                let bb = [total];
+                let gr = [gu_r as i32];
+                let ur = [up_r as i32];
+                let dr = [d_r as i32];
+                let ef = [0i32];
+                let el = [m as i32];
+                assert_eq!(
+                    unsafe {
+                        ffi::lk_cuda_stq_moe_local_exec(
+                            0,
+                            dx.as_ptr(),
+                            d_ref_e.as_mut_ptr(),
+                            m as i32,
+                            hidden as i32,
+                            ffn as i32,
+                            limit,
+                            ptrs.as_ptr(),
+                            ih.as_ptr(),
+                            bb.as_ptr(),
+                            gr.as_ptr(),
+                            ur.as_ptr(),
+                            dr.as_ptr(),
+                            ef.as_ptr(),
+                            el.as_ptr(),
+                            1,
+                            toks.as_ptr(),
+                            wts.as_ptr(),
+                            m as i32,
+                        )
+                    },
+                    0
+                );
+                let e_out = d_ref_e.to_vec(m * hidden).unwrap();
+                for i in 0..ref_out.len() {
+                    ref_out[i] += e_out[i];
+                }
+            }
+
+            // Peer GPU 1 path (`lk_peer_moe_tc_prefill_prep[_f16]` + `lk_cuda_stq_moe_peer_exec_ex` + join).
+            let d_peer_out = DeviceBuffer::zeroed(m * hidden).unwrap();
+            if copyback_f16 {
+                let d_x_f16 = DeviceBuffer::alloc((m * hidden).div_ceil(2)).unwrap();
+                assert_eq!(
+                    unsafe {
+                        ffi::lk_f32_to_fp16(
+                            dx.as_ptr(),
+                            d_x_f16.as_mut_ptr() as *mut std::ffi::c_void,
+                            (m * hidden) as i32,
+                        )
+                    },
+                    0
+                );
+                assert_eq!(
+                    unsafe {
+                        ffi::lk_peer_moe_tc_prefill_prep_f16(
+                            0,
+                            1,
+                            d_x_f16.as_ptr() as *const std::ffi::c_void,
+                            std::ptr::null(),
+                            m as i32,
+                            hidden as i32,
+                            1,
+                            1,
+                        )
+                    },
+                    0
+                );
+            } else {
+                assert_eq!(
+                    unsafe {
+                        ffi::lk_peer_moe_tc_prefill_prep(
+                            0,
+                            1,
+                            dx.as_ptr(),
+                            std::ptr::null(),
+                            m as i32,
+                            hidden as i32,
+                            1,
+                        )
+                    },
+                    0
+                );
+            }
+            let toks: Vec<i32> = (0..m as i32).collect();
+            let wts = vec![0.75f32; m];
+            let ptrs = [p_blob.ptr as *const std::ffi::c_void];
+            let ih = [0u8];
+            let bb = [total];
+            let gr = [gu_r as i32];
+            let ur = [up_r as i32];
+            let dr = [d_r as i32];
+            let ef = [0i32];
+            let el = [m as i32];
+            let rc = unsafe {
+                ffi::lk_cuda_stq_moe_peer_exec_ex(
+                    0,
+                    1,
+                    m as i32,
+                    hidden as i32,
+                    ffn as i32,
+                    limit,
+                    i32::from(copyback_f16),
+                    if with_exp {
+                        ptrs.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if with_exp {
+                        ih.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if with_exp {
+                        bb.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if with_exp {
+                        gr.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if with_exp {
+                        ur.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if with_exp {
+                        dr.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if with_exp {
+                        ef.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if with_exp {
+                        el.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if with_exp { 1 } else { 0 },
+                    if with_exp {
+                        toks.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if with_exp {
+                        wts.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    },
+                    if with_exp { m as i32 } else { 0 },
+                    p_wg.ptr as *const u8,
+                    p_wu.ptr as *const u8,
+                    p_wd.ptr as *const u8,
+                    ffn as i32,
+                    limit,
+                )
+            };
+            assert_eq!(
+                rc, 0,
+                "peer_exec_ex ({hidden}x{ffn}) m={m} f16={copyback_f16} exp={with_exp}"
+            );
+            let jrc = if copyback_f16 {
+                unsafe {
+                    ffi::lk_peer_moe_join_f16(0, 1, d_peer_out.as_mut_ptr(), (m * hidden) as i32)
+                }
+            } else {
+                unsafe { ffi::lk_peer_moe_join(0, 1, d_peer_out.as_mut_ptr(), (m * hidden) as i32) }
+            };
+            assert_eq!(jrc, 0);
+            let got = d_peer_out.to_vec(m * hidden).unwrap();
+            let max_ref = ref_out.iter().fold(1e-6f32, |a, v| a.max(v.abs()));
+            let rel = maxdiff(&got, &ref_out) / max_ref;
+            let tol = if m <= 8 && !copyback_f16 { 1e-5 } else { 5e-3 };
+            eprintln!(
+                "cuda stq peer shexp ({hidden:4}x{ffn:4}) m={m:3} f16={copyback_f16:5} exp={with_exp:5}: rel={rel:.3e} (tol={tol:.0e})"
+            );
+            assert!(
+                rel < tol,
+                "peer shexp ({hidden}x{ffn}) m={m} f16={copyback_f16} exp={with_exp}: rel={rel:.3e} >= {tol:.0e}"
+            );
+        }
+        // Test zero-IRQ mapped peer decode ring (`peer-only` and `peer + cpu_moe_ring` dual-mapped)
+        // across 6 ring wrap-around iterations.
+        for dual_cpu in [false, true] {
+            let m = 1usize;
+            let n_elems = m * hidden;
+            let mut h_x_pin = PinnedHostBuf::new();
+            let x_slice = h_x_pin.as_f32_slice_mut(n_elems).unwrap();
+            let toks = [0i32];
+            let wts = [0.75f32];
+            let ptrs_local = [d0_blob.as_ptr() as *const std::ffi::c_void];
+            let ptrs_peer = [p_blob.ptr as *const std::ffi::c_void];
+            let ih = [0u8];
+            let bb = [total];
+            let gr = [gu_r as i32];
+            let ur = [up_r as i32];
+            let dr = [d_r as i32];
+            let ef = [0i32];
+            let el = [1i32];
+            for iter in 0..6usize {
+                for (i, v) in x_slice.iter_mut().enumerate() {
+                    *v = (((i + iter * 17) as f32) * 0.041 - 0.25).sin() * 0.35;
+                }
+                let x_vec = x_slice.to_vec();
+                let gx = b.host_tensor(m, hidden, x_vec).unwrap();
+                let dx = b.buf(&gx).unwrap();
+
+                let gu = b
+                    .linears(
+                        &gx,
+                        &[gate_name.as_str(), up_name.as_str()],
+                        KernelDispatchProfile::HighThroughputBatched,
+                    )
+                    .unwrap();
+                let act = b.silu_mul_clamped(&gu[0], &gu[1], limit).unwrap();
+                let sh = b
+                    .linear(
+                        &act,
+                        &down_name,
+                        KernelDispatchProfile::HighThroughputBatched,
+                    )
+                    .unwrap();
+                let mut ref_out = b.get_floats(&sh).unwrap();
+                let d_ref_e = DeviceBuffer::zeroed(n_elems).unwrap();
+                assert_eq!(
+                    unsafe {
+                        ffi::lk_cuda_stq_moe_local_exec(
+                            0,
+                            dx.as_ptr(),
+                            d_ref_e.as_mut_ptr(),
+                            1,
+                            hidden as i32,
+                            ffn as i32,
+                            limit,
+                            ptrs_local.as_ptr(),
+                            ih.as_ptr(),
+                            bb.as_ptr(),
+                            gr.as_ptr(),
+                            ur.as_ptr(),
+                            dr.as_ptr(),
+                            ef.as_ptr(),
+                            el.as_ptr(),
+                            1,
+                            toks.as_ptr(),
+                            wts.as_ptr(),
+                            1,
+                        )
+                    },
+                    0
+                );
+                let e_out = d_ref_e.to_vec(n_elems).unwrap();
+                let base_init: Vec<f32> = (0..n_elems)
+                    .map(|i| (((i + iter * 31) as f32) * 0.019).cos() * 0.1)
+                    .collect();
+                let cpu_add: Vec<f32> = (0..n_elems)
+                    .map(|i| {
+                        if dual_cpu {
+                            (((i + iter * 13) as f32) * 0.029).sin() * 0.2
+                        } else {
+                            0.0
+                        }
+                    })
+                    .collect();
+                for i in 0..n_elems {
+                    ref_out[i] = (base_init[i] + (ref_out[i] + e_out[i])) + cpu_add[i];
+                }
+
+                let mut p_slot = -1i32;
+                let mut p_seq = 0u32;
+                let acq = unsafe {
+                    ffi::lk_peer_decode_ring_acquire(
+                        0,
+                        1,
+                        x_slice.as_ptr(),
+                        n_elems as i32,
+                        &mut p_slot,
+                        &mut p_seq,
+                    )
+                };
+                if acq != 0 {
+                    eprintln!(
+                        "skipping mapped peer decode ring test ({hidden}x{ffn}): acquire rc={acq} (P2P or unsupported)"
+                    );
+                    break;
+                }
+                let rc = unsafe {
+                    ffi::lk_cuda_stq_moe_peer_decode_ring_exec(
+                        0,
+                        1,
+                        p_slot,
+                        p_seq,
+                        1,
+                        hidden as i32,
+                        ffn as i32,
+                        limit,
+                        ptrs_peer.as_ptr(),
+                        ih.as_ptr(),
+                        bb.as_ptr(),
+                        gr.as_ptr(),
+                        ur.as_ptr(),
+                        dr.as_ptr(),
+                        ef.as_ptr(),
+                        el.as_ptr(),
+                        1,
+                        toks.as_ptr(),
+                        wts.as_ptr(),
+                        1,
+                        p_wg.ptr as *const u8,
+                        p_wu.ptr as *const u8,
+                        p_wd.ptr as *const u8,
+                        ffn as i32,
+                        limit,
+                    )
+                };
+                assert_eq!(rc, 0, "peer decode ring exec iter={iter} dual={dual_cpu}");
+
+                let (c_slot, c_seq) = if dual_cpu {
+                    let mut cs = -1i32;
+                    let mut h_out: *mut f32 = std::ptr::null_mut();
+                    let mut h_flag: *mut u32 = std::ptr::null_mut();
+                    let mut cq = 0u32;
+                    assert_eq!(
+                        unsafe {
+                            ffi::lk_cpu_moe_ring_acquire(
+                                n_elems as i32,
+                                &mut cs,
+                                &mut h_out,
+                                &mut h_flag,
+                                &mut cq,
+                            )
+                        },
+                        0
+                    );
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(cpu_add.as_ptr(), h_out, n_elems);
+                        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+                        (*(h_flag as *const std::sync::atomic::AtomicU32))
+                            .store(cq, std::sync::atomic::Ordering::Release);
+                    }
+                    (cs, cq)
+                } else {
+                    (-1, 0)
+                };
+
+                let d_out = DeviceBuffer::from_slice(&base_init).unwrap();
+                let jrc = unsafe {
+                    ffi::lk_wait_and_add_dual_mapped(
+                        0,
+                        1,
+                        p_slot,
+                        p_seq,
+                        c_slot,
+                        c_seq,
+                        d_out.as_mut_ptr(),
+                        n_elems as i32,
+                    )
+                };
+                assert_eq!(jrc, 0, "dual mapped join iter={iter} dual={dual_cpu}");
+                let got = d_out.to_vec(n_elems).unwrap();
+                let max_ref = ref_out.iter().fold(1e-6f32, |a, v| a.max(v.abs()));
+                let rel = maxdiff(&got, &ref_out) / max_ref;
+                eprintln!(
+                    "cuda stq peer mapped ring ({hidden:4}x{ffn:4}) dual={dual_cpu:5} iter={iter}: rel={rel:.3e}"
+                );
+                assert!(
+                    rel < 3e-3,
+                    "peer mapped ring ({hidden}x{ffn}) dual={dual_cpu} iter={iter}: rel={rel:.3e} >= 3e-3"
+                );
+            }
+        }
+        assert_eq!(unsafe { ffi::lk_peer_sync_all() }, 0);
+    }
+}
+
+fn bytemuck_bytes_f32(s: &[f32]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4) }
+}
+
+#[test]
+fn qsa_kv_copy_blocks_preserves_pooled_keys_and_matches_cpu() {
+    let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let gpu = CudaBackend::new(CudaOptions::default()).unwrap();
+    let cpu = backend_cpu::CpuBackend::default();
+    gpu.set_kv_cache_dtype(engine_core::KvDtype::Int8).unwrap();
+    cpu.set_kv_cache_dtype(engine_core::KvDtype::Int8).unwrap();
+
+    let (bs, kpool, top_k) = (16usize, 4usize, 32usize);
+    let (n_heads, n_kv, hd) = (16usize, 2usize, 256usize);
+    let (idx_heads, idx_dim, rot_dim) = (4usize, 128usize, 64usize);
+    let (theta, eps) = (1e7f32, 1e-6f32);
+    let lp = "model.layers.3.self_attn";
+    let knorm_name = "model.layers.3.self_attn.indexer.k_norm";
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_f = || -> f32 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        (((seed >> 33) as f32) / (u32::MAX as f32) - 0.5) * 2.0
+    };
+    let knorm: Vec<f32> = (0..idx_dim).map(|_| 0.8 + 0.4 * next_f()).collect();
+    let knorm_bytes: Vec<u8> = knorm.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let wd = engine_core::WeightData::new(
+        vec![idx_dim],
+        engine_core::QuantType::F32,
+        bytes::Bytes::from(knorm_bytes),
+    )
+    .unwrap();
+    gpu.load_weight(knorm_name, wd.clone()).unwrap();
+    cpu.load_weight(knorm_name, wd).unwrap();
+
+    // Allocate 10 blocks: blocks 0..4 hold the shared prefix (64 tokens),
+    // block 4 receives decode on seq A, and blocks 5..9 receive CoW fork + decode on seq B.
+    let num_blocks = 10usize;
+    gpu.allocate_kv_cache(lp, num_blocks, bs, n_kv, hd).unwrap();
+    cpu.allocate_kv_cache(lp, num_blocks, bs, n_kv, hd).unwrap();
+
+    let prefill_len = 64usize;
+    let tables_a: Vec<i32> = vec![0, 1, 2, 3, 4];
+    let qv_p: Vec<f32> = (0..prefill_len * n_heads * hd).map(|_| next_f()).collect();
+    let kv_p: Vec<f32> = (0..prefill_len * n_kv * hd).map(|_| next_f()).collect();
+    let vv_p: Vec<f32> = (0..prefill_len * n_kv * hd).map(|_| next_f()).collect();
+    let qiv_p: Vec<f32> = (0..prefill_len * idx_heads * idx_dim)
+        .map(|_| next_f())
+        .collect();
+    let krv_p: Vec<f32> = (0..prefill_len * idx_dim).map(|_| next_f()).collect();
+    let pos_p: Vec<u32> = (0..prefill_len as u32).collect();
+    let slots_p: Vec<i32> = (0..prefill_len as i32).collect();
+    let cu_p = [0i32, prefill_len as i32];
+    let lens_p = [prefill_len as i32];
+    let sids_p = [1u64];
+
+    let ctx_g_p = engine_core::ForwardContext {
+        backend: &gpu,
+        profile: engine_core::KernelDispatchProfile::LowLatencySingle,
+        cu_seqlens_q: &cu_p,
+        seq_lens: &lens_p,
+        slot_mapping: &slots_p,
+        block_tables: &tables_a,
+        max_blocks_per_seq: tables_a.len(),
+        max_seq_len: prefill_len,
+        block_size: bs,
+        seq_ids: &sids_p,
+        history: &[],
+        logit_rows: None,
+        vision_embeds: &[],
+        mrope_positions: None,
+        seq_mrope: None,
+        mrope_sections: [0, 0, 0],
+    };
+    let ctx_c_p = engine_core::ForwardContext {
+        backend: &cpu,
+        ..ctx_g_p
+    };
+    let _ = gpu
+        .attention_qsa(
+            &gpu.host_tensor(prefill_len, n_heads * hd, qv_p.clone())
+                .unwrap(),
+            &gpu.host_tensor(prefill_len, n_kv * hd, kv_p.clone())
+                .unwrap(),
+            &gpu.host_tensor(prefill_len, n_kv * hd, vv_p.clone())
+                .unwrap(),
+            &gpu.host_tensor(prefill_len, idx_heads * idx_dim, qiv_p.clone())
+                .unwrap(),
+            &gpu.host_tensor(prefill_len, idx_dim, krv_p.clone())
+                .unwrap(),
+            lp,
+            knorm_name,
+            &pos_p,
+            &ctx_g_p,
+            kpool,
+            top_k,
+            theta,
+            rot_dim,
+            eps,
+        )
+        .unwrap();
+    let _ = cpu
+        .attention_qsa(
+            &cpu.host_tensor(prefill_len, n_heads * hd, qv_p).unwrap(),
+            &cpu.host_tensor(prefill_len, n_kv * hd, kv_p).unwrap(),
+            &cpu.host_tensor(prefill_len, n_kv * hd, vv_p).unwrap(),
+            &cpu.host_tensor(prefill_len, idx_heads * idx_dim, qiv_p)
+                .unwrap(),
+            &cpu.host_tensor(prefill_len, idx_dim, krv_p).unwrap(),
+            lp,
+            knorm_name,
+            &pos_p,
+            &ctx_c_p,
+            kpool,
+            top_k,
+            theta,
+            rot_dim,
+            eps,
+        )
+        .unwrap();
+
+    // CoW copy prefix blocks 0..4 into blocks 5..9 (past the 51.5% offset threshold!).
+    gpu.kv_copy_blocks(&[0, 1, 2, 3], &[5, 6, 7, 8]).unwrap();
+    cpu.kv_copy_blocks(&[0, 1, 2, 3], &[5, 6, 7, 8]).unwrap();
+
+    // Decode 1 token on original blocks [0..5] vs copied blocks [5..10].
+    let qv_d: Vec<f32> = (0..n_heads * hd).map(|_| next_f()).collect();
+    let kv_d: Vec<f32> = (0..n_kv * hd).map(|_| next_f()).collect();
+    let vv_d: Vec<f32> = (0..n_kv * hd).map(|_| next_f()).collect();
+    let qiv_d: Vec<f32> = (0..idx_heads * idx_dim).map(|_| next_f()).collect();
+    let krv_d: Vec<f32> = (0..idx_dim).map(|_| next_f()).collect();
+    let pos_d = [prefill_len as u32];
+    let cu_d = [0i32, 1i32];
+    let lens_d = [(prefill_len + 1) as i32];
+
+    let slots_a = [4 * bs as i32];
+    let sids_a = [1u64];
+    let ctx_g_a = engine_core::ForwardContext {
+        backend: &gpu,
+        profile: engine_core::KernelDispatchProfile::LowLatencySingle,
+        cu_seqlens_q: &cu_d,
+        seq_lens: &lens_d,
+        slot_mapping: &slots_a,
+        block_tables: &tables_a,
+        max_blocks_per_seq: tables_a.len(),
+        max_seq_len: prefill_len + 1,
+        block_size: bs,
+        seq_ids: &sids_a,
+        history: &[],
+        logit_rows: None,
+        vision_embeds: &[],
+        mrope_positions: None,
+        seq_mrope: None,
+        mrope_sections: [0, 0, 0],
+    };
+    let ga = gpu
+        .get_floats(
+            &gpu.attention_qsa(
+                &gpu.host_tensor(1, n_heads * hd, qv_d.clone()).unwrap(),
+                &gpu.host_tensor(1, n_kv * hd, kv_d.clone()).unwrap(),
+                &gpu.host_tensor(1, n_kv * hd, vv_d.clone()).unwrap(),
+                &gpu.host_tensor(1, idx_heads * idx_dim, qiv_d.clone())
+                    .unwrap(),
+                &gpu.host_tensor(1, idx_dim, krv_d.clone()).unwrap(),
+                lp,
+                knorm_name,
+                &pos_d,
+                &ctx_g_a,
+                kpool,
+                top_k,
+                theta,
+                rot_dim,
+                eps,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let tables_b: Vec<i32> = vec![5, 6, 7, 8, 9];
+    let slots_b = [9 * bs as i32];
+    let sids_b = [2u64];
+    let ctx_g_b = engine_core::ForwardContext {
+        block_tables: &tables_b,
+        max_blocks_per_seq: tables_b.len(),
+        slot_mapping: &slots_b,
+        seq_ids: &sids_b,
+        ..ctx_g_a
+    };
+    let ctx_c_b = engine_core::ForwardContext {
+        backend: &cpu,
+        block_tables: &tables_b,
+        max_blocks_per_seq: tables_b.len(),
+        slot_mapping: &slots_b,
+        seq_ids: &sids_b,
+        ..ctx_g_a
+    };
+    let gb = gpu
+        .get_floats(
+            &gpu.attention_qsa(
+                &gpu.host_tensor(1, n_heads * hd, qv_d.clone()).unwrap(),
+                &gpu.host_tensor(1, n_kv * hd, kv_d.clone()).unwrap(),
+                &gpu.host_tensor(1, n_kv * hd, vv_d.clone()).unwrap(),
+                &gpu.host_tensor(1, idx_heads * idx_dim, qiv_d.clone())
+                    .unwrap(),
+                &gpu.host_tensor(1, idx_dim, krv_d.clone()).unwrap(),
+                lp,
+                knorm_name,
+                &pos_d,
+                &ctx_g_b,
+                kpool,
+                top_k,
+                theta,
+                rot_dim,
+                eps,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let cb = cpu
+        .get_floats(
+            &cpu.attention_qsa(
+                &cpu.host_tensor(1, n_heads * hd, qv_d).unwrap(),
+                &cpu.host_tensor(1, n_kv * hd, kv_d).unwrap(),
+                &cpu.host_tensor(1, n_kv * hd, vv_d).unwrap(),
+                &cpu.host_tensor(1, idx_heads * idx_dim, qiv_d).unwrap(),
+                &cpu.host_tensor(1, idx_dim, krv_d).unwrap(),
+                lp,
+                knorm_name,
+                &pos_d,
+                &ctx_c_b,
+                kpool,
+                top_k,
+                theta,
+                rot_dim,
+                eps,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    let copy_diff = maxdiff(&ga, &gb);
+    let cross_diff = maxdiff(&gb, &cb);
+    assert!(
+        copy_diff < 1e-5,
+        "CUDA QSA output diverged after kv_copy_blocks: diff={copy_diff}"
+    );
+    assert!(
+        cross_diff < 1e-3,
+        "CUDA vs CPU QSA output diverged on kv_copy_blocks target: diff={cross_diff}"
+    );
+}
+
+#[test]
+fn native_fp4_omma_sf_matches_cpu() {
+    let (_b, _g) = backend();
+    let (m, n, k) = (64usize, 128usize, 256usize);
+    let nb = k / 64;
+    let x = rng_vec(m * k, 7701);
+    let mut rng = backend_cpu::SmallRng::new(7702);
+    let mut w_raw = vec![0u8; n * nb * 36];
+    for v in &mut w_raw {
+        *v = rng.next_u64() as u8;
+    }
+    // Keep UE4M3 scales in well-conditioned non-zero range, plus inject one 0x7f NaN byte
+    // to verify `sanitize_ue4m3_x4` matches ggml's `0x7f -> 0.0` semantics.
+    for chunk in w_raw.chunks_mut(36) {
+        for sc in &mut chunk[..4] {
+            *sc = ((3 + (*sc % 4)) << 3) | (*sc & 7);
+        }
+    }
+    w_raw[0] = 0x7f;
+
+    let w_dq = gguf::dequant::dequantize_weight(
+        &WeightData::new(
+            vec![n, k],
+            QuantType::Nvfp4,
+            bytes::Bytes::from(w_raw.clone()),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // CPU FP32 reference
+    let mut ref_f32 = vec![0.0f32; m * n];
+    let mut max_abs = 1e-6f32;
+    for r in 0..m {
+        for c in 0..n {
+            let mut acc = 0.0f64;
+            for j in 0..k {
+                acc += x[r * k + j] as f64 * w_dq[c * k + j] as f64;
+            }
+            ref_f32[r * n + c] = acc as f32;
+            max_abs = max_abs.max(ref_f32[r * n + c].abs());
+        }
+    }
+
+    // CPU simulated W4A4 reference (roundtrip NVFP4 on x)
+    let mut x_q4 = x.clone();
+    gguf::dequant::roundtrip_nvfp4_slice(&mut x_q4);
+    let mut ref_w4a4 = vec![0.0f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut acc = 0.0f64;
+            for j in 0..k {
+                acc += x_q4[r * k + j] as f64 * w_dq[c * k + j] as f64;
+            }
+            ref_w4a4[r * n + c] = acc as f32;
+        }
+    }
+
+    let d_x = DeviceBuffer::from_slice(&x).unwrap();
+    let d_w = DeviceBuffer::from_bytes(&w_raw).unwrap();
+    let d_out = DeviceBuffer::zeroed(m * n).unwrap();
+
+    for &(passes, tol_f32) in &[(1i32, 1.5e-1f32), (2, 2.0e-2), (3, 3.0e-3)] {
+        let rc = unsafe {
+            ffi::lk_test_omma_nvfp4_m16n8k64(
+                d_x.as_ptr(),
+                d_w.as_ptr() as *const u8,
+                d_out.as_mut_ptr(),
+                m as i32,
+                n as i32,
+                k as i32,
+                passes,
+            )
+        };
+        if rc == 2 {
+            // Non-Blackwell GPU (< sm_120): cleanly skipped.
+            return;
+        }
+        check(rc, "lk_test_omma_nvfp4_m16n8k64").unwrap();
+        let got = d_out.to_vec(m * n).unwrap();
+        let d_f32 = maxdiff(&got, &ref_f32);
+        let rel_f32 = d_f32 / max_abs;
+        assert!(
+            rel_f32 < tol_f32,
+            "OMMA.SF passes={passes} vs FP32: maxdiff={d_f32:.4e} rel={rel_f32:.4e} (tol={tol_f32:.4e})"
+        );
+        if passes == 1 {
+            let d_w4 = maxdiff(&got, &ref_w4a4);
+            let rel_w4 = d_w4 / max_abs;
+            assert!(
+                rel_w4 < 5e-3,
+                "OMMA.SF passes=1 vs CPU W4A4: maxdiff={d_w4:.4e} rel={rel_w4:.4e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unabsorbed_mla_matches_cpu() {
+    let ((b, _guard), cpu) = (backend(), backend_cpu::CpuBackend::default());
+    let mk_f32 = |shape: Vec<usize>, v: &[f32]| -> WeightData {
+        let raw: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
+        WeightData::new(shape, QuantType::F32, bytes::Bytes::from(raw)).unwrap()
+    };
+    let mk_q8 = |shape: Vec<usize>, v: &[f32]| -> WeightData {
+        let mut raw = Vec::with_capacity((v.len() / 32) * 34);
+        for blk in v.as_chunks::<32>().0 {
+            let amax = blk.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+            let d = if amax > 0.0 { amax / 127.0 } else { 0.0 };
+            let inv = if d > 0.0 { 1.0 / d } else { 0.0 };
+            raw.extend_from_slice(&gguf::dequant::f32_to_f16(d).to_le_bytes());
+            for &x in blk {
+                raw.push((x * inv).round().clamp(-127.0, 127.0) as i8 as u8);
+            }
+        }
+        WeightData::new(shape, QuantType::Q8_0, bytes::Bytes::from(raw)).unwrap()
+    };
+
+    let (heads, kv_lora, nope, rope, value_mla, bs) = (16usize, 512, 128, 64, 128, 16);
+    let key_mla = nope + rope;
+    let row_len = kv_lora + rope;
+
+    let wk_f = rng_vec(heads * kv_lora * nope, 8101)
+        .into_iter()
+        .map(|v| v * 0.15)
+        .collect::<Vec<_>>();
+    let wv_f = rng_vec(heads * value_mla * kv_lora, 8102)
+        .into_iter()
+        .map(|v| v * 0.15)
+        .collect::<Vec<_>>();
+    let sinks: Vec<f32> = (0..heads).map(|h| -1.5 + 0.05 * h as f32).collect();
+
+    let wk_w = mk_q8(vec![heads * kv_lora, nope], &wk_f);
+    let wv_w = mk_q8(vec![heads * value_mla, kv_lora], &wv_f);
+    let sk_w = mk_f32(vec![heads], &sinks);
+    b.load_weight("unabs_wk", wk_w.clone()).unwrap();
+    b.load_weight("unabs_wv", wv_w.clone()).unwrap();
+    b.load_weight("unabs_sk", sk_w.clone()).unwrap();
+    cpu.load_weight("unabs_wk", wk_w).unwrap();
+    cpu.load_weight("unabs_wv", wv_w).unwrap();
+    cpu.load_weight("unabs_sk", sk_w).unwrap();
+    for h in 0..heads {
+        let k_slice = &wk_f[h * kv_lora * nope..(h + 1) * kv_lora * nope];
+        let v_slice = &wv_f[h * value_mla * kv_lora..(h + 1) * value_mla * kv_lora];
+        cpu.load_weight(
+            &format!("unabs_wk.h{h}"),
+            mk_q8(vec![kv_lora, nope], k_slice),
+        )
+        .unwrap();
+        cpu.load_weight(
+            &format!("unabs_wv.h{h}"),
+            mk_q8(vec![value_mla, kv_lora], v_slice),
+        )
+        .unwrap();
+    }
+
+    for &(kv_dt, tag) in &[
+        (engine_core::KvDtype::F16, "f16"),
+        (engine_core::KvDtype::Int8, "int8"),
+        (engine_core::KvDtype::Fp8, "fp8"),
+    ] {
+        b.set_kv_cache_dtype(kv_dt).unwrap();
+        cpu.set_kv_cache_dtype(kv_dt).unwrap();
+
+        for &(window, wtag) in &[(0usize, "dense"), (160usize, "swa")] {
+            let lp = format!("unabs_{tag}_{wtag}.attn");
+            let n_blocks = 64usize;
+            b.allocate_kv_cache(&lp, n_blocks, bs, 1, row_len).unwrap();
+            cpu.allocate_kv_cache(&lp, n_blocks, bs, 1, row_len)
+                .unwrap();
+
+            // Multi-sequence chunked prefill (seq0: prefix 96 + chunk 144 = 240, seq1: chunk 136)
+            // -> total t = 280 (>= 128 -> triggers Unabsorbed MLA FlashAttention-TC!)
+            let pref0 = 96usize;
+            let k_p0 = rng_vec(pref0 * row_len, 8201);
+            let q_p0 = rng_vec(pref0 * heads * key_mla, 8202);
+            let slots_p0: Vec<i32> = (0..pref0 as i32).collect();
+            let bt_p0: Vec<i32> = (0..16).collect();
+            let cu_p0 = [0i32, pref0 as i32];
+            let sl_p0 = [pref0 as i32];
+            let ctx_g_p0 = ForwardContext {
+                profile: KernelDispatchProfile::HighThroughputBatched,
+                cu_seqlens_q: &cu_p0,
+                slot_mapping: &slots_p0,
+                seq_lens: &sl_p0,
+                block_tables: &bt_p0,
+                max_blocks_per_seq: 16,
+                max_seq_len: pref0,
+                block_size: bs,
+                backend: &b,
+                seq_ids: &[101],
+                history: &[],
+                logit_rows: None,
+                vision_embeds: &[],
+                mrope_positions: None,
+                seq_mrope: None,
+                mrope_sections: [0, 0, 0],
+            };
+            let ctx_c_p0 = ForwardContext {
+                backend: &cpu,
+                ..ctx_g_p0
+            };
+            let _ = b
+                .mla_block(
+                    &b.host_tensor(pref0, heads * key_mla, q_p0.clone()).unwrap(),
+                    &b.host_tensor(pref0, row_len, k_p0.clone()).unwrap(),
+                    &lp,
+                    "unabs_wk",
+                    "unabs_wv",
+                    &ctx_g_p0,
+                    kv_lora,
+                    key_mla,
+                    nope,
+                    value_mla,
+                    key_mla,
+                    "unabs_sk",
+                    window,
+                    None,
+                )
+                .unwrap();
+            let _ = cpu
+                .mla_block(
+                    &cpu.host_tensor(pref0, heads * key_mla, q_p0).unwrap(),
+                    &cpu.host_tensor(pref0, row_len, k_p0).unwrap(),
+                    &lp,
+                    "unabs_wk",
+                    "unabs_wv",
+                    &ctx_c_p0,
+                    kv_lora,
+                    key_mla,
+                    nope,
+                    value_mla,
+                    key_mla,
+                    "unabs_sk",
+                    window,
+                    None,
+                )
+                .unwrap();
+
+            let (c0, c1) = (144usize, 136usize);
+            let t = c0 + c1;
+            let q_v = rng_vec(t * heads * key_mla, 8301);
+            let k_v = rng_vec(t * row_len, 8302);
+            let mut slots = Vec::with_capacity(t);
+            for j in 0..c0 {
+                slots.push((pref0 + j) as i32);
+            }
+            for j in 0..c1 {
+                slots.push((20 * bs + j) as i32);
+            }
+            let max_blk = 16usize;
+            let mut bt = vec![0i32; 2 * max_blk];
+            for i in 0..max_blk {
+                bt[i] = i as i32;
+                bt[max_blk + i] = (20 + i) as i32;
+            }
+            let cu = [0i32, c0 as i32, t as i32];
+            let sl = [(pref0 + c0) as i32, c1 as i32];
+            let ctx_g = ForwardContext {
+                profile: KernelDispatchProfile::HighThroughputBatched,
+                cu_seqlens_q: &cu,
+                slot_mapping: &slots,
+                seq_lens: &sl,
+                block_tables: &bt,
+                max_blocks_per_seq: max_blk,
+                max_seq_len: pref0 + c0,
+                block_size: bs,
+                backend: &b,
+                seq_ids: &[101, 102],
+                history: &[],
+                logit_rows: None,
+                vision_embeds: &[],
+                mrope_positions: None,
+                seq_mrope: None,
+                mrope_sections: [0, 0, 0],
+            };
+            let ctx_c = ForwardContext {
+                backend: &cpu,
+                ..ctx_g
+            };
+            let got = b
+                .get_floats(
+                    &b.mla_block(
+                        &b.host_tensor(t, heads * key_mla, q_v.clone()).unwrap(),
+                        &b.host_tensor(t, row_len, k_v.clone()).unwrap(),
+                        &lp,
+                        "unabs_wk",
+                        "unabs_wv",
+                        &ctx_g,
+                        kv_lora,
+                        key_mla,
+                        nope,
+                        value_mla,
+                        key_mla,
+                        "unabs_sk",
+                        window,
+                        None,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let exp = cpu
+                .get_floats(
+                    &cpu.mla_block(
+                        &cpu.host_tensor(t, heads * key_mla, q_v).unwrap(),
+                        &cpu.host_tensor(t, row_len, k_v).unwrap(),
+                        &lp,
+                        "unabs_wk",
+                        "unabs_wv",
+                        &ctx_c,
+                        kv_lora,
+                        key_mla,
+                        nope,
+                        value_mla,
+                        key_mla,
+                        "unabs_sk",
+                        window,
+                        None,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            let d = maxdiff(&got, &exp);
+            let max_abs = exp.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+            let rel = d / max_abs;
+            assert!(
+                rel < 1.5e-2,
+                "unabsorbed_mla ({tag}/{wtag}) vs CPU: maxdiff={d:.4e} max_abs={max_abs:.3} rel={rel:.4e}"
+            );
+        }
+    }
+    b.set_kv_cache_dtype(engine_core::KvDtype::Auto).unwrap();
+    cpu.set_kv_cache_dtype(engine_core::KvDtype::Auto).unwrap();
+}
+
+#[test]
+fn gpu_local_moe_nvfp4_tc_matches_cpu() {
+    let (_b, _g) = backend();
+    let (m, hidden, ffn, top_k, n_experts) = (72usize, 256, 128, 4, 8);
+    let gu_bytes = ffn * (hidden / 64) * 36;
+    let dn_bytes = hidden * (ffn / 64) * 36;
+    let blob_bytes = 2 * gu_bytes + dn_bytes;
+
+    let mut rng = backend_cpu::SmallRng::new(9101);
+    let mut blobs_dev = Vec::new();
+    let mut wg_all = Vec::new();
+    let mut wu_all = Vec::new();
+    let mut wd_all = Vec::new();
+    let mut scales = Vec::new();
+    for e in 0..n_experts {
+        let mut raw = vec![0u8; blob_bytes];
+        for v in &mut raw {
+            *v = rng.next_u64() as u8;
+        }
+        for chunk in raw.chunks_mut(36) {
+            for sc in &mut chunk[..4] {
+                *sc = ((3 + (*sc % 4)) << 3) | (*sc & 7);
+            }
+        }
+        wg_all.push(
+            gguf::dequant::dequantize_weight(
+                &WeightData::new(
+                    vec![ffn, hidden],
+                    QuantType::Nvfp4,
+                    bytes::Bytes::copy_from_slice(&raw[..gu_bytes]),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        wu_all.push(
+            gguf::dequant::dequantize_weight(
+                &WeightData::new(
+                    vec![ffn, hidden],
+                    QuantType::Nvfp4,
+                    bytes::Bytes::copy_from_slice(&raw[gu_bytes..2 * gu_bytes]),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        wd_all.push(
+            gguf::dequant::dequantize_weight(
+                &WeightData::new(
+                    vec![hidden, ffn],
+                    QuantType::Nvfp4,
+                    bytes::Bytes::copy_from_slice(&raw[2 * gu_bytes..]),
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        blobs_dev.push(DeviceBuffer::from_bytes(&raw).unwrap());
+        scales.extend_from_slice(&[
+            0.22 + 0.01 * e as f32,
+            0.25 + 0.01 * e as f32,
+            0.18 + 0.005 * e as f32,
+            0.0,
+        ]);
+    }
+    let ptrs: Vec<*const c_void> = blobs_dev
+        .iter()
+        .map(|b| b.as_ptr() as *const c_void)
+        .collect();
+    let d_blobs = DeviceBuffer::from_bytes(unsafe {
+        std::slice::from_raw_parts(ptrs.as_ptr() as *const u8, std::mem::size_of_val(&ptrs[..]))
+    })
+    .unwrap();
+    let d_scales = DeviceBuffer::from_slice(&scales).unwrap();
+
+    let x = rng_vec(m * hidden, 9102);
+    let mut ids = Vec::with_capacity(m * top_k);
+    let mut wts = Vec::with_capacity(m * top_k);
+    for tok in 0..m {
+        for j in 0..top_k {
+            ids.push(((tok * 3 + j * 2) % n_experts) as u32);
+            wts.push(0.15 + 0.05 * j as f32);
+        }
+    }
+    let d_x = DeviceBuffer::from_slice(&x).unwrap();
+    let ids_i32: Vec<i32> = ids.iter().map(|&v| v as i32).collect();
+    let d_ids = DeviceBuffer::from_slice_bytemuck(&ids_i32).unwrap();
+    let d_wts = DeviceBuffer::from_slice(&wts).unwrap();
+    let d_out = DeviceBuffer::zeroed(m * hidden).unwrap();
+    check(
+        unsafe {
+            ffi::lk_gpu_local_moe_nvfp4_tc(
+                d_x.as_ptr(),
+                d_out.as_mut_ptr(),
+                m as i32,
+                hidden as i32,
+                ffn as i32,
+                7.0,
+                top_k as i32,
+                n_experts as i32,
+                d_blobs.as_ptr() as *const *const c_void,
+                d_scales.as_ptr(),
+                d_ids.as_ptr() as *const u32,
+                d_wts.as_ptr(),
+            )
+        },
+        "gpu_local_moe_nvfp4_tc",
+    )
+    .unwrap();
+    let got = d_out.to_vec(m * hidden).unwrap();
+
+    let mut exp = vec![0.0f32; m * hidden];
+    for tok in 0..m {
+        let xr = &x[tok * hidden..(tok + 1) * hidden];
+        for j in 0..top_k {
+            let e = ids[tok * top_k + j] as usize;
+            let wt = wts[tok * top_k + j];
+            let (sg, su, sd) = (scales[e * 4], scales[e * 4 + 1], scales[e * 4 + 2]);
+            let mut act = vec![0.0f32; ffn];
+            for r in 0..ffn {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for c in 0..hidden {
+                    g += xr[c] * wg_all[e][r * hidden + c];
+                    u += xr[c] * wu_all[e][r * hidden + c];
+                }
+                let gv = (g * sg).min(7.0);
+                let uv = (u * su).clamp(-7.0, 7.0);
+                act[r] = (gv / (1.0 + (-gv).exp())) * uv;
+            }
+            for o in 0..hidden {
+                let mut y = 0.0f32;
+                for r in 0..ffn {
+                    y += act[r] * wd_all[e][o * ffn + r];
+                }
+                exp[tok * hidden + o] += y * sd * wt;
+            }
+        }
+    }
+    let max_abs = exp.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+    let d = maxdiff(&got, &exp);
+    let rel = d / max_abs;
+    assert!(
+        rel < 5e-3,
+        "gpu_local_moe_nvfp4_tc mismatch vs CPU: maxdiff={d:.4e} max_abs={max_abs:.2} rel={rel:.4e}"
+    );
+    drop(blobs_dev);
+}
+
+#[test]
+fn dsv41_mqa_tc_and_splitk_match_cpu() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use engine_core::{ForwardContext, KernelDispatchProfile, KvDtype};
+    let head_dim = 512usize;
+    let block_size = 16usize;
+    let num_blocks = 16usize;
+    let window = 64usize;
+    let n_pre = 96usize;
+    let n_dec = 3usize;
+    let n_comp_rows = 48usize;
+
+    for n_heads in [16usize, 64usize] {
+        for kv_dtype in [KvDtype::F16, KvDtype::Fp4] {
+            let gpu = CudaBackend::new(CudaOptions::default()).unwrap();
+            let cpu = backend_cpu::CpuBackend::new(Default::default());
+            gpu.set_kv_cache_dtype(kv_dtype).unwrap();
+            cpu.set_kv_cache_dtype(kv_dtype).unwrap();
+
+            let sinks_f32: Vec<f32> = (0..n_heads).map(|h| -1.5 + 0.05 * (h as f32)).collect();
+            let sinks_bytes: Vec<u8> = sinks_f32.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let w_sinks = WeightData::new(
+                vec![n_heads],
+                QuantType::F32,
+                bytes::Bytes::from(sinks_bytes),
+            )
+            .unwrap();
+            let dummy_hc = WeightData::new(
+                vec![1],
+                QuantType::F32,
+                bytes::Bytes::from(0.0f32.to_le_bytes().to_vec()),
+            )
+            .unwrap();
+            gpu.load_weight("blk.0.hc_attn_fn", dummy_hc.clone())
+                .unwrap();
+            cpu.load_weight("blk.0.hc_attn_fn", dummy_hc).unwrap();
+            gpu.load_weight("blk.0.attn_sinks", w_sinks.clone())
+                .unwrap();
+            cpu.load_weight("blk.0.attn_sinks", w_sinks).unwrap();
+
+            gpu.allocate_kv_cache("blk.0.attn", num_blocks, block_size, 1, head_dim)
+                .unwrap();
+            cpu.allocate_kv_cache("blk.0.attn", num_blocks, block_size, 1, head_dim)
+                .unwrap();
+            gpu.allocate_dsv41_comp_cache("blk.0.comp", num_blocks, block_size / 2, head_dim, 128)
+                .unwrap();
+            cpu.allocate_dsv41_comp_cache("blk.0.comp", num_blocks, block_size / 2, head_dim, 128)
+                .unwrap();
+
+            // Populate compressed KV rows [0..n_comp_rows) identically on CPU and GPU.
+            let comp_vals = rng_vec(n_comp_rows * (head_dim + 128), 7011);
+            let comp_slots: Vec<i32> = (0..n_comp_rows as i32).collect();
+            let cg_t = gpu
+                .host_tensor(n_comp_rows, head_dim + 128, comp_vals.clone())
+                .unwrap();
+            let cc_t = cpu
+                .host_tensor(n_comp_rows, head_dim + 128, comp_vals)
+                .unwrap();
+            gpu.kv_write_rows("blk.0.comp", &cg_t, &comp_slots).unwrap();
+            cpu.kv_write_rows("blk.0.comp", &cc_t, &comp_slots).unwrap();
+
+            let block_tables: Vec<i32> = (0..num_blocks as i32).collect();
+
+            // Phase 1: Prefill (n_tokens = 96 > 8 -> hits `k_dsv41_attention_tc`!)
+            let q_pre = rng_vec(n_pre * n_heads * head_dim, 7101)
+                .into_iter()
+                .map(|v| v * 0.25)
+                .collect::<Vec<_>>();
+            let k_pre = rng_vec(n_pre * head_dim, 7102)
+                .into_iter()
+                .map(|v| v * 0.25)
+                .collect::<Vec<_>>();
+            let slots_pre: Vec<i32> = (0..n_pre as i32).collect();
+            let cu_pre = vec![0i32, n_pre as i32];
+            let lens_pre = vec![n_pre as i32];
+            let sel_pre: Vec<Vec<i32>> = (0..n_pre)
+                .map(|t| {
+                    let k = (t / 4).min(24);
+                    (0..k).map(|j| ((t + j * 3) % n_comp_rows) as i32).collect()
+                })
+                .collect();
+
+            let qg_pre = gpu
+                .host_tensor(n_pre, n_heads * head_dim, q_pre.clone())
+                .unwrap();
+            let kg_pre = gpu.host_tensor(n_pre, head_dim, k_pre.clone()).unwrap();
+            let qc_pre = cpu.host_tensor(n_pre, n_heads * head_dim, q_pre).unwrap();
+            let kc_pre = cpu.host_tensor(n_pre, head_dim, k_pre).unwrap();
+            let ctx_g_pre = ForwardContext {
+                profile: KernelDispatchProfile::HighThroughputBatched,
+                cu_seqlens_q: &cu_pre,
+                slot_mapping: &slots_pre,
+                seq_lens: &lens_pre,
+                block_tables: &block_tables,
+                max_blocks_per_seq: num_blocks,
+                max_seq_len: n_pre,
+                block_size,
+                backend: &gpu,
+                seq_ids: &[1],
+                history: &[],
+                logit_rows: None,
+                vision_embeds: &[],
+                mrope_positions: None,
+                seq_mrope: None,
+                mrope_sections: [0, 0, 0],
+            };
+            let ctx_c_pre = ForwardContext {
+                backend: &cpu,
+                ..ctx_g_pre
+            };
+            let og_pre = gpu
+                .dsv41_single_kv_attention(
+                    &qg_pre,
+                    &kg_pre,
+                    "blk.0.attn",
+                    "blk.0.attn_sinks",
+                    window,
+                    Some("blk.0.comp"),
+                    Some(&sel_pre),
+                    &ctx_g_pre,
+                )
+                .unwrap();
+            let oc_pre = cpu
+                .dsv41_single_kv_attention(
+                    &qc_pre,
+                    &kc_pre,
+                    "blk.0.attn",
+                    "blk.0.attn_sinks",
+                    window,
+                    Some("blk.0.comp"),
+                    Some(&sel_pre),
+                    &ctx_c_pre,
+                )
+                .unwrap();
+            let pre_g = gpu.get_floats(&og_pre).unwrap();
+            let pre_c = cpu.get_floats(&oc_pre).unwrap();
+            let pre_d = maxdiff(&pre_g, &pre_c);
+            eprintln!("[dsv41_mqa_tc {kv_dtype:?}] prefill(T={n_pre}) maxdiff={pre_d:.4e}");
+            assert!(
+                pre_d < 3e-3,
+                "dsv41_mqa_tc prefill ({kv_dtype:?}) mismatch vs CPU: maxdiff={pre_d:.4e}"
+            );
+
+            // Phase 2: Decode / small-M (n_tokens = 3 <= 8 -> hits `k_dsv41_attention_mqa_splitkv`!)
+            let q_dec = rng_vec(n_dec * n_heads * head_dim, 7201)
+                .into_iter()
+                .map(|v| v * 0.25)
+                .collect::<Vec<_>>();
+            let k_dec = rng_vec(n_dec * head_dim, 7202)
+                .into_iter()
+                .map(|v| v * 0.25)
+                .collect::<Vec<_>>();
+            let slots_dec: Vec<i32> = (n_pre as i32..(n_pre + n_dec) as i32).collect();
+            let cu_dec = vec![0i32, n_dec as i32];
+            let lens_dec = vec![(n_pre + n_dec) as i32];
+            let sel_dec: Vec<Vec<i32>> = (0..n_dec)
+                .map(|t| {
+                    (0..24)
+                        .map(|j| ((t * 5 + j * 2) % n_comp_rows) as i32)
+                        .collect()
+                })
+                .collect();
+
+            let qg_dec = gpu
+                .host_tensor(n_dec, n_heads * head_dim, q_dec.clone())
+                .unwrap();
+            let kg_dec = gpu.host_tensor(n_dec, head_dim, k_dec.clone()).unwrap();
+            let qc_dec = cpu.host_tensor(n_dec, n_heads * head_dim, q_dec).unwrap();
+            let kc_dec = cpu.host_tensor(n_dec, head_dim, k_dec).unwrap();
+            let ctx_g_dec = ForwardContext {
+                profile: KernelDispatchProfile::LowLatencySingle,
+                cu_seqlens_q: &cu_dec,
+                slot_mapping: &slots_dec,
+                seq_lens: &lens_dec,
+                block_tables: &block_tables,
+                max_blocks_per_seq: num_blocks,
+                max_seq_len: n_pre + n_dec,
+                block_size,
+                backend: &gpu,
+                seq_ids: &[1],
+                history: &[],
+                logit_rows: None,
+                vision_embeds: &[],
+                mrope_positions: None,
+                seq_mrope: None,
+                mrope_sections: [0, 0, 0],
+            };
+            let ctx_c_dec = ForwardContext {
+                backend: &cpu,
+                ..ctx_g_dec
+            };
+            let og_dec = gpu
+                .dsv41_single_kv_attention(
+                    &qg_dec,
+                    &kg_dec,
+                    "blk.0.attn",
+                    "blk.0.attn_sinks",
+                    window,
+                    Some("blk.0.comp"),
+                    Some(&sel_dec),
+                    &ctx_g_dec,
+                )
+                .unwrap();
+            let oc_dec = cpu
+                .dsv41_single_kv_attention(
+                    &qc_dec,
+                    &kc_dec,
+                    "blk.0.attn",
+                    "blk.0.attn_sinks",
+                    window,
+                    Some("blk.0.comp"),
+                    Some(&sel_dec),
+                    &ctx_c_dec,
+                )
+                .unwrap();
+            let dec_g = gpu.get_floats(&og_dec).unwrap();
+            let dec_c = cpu.get_floats(&oc_dec).unwrap();
+            let dec_d = maxdiff(&dec_g, &dec_c);
+            eprintln!("[dsv41_mqa_splitkv {kv_dtype:?} H={n_heads}] decode(T={n_dec}) maxdiff={dec_d:.4e}");
+            assert!(
+                dec_d < 2e-3,
+                "dsv41_mqa_splitkv decode ({kv_dtype:?} H={n_heads}) mismatch vs CPU: maxdiff={dec_d:.4e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dsv41_indexer_tc_matches_cpu() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use engine_core::{Dsv41Selection, ForwardContext, KernelDispatchProfile, KvDtype};
+    let d_h = 512usize;
+    let d_idx = 128usize;
+    let n_idx_h = 32usize;
+    let ratio = 2usize;
+    let block_size = 16usize;
+    let comp_block_size = block_size / ratio;
+    let num_blocks = 16usize;
+    let seq_len = 160usize;
+    let n_vis = seq_len / ratio; // 80 compressed rows
+    let n_tokens = 8usize;
+    let top_k = 16usize;
+    let cand_bs = 8usize;
+    let cand_kb = 4usize;
+
+    for kv_dtype in [KvDtype::F16, KvDtype::Fp4] {
+        let gpu = CudaBackend::new(CudaOptions::default()).unwrap();
+        let cpu = backend_cpu::CpuBackend::new(Default::default());
+        gpu.set_kv_cache_dtype(kv_dtype).unwrap();
+        cpu.set_kv_cache_dtype(kv_dtype).unwrap();
+        gpu.allocate_dsv41_comp_cache("blk.0.comp", num_blocks, comp_block_size, d_h, d_idx)
+            .unwrap();
+        cpu.allocate_dsv41_comp_cache("blk.0.comp", num_blocks, comp_block_size, d_h, d_idx)
+            .unwrap();
+
+        // Distinct row signals so top-k rankings are well-separated against FP16 rounding.
+        let mut comp_vals = rng_vec(n_vis * (d_h + d_idx), 8301);
+        for r in 0..n_vis {
+            let amp = 0.2 + 0.03 * ((r * 7) % n_vis) as f32;
+            for d in 0..d_idx {
+                comp_vals[r * (d_h + d_idx) + d_h + d] *= amp;
+            }
+        }
+        let comp_slots: Vec<i32> = (0..n_vis as i32).collect();
+        let cg = gpu
+            .host_tensor(n_vis, d_h + d_idx, comp_vals.clone())
+            .unwrap();
+        let cc = cpu.host_tensor(n_vis, d_h + d_idx, comp_vals).unwrap();
+        gpu.kv_write_rows("blk.0.comp", &cg, &comp_slots).unwrap();
+        cpu.kv_write_rows("blk.0.comp", &cc, &comp_slots).unwrap();
+
+        let iq_vals = rng_vec(n_tokens * n_idx_h * d_idx, 8302);
+        let iw_vals: Vec<f32> = (0..n_tokens * n_idx_h)
+            .map(|i| 0.25 + 0.02 * (i % 17) as f32)
+            .collect();
+        let iq_g = gpu
+            .host_tensor(n_tokens, n_idx_h * d_idx, iq_vals.clone())
+            .unwrap();
+        let iw_g = gpu.host_tensor(n_tokens, n_idx_h, iw_vals.clone()).unwrap();
+        let iq_c = cpu
+            .host_tensor(n_tokens, n_idx_h * d_idx, iq_vals.clone())
+            .unwrap();
+        let iw_c = cpu.host_tensor(n_tokens, n_idx_h, iw_vals.clone()).unwrap();
+
+        let cu = vec![0i32, n_tokens as i32];
+        let lens = vec![seq_len as i32];
+        let slots: Vec<i32> = ((seq_len - n_tokens) as i32..seq_len as i32).collect();
+        let block_tables: Vec<i32> = (0..num_blocks as i32).collect();
+        let ctx_g = ForwardContext {
+            profile: KernelDispatchProfile::HighThroughputBatched,
+            cu_seqlens_q: &cu,
+            slot_mapping: &slots,
+            seq_lens: &lens,
+            block_tables: &block_tables,
+            max_blocks_per_seq: num_blocks,
+            max_seq_len: seq_len,
+            block_size,
+            backend: &gpu,
+            seq_ids: &[1],
+            history: &[],
+            logit_rows: None,
+            vision_embeds: &[],
+            mrope_positions: None,
+            seq_mrope: None,
+            mrope_sections: [0, 0, 0],
+        };
+        let ctx_c = ForwardContext {
+            backend: &cpu,
+            ..ctx_g
+        };
+
+        let iq_ref = if kv_dtype == KvDtype::Fp4 {
+            cpu.get_floats(&cpu.dsv41_round_indexer_q(&iq_c, d_idx).unwrap())
+                .unwrap()
+        } else {
+            iq_vals.clone()
+        };
+        let comp_rows_ref = cpu
+            .get_floats(&cpu.kv_read_rows("blk.0.comp", &comp_slots).unwrap())
+            .unwrap();
+        let cpu_select = |pick_blk: bool,
+                          use_blk: bool,
+                          prev_cands: Option<&[Vec<usize>]>|
+         -> (Vec<Vec<i32>>, Option<Vec<Vec<usize>>>) {
+            let mut out_slots = Vec::with_capacity(n_tokens);
+            let mut out_cands = pick_blk.then(|| Vec::with_capacity(n_tokens));
+            let comp_width = d_h + d_idx;
+            for ti in 0..n_tokens {
+                let pos = seq_len - n_tokens + ti;
+                let n_vis_t = (pos + 1) / ratio;
+                let mut scores = vec![f32::NEG_INFINITY; n_vis_t];
+                for r in 0..n_vis_t {
+                    if use_blk {
+                        let blk = r / cand_bs;
+                        if !prev_cands
+                            .and_then(|c| c.get(ti))
+                            .is_some_and(|blks| blks.binary_search(&blk).is_ok())
+                        {
+                            continue;
+                        }
+                    }
+                    let kr = &comp_rows_ref[r * comp_width + d_h..r * comp_width + comp_width];
+                    let mut s = 0.0f32;
+                    for h in 0..n_idx_h {
+                        let qr =
+                            &iq_ref[(ti * n_idx_h + h) * d_idx..(ti * n_idx_h + h + 1) * d_idx];
+                        let dot: f32 = qr.iter().zip(kr.iter()).map(|(a, b)| a * b).sum();
+                        if dot > 0.0 {
+                            s += dot * iw_vals[ti * n_idx_h + h];
+                        }
+                    }
+                    scores[r] = s;
+                }
+                if let Some(ref mut oc) = out_cands {
+                    let n_blk = n_vis_t.div_ceil(cand_bs);
+                    let mut bmax = vec![f32::NEG_INFINITY; n_blk];
+                    for (r, &sc) in scores.iter().enumerate().take(n_vis_t) {
+                        let b = r / cand_bs;
+                        if sc > bmax[b] {
+                            bmax[b] = sc;
+                        }
+                    }
+                    let newest = (n_vis_t - 1) / cand_bs;
+                    bmax[newest] += 1e30f32;
+                    let mut bidx: Vec<usize> = (0..n_blk).collect();
+                    let keep_b = cand_kb.min(n_blk);
+                    bidx.sort_unstable_by(|&a, &b| bmax[b].total_cmp(&bmax[a]).then(a.cmp(&b)));
+                    bidx.truncate(keep_b);
+                    bidx.sort_unstable();
+                    oc.push(bidx);
+                }
+                let keep = top_k.min(n_vis_t);
+                let mut ridx: Vec<usize> = (0..n_vis_t).collect();
+                if keep < n_vis_t {
+                    ridx.sort_unstable_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+                    ridx.truncate(keep);
+                    ridx.sort_unstable();
+                }
+                out_slots.push(ridx.into_iter().map(|r| comp_slots[r]).collect());
+            }
+            (out_slots, out_cands)
+        };
+
+        // Level-1: pick_blk = true, use_blk = false
+        let (sel_g1, cands_g1) = gpu
+            .dsv41_sparse_indexer(
+                &iq_g,
+                &iw_g,
+                "blk.0.comp",
+                d_h,
+                d_idx,
+                n_idx_h,
+                ratio,
+                top_k,
+                true,
+                false,
+                cand_bs,
+                cand_kb,
+                None,
+                &ctx_g,
+            )
+            .unwrap()
+            .expect("gpu indexer L1");
+        let (c1, cands_c1) = cpu_select(true, false, None);
+
+        let read_sel = |sel: Dsv41Selection| -> Vec<Vec<i32>> {
+            match sel {
+                Dsv41Selection::Host(v) => v,
+                Dsv41Selection::Device {
+                    slots,
+                    counts,
+                    max_sel,
+                } => {
+                    let s_raw = gpu.buf(&slots).unwrap().to_vec_bytes().unwrap();
+                    let n_raw = gpu.buf(&counts).unwrap().to_vec_bytes().unwrap();
+                    let s_i32: Vec<i32> = s_raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| i32::from_le_bytes(c))
+                        .collect();
+                    let n_i32: Vec<i32> = n_raw
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|&c| i32::from_le_bytes(c))
+                        .collect();
+                    (0..n_tokens)
+                        .map(|t| {
+                            let k = n_i32[t] as usize;
+                            s_i32[t * max_sel..t * max_sel + k].to_vec()
+                        })
+                        .collect()
+                }
+            }
+        };
+        let g1 = read_sel(sel_g1);
+        assert_eq!(g1, c1, "dsv41_indexer_tc L1 ({kv_dtype:?}) mismatch vs CPU");
+
+        // Level-2: pick_blk = false, use_blk = true (uses Level-1 candidate blocks)
+        let (sel_g2, _) = gpu
+            .dsv41_sparse_indexer(
+                &iq_g,
+                &iw_g,
+                "blk.0.comp",
+                d_h,
+                d_idx,
+                n_idx_h,
+                ratio,
+                top_k,
+                false,
+                true,
+                cand_bs,
+                cand_kb,
+                cands_g1.as_ref(),
+                &ctx_g,
+            )
+            .unwrap()
+            .expect("gpu indexer L2");
+        let (c2, _) = cpu_select(false, true, cands_c1.as_deref());
+        let g2 = read_sel(sel_g2);
+        assert_eq!(g2, c2, "dsv41_indexer_tc L2 ({kv_dtype:?}) mismatch vs CPU");
+        let _ = (&iw_c, &ctx_c);
+        eprintln!("[dsv41_indexer_tc {kv_dtype:?}] L1 & L2 top-{top_k} exact match vs CPU");
+    }
+}
+
+#[test]
+fn dsv41_wave4_fusions_and_raw_engram_match_cpu() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use backend_cpu::CpuBackend;
+    use engine_core::{KernelDispatchProfile, QuantType, WeightData};
+    let Ok(gpu) = CudaBackend::new(CudaOptions {
+        packed: true,
+        host_experts: true,
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let cpu = CpuBackend::new(Default::default());
+    let prof = KernelDispatchProfile::LowLatencySingle;
+    let max_abs_diff = |a: &[f32], b: &[f32]| -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let f32_weight = |shape: Vec<usize>, data: &[f32]| -> WeightData {
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        WeightData::new(shape, QuantType::F32, bytes.into()).unwrap()
+    };
+
+    // 1. dsv41_hc_collapse_rmsnorm & dsv41_hc_post_add & dsv41_engram_apply
+    let t = 5usize;
+    let hc = 4usize;
+    let d = 128usize;
+    let eps = 1e-6f32;
+    let x_v = rng_vec(t * hc * d, 4001);
+    let pre_v = rng_vec(t * hc, 4002);
+    let post_v = rng_vec(t * hc, 4003);
+    let comb_v = rng_vec(t * hc * hc, 4004);
+    let a_v = rng_vec(t * d, 4005);
+    let b_v = rng_vec(t * d, 4006);
+    let norm_w = rng_vec(d, 4007);
+    let gate_w = rng_vec(hc * d, 4008);
+    let kv_v = rng_vec(t * (hc + 1) * d, 4009);
+
+    for (name, shape, data) in [
+        ("w.norm", vec![d], &norm_w),
+        ("w.engram_gate", vec![hc * d], &gate_w),
+    ] {
+        let w = f32_weight(shape, data);
+        gpu.load_weight(name, w.clone()).unwrap();
+        cpu.load_weight(name, w).unwrap();
+    }
+
+    let x_g = up(&gpu, x_v.clone(), vec![t, hc * d]);
+    let pre_g = up(&gpu, pre_v.clone(), vec![t, hc]);
+    let post_g = up(&gpu, post_v.clone(), vec![t, hc]);
+    let comb_g = up(&gpu, comb_v.clone(), vec![t, hc * hc]);
+    let a_g = up(&gpu, a_v.clone(), vec![t, d]);
+    let b_g = up(&gpu, b_v.clone(), vec![t, d]);
+    let kv_g = up(&gpu, kv_v.clone(), vec![t, (hc + 1) * d]);
+
+    let x_c = TensorHandle::matrix(t, hc * d, Arc::new(x_v.clone()));
+    let pre_c = TensorHandle::matrix(t, hc, Arc::new(pre_v.clone()));
+    let post_c = TensorHandle::matrix(t, hc, Arc::new(post_v.clone()));
+    let comb_c = TensorHandle::matrix(t, hc * hc, Arc::new(comb_v.clone()));
+    let a_c = TensorHandle::matrix(t, d, Arc::new(a_v.clone()));
+    let b_c = TensorHandle::matrix(t, d, Arc::new(b_v.clone()));
+    let kv_c = TensorHandle::matrix(t, (hc + 1) * d, Arc::new(kv_v.clone()));
+
+    let col_g = gpu
+        .get_floats(
+            &gpu.dsv41_hc_collapse_rmsnorm(&x_g, &pre_g, "w.norm", hc, eps)
+                .unwrap(),
+        )
+        .unwrap();
+    let col_c = cpu
+        .get_floats(
+            &cpu.dsv41_hc_collapse_rmsnorm(&x_c, &pre_c, "w.norm", hc, eps)
+                .unwrap(),
+        )
+        .unwrap();
+    let col_diff = max_abs_diff(&col_g, &col_c);
+    assert!(
+        col_diff < 1e-5,
+        "dsv41_hc_collapse_rmsnorm maxdiff={col_diff:e}"
+    );
+
+    let post_out_g = gpu
+        .get_floats(
+            &gpu.dsv41_hc_post_add(&a_g, &b_g, &x_g, &post_g, &comb_g, hc)
+                .unwrap(),
+        )
+        .unwrap();
+    let post_out_c = cpu
+        .get_floats(
+            &cpu.dsv41_hc_post_add(&a_c, &b_c, &x_c, &post_c, &comb_c, hc)
+                .unwrap(),
+        )
+        .unwrap();
+    let post_diff = max_abs_diff(&post_out_g, &post_out_c);
+    assert!(post_diff < 1e-5, "dsv41_hc_post_add maxdiff={post_diff:e}");
+    let post_owned_g = gpu
+        .get_floats(
+            &gpu.dsv41_hc_post_add_owned(
+                &a_g,
+                &b_g,
+                up(&gpu, x_v.clone(), vec![t, hc * d]),
+                &post_g,
+                &comb_g,
+                hc,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let post_owned_diff = max_abs_diff(&post_owned_g, &post_out_c);
+    assert!(
+        post_owned_diff < 1e-5,
+        "dsv41_hc_post_add_owned maxdiff={post_owned_diff:e}"
+    );
+
+    let eng_g = gpu
+        .get_floats(
+            &gpu.dsv41_engram_apply(&x_g, &kv_g, "w.engram_gate", hc, eps)
+                .unwrap(),
+        )
+        .unwrap();
+    let eng_c = cpu
+        .get_floats(
+            &cpu.dsv41_engram_apply(&x_c, &kv_c, "w.engram_gate", hc, eps)
+                .unwrap(),
+        )
+        .unwrap();
+    let eng_diff = max_abs_diff(&eng_g, &eng_c);
+    assert!(eng_diff < 1e-5, "dsv41_engram_apply maxdiff={eng_diff:e}");
+    eprintln!(
+        "[wave4 fusions] collapse_rmsnorm={col_diff:e}, hc_post_add={post_diff:e}, engram_apply={eng_diff:e}"
+    );
+
+    // 2. Raw HostPacked MXFP8 (33 B/32) & IQ4_NL (18 B/32) embedding GPU dequant vs CpuBackend
+    let n_vocab = 64usize;
+    let emb_dim = 128usize;
+    let ids = vec![0u32, 7, 15, 63, 7, 31];
+    // MXFP8: 33 B/32 -> byte 0 is E8M0 exponent, bytes 1..33 are E4M3 codes (keep finite non-NaN)
+    let mut mxfp8_raw = vec![0u8; n_vocab * (emb_dim / 32) * 33];
+    let mut rng_s = 0x123456789abcdef0u64;
+    for blk in mxfp8_raw.as_chunks_mut::<33>().0 {
+        rng_s = rng_s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        blk[0] = 122 + ((rng_s >> 32) as u8 & 0x0f);
+        for b in &mut blk[1..] {
+            rng_s = rng_s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let v = (rng_s >> 33) as u8;
+            *b = if (v & 0x7f) == 0x7f { v ^ 0x01 } else { v };
+        }
+    }
+    let w_mxfp8 =
+        WeightData::new(vec![n_vocab, emb_dim], QuantType::Mxfp8, mxfp8_raw.into()).unwrap();
+    gpu.load_weight("engram_mxfp8.ple_table", w_mxfp8.clone())
+        .unwrap();
+    cpu.load_weight("engram_mxfp8.ple_table", w_mxfp8).unwrap();
+    let emb_mxfp8_g = gpu
+        .get_floats(&gpu.embedding(&ids, "engram_mxfp8.ple_table").unwrap())
+        .unwrap();
+    let emb_mxfp8_c = cpu
+        .get_floats(&cpu.embedding(&ids, "engram_mxfp8.ple_table").unwrap())
+        .unwrap();
+    let mxfp8_diff = max_abs_diff(&emb_mxfp8_g, &emb_mxfp8_c);
+    assert!(
+        mxfp8_diff < 1e-5,
+        "raw MXFP8 host embedding maxdiff={mxfp8_diff:e}"
+    );
+
+    // IQ4_NL: 18 B/32 -> bytes 0..2 are f16 d, bytes 2..18 are 16 packed nibble bytes
+    let mut iq4_raw = vec![0u8; n_vocab * (emb_dim / 32) * 18];
+    for blk in iq4_raw.as_chunks_mut::<18>().0 {
+        rng_s = rng_s.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let d_f16 = ((rng_s >> 32) as u16 & 0x03ff) | 0x3400; // ~0.25..0.5
+        blk[0] = (d_f16 & 0xff) as u8;
+        blk[1] = (d_f16 >> 8) as u8;
+        for b in &mut blk[2..] {
+            rng_s = rng_s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (rng_s >> 33) as u8;
+        }
+    }
+    let w_iq4 = WeightData::new(vec![n_vocab, emb_dim], QuantType::Iq4Nl, iq4_raw.into()).unwrap();
+    gpu.load_weight("engram_iq4nl.ple_table", w_iq4.clone())
+        .unwrap();
+    cpu.load_weight("engram_iq4nl.ple_table", w_iq4).unwrap();
+    let emb_iq4_g = gpu
+        .get_floats(&gpu.embedding(&ids, "engram_iq4nl.ple_table").unwrap())
+        .unwrap();
+    let emb_iq4_c = cpu
+        .get_floats(&cpu.embedding(&ids, "engram_iq4nl.ple_table").unwrap())
+        .unwrap();
+    let iq4_diff = max_abs_diff(&emb_iq4_g, &emb_iq4_c);
+    assert!(
+        iq4_diff < 1e-5,
+        "raw IQ4_NL host embedding maxdiff={iq4_diff:e}"
+    );
+    eprintln!("[wave4 raw host emb] MXFP8={mxfp8_diff:e}, IQ4_NL={iq4_diff:e}");
+
+    // 3. MXFP4 `linears` multi-matrix GEMV (`m=3`) and FP16 TC (`m=20`) vs CpuBackend
+    let mk_mxfp4 = |rows: usize, cols: usize, seed: u64| -> WeightData {
+        let mut raw = vec![0u8; rows * (cols / 32) * 17];
+        let mut s = seed;
+        for blk in raw.as_chunks_mut::<17>().0 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            blk[0] = 122 + ((s >> 32) as u8 & 0x07);
+            for b in &mut blk[1..] {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (s >> 33) as u8;
+            }
+        }
+        WeightData::new(vec![rows, cols], QuantType::Mxfp4, raw.into()).unwrap()
+    };
+    let mk_q8 = |rows: usize, cols: usize, seed: u64| -> WeightData {
+        let f = rng_vec(rows * cols, seed);
+        let mut raw = Vec::with_capacity(rows * (cols / 32) * 34);
+        for row in f.chunks_exact(cols) {
+            gguf::dequant::quantize_row_q8_0(row, &mut raw);
+        }
+        WeightData::new(vec![rows, cols], QuantType::Q8_0, raw.into()).unwrap()
+    };
+    let k_lin = 256usize;
+    let ns_lin = [64usize, 96, 128];
+    for (i, &n_out) in ns_lin.iter().enumerate() {
+        let wm = mk_mxfp4(n_out, k_lin, 5000 + i as u64);
+        let name = format!("mxfp4.w{i}");
+        gpu.load_weight(&name, wm.clone()).unwrap();
+        cpu.load_weight(&name, wm).unwrap();
+    }
+    for &m_test in &[3usize, 20usize] {
+        let xv = rng_vec(m_test * k_lin, 5100 + m_test as u64);
+        let xg = up(&gpu, xv.clone(), vec![m_test, k_lin]);
+        let xc = TensorHandle::matrix(m_test, k_lin, Arc::new(xv));
+        let og = gpu
+            .linears(&xg, &["mxfp4.w0", "mxfp4.w1", "mxfp4.w2"], prof)
+            .unwrap();
+        let oc = cpu
+            .linears(&xc, &["mxfp4.w0", "mxfp4.w1", "mxfp4.w2"], prof)
+            .unwrap();
+        for i in 0..3 {
+            let gv = gpu.get_floats(&og[i]).unwrap();
+            let cv = cpu.get_floats(&oc[i]).unwrap();
+            let diff = max_abs_diff(&gv, &cv);
+            let max_ref = cv.iter().fold(1.0f32, |a, v| a.max(v.abs()));
+            let rel = diff / max_ref;
+            let tol = if m_test >= 16 { 5e-3 } else { 1e-4 };
+            assert!(
+                rel < tol,
+                "MXFP4 linears m={m_test} mat={i} maxdiff={diff:e} rel={rel:e} >= {tol:e}"
+            );
+        }
+    }
+    eprintln!("[wave4 MXFP4 linears] m=3 (multi-GEMV) & m=20 (FP16 TC) passed");
+
+    // 4. Zero-permute `dsv41_attn_output_a_prefixed` (`G=8`, `d_g=64`, `out_g=128`) on F32, Q8_0, MXFP4
+    let g_cnt = 8usize;
+    let d_g = 64usize;
+    let out_g = 128usize;
+    for kind in ["f32", "q8", "mxfp4"] {
+        for g in 0..g_cnt {
+            let wname = format!("oa_{kind}.g{g}");
+            let wd = match kind {
+                "f32" => f32_weight(vec![out_g, d_g], &rng_vec(out_g * d_g, 6000 + g as u64)),
+                "q8" => mk_q8(out_g, d_g, 6100 + g as u64),
+                "mxfp4" => mk_mxfp4(out_g, d_g, 6200 + g as u64),
+                _ => unreachable!(),
+            };
+            gpu.load_weight(&wname, wd.clone()).unwrap();
+            cpu.load_weight(&wname, wd).unwrap();
+        }
+        for &m_test in &[3usize, 20usize] {
+            let xv = rng_vec(m_test * g_cnt * d_g, 6300 + m_test as u64);
+            let xg = up(&gpu, xv.clone(), vec![m_test, g_cnt * d_g]);
+            let xc = TensorHandle::matrix(m_test, g_cnt * d_g, Arc::new(xv));
+            let prefix = format!("oa_{kind}");
+            let og = gpu
+                .get_floats(
+                    &gpu.dsv41_attn_output_a_prefixed(&xg, &prefix, g_cnt, d_g, prof)
+                        .unwrap(),
+                )
+                .unwrap();
+            let oc = cpu
+                .get_floats(
+                    &cpu.dsv41_attn_output_a_prefixed(&xc, &prefix, g_cnt, d_g, prof)
+                        .unwrap(),
+                )
+                .unwrap();
+            let diff = max_abs_diff(&og, &oc);
+            let max_ref = oc.iter().fold(1.0f32, |a, v| a.max(v.abs()));
+            let rel = diff / max_ref;
+            let tol = if m_test > 8 { 5e-3 } else { 1e-4 };
+            assert!(
+                rel < tol,
+                "dsv41_attn_output_a_prefixed {kind} m={m_test} maxdiff={diff:e} rel={rel:e} >= {tol:e}"
+            );
+            eprintln!(
+                "[wave4 attn_output_a_strided {kind}] m={m_test} maxdiff={diff:e} rel={rel:e}"
+            );
+        }
+    }
+
+    // 5. Real-width Q8_1 `__dp4a` path (`d_g=512, out_g=1024`) exercises <1,4>, <3,2>, <6,2>.
+    let d_g_dp4a = 512usize;
+    let out_g_dp4a = 1024usize;
+    for g in 0..g_cnt {
+        let wname = format!("oa_q8_dp4a.g{g}");
+        let wd = mk_q8(out_g_dp4a, d_g_dp4a, 6500 + g as u64);
+        gpu.load_weight(&wname, wd.clone()).unwrap();
+        cpu.load_weight(&wname, wd).unwrap();
+    }
+    for &m_test in &[1usize, 3usize, 6usize] {
+        let xv = rng_vec(m_test * g_cnt * d_g_dp4a, 6600 + m_test as u64);
+        let xg = up(&gpu, xv.clone(), vec![m_test, g_cnt * d_g_dp4a]);
+        let xc = TensorHandle::matrix(m_test, g_cnt * d_g_dp4a, Arc::new(xv));
+        let og = gpu
+            .get_floats(
+                &gpu.dsv41_attn_output_a_prefixed(&xg, "oa_q8_dp4a", g_cnt, d_g_dp4a, prof)
+                    .unwrap(),
+            )
+            .unwrap();
+        let oc = cpu
+            .get_floats(
+                &cpu.dsv41_attn_output_a_prefixed(&xc, "oa_q8_dp4a", g_cnt, d_g_dp4a, prof)
+                    .unwrap(),
+            )
+            .unwrap();
+        let diff = max_abs_diff(&og, &oc);
+        let max_ref = oc.iter().fold(1.0f32, |a, v| a.max(v.abs()));
+        let rel = diff / max_ref;
+        assert!(
+            rel < 5e-3,
+            "dsv41_attn_output_a_prefixed q8_dp4a m={m_test} maxdiff={diff:e} rel={rel:e} >= 5e-3"
+        );
+        eprintln!("[waveF attn_output_a_strided q8_dp4a] m={m_test} maxdiff={diff:e} rel={rel:e}");
+    }
+}
+
+#[test]
+fn wave5_dspark_quant_and_hy4_fusions_match_cpu() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use backend_cpu::CpuBackend;
+    use engine_core::{KernelDispatchProfile, QuantType, SamplingParams, WeightData};
+    let Ok(gpu) = CudaBackend::new(CudaOptions {
+        packed: true,
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let cpu = CpuBackend::new(Default::default());
+    let prof = KernelDispatchProfile::LowLatencySingle;
+    let max_abs_diff = |a: &[f32], b: &[f32]| -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    let f32_w = |shape: Vec<usize>, data: &[f32]| -> WeightData {
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        WeightData::new(shape, QuantType::F32, bytes.into()).unwrap()
+    };
+
+    // 1. acc[8] GEMV (m = 1, 5, 8) + cooperative warp FP16 dequant (m = 20) for K-quants & IQ*
+    let rows_q = 32usize;
+    let cols_q = 512usize;
+    for (idx, qt) in [
+        QuantType::Q4K,
+        QuantType::Q5K,
+        QuantType::Q6K,
+        QuantType::Iq4Nl,
+        QuantType::Iq2Xxs,
+        QuantType::Iq3S,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bs = qt.block_size();
+        let bpb = qt.bytes_per_block().unwrap();
+        let mut raw = vec![0u8; rows_q * (cols_q / bs) * bpb];
+        let mut s = 0xabcdef1234567890u64 ^ ((idx as u64 + 1) * 0x9e3779b97f4a7c15);
+        for b in raw.iter_mut() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (s >> 33) as u8;
+        }
+        match qt {
+            QuantType::Q4K | QuantType::Q5K => {
+                for blk in raw.chunks_exact_mut(bpb) {
+                    blk[0] = 0x00;
+                    blk[1] = 0x34;
+                    blk[2] = 0x00;
+                    blk[3] = 0x30;
+                }
+            }
+            QuantType::Q6K => {
+                for blk in raw.chunks_exact_mut(bpb) {
+                    blk[208] = 0x00;
+                    blk[209] = 0x34;
+                }
+            }
+            QuantType::Iq4Nl | QuantType::Iq2Xxs | QuantType::Iq3S => {
+                for blk in raw.chunks_exact_mut(bpb) {
+                    blk[0] = 0x00;
+                    blk[1] = 0x34;
+                }
+            }
+            _ => {}
+        }
+        let wname = format!("w5.q.{idx}");
+        let wd = WeightData::new(vec![rows_q, cols_q], qt, raw.into()).unwrap();
+        gpu.load_weight(&wname, wd.clone()).unwrap();
+        cpu.load_weight(&wname, wd).unwrap();
+        for &m in &[1usize, 5, 8, 20] {
+            let xv = rng_vec(m * cols_q, 7000 + idx as u64 * 100 + m as u64);
+            let xg = up(&gpu, xv.clone(), vec![m, cols_q]);
+            let xc = TensorHandle::matrix(m, cols_q, Arc::new(xv));
+            let og = gpu
+                .get_floats(&gpu.linear(&xg, &wname, prof).unwrap())
+                .unwrap();
+            let oc = cpu
+                .get_floats(&cpu.linear(&xc, &wname, prof).unwrap())
+                .unwrap();
+            let max_ref = oc.iter().fold(1.0f32, |a, v| a.max(v.abs()));
+            let rel = max_abs_diff(&og, &oc) / max_ref;
+            let tol = if m >= 9 { 5e-3 } else { 1e-4 };
+            assert!(rel < tol, "wave5 {qt} m={m}: rel={rel:e} >= {tol:e}");
+        }
+    }
+    eprintln!("[wave5 acc8+coop_f16] Q4K/Q5K/Q6K/IQ4NL/IQ2XXS/IQ3S m=1,5,8,20 passed");
+
+    // 2. GPU Q8Screen2 for Q6_K & MXFP4 heads (rows=32768, cols=256)
+    let v_scr = 32768usize;
+    let k_scr = 256usize;
+    let mut s_scr = 0xfeedfacecafebeefu64;
+    // MXFP4 head with clearly distinct peak row for deterministic argmax verification
+    let mut mx_raw = vec![0u8; v_scr * (k_scr / 32) * 17];
+    for blk in mx_raw.as_chunks_mut::<17>().0 {
+        s_scr = s_scr.wrapping_mul(6364136223846793005).wrapping_add(1);
+        blk[0] = 123 + ((s_scr >> 32) as u8 & 0x03);
+        for b in &mut blk[1..] {
+            s_scr = s_scr.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (s_scr >> 33) as u8;
+        }
+    }
+    // Make row 12345 strongly positive so both exact linear and 2-bit screen2 pick it unambiguously
+    for b in 0..(k_scr / 32) {
+        let off = (12345 * (k_scr / 32) + b) * 17;
+        mx_raw[off] = 129; // large positive scale
+        for j in 0..16 {
+            mx_raw[off + 1 + j] = 0x77; // (+6, +6) in E2M1
+        }
+    }
+    gpu.load_weight(
+        "w5.scr_mxfp4",
+        WeightData::new(vec![v_scr, k_scr], QuantType::Mxfp4, mx_raw.into()).unwrap(),
+    )
+    .unwrap();
+
+    let mut q6_raw = vec![0u8; v_scr * (k_scr / 256) * 210];
+    for blk in q6_raw.as_chunks_mut::<210>().0 {
+        s_scr = s_scr.wrapping_mul(6364136223846793005).wrapping_add(1);
+        for b in &mut blk[..208] {
+            s_scr = s_scr.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (s_scr >> 33) as u8;
+        }
+        blk[208] = 0x00;
+        blk[209] = 0x30; // small scale ~0.125
+    }
+    // Make row 23456 strongly positive in Q6_K
+    {
+        let off = 23456 * 210;
+        q6_raw[off..off + 128].fill(0xff); // ql = 15
+        q6_raw[off + 128..off + 192].fill(0xff); // qh = 3 -> (15 | 48) - 32 = +31
+        q6_raw[off + 192..off + 208].fill(64); // positive int8 scales
+        q6_raw[off + 208] = 0x00;
+        q6_raw[off + 209] = 0x3c; // d = 1.0
+    }
+    gpu.load_weight(
+        "w5.scr_q6k",
+        WeightData::new(vec![v_scr, k_scr], QuantType::Q6K, q6_raw.into()).unwrap(),
+    )
+    .unwrap();
+
+    let x_pos = vec![0.25f32; 2 * k_scr];
+    let xg_pos = up(&gpu, x_pos, vec![2, k_scr]);
+    for (name, exp_tok) in [("w5.scr_mxfp4", 12345u32), ("w5.scr_q6k", 23456u32)] {
+        let keys = gpu
+            .argmax_linear_device(&xg_pos, name, prof)
+            .unwrap()
+            .expect("screen2 should activate on Q6_K/MXFP4");
+        let got_ids = gpu.read_argmax_keys(&keys).unwrap();
+        let exact_logits = gpu.linear(&xg_pos, name, prof).unwrap();
+        let exact_ids = gpu.argmax(&exact_logits).unwrap();
+        assert_eq!(got_ids, exact_ids, "screen2 argmax mismatch on {name}");
+        assert_eq!(
+            got_ids,
+            vec![exp_tok, exp_tok],
+            "expected peak token on {name}"
+        );
+        let sp = vec![
+            SamplingParams {
+                temperature: 0.8,
+                top_k: 16,
+                top_p: 0.95,
+                ..Default::default()
+            };
+            2
+        ];
+        let (s_ids, s_dists) = gpu
+            .sample_linear_screened(&xg_pos, name, &sp, &[42, 43], prof)
+            .unwrap();
+        assert_eq!(s_ids.len(), 2);
+        assert_eq!(s_dists.len(), 2);
+        assert!(s_dists[0].prob_of(s_ids[0]) > 0.0);
+    }
+    eprintln!("[wave5 Q8Screen2] Q6_K & MXFP4 argmax + stochastic sampling passed");
+
+    // 3. Cached token embedding survives reset_pool()
+    let emb_tbl = rng_vec(64 * 128, 7200);
+    gpu.load_weight("w5.emb", f32_w(vec![64, 128], &emb_tbl))
+        .unwrap();
+    let e_cached = gpu.cached_token_embedding(17, "w5.emb").unwrap();
+    let e_ref = gpu
+        .get_floats(&gpu.embedding(&[17], "w5.emb").unwrap())
+        .unwrap();
+    pool_drain_idle();
+    let e_cached2 = gpu.cached_token_embedding(17, "w5.emb").unwrap();
+    let e_got = gpu.get_floats(&e_cached2).unwrap();
+    assert_eq!(max_abs_diff(&e_got, &e_ref), 0.0);
+    let _ = e_cached;
+
+    // 4. 4-head shared-KV `dspark_block_attention` + 1-sync `dspark_chain_head` vs CpuBackend
+    let bsz_d = 2usize;
+    let w_d = 5usize;
+    let h_d = 8usize;
+    let d_h = 128usize;
+    let win_d = 16usize;
+    gpu.allocate_dspark_kv_cache("w5.ds.attn", 4, win_d, d_h)
+        .unwrap();
+    cpu.allocate_dspark_kv_cache("w5.ds.attn", 4, win_d, d_h)
+        .unwrap();
+    let sinks_v = rng_vec(h_d, 7300);
+    gpu.load_weight("w5.ds.sinks", f32_w(vec![h_d], &sinks_v))
+        .unwrap();
+    cpu.load_weight("w5.ds.sinks", f32_w(vec![h_d], &sinks_v))
+        .unwrap();
+    let kv_inj = rng_vec(8 * d_h, 7301);
+    let seq_inj = vec![10u64, 10, 10, 10, 20, 20, 20, 20];
+    let pos_inj = vec![0u32, 1, 2, 3, 0, 1, 2, 3];
+    gpu.dspark_write_kv(
+        "w5.ds.attn",
+        &up(&gpu, kv_inj.clone(), vec![8, d_h]),
+        &seq_inj,
+        &pos_inj,
+    )
+    .unwrap();
+    cpu.dspark_write_kv(
+        "w5.ds.attn",
+        &TensorHandle::matrix(8, d_h, Arc::new(kv_inj)),
+        &seq_inj,
+        &pos_inj,
+    )
+    .unwrap();
+    let q_ds = rng_vec(bsz_d * w_d * h_d * d_h, 7302);
+    let k_ds = rng_vec(bsz_d * w_d * d_h, 7303);
+    let ds_g = gpu
+        .get_floats(
+            &gpu.dspark_block_attention(
+                "w5.ds.attn",
+                &up(&gpu, q_ds.clone(), vec![bsz_d * w_d, h_d * d_h]),
+                &up(&gpu, k_ds.clone(), vec![bsz_d * w_d, d_h]),
+                "w5.ds.sinks",
+                &[10, 20],
+                &[4, 4],
+                w_d,
+                h_d,
+                d_h,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let ds_c = cpu
+        .get_floats(
+            &cpu.dspark_block_attention(
+                "w5.ds.attn",
+                &TensorHandle::matrix(bsz_d * w_d, h_d * d_h, Arc::new(q_ds)),
+                &TensorHandle::matrix(bsz_d * w_d, d_h, Arc::new(k_ds)),
+                "w5.ds.sinks",
+                &[10, 20],
+                &[4, 4],
+                w_d,
+                h_d,
+                d_h,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let ds_attn_diff = max_abs_diff(&ds_g, &ds_c);
+    assert!(
+        ds_attn_diff < 5e-3,
+        "4-head shared-KV dspark_block_attention maxdiff={ds_attn_diff:e}"
+    );
+
+    // 1-sync `dspark_chain_head` parity vs manual host loop
+    let vocab_c = 64usize;
+    let d_c = 32usize;
+    let r_c = 16usize;
+    let w1_v = rng_vec(vocab_c * r_c, 7400);
+    let w2_v = rng_vec(vocab_c * r_c, 7401);
+    let cp_v = rng_vec(d_c + r_c, 7402);
+    gpu.load_weight("dspark.markov_w1", f32_w(vec![vocab_c, r_c], &w1_v))
+        .unwrap();
+    gpu.load_weight("dspark.markov_w2", f32_w(vec![vocab_c, r_c], &w2_v))
+        .unwrap();
+    gpu.load_weight("dspark.conf_proj", f32_w(vec![1, d_c + r_c], &cp_v))
+        .unwrap();
+    cpu.load_weight("dspark.markov_w1", f32_w(vec![vocab_c, r_c], &w1_v))
+        .unwrap();
+    cpu.load_weight("dspark.markov_w2", f32_w(vec![vocab_c, r_c], &w2_v))
+        .unwrap();
+    cpu.load_weight("dspark.conf_proj", f32_w(vec![1, d_c + r_c], &cp_v))
+        .unwrap();
+    let h_pre_v = rng_vec(bsz_d * w_d * d_c, 7403);
+    let bl_v = rng_vec(bsz_d * w_d * vocab_c, 7404);
+    let seeds_c = vec![3u32, 11u32];
+    let (gpu_toks, gpu_confs) = gpu
+        .dspark_chain_head(
+            &up(&gpu, h_pre_v.clone(), vec![bsz_d * w_d, d_c]),
+            &up(&gpu, bl_v.clone(), vec![bsz_d * w_d, vocab_c]),
+            &seeds_c,
+            bsz_d,
+            w_d,
+            1,
+            0.0,
+            true,
+            true,
+            prof,
+        )
+        .unwrap()
+        .expect("dspark_chain_head active");
+    let mut prev_c = seeds_c.clone();
+    let h_pre_c = TensorHandle::matrix(bsz_d * w_d, d_c, Arc::new(h_pre_v));
+    let bl_c = TensorHandle::matrix(bsz_d * w_d, vocab_c, Arc::new(bl_v));
+    for step in 1..w_d {
+        let rids: Vec<u32> = (0..bsz_d).map(|bi| (bi * w_d + step) as u32).collect();
+        let hs = cpu.gather_rows(&h_pre_c, &rids).unwrap();
+        let ms = cpu.embedding(&prev_c, "dspark.markov_w1").unwrap();
+        let ci = cpu.concat_cols(&hs, &ms).unwrap();
+        let cf = cpu
+            .get_floats(
+                &cpu.sigmoid(&cpu.linear(&ci, "dspark.conf_proj", prof).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+        let bs_t = cpu.gather_rows(&bl_c, &rids).unwrap();
+        let dl = cpu.linear(&ms, "dspark.markov_w2", prof).unwrap();
+        let lg = cpu.add(&bs_t, &dl).unwrap();
+        let nt = cpu.argmax(&lg).unwrap();
+        for bi in 0..bsz_d {
+            assert_eq!(
+                gpu_toks[bi][step - 1],
+                nt[bi],
+                "dspark_chain_head tok mismatch"
+            );
+            assert!(
+                (gpu_confs[bi][step - 1] - cf[bi]).abs() < 1e-5,
+                "dspark_chain_head conf mismatch"
+            );
+            prev_c[bi] = nt[bi];
+        }
+    }
+    eprintln!("[wave5 DSpark] 4h block_attn maxdiff={ds_attn_diff:e} & 1-sync dspark_chain_head exact match");
+
+    // 5. HY-2 `hy4_engram_kv_apply` vs unfused 7-op path
+    let t_e = 5usize;
+    let hc_e = 4usize;
+    let n_e = 128usize;
+    let eps_e = 1e-6f32;
+    let x_e = rng_vec(t_e * hc_e * n_e, 7500);
+    let kv_e = rng_vec(t_e * (hc_e + 1) * n_e, 7501);
+    let kvb_e = rng_vec((hc_e + 1) * n_e, 7502);
+    let eg_e = rng_vec(hc_e * n_e, 7503);
+    let pg_e = rng_vec(n_e, 7504);
+    let hs_e = rng_vec(hc_e * n_e, 7505);
+    let val_e = vec![1.0f32, 0.0, 1.0, 1.0, 0.0];
+    gpu.load_weight("w5.kvb", f32_w(vec![(hc_e + 1) * n_e], &kvb_e))
+        .unwrap();
+    gpu.load_weight("w5.eg", f32_w(vec![hc_e * n_e], &eg_e))
+        .unwrap();
+    gpu.load_weight("w5.pg", f32_w(vec![n_e], &pg_e)).unwrap();
+    gpu.load_weight("w5.hs", f32_w(vec![hc_e * n_e], &hs_e))
+        .unwrap();
+    let xg_e = up(&gpu, x_e, vec![t_e, hc_e * n_e]);
+    let kvg_e = up(&gpu, kv_e, vec![t_e, (hc_e + 1) * n_e]);
+    let vg_e = gpu.host_tensor(t_e, 1, val_e).unwrap();
+    for use_valid in [false, true] {
+        let v_opt = if use_valid { Some(&vg_e) } else { None };
+        let fused = gpu
+            .hy4_engram_kv_apply(
+                &xg_e, &kvg_e, "w5.kvb", "w5.eg", "w5.pg", "w5.hs", v_opt, hc_e, eps_e,
+            )
+            .unwrap()
+            .expect("hy4_engram_kv_apply active");
+        // Unfused reference
+        let kv_b = gpu.add_bias(&kvg_e, "w5.kvb").unwrap();
+        let (key, value) = gpu.split_cols(&kv_b, hc_e * n_e).unwrap();
+        let xn = gpu.rmsnorm_groups(&xg_e, "w5.eg", hc_e, eps_e).unwrap();
+        let keyn = gpu
+            .reshape(
+                &gpu.rmsnorm_plain(&gpu.reshape(&key, t_e * hc_e, n_e).unwrap(), eps_e)
+                    .unwrap(),
+                t_e,
+                hc_e * n_e,
+            )
+            .unwrap();
+        let gate = gpu.ple_gate(&xn, &keyn, hc_e).unwrap();
+        let signal = gpu.rmsnorm(&value, "w5.pg", eps_e).unwrap();
+        let unfused = gpu
+            .hy4_engram_apply(&xg_e, &signal, &gate, "w5.hs", v_opt, hc_e)
+            .unwrap()
+            .unwrap();
+        let fg = gpu.get_floats(&fused).unwrap();
+        let ug = gpu.get_floats(&unfused).unwrap();
+        let diff = max_abs_diff(&fg, &ug);
+        assert!(
+            diff < 2e-5,
+            "hy4_engram_kv_apply (valid={use_valid}) maxdiff={diff:e}"
+        );
+    }
+    eprintln!("[wave5 HY-2] hy4_engram_kv_apply (valid=false/true) passed");
+
+    // 6. HY-1 `hy4_indexer_update_pools_split` vs `concat_cols + hy4_indexer_update_pools` (bit-exact)
+    let idx_dim = 64usize;
+    let kpool = 4usize;
+    let bs_i = 16usize;
+    let n_blks_i = 4usize;
+    let t_i = 12usize;
+    gpu.allocate_kv_cache("w5.idx_a", n_blks_i, bs_i, 1, 64)
+        .unwrap();
+    gpu.allocate_kv_cache("w5.idx_b", n_blks_i, bs_i, 1, 64)
+        .unwrap();
+    gpu.load_weight(
+        "w5.ape",
+        f32_w(vec![kpool, idx_dim], &rng_vec(kpool * idx_dim, 7600)),
+    )
+    .unwrap();
+    gpu.load_weight("w5.inorm", f32_w(vec![idx_dim], &rng_vec(idx_dim, 7601)))
+        .unwrap();
+    let v_i = up(&gpu, rng_vec(t_i * idx_dim, 7602), vec![t_i, idx_dim]);
+    let g_i = up(&gpu, rng_vec(t_i * idx_dim, 7603), vec![t_i, idx_dim]);
+    let pos_i: Vec<u32> = (0..t_i as u32).collect();
+    let slots_i: Vec<i32> = (0..t_i as i32).collect();
+    let btab_i: Vec<i32> = (0..n_blks_i as i32).collect();
+    let ctx_i = engine_core::ForwardContext {
+        profile: prof,
+        cu_seqlens_q: &[0, t_i as i32],
+        slot_mapping: &slots_i,
+        seq_lens: &[t_i as i32],
+        block_tables: &btab_i,
+        max_blocks_per_seq: n_blks_i,
+        max_seq_len: t_i,
+        block_size: bs_i,
+        backend: &gpu,
+        seq_ids: &[1],
+        history: &[],
+        logit_rows: None,
+        vision_embeds: &[],
+        mrope_positions: None,
+        seq_mrope: None,
+        mrope_sections: [0, 0, 0],
+    };
+    let packed_i = gpu.concat_cols(&v_i, &g_i).unwrap();
+    assert!(gpu
+        .hy4_indexer_update_pools(
+            "w5.idx_a", &packed_i, &pos_i, &ctx_i, "w5.ape", "w5.inorm", kpool, idx_dim, 32,
+            10000.0, 1e-6
+        )
+        .unwrap());
+    assert!(gpu
+        .hy4_indexer_update_pools_split(
+            "w5.idx_b", &v_i, &g_i, &pos_i, &ctx_i, "w5.ape", "w5.inorm", kpool, idx_dim, 32,
+            10000.0, 1e-6
+        )
+        .unwrap());
+    let pool_a = gpu
+        .hy4_idx_pools
+        .read()
+        .unwrap()
+        .get("w5.idx_a")
+        .unwrap()
+        .pool_f16
+        .to_vec_bytes()
+        .unwrap();
+    let pool_b = gpu
+        .hy4_idx_pools
+        .read()
+        .unwrap()
+        .get("w5.idx_b")
+        .unwrap()
+        .pool_f16
+        .to_vec_bytes()
+        .unwrap();
+    assert_eq!(
+        pool_a, pool_b,
+        "hy4_indexer_update_pools_split not bit-identical"
+    );
+    eprintln!("[wave5 HY-1] hy4_indexer_update_pools_split bit-identical");
+
+    // 7. HY-3 `dfly_head_n_steps(n_steps = 4)` parity vs manual step-by-step GPU loop
+    let bsz_df = 2usize;
+    let width_df = 5usize; // anchor + 4 draft slots
+    let h_df = 64usize;
+    let v_df = 32768usize;
+    let mk_q8_tbl = |rows: usize, cols: usize, seed: u64| -> WeightData {
+        let mut raw = vec![0u8; rows * (cols / 32) * 34];
+        let mut s = seed;
+        for blk in raw.as_chunks_mut::<34>().0 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            blk[0] = 0x00;
+            blk[1] = 0x2c; // ~0.0625
+            for b in &mut blk[2..] {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = ((s >> 33) as i8 >> 2) as u8;
+            }
+        }
+        WeightData::new(vec![rows, cols], QuantType::Q8_0, raw.into()).unwrap()
+    };
+    gpu.load_weight("w5.df.emb", mk_q8_tbl(v_df, h_df, 7700))
+        .unwrap();
+    gpu.load_weight("w5.df.head", mk_q8_tbl(v_df, h_df, 7701))
+        .unwrap();
+    gpu.load_weight(
+        "dfly.hc.hidden_norm",
+        f32_w(vec![h_df], &rng_vec(h_df, 7702)),
+    )
+    .unwrap();
+    gpu.load_weight(
+        "dfly.hc.embed_norm",
+        f32_w(vec![h_df], &rng_vec(h_df, 7703)),
+    )
+    .unwrap();
+    gpu.load_weight(
+        "dfly.hc.gate",
+        f32_w(vec![h_df, 2 * h_df], &rng_vec(2 * h_df * h_df, 7704)),
+    )
+    .unwrap();
+    gpu.load_weight(
+        "dfly.hc.up",
+        f32_w(vec![h_df, 2 * h_df], &rng_vec(2 * h_df * h_df, 7705)),
+    )
+    .unwrap();
+    gpu.load_weight(
+        "dfly.hc.down",
+        f32_w(vec![h_df, h_df], &rng_vec(h_df * h_df, 7706)),
+    )
+    .unwrap();
+    gpu.load_weight("dfly.conf.proj", f32_w(vec![1, h_df], &rng_vec(h_df, 7707)))
+        .unwrap();
+    gpu.load_weight("dfly.conf.bias", f32_w(vec![1], &[0.1f32]))
+        .unwrap();
+    let st_df = up(
+        &gpu,
+        rng_vec(bsz_df * width_df * h_df, 7708),
+        vec![bsz_df * width_df, h_df],
+    );
+    let se_df = up(&gpu, rng_vec(bsz_df * h_df, 7709), vec![bsz_df, h_df]);
+    let (probs_n, ids_n) = gpu
+        .dfly_head_n_steps(
+            &st_df,
+            &se_df,
+            bsz_df,
+            width_df,
+            4,
+            1e-6,
+            "w5.df.emb",
+            "w5.df.head",
+            prof,
+        )
+        .unwrap()
+        .expect("dfly_head_n_steps(4) active");
+    assert_eq!(probs_n.len(), 4);
+    assert_eq!(ids_n.len(), 4);
+    // Compare against 2-step + manual step-by-step on steps 0..4
+    let mut prev_e = se_df.clone();
+    for s in 0..4 {
+        let rows: Vec<u32> = (0..bsz_df).map(|b| (b * width_df + s + 1) as u32).collect();
+        let slot = gpu.gather_rows(&st_df, &rows).unwrap();
+        let c = gpu
+            .concat_cols(
+                &gpu.rmsnorm(&slot, "dfly.hc.hidden_norm", 1e-6).unwrap(),
+                &gpu.rmsnorm(&prev_e, "dfly.hc.embed_norm", 1e-6).unwrap(),
+            )
+            .unwrap();
+        let hg = gpu.linear(&c, "dfly.hc.gate", prof).unwrap();
+        let hu = gpu.linear(&c, "dfly.hc.up", prof).unwrap();
+        let hd = gpu
+            .linear(&gpu.silu_mul(&hg, &hu).unwrap(), "dfly.hc.down", prof)
+            .unwrap();
+        let corr = gpu.add(&slot, &hd).unwrap();
+        let keys = gpu
+            .argmax_linear_device(&corr, "w5.df.head", prof)
+            .unwrap()
+            .unwrap();
+        let ref_ids = gpu.read_argmax_keys(&keys).unwrap();
+        let clog = gpu
+            .add_bias(
+                &gpu.linear(&corr, "dfly.conf.proj", prof).unwrap(),
+                "dfly.conf.bias",
+            )
+            .unwrap();
+        let ref_probs: Vec<f32> = gpu
+            .get_floats(&clog)
+            .unwrap()
+            .into_iter()
+            .map(|v| 1.0 / (1.0 + (-v).exp()))
+            .collect();
+        assert_eq!(ids_n[s], ref_ids, "dfly_head_n_steps step {s} ids mismatch");
+        for b in 0..bsz_df {
+            assert!(
+                (probs_n[s][b] - ref_probs[b]).abs() < 1e-6,
+                "dfly_head_n_steps step {s} b={b} prob mismatch"
+            );
+        }
+        prev_e = gpu.embedding(&ref_ids, "w5.df.emb").unwrap();
+    }
+    eprintln!("[wave5 HY-3] dfly_head_n_steps(4) exact match across all 4 chained steps");
+}
+
+#[test]
+#[ignore]
+fn wave7_hy4_and_dsv41_ab_speed() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use engine_core::{ForwardContext, KernelDispatchProfile, KvDtype, QuantType, WeightData};
+    let gpu = CudaBackend::new(CudaOptions {
+        packed: true,
+        ..Default::default()
+    })
+    .expect("cuda backend");
+    let prof = KernelDispatchProfile::HighThroughputBatched;
+    let f32_w = |shape: Vec<usize>, data: &[f32]| -> WeightData {
+        let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
+        WeightData::new(shape, QuantType::F32, bytes.into()).unwrap()
+    };
+    let sync = || unsafe { ffi::lk_cuda_stream_synchronize() };
+
+    println!("=== Wave 7 Blackwell (sm_120a) Hy4-flash & DeepSeek-V4.1 Kernel A/B Benchmarks ===");
+
+    // 1. Native Blackwell OMMA.SF FP4 MoE TC (passes=3 & passes=1 W4A4) vs FP16-decode TC (dt=40)
+    {
+        let (n, k) = (1536usize, 3072usize);
+        let nb = k / 64;
+        let mut w_raw = vec![0u8; n * nb * 36];
+        let mut s = 0x12345678u64;
+        for b in w_raw.iter_mut() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (s >> 33) as u8;
+        }
+        for c in w_raw.as_chunks_mut::<36>().0 {
+            for sc in &mut c[..4] {
+                *sc = ((4 + (*sc & 3)) << 3) | (*sc & 7);
+            }
+        }
+        let d_w = DeviceBuffer::from_bytes(&w_raw).unwrap();
+        for &m in &[16usize, 64, 256] {
+            let d_x = DeviceBuffer::from_slice(&rng_vec(m * k, 8001 + m as u64)).unwrap();
+            let d_o = DeviceBuffer::zeroed(m * n).unwrap();
+            let iters = 30;
+            for _ in 0..5 {
+                let _ = unsafe {
+                    ffi::lk_gemm_quant_fp16_tc(
+                        40,
+                        d_w.as_ptr() as *const u8,
+                        d_x.as_ptr(),
+                        d_o.as_mut_ptr(),
+                        m as i32,
+                        k as i32,
+                        n as i32,
+                    )
+                };
+            }
+            sync();
+            gpu.timer_start();
+            for _ in 0..iters {
+                let _ = unsafe {
+                    ffi::lk_gemm_quant_fp16_tc(
+                        40,
+                        d_w.as_ptr() as *const u8,
+                        d_x.as_ptr(),
+                        d_o.as_mut_ptr(),
+                        m as i32,
+                        k as i32,
+                        n as i32,
+                    )
+                };
+            }
+            let ms_fp16 = gpu.timer_stop_ms() / iters as f32;
+
+            let mut ms_p3 = 0.0f32;
+            let mut ms_p1 = 0.0f32;
+            for (passes, dst_ms) in [(3i32, &mut ms_p3), (1i32, &mut ms_p1)] {
+                let mut ok = true;
+                for _ in 0..5 {
+                    let rc = unsafe {
+                        ffi::lk_test_omma_nvfp4_m16n8k64(
+                            d_x.as_ptr(),
+                            d_w.as_ptr() as *const u8,
+                            d_o.as_mut_ptr(),
+                            m as i32,
+                            n as i32,
+                            k as i32,
+                            passes,
+                        )
+                    };
+                    if rc != 0 {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    sync();
+                    gpu.timer_start();
+                    for _ in 0..iters {
+                        let _ = unsafe {
+                            ffi::lk_test_omma_nvfp4_m16n8k64(
+                                d_x.as_ptr(),
+                                d_w.as_ptr() as *const u8,
+                                d_o.as_mut_ptr(),
+                                m as i32,
+                                n as i32,
+                                k as i32,
+                                passes,
+                            )
+                        };
+                    }
+                    *dst_ms = gpu.timer_stop_ms() / iters as f32;
+                }
+            }
+            println!(
+                "[OMMA.SF NVFP4 {m}x{n}x{k}] cuBLAS-FP16={ms_fp16:.3} ms | OMMA.SF(P=3)={ms_p3:.3} ms ({:.2}x) | OMMA.SF(P=1 W4A4)={ms_p1:.3} ms ({:.2}x)",
+                if ms_p3 > 0.0 { ms_fp16 / ms_p3 } else { 0.0 },
+                if ms_p1 > 0.0 { ms_fp16 / ms_p1 } else { 0.0 },
+            );
+        }
+    }
+
+    // 2. DeepSeek-V4.1 MQA Split-K Decode (T=1,4 seq=4096) & TC Prefill (T=128) (F16 & Fp4 KV)
+    {
+        gpu.load_weight("blk.0.hc_attn_fn", f32_w(vec![4, 4], &[0.0; 16]))
+            .unwrap();
+        let (h, d_h, bs, seq_len) = (16usize, 512usize, 16usize, 4096usize);
+        let n_blks = seq_len / bs + 8;
+        gpu.load_weight("w7.sinks", f32_w(vec![h], &rng_vec(h, 8100)))
+            .unwrap();
+        let btab: Vec<i32> = (0..n_blks as i32).collect();
+        for kv_dt in [KvDtype::F16, KvDtype::Fp4] {
+            gpu.set_kv_cache_dtype(kv_dt).unwrap();
+            let lp = format!("w7_{kv_dt:?}.attn");
+            gpu.allocate_kv_cache(&lp, n_blks, bs, 1, d_h).unwrap();
+            // Fill 4096 tokens
+            let q_fill = up(&gpu, rng_vec(128 * h * d_h, 8101), vec![128, h * d_h]);
+            let k_fill = up(&gpu, rng_vec(128 * d_h, 8102), vec![128, d_h]);
+            for ci in 0..(seq_len / 128) {
+                let slots: Vec<i32> = ((ci * 128) as i32..((ci + 1) * 128) as i32).collect();
+                let sl = [((ci + 1) * 128) as i32];
+                let ctx = ForwardContext {
+                    profile: prof,
+                    cu_seqlens_q: &[0, 128],
+                    slot_mapping: &slots,
+                    seq_lens: &sl,
+                    block_tables: &btab,
+                    max_blocks_per_seq: n_blks,
+                    max_seq_len: (ci + 1) * 128,
+                    block_size: bs,
+                    backend: &gpu,
+                    seq_ids: &[1],
+                    history: &[],
+                    logit_rows: None,
+                    vision_embeds: &[],
+                    mrope_positions: None,
+                    seq_mrope: None,
+                    mrope_sections: [0, 0, 0],
+                };
+                let _ = gpu
+                    .dsv41_single_kv_attention(
+                        &q_fill, &k_fill, &lp, "w7.sinks", 4096, None, None, &ctx,
+                    )
+                    .unwrap();
+            }
+            // Time T=128 TC prefill (at seq=128..4096 window)
+            let slots_p: Vec<i32> = ((seq_len - 128) as i32..seq_len as i32).collect();
+            let ctx_p = ForwardContext {
+                profile: prof,
+                cu_seqlens_q: &[0, 128],
+                slot_mapping: &slots_p,
+                seq_lens: &[seq_len as i32],
+                block_tables: &btab,
+                max_blocks_per_seq: n_blks,
+                max_seq_len: seq_len,
+                block_size: bs,
+                backend: &gpu,
+                seq_ids: &[1],
+                history: &[],
+                logit_rows: None,
+                vision_embeds: &[],
+                mrope_positions: None,
+                seq_mrope: None,
+                mrope_sections: [0, 0, 0],
+            };
+            for _ in 0..5 {
+                let _ = gpu
+                    .dsv41_single_kv_attention(
+                        &q_fill, &k_fill, &lp, "w7.sinks", 4096, None, None, &ctx_p,
+                    )
+                    .unwrap();
+            }
+            sync();
+            gpu.timer_start();
+            for _ in 0..20 {
+                let _ = gpu
+                    .dsv41_single_kv_attention(
+                        &q_fill, &k_fill, &lp, "w7.sinks", 4096, None, None, &ctx_p,
+                    )
+                    .unwrap();
+            }
+            let ms_pre = gpu.timer_stop_ms() / 20.0;
+
+            // Time T=1 & T=4 Split-K decode
+            let mut ms_d1 = 0.0f32;
+            let mut ms_d4 = 0.0f32;
+            for (td, dst) in [(1usize, &mut ms_d1), (4usize, &mut ms_d4)] {
+                let qd = up(
+                    &gpu,
+                    rng_vec(td * h * d_h, 8110 + td as u64),
+                    vec![td, h * d_h],
+                );
+                let kd = up(&gpu, rng_vec(td * d_h, 8120 + td as u64), vec![td, d_h]);
+                let slots_d: Vec<i32> = ((seq_len - td) as i32..seq_len as i32).collect();
+                let ctx_d = ForwardContext {
+                    profile: KernelDispatchProfile::LowLatencySingle,
+                    cu_seqlens_q: &[0, td as i32],
+                    slot_mapping: &slots_d,
+                    seq_lens: &[seq_len as i32],
+                    block_tables: &btab,
+                    max_blocks_per_seq: n_blks,
+                    max_seq_len: seq_len,
+                    block_size: bs,
+                    backend: &gpu,
+                    seq_ids: &[1],
+                    history: &[],
+                    logit_rows: None,
+                    vision_embeds: &[],
+                    mrope_positions: None,
+                    seq_mrope: None,
+                    mrope_sections: [0, 0, 0],
+                };
+                for _ in 0..5 {
+                    let _ = gpu
+                        .dsv41_single_kv_attention(
+                            &qd, &kd, &lp, "w7.sinks", 4096, None, None, &ctx_d,
+                        )
+                        .unwrap();
+                }
+                sync();
+                gpu.timer_start();
+                for _ in 0..30 {
+                    let _ = gpu
+                        .dsv41_single_kv_attention(
+                            &qd, &kd, &lp, "w7.sinks", 4096, None, None, &ctx_d,
+                        )
+                        .unwrap();
+                }
+                *dst = gpu.timer_stop_ms() / 30.0;
+            }
+            println!(
+                "[DSv4.1 MQA {kv_dt:?} H=16 D=512 seq=4096] prefill(T=128)={ms_pre:.3} ms/L | decode(T=1)={ms_d1:.3} ms/L | decode(T=4)={ms_d4:.3} ms/L"
+            );
+        }
+    }
+
+    // 3. DeepSeek-V4.1 TC Sparse Indexer (T=64, n_vis=2048, H_idx=32, D_idx=128)
+    {
+        let (d_h, d_idx, n_idx_h, ratio, bs, n_vis, t_q) = (512usize, 128, 32, 2, 16, 2048, 64);
+        let cbs = bs / ratio;
+        let n_blks = n_vis / cbs + 4;
+        let btab: Vec<i32> = (0..n_blks as i32).collect();
+        for kv_dt in [KvDtype::F16, KvDtype::Fp4] {
+            gpu.set_kv_cache_dtype(kv_dt).unwrap();
+            let cp = format!("w7_idx_{kv_dt:?}.comp");
+            gpu.allocate_dsv41_comp_cache(&cp, n_blks, cbs, d_h, d_idx)
+                .unwrap();
+            let c_vals = up(
+                &gpu,
+                rng_vec(n_vis * (d_h + d_idx), 8200),
+                vec![n_vis, d_h + d_idx],
+            );
+            let c_slots: Vec<i32> = (0..n_vis as i32).collect();
+            gpu.kv_write_rows(&cp, &c_vals, &c_slots).unwrap();
+            let iq = up(
+                &gpu,
+                rng_vec(t_q * n_idx_h * d_idx, 8201),
+                vec![t_q, n_idx_h * d_idx],
+            );
+            let iw = up(&gpu, rng_vec(t_q * n_idx_h, 8202), vec![t_q, n_idx_h]);
+            let slots: Vec<i32> = ((n_vis * ratio - t_q) as i32..(n_vis * ratio) as i32).collect();
+            let ctx = ForwardContext {
+                profile: prof,
+                cu_seqlens_q: &[0, t_q as i32],
+                slot_mapping: &slots,
+                seq_lens: &[(n_vis * ratio) as i32],
+                block_tables: &btab,
+                max_blocks_per_seq: n_blks,
+                max_seq_len: n_vis * ratio,
+                block_size: bs,
+                backend: &gpu,
+                seq_ids: &[1],
+                history: &[],
+                logit_rows: None,
+                vision_embeds: &[],
+                mrope_positions: None,
+                seq_mrope: None,
+                mrope_sections: [0, 0, 0],
+            };
+            for _ in 0..5 {
+                let _ = gpu
+                    .dsv41_sparse_indexer(
+                        &iq, &iw, &cp, d_h, d_idx, n_idx_h, ratio, 128, true, false, 16, 32, None,
+                        &ctx,
+                    )
+                    .unwrap();
+            }
+            sync();
+            gpu.timer_start();
+            for _ in 0..20 {
+                let _ = gpu
+                    .dsv41_sparse_indexer(
+                        &iq, &iw, &cp, d_h, d_idx, n_idx_h, ratio, 128, true, false, 16, 32, None,
+                        &ctx,
+                    )
+                    .unwrap();
+            }
+            let ms = gpu.timer_stop_ms() / 20.0;
+            println!("[DSv4.1 TC Indexer {kv_dt:?} T={t_q} vis={n_vis} H=32 D=128] {ms:.3} ms/L");
+        }
+    }
+
+    // 4. Fused vs Unfused Engram (`DS-4` & `HY-2`) & Zero-Permute Output-A (`DS-5`)
+    {
+        let (t, hc, d_ds, n_hy) = (256usize, 4usize, 2048usize, 1536usize);
+        gpu.load_weight("w7.d_eg", f32_w(vec![hc * d_ds], &rng_vec(hc * d_ds, 8300)))
+            .unwrap();
+        let x_d = up(&gpu, rng_vec(t * hc * d_ds, 8301), vec![t, hc * d_ds]);
+        let kv_d = up(
+            &gpu,
+            rng_vec(t * (hc + 1) * d_ds, 8302),
+            vec![t, (hc + 1) * d_ds],
+        );
+        for _ in 0..5 {
+            let _ = gpu
+                .dsv41_engram_apply(&x_d, &kv_d, "w7.d_eg", hc, 1e-6)
+                .unwrap();
+        }
+        sync();
+        gpu.timer_start();
+        for _ in 0..30 {
+            let _ = gpu
+                .dsv41_engram_apply(&x_d, &kv_d, "w7.d_eg", hc, 1e-6)
+                .unwrap();
+        }
+        let ms_ds_fused = gpu.timer_stop_ms() / 30.0;
+        sync();
+        gpu.timer_start();
+        for _ in 0..30 {
+            let (key, val) = gpu.split_cols(&kv_d, hc * d_ds).unwrap();
+            let xn = gpu.rmsnorm_groups(&x_d, "w7.d_eg", hc, 1e-6).unwrap();
+            let kn = gpu
+                .reshape(
+                    &gpu.rmsnorm_plain(&gpu.reshape(&key, t * hc, d_ds).unwrap(), 1e-6)
+                        .unwrap(),
+                    t,
+                    hc * d_ds,
+                )
+                .unwrap();
+            let g = gpu.ple_gate(&xn, &kn, hc).unwrap();
+            let _ = gpu.add_grouped_scale(&x_d, &val, &g, hc).unwrap();
+        }
+        let ms_ds_unfused = gpu.timer_stop_ms() / 30.0;
+        println!(
+            "[DS-4 dsv41_engram_apply T={t} D={d_ds}] fused={ms_ds_fused:.3} ms vs unfused={ms_ds_unfused:.3} ms ({:.2}x)",
+            ms_ds_unfused / ms_ds_fused
+        );
+
+        gpu.load_weight(
+            "w7.h_kvb",
+            f32_w(vec![(hc + 1) * n_hy], &rng_vec((hc + 1) * n_hy, 8310)),
+        )
+        .unwrap();
+        gpu.load_weight("w7.h_eg", f32_w(vec![hc * n_hy], &rng_vec(hc * n_hy, 8311)))
+            .unwrap();
+        gpu.load_weight("w7.h_pg", f32_w(vec![n_hy], &rng_vec(n_hy, 8312)))
+            .unwrap();
+        gpu.load_weight("w7.h_hs", f32_w(vec![hc * n_hy], &rng_vec(hc * n_hy, 8313)))
+            .unwrap();
+        let x_h = up(&gpu, rng_vec(t * hc * n_hy, 8314), vec![t, hc * n_hy]);
+        let kv_h = up(
+            &gpu,
+            rng_vec(t * (hc + 1) * n_hy, 8315),
+            vec![t, (hc + 1) * n_hy],
+        );
+        for _ in 0..5 {
+            let _ = gpu
+                .hy4_engram_kv_apply(
+                    &x_h, &kv_h, "w7.h_kvb", "w7.h_eg", "w7.h_pg", "w7.h_hs", None, hc, 1e-6,
+                )
+                .unwrap();
+        }
+        sync();
+        gpu.timer_start();
+        for _ in 0..30 {
+            let _ = gpu
+                .hy4_engram_kv_apply(
+                    &x_h, &kv_h, "w7.h_kvb", "w7.h_eg", "w7.h_pg", "w7.h_hs", None, hc, 1e-6,
+                )
+                .unwrap();
+        }
+        let ms_hy_fused = gpu.timer_stop_ms() / 30.0;
+        sync();
+        gpu.timer_start();
+        for _ in 0..30 {
+            let kvb = gpu.add_bias(&kv_h, "w7.h_kvb").unwrap();
+            let (key, val) = gpu.split_cols(&kvb, hc * n_hy).unwrap();
+            let xn = gpu.rmsnorm_groups(&x_h, "w7.h_eg", hc, 1e-6).unwrap();
+            let kn = gpu
+                .reshape(
+                    &gpu.rmsnorm_plain(&gpu.reshape(&key, t * hc, n_hy).unwrap(), 1e-6)
+                        .unwrap(),
+                    t,
+                    hc * n_hy,
+                )
+                .unwrap();
+            let g = gpu.ple_gate(&xn, &kn, hc).unwrap();
+            let sig = gpu.rmsnorm(&val, "w7.h_pg", 1e-6).unwrap();
+            let _ = gpu
+                .hy4_engram_apply(&x_h, &sig, &g, "w7.h_hs", None, hc)
+                .unwrap();
+        }
+        let ms_hy_unfused = gpu.timer_stop_ms() / 30.0;
+        println!(
+            "[HY-2 hy4_engram_kv_apply T={t} N={n_hy}] fused={ms_hy_fused:.3} ms vs unfused={ms_hy_unfused:.3} ms ({:.2}x)",
+            ms_hy_unfused / ms_hy_fused
+        );
+    }
+
+    // 5. Q8Screen2 on Q6_K & MXFP4 vocab head (V=128000, K=2048, m=1,4) vs full linear+argmax
+    {
+        let (v, k) = (128000usize, 2048usize);
+        let mut s = 0x55aa55aau64;
+        let mut mx_raw = vec![0u8; v * (k / 32) * 17];
+        for blk in mx_raw.as_chunks_mut::<17>().0 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            blk[0] = 124;
+            for b in &mut blk[1..] {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                *b = (s >> 33) as u8;
+            }
+        }
+        gpu.load_weight(
+            "w7.v_mxfp4",
+            WeightData::new(vec![v, k], QuantType::Mxfp4, mx_raw.into()).unwrap(),
+        )
+        .unwrap();
+        let mut q6_raw = vec![0u8; v * (k / 256) * 210];
+        for blk in q6_raw.as_chunks_mut::<210>().0 {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+            blk[208] = 0x00;
+            blk[209] = 0x30;
+            blk[0] = (s >> 33) as u8;
+            blk[192] = 16;
+        }
+        gpu.load_weight(
+            "w7.v_q6k",
+            WeightData::new(vec![v, k], QuantType::Q6K, q6_raw.into()).unwrap(),
+        )
+        .unwrap();
+        for name in ["w7.v_mxfp4", "w7.v_q6k"] {
+            for &m in &[1usize, 4] {
+                let xm = up(&gpu, rng_vec(m * k, 8400 + m as u64), vec![m, k]);
+                // Warm screen build
+                let _ = gpu.argmax_linear_device(&xm, name, prof).unwrap().unwrap();
+                sync();
+                gpu.timer_start();
+                for _ in 0..20 {
+                    let _ = gpu.argmax_linear_device(&xm, name, prof).unwrap().unwrap();
+                }
+                let ms_scr = gpu.timer_stop_ms() / 20.0;
+                sync();
+                gpu.timer_start();
+                for _ in 0..20 {
+                    let lg = gpu.linear(&xm, name, prof).unwrap();
+                    let _ = gpu.argmax(&lg).unwrap();
+                }
+                let ms_full = gpu.timer_stop_ms() / 20.0;
+                println!(
+                    "[DS-7 Q8Screen2 {name} V={v} K={k} m={m}] screened={ms_scr:.3} ms vs full={ms_full:.3} ms ({:.2}x)",
+                    ms_full / ms_scr
+                );
+            }
         }
     }
 }

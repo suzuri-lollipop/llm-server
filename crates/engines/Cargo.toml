@@ -10,3 +10,6 @@ engine-core.workspace = true
 kv-cache.workspace = true
 scheduler.workspace = true
 models.workspace = true
+
+[dev-dependencies]
+backend-cpu.workspace = true

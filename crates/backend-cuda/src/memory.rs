@@ -139,6 +139,20 @@ pub(crate) struct OriginPool {
 
 impl Drop for OriginPool {
     fn drop(&mut self) {
+        let has_ptrs = self
+            .pool
+            .lock()
+            .map(|p| p.values().any(|v| v.iter().any(|x| !x.0.is_null())))
+            .unwrap_or(false)
+            || self
+                .deferred_free
+                .lock()
+                .map(|d| d.iter().any(|x| !x.0 .0.is_null()))
+                .unwrap_or(false);
+        if has_ptrs {
+            flush_pending_cpu_moe();
+            let _ = unsafe { ffi::lk_cuda_stream_synchronize() };
+        }
         if let Ok(mut pool) = self.pool.lock() {
             for (_, v) in pool.drain() {
                 for p in v {
@@ -195,6 +209,9 @@ thread_local! {
     /// pooled buffer pointer handed out during capture so `pool_capture_end()`
     /// can pin those scratch buffers exclusively inside `GraphEntry.scratch`.
     static CAPTURE_USED: Mutex<Option<std::collections::HashSet<usize>>> = const { Mutex::new(None) };
+    /// Dedicated pinned staging buffers allocated when `upload_async_with` runs
+    /// during CUDA graph capture, kept alive as part of `CaptureScratch`.
+    static CAPTURE_PINNED: Mutex<Option<Vec<PinnedHostBuf>>> = const { Mutex::new(None) };
 }
 
 pub(crate) fn current_device_id() -> i32 {
@@ -247,6 +264,19 @@ pub(crate) fn drain_origin_deferred(origin: &OriginPool) {
     }
 }
 
+#[derive(Default)]
+pub struct CaptureScratch {
+    pub buffers: Vec<DeviceBuffer>,
+    pub(crate) pinned_hosts: Vec<PinnedHostBuf>,
+}
+
+impl CaptureScratch {
+    pub fn clear(&mut self) {
+        self.buffers.clear();
+        self.pinned_hosts.clear();
+    }
+}
+
 pub(crate) static IS_CAPTURING: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -255,19 +285,31 @@ pub fn pool_capture_begin() {
     CAPTURE_USED.with(|c| {
         *c.lock().unwrap() = Some(std::collections::HashSet::new());
     });
+    CAPTURE_PINNED.with(|c| {
+        *c.lock().unwrap() = Some(Vec::new());
+    });
 }
 
 /// Finish tracking capture allocations and extract every idle pooled buffer
 /// whose pointer was baked into the captured CUDA graph so no `Mode::Idle` op,
 /// cache entry, or `pool_drain_idle` can alias or free it while the graph lives.
-pub fn pool_capture_end() -> Vec<DeviceBuffer> {
+pub fn pool_capture_end() -> CaptureScratch {
     IS_CAPTURING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    let pinned_hosts = CAPTURE_PINNED
+        .with(|c| c.lock().unwrap().take())
+        .unwrap_or_default();
     let used = CAPTURE_USED.with(|c| c.lock().unwrap().take());
     let Some(used) = used else {
-        return Vec::new();
+        return CaptureScratch {
+            buffers: Vec::new(),
+            pinned_hosts,
+        };
     };
     if used.is_empty() {
-        return Vec::new();
+        return CaptureScratch {
+            buffers: Vec::new(),
+            pinned_hosts,
+        };
     }
     let origin = current_origin_pool();
     let mut pinned = Vec::new();
@@ -294,7 +336,10 @@ pub fn pool_capture_end() -> Vec<DeviceBuffer> {
             }
         }
     }
-    pinned
+    CaptureScratch {
+        buffers: pinned,
+        pinned_hosts,
+    }
 }
 
 pub fn pool_live_snapshot() -> HashMap<usize, usize> {
@@ -424,6 +469,37 @@ pub(crate) fn upload_async_with(
 ) -> Result<DeviceBuffer> {
     if byte_len == 0 {
         return DeviceBuffer::alloc(floats);
+    }
+    if IS_CAPTURING.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        // Bypass the reusable ring buffer during graph capture so captured H2D
+        // nodes reference a dedicated PinnedHostBuf pinned for the graph's life.
+        let mut pinned = PinnedHostBuf::new();
+        let bytes_ptr = pinned.ensure_bytes(byte_len)?;
+        let dst = unsafe { std::slice::from_raw_parts_mut(bytes_ptr, byte_len) };
+        fill(dst);
+        let b = DeviceBuffer::alloc(floats)?;
+        check(
+            unsafe {
+                ffi::lk_cuda_memcpy_async(
+                    b.as_mut_ptr() as *mut c_void,
+                    bytes_ptr as *const c_void,
+                    byte_len,
+                    1,
+                )
+            },
+            "upload capture async",
+        )?;
+        let orphan = CAPTURE_PINNED.with(|c| {
+            let mut g = c.lock().unwrap();
+            if let Some(v) = g.as_mut() {
+                v.push(pinned);
+                None
+            } else {
+                Some(pinned)
+            }
+        });
+        drop(orphan);
+        return Ok(b);
     }
     let mut guard = UPLOAD_ARENA.lock().expect("upload arena");
     if guard.is_none() {
@@ -1052,6 +1128,8 @@ impl PinnedHostBuf {
             return Ok(self.ptr);
         }
         if !self.ptr.is_null() {
+            flush_pending_cpu_moe();
+            let _ = unsafe { ffi::lk_peer_sync_all() };
             let _ = unsafe { ffi::lk_cuda_stream_synchronize() };
             unsafe { ffi::lk_cuda_pinned_free(self.ptr as *mut c_void) };
             self.ptr = std::ptr::null_mut();
@@ -1087,6 +1165,8 @@ impl PinnedHostBuf {
 impl Drop for PinnedHostBuf {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
+            flush_pending_cpu_moe();
+            let _ = unsafe { ffi::lk_cuda_stream_synchronize() };
             unsafe { ffi::lk_cuda_pinned_free(self.ptr as *mut c_void) };
         }
     }

@@ -295,11 +295,17 @@ pub fn read_config(file: &GgufFile) -> Result<EngineConfig> {
             .into_iter()
             .map(|v| v as i32)
             .collect();
-        let n_cols = ngram.saturating_sub(1) * heads;
+        let n_cols = ngram
+            .checked_sub(1)
+            .and_then(|d| d.checked_mul(heads))
+            .unwrap_or(0);
         if n_cols == 0
+            || head_dim_e == 0
             || mult.len() != e_layers.len() * ngram
             || offs.len() != e_layers.len() * n_cols
             || sizes.len() != e_layers.len() * n_cols
+            || e_layers.iter().any(|&l| l >= layers)
+            || sizes.contains(&0)
             || (pad_id as usize) >= token_map.len()
         {
             return Err(EngineError::Format(format!(
@@ -491,6 +497,12 @@ pub fn load_tensor(
     if stem == "per_layer_token_embd" && t.ggml_type.to_u32() == 43 && t.dims.len() == 2 {
         let cols = t.dims[0] as usize;
         let rows = t.dims[1] as usize;
+        if cols == 0 || !cols.is_multiple_of(32) {
+            return Err(EngineError::Format(format!(
+                "{}: MXFP8 Engram cols {cols} must be a positive multiple of 32",
+                t.name
+            )));
+        }
         let byte_len = rows * (cols / 32) * 33;
         let raw = file.raw_slice(t.offset, byte_len)?;
         let w = WeightData::new(vec![rows, cols], QuantType::Mxfp8, raw)?;
@@ -501,6 +513,12 @@ pub fn load_tensor(
     let mut n = 0;
 
     if stem.starts_with("blk.") && stem.ends_with("_exps") {
+        if w.shape.len() != 3 {
+            return Err(EngineError::Format(format!(
+                "{}: expected 3D _exps tensor, got {:?}",
+                t.name, w.shape
+            )));
+        }
         let (n_e, rows, cols) = (w.shape[0], w.shape[1], w.shape[2]);
         let proj = if stem.ends_with("ffn_down_exps") {
             "down"
@@ -509,7 +527,11 @@ pub fn load_tensor(
         } else {
             "gate"
         };
-        let layer: usize = stem.split('.').nth(1).unwrap_or("0").parse().unwrap_or(0);
+        let layer: usize = stem
+            .split('.')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| EngineError::Format(format!("{}: cannot read layer", t.name)))?;
         let flat = WeightData::new(vec![n_e * rows, cols], w.dtype, w.data.clone())?;
         for e in 0..n_e {
             let part = flat.rows(e * rows, (e + 1) * rows)?;

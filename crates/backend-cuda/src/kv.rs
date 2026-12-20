@@ -429,6 +429,12 @@ impl QsaStageState {
     }
 }
 
+/// Paged FP32 pooled-key cache stride in 32-bit floats for Qwen4 QSA (`idx_dim` INT8s + 2B FP16 scale).
+#[inline]
+pub(crate) fn qsa_pool_stride_floats(idx_dim: usize) -> usize {
+    (idx_dim + 2).div_ceil(4)
+}
+
 /// Paged FP32 pooled-key cache for one Qwen4 QSA layer: stores `block_size / kpool`
 /// completed pooled keys per KV block (32 MiB/layer at 262,144 tokens, 320 MiB total).
 pub(crate) struct QsaPoolLayer {

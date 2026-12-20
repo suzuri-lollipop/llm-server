@@ -70,7 +70,7 @@ struct SlotLast {
 }
 
 struct TrackedReq {
-    slot: usize,
+    slot: Option<usize>,
     arrival_unix_s: f64,
     admitted_at: Instant,
     first_token_at: Option<Instant>,
@@ -154,6 +154,9 @@ struct TelemetryInner {
     prefill_steps: VecDeque<(Instant, usize, f64)>,
     /// Completed decode steps: `(when, slot, emitted_tokens, step_dt_s)`.
     decode_steps: VecDeque<(Instant, usize, usize, f64)>,
+    /// Batch-level decode steps (pushed once per step, NOT once per slot):
+    /// `(when, total_emitted_tokens, step_dt_s)`.
+    decode_batch_steps: VecDeque<(Instant, usize, f64)>,
     /// Last completed prefill burst: `(tok_s, prompt_tokens, cached_tokens)`.
     last_prefill: Option<(f64, usize, usize)>,
     sched_snap: SchedulerSnap,
@@ -164,9 +167,9 @@ struct TelemetryInner {
 }
 
 impl TelemetryInner {
-    fn ensure_slot(&mut self) -> usize {
+    fn ensure_slot(&mut self) -> Option<usize> {
         if let Some(idx) = self.slot_owners.iter().position(|o| o.is_none()) {
-            return idx;
+            return Some(idx);
         }
         if self.slot_total < self.max_slots {
             let idx = self.slot_total;
@@ -179,10 +182,10 @@ impl TelemetryInner {
                 hist.push_back(0.0);
             }
             self.history_slot_tok_s.push(hist);
-            return idx;
+            return Some(idx);
         }
-        // Fallback when more than `max_slots` are queued: map to last slot.
-        self.slot_total.saturating_sub(1)
+        // Leave excess queued requests unslotted instead of aliasing onto the last slot.
+        None
     }
 
     fn prune_steps(&mut self, now: Instant) {
@@ -196,6 +199,13 @@ impl TelemetryInner {
         while let Some(&(t, _, _, _)) = self.decode_steps.front() {
             if now.saturating_duration_since(t).as_secs_f64() > DECODE_WINDOW_S {
                 self.decode_steps.pop_front();
+            } else {
+                break;
+            }
+        }
+        while let Some(&(t, _, _)) = self.decode_batch_steps.front() {
+            if now.saturating_duration_since(t).as_secs_f64() > DECODE_WINDOW_S {
+                self.decode_batch_steps.pop_front();
             } else {
                 break;
             }
@@ -234,6 +244,24 @@ impl TelemetryInner {
         0.0
     }
 
+    fn batch_decode_rate_window(&self, now: Instant, window_s: f64) -> Option<f64> {
+        let mut sum_tok = 0usize;
+        let mut sum_dt = 0.0f64;
+        for &(t, tok, dt) in self.decode_batch_steps.iter().rev() {
+            if now.saturating_duration_since(t).as_secs_f64() <= window_s {
+                sum_tok += tok;
+                sum_dt += dt;
+            } else {
+                break;
+            }
+        }
+        if sum_tok > 0 && sum_dt >= 1e-4 {
+            Some(sum_tok as f64 / sum_dt)
+        } else {
+            None
+        }
+    }
+
     fn decode_rates(&self, now: Instant) -> (f64, Vec<f64>) {
         let mut slot_rates = vec![0.0f64; self.slot_total];
         let mut active_sum = 0.0f64;
@@ -250,13 +278,9 @@ impl TelemetryInner {
             return (active_sum, slot_rates);
         }
         // Preserve sub-second burst visibility for 1.25s after a fast request finishes.
-        let mut sum_tok = 0usize;
-        let mut sum_dt = 0.0f64;
         let mut per_slot: HashMap<usize, (usize, f64)> = HashMap::new();
         for &(t, slot, tok, dt) in self.decode_steps.iter().rev() {
             if now.saturating_duration_since(t).as_secs_f64() <= LIVE_LOOKBACK_S {
-                sum_tok += tok;
-                sum_dt += dt;
                 let e = per_slot.entry(slot).or_insert((0, 0.0));
                 e.0 += tok;
                 e.1 += dt;
@@ -264,16 +288,15 @@ impl TelemetryInner {
                 break;
             }
         }
-        if sum_tok > 0 && sum_dt >= 1e-4 {
-            for (slot, (tok, dt)) in per_slot {
-                if slot < slot_rates.len() && dt >= 1e-4 {
-                    slot_rates[slot] = tok as f64 / dt;
-                }
+        for (slot, (tok, dt)) in per_slot {
+            if slot < slot_rates.len() && dt >= 1e-4 {
+                slot_rates[slot] = tok as f64 / dt;
             }
-            (sum_tok as f64 / sum_dt, slot_rates)
-        } else {
-            (0.0, slot_rates)
         }
+        let agg = self
+            .batch_decode_rate_window(now, LIVE_LOOKBACK_S)
+            .unwrap_or(0.0);
+        (agg, slot_rates)
     }
 
     fn sample_1hz(&mut self, now: Instant) {
@@ -282,14 +305,10 @@ impl TelemetryInner {
         let (decode_agg, slot_rates) = if !self.reqs.is_empty() {
             self.decode_rates(now)
         } else {
-            let mut sum_tok = 0usize;
-            let mut sum_dt = 0.0f64;
             let mut per_slot = vec![0.0f64; self.slot_total];
             let mut per_slot_acc: HashMap<usize, (usize, f64)> = HashMap::new();
             for &(t, slot, tok, dt) in self.decode_steps.iter().rev() {
                 if now.saturating_duration_since(t).as_secs_f64() <= 1.05 {
-                    sum_tok += tok;
-                    sum_dt += dt;
                     let e = per_slot_acc.entry(slot).or_insert((0, 0.0));
                     e.0 += tok;
                     e.1 += dt;
@@ -297,16 +316,13 @@ impl TelemetryInner {
                     break;
                 }
             }
-            if sum_tok > 0 && sum_dt >= 1e-4 {
-                for (slot, (tok, dt)) in per_slot_acc {
-                    if slot < per_slot.len() && dt >= 1e-4 {
-                        per_slot[slot] = tok as f64 / dt;
-                    }
+            for (slot, (tok, dt)) in per_slot_acc {
+                if slot < per_slot.len() && dt >= 1e-4 {
+                    per_slot[slot] = tok as f64 / dt;
                 }
-                (sum_tok as f64 / sum_dt, per_slot)
-            } else {
-                (0.0, per_slot)
             }
+            let agg = self.batch_decode_rate_window(now, 1.05).unwrap_or(0.0);
+            (agg, per_slot)
         };
 
         if self.history_tok_s.len() >= HISTORY_LEN {
@@ -385,6 +401,7 @@ impl ServerTelemetry {
                 in_flight_decode: false,
                 prefill_steps: VecDeque::new(),
                 decode_steps: VecDeque::new(),
+                decode_batch_steps: VecDeque::new(),
                 last_prefill: None,
                 sched_snap,
                 history_tok_s: VecDeque::with_capacity(HISTORY_LEN),
@@ -420,8 +437,10 @@ impl ServerTelemetry {
     pub fn on_admit(&self, req_id: u64, prompt_tokens: usize, cached_tokens: usize, now: Instant) {
         if let Ok(mut g) = self.inner.lock() {
             let slot = g.ensure_slot();
-            if g.slot_owners[slot].is_none() {
-                g.slot_owners[slot] = Some(req_id);
+            if let Some(s) = slot {
+                if g.slot_owners[s].is_none() {
+                    g.slot_owners[s] = Some(req_id);
+                }
             }
             g.reqs.insert(
                 req_id,
@@ -526,10 +545,12 @@ impl ServerTelemetry {
                 g.last_prefill = Some((rate, last_prompt_tokens, last_cached_tokens));
             }
 
+            let mut batch_decode_emitted = 0usize;
             for item in per_req_decode {
+                batch_decode_emitted += item.emitted;
                 let mut slot_for_step = None;
                 if let Some(req) = g.reqs.get_mut(&item.request_id) {
-                    slot_for_step = Some(req.slot);
+                    slot_for_step = req.slot;
                     req.prefill_done = req.prompt_tokens;
                     if item.emitted > 0 {
                         if req.first_token_at.is_none() {
@@ -555,6 +576,10 @@ impl ServerTelemetry {
                     }
                 }
             }
+            if batch_decode_emitted > 0 && step_dt_s >= 1e-4 {
+                g.decode_batch_steps
+                    .push_back((now, batch_decode_emitted, step_dt_s));
+            }
         }
     }
 
@@ -563,15 +588,17 @@ impl ServerTelemetry {
             let Some(req) = g.reqs.remove(&req_id) else {
                 return;
             };
-            if req.slot < g.slot_owners.len() && g.slot_owners[req.slot] == Some(req_id) {
-                g.slot_owners[req.slot] = None;
-            }
-            if req.slot < g.slot_last.len() {
-                g.slot_last[req.slot] = SlotLast {
-                    ctx_used: req.prompt_tokens + req.generated,
-                    drafts_offered: req.drafts_offered,
-                    drafts_accepted: req.drafts_accepted,
-                };
+            if let Some(slot) = req.slot {
+                if slot < g.slot_owners.len() && g.slot_owners[slot] == Some(req_id) {
+                    g.slot_owners[slot] = None;
+                }
+                if slot < g.slot_last.len() {
+                    g.slot_last[slot] = SlotLast {
+                        ctx_used: req.prompt_tokens + req.generated,
+                        drafts_offered: req.drafts_offered,
+                        drafts_accepted: req.drafts_accepted,
+                    };
+                }
             }
             let ttft_s = req
                 .first_token_at
@@ -614,15 +641,17 @@ impl ServerTelemetry {
     pub fn on_abort(&self, req_id: u64) {
         if let Ok(mut g) = self.inner.lock() {
             if let Some(req) = g.reqs.remove(&req_id) {
-                if req.slot < g.slot_owners.len() && g.slot_owners[req.slot] == Some(req_id) {
-                    g.slot_owners[req.slot] = None;
-                }
-                if req.slot < g.slot_last.len() {
-                    g.slot_last[req.slot] = SlotLast {
-                        ctx_used: req.prompt_tokens + req.generated,
-                        drafts_offered: req.drafts_offered,
-                        drafts_accepted: req.drafts_accepted,
-                    };
+                if let Some(slot) = req.slot {
+                    if slot < g.slot_owners.len() && g.slot_owners[slot] == Some(req_id) {
+                        g.slot_owners[slot] = None;
+                    }
+                    if slot < g.slot_last.len() {
+                        g.slot_last[slot] = SlotLast {
+                            ctx_used: req.prompt_tokens + req.generated,
+                            drafts_offered: req.drafts_offered,
+                            drafts_accepted: req.drafts_accepted,
+                        };
+                    }
                 }
             }
         }
@@ -726,6 +755,20 @@ impl ServerTelemetry {
             .map(|q| q.iter().copied().collect())
             .collect();
 
+        let mut prefill_sum = 0.0f64;
+        let mut prefill_cnt = 0usize;
+        for r in &g.requests {
+            if let Some(p) = r.prefill_tok_s {
+                prefill_sum += p;
+                prefill_cnt += 1;
+            }
+        }
+        let prefill_tok_s_mean = if prefill_cnt > 0 {
+            round1(prefill_sum / prefill_cnt as f64)
+        } else {
+            round1(live_prefill)
+        };
+
         let reqs_json: Vec<serde_json::Value> = g
             .requests
             .iter()
@@ -767,7 +810,7 @@ impl ServerTelemetry {
                 "state": state,
                 "tok_s": round1(live_decode),
                 "prefill_tok_s": round1(live_prefill),
-                "prefill_tok_s_mean": round1(live_prefill),
+                "prefill_tok_s_mean": prefill_tok_s_mean,
                 "last_prefill_tok_s": last_prefill_tok_s,
                 "last_prefill_tokens": last_prefill_tokens,
                 "last_prefill_cached": last_prefill_cached,
@@ -1204,5 +1247,69 @@ mod tests {
         if total > 0 {
             assert_eq!(sum, total);
         }
+    }
+
+    #[test]
+    fn batched_decode_rate_not_divided_by_batch_and_excess_slots_do_not_alias() {
+        let mut cfg = SchedulerConfig::local_default(1024);
+        cfg.max_num_seqs = 2;
+        let tel = ServerTelemetry::new("demo.gguf".into(), cfg, "auto".into(), 0, Some(2));
+        let now = Instant::now();
+        // Admit 4 requests when max_slots == 2: excess requests must NOT clobber slot 1's owner.
+        for id in 1..=4 {
+            tel.on_admit(id, 16, 0, now);
+        }
+        {
+            let g = tel.inner.lock().unwrap();
+            assert_eq!(g.slot_owners, vec![Some(1), Some(2)]);
+            assert_eq!(g.reqs.get(&1).unwrap().slot, Some(0));
+            assert_eq!(g.reqs.get(&2).unwrap().slot, Some(1));
+            assert_eq!(g.reqs.get(&3).unwrap().slot, None);
+            assert_eq!(g.reqs.get(&4).unwrap().slot, None);
+        }
+        let step_t = now + Duration::from_millis(50);
+        // 4 requests each emit 1 token in a single 0.05s step => aggregate 80 tok/s (NOT 20 tok/s).
+        let dec: Vec<StepDecodeItem> = (1..=4)
+            .map(|id| StepDecodeItem {
+                request_id: id,
+                emitted: 1,
+                drafts_offered: 0,
+                drafts_accepted: 0,
+            })
+            .collect();
+        tel.on_step_collected(
+            0.05,
+            &[],
+            &dec,
+            SchedulerSnap {
+                running: 2,
+                waiting: 0,
+                used_blocks: 2,
+                total_blocks: 64,
+                cached_blocks: 0,
+                block_size: 16,
+                running_progress: Vec::new(),
+            },
+            step_t,
+        );
+        for id in 1..=4 {
+            tel.on_finish(id, step_t);
+        }
+        let m = tel.metrics_json(false);
+        let live_tok_s = m["live"]["tok_s"].as_f64().unwrap();
+        assert!(
+            (live_tok_s - 80.0).abs() < 0.5,
+            "expected ~80.0 tok/s aggregate, got {live_tok_s}"
+        );
+        tel.tick_1hz(step_t);
+        let m2 = tel.metrics_json(false);
+        assert!(
+            (m2["history"]["tok_s"].as_array().unwrap()[0]
+                .as_f64()
+                .unwrap()
+                - 80.0)
+                .abs()
+                < 0.5
+        );
     }
 }

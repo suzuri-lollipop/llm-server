@@ -92,6 +92,15 @@ struct Args {
     /// startup (off by default to avoid a ~30s startup stall).
     #[arg(long)]
     pin_experts: bool,
+    /// Progressively page-lock the staged experts buffer in 64 MiB chunks on a
+    /// background thread after startup so serving begins immediately (`D-5a`).
+    #[arg(long)]
+    bg_pin_experts: bool,
+    /// Engram / PLE table read mode: `auto` (default: `direct` when RAM cannot hold
+    /// both experts and Engram, else `mmap`), `mmap` (OS page cache), or `direct`
+    /// (`pread` reads avoiding page-cache thrashing on memory-constrained hosts, `S-4`).
+    #[arg(long, default_value = "auto")]
+    ple_io: String,
     /// GPU slots for resident experts (default: all that fit above the reserve).
     #[arg(long)]
     expert_slots: Option<usize>,
@@ -142,8 +151,11 @@ struct Args {
     #[arg(long)]
     chat_template: Option<String>,
     /// Run forwards on a dedicated stream thread (overlap scheduler).
-    #[arg(long, default_value_t = true)]
+    #[arg(long, overrides_with = "no_overlap")]
     overlap: bool,
+    /// Disable the overlap scheduler (run forwards synchronously on the engine thread).
+    #[arg(long, overrides_with = "overlap")]
+    no_overlap: bool,
     /// Maximum DFly2 / DSpark / in-file MTP speculative draft tokens per round (default: 5
     /// for DFly2 / DSpark, 4 for Qwen4 MTP or standalone DeepSeek41 SuffixDrafter; pass `--spec 0` to disable).
     #[arg(long)]
@@ -157,11 +169,15 @@ struct Args {
     /// Optional 3x128 Basalt routing profile (.prof) overriding the built-in DSpark expert ranking.
     #[arg(long)]
     dspark_profile: Option<String>,
+    /// Allow fetching remote `http://` / `https://` image URLs (default: off to block SSRF).
+    #[arg(long)]
+    allow_remote_image_urls: bool,
 }
 
 fn apply_scheduler_overrides(
     config: &mut engine_core::EngineConfig,
     args: &Args,
+    eff_host_experts: bool,
 ) -> anyhow::Result<()> {
     config.kv_cache_dtype = args.kv.clone();
     let _ = engine_core::KvDtype::parse(&config.kv_cache_dtype)?;
@@ -175,17 +191,28 @@ fn apply_scheduler_overrides(
         config.kv_cache_dtype = "fp4".to_string();
     }
     if let Some(b) = args.block_size {
+        if b == 0 {
+            anyhow::bail!("--block-size must be greater than 0");
+        }
         config.scheduler.block_size = b;
     }
     if let Some(c) = args.context_len {
+        if c == 0 {
+            anyhow::bail!("--context-len must be greater than 0");
+        }
         config.scheduler.context_len = c;
         if args.kv_blocks.is_none() {
             config.scheduler.num_kv_blocks = c.div_ceil(config.scheduler.block_size);
         }
     }
     if let Some(b) = args.kv_blocks {
+        if b == 0 {
+            anyhow::bail!("--kv-blocks must be greater than 0");
+        }
         config.scheduler.num_kv_blocks = b;
-    } else if args.context_len.is_none() && config.model.deepseek41.is_some() {
+    } else if args.context_len.is_none()
+        && (config.model.deepseek41.is_some() || config.model.qwen4.is_some())
+    {
         // Avoid advertising 1M context_len against 1,024 default KV blocks (16K tokens)
         // when neither --context-len nor --kv-blocks is explicitly specified.
         let default_ctx = 32768usize.min(config.model.max_position_embeddings);
@@ -193,31 +220,47 @@ fn apply_scheduler_overrides(
         config.scheduler.num_kv_blocks = default_ctx.div_ceil(config.scheduler.block_size);
     }
     if let Some(m) = args.max_seqs {
+        if m == 0 {
+            anyhow::bail!("--max-seqs must be greater than 0");
+        }
         config.scheduler.max_num_seqs = m;
     }
     if let Some(t) = args.max_batched_tokens {
+        if t == 0 {
+            anyhow::bail!("--max-batched-tokens must be greater than 0");
+        }
         config.scheduler.max_num_batched_tokens = t;
     }
     if let Some(t) = args.max_prefill_tokens {
+        if t == 0 {
+            anyhow::bail!("--max-prefill-tokens must be greater than 0");
+        }
         config.scheduler.max_prefill_tokens = t;
     }
     if let Some(t) = args.chunk_cap {
+        if t == 0 {
+            anyhow::bail!("--chunk-cap must be greater than 0");
+        }
         config.scheduler.per_request_chunk_cap = t;
     }
     if let Some(t) = args.decode_prefill_tokens {
         config.scheduler.decode_prefill_tokens = t;
-    } else if args.host_experts {
+    } else if eff_host_experts {
         // Host-offloaded MoE (e.g. Hy4-flash) stalls active decode for 1-2 s
         // under a 256-token piggyback chunk; default to 16 tokens so mixed
         // steps stay responsive while standalone prefill uses large chunks
         // (amortizing the 78 GiB non-resident experts across 2,048 tokens!).
         config.scheduler.decode_prefill_tokens = config.scheduler.decode_prefill_tokens.min(16);
     }
-    if config.model.hy4.is_some() && args.host_experts {
-        // With --pin-experts, PCIe DMA runs at full zero-copy speed so a
+    if config.model.hy4.is_some() && eff_host_experts {
+        // With --pin-experts or --bg-pin-experts, PCIe DMA runs at full zero-copy speed so a
         // 4,096-token solo chunk halves host MoE weight scans vs 2,048 while
         // sub-chunked attention/engram keep peak VRAM bounded.
-        let solo_chunk = if args.pin_experts { 4096 } else { 2048 };
+        let solo_chunk = if args.pin_experts || args.bg_pin_experts {
+            4096
+        } else {
+            2048
+        };
         if args.max_prefill_tokens.is_none() {
             config.scheduler.max_prefill_tokens =
                 config.scheduler.max_prefill_tokens.max(solo_chunk);
@@ -231,23 +274,32 @@ fn apply_scheduler_overrides(
                 config.scheduler.max_num_batched_tokens.max(solo_chunk);
         }
     }
-    if config.model.deepseek41.is_some() && args.host_experts {
-        // DeepSeek-V4.1 has wide 64x512=32768 query/output activations (128 KB/tok
-        // per tensor vs 24 KB/tok on Hy4-flash); cap default prefill chunks to 1024
-        // so peak VRAM stays < 1.0 GiB while 1024*6/384=16 tok/expert still saturates
-        // cuBLAS FP16 Tensor Cores.
-        let dsv_chunk = 1024usize;
+    if config.model.deepseek41.is_some() && eff_host_experts {
+        // Sub-chunked `attention()` and `hc_fn_subchunked()` bound wide `[T, 32768]` and
+        // `[T, 20480]` activations to 1024 rows, letting a 17,664-token solo prefill chunk
+        // scan all 384 experts once on 16k prompts (matching Basalt split single-pass I/O).
+        let dsv_solo_chunk = 17664usize;
+        let dsv_multi_chunk = 4352usize;
         if args.max_prefill_tokens.is_none() {
-            config.scheduler.max_prefill_tokens =
-                config.scheduler.max_prefill_tokens.min(dsv_chunk);
+            config.scheduler.max_prefill_tokens = if args.max_seqs == Some(1) {
+                config.scheduler.max_prefill_tokens.max(dsv_solo_chunk)
+            } else {
+                config.scheduler.max_prefill_tokens.max(dsv_multi_chunk)
+            };
         }
         if args.chunk_cap.is_none() {
-            config.scheduler.per_request_chunk_cap =
-                config.scheduler.per_request_chunk_cap.min(dsv_chunk);
+            config.scheduler.per_request_chunk_cap = if args.max_seqs == Some(1) {
+                config.scheduler.per_request_chunk_cap.max(dsv_solo_chunk)
+            } else {
+                config.scheduler.per_request_chunk_cap.max(dsv_multi_chunk)
+            };
         }
         if args.max_batched_tokens.is_none() {
-            config.scheduler.max_num_batched_tokens =
-                config.scheduler.max_num_batched_tokens.min(dsv_chunk);
+            config.scheduler.max_num_batched_tokens = if args.max_seqs == Some(1) {
+                config.scheduler.max_num_batched_tokens.max(dsv_solo_chunk)
+            } else {
+                config.scheduler.max_num_batched_tokens.max(dsv_multi_chunk)
+            };
         }
     }
     if let Some(iv) = args.decode_prefill_interval {
@@ -341,6 +393,33 @@ fn estimate_model_kv_bytes(config: &engine_core::EngineConfig) -> u64 {
         // + 256 MiB workspace headroom.
         return comp_total.saturating_add(320 << 20);
     }
+    if let Some(q4) = &config.model.qwen4 {
+        let full_layers = (0..config.model.num_layers)
+            .filter(|&l| !q4.is_recurrent(l))
+            .count() as u64;
+        let kv_dim = (config.model.num_key_value_heads * config.model.head_dim()) as u64;
+        let kv_elem_bytes: u64 = match config.kv_cache_dtype.to_ascii_lowercase().as_str() {
+            "int8" | "fp8" | "f8" => 1,
+            "f32" | "fp32" | "float32" => 4,
+            _ => 2,
+        };
+        let qsa_extra: u64 = if q4.qsa_idx_dim > 0 {
+            let ratio = q4
+                .qsa_compress_ratios
+                .iter()
+                .copied()
+                .find(|&r| r > 0)
+                .unwrap_or(0);
+            (q4.qsa_idx_dim * 2).checked_div(ratio).unwrap_or(0) as u64
+        } else {
+            0
+        };
+        let row_bytes = 2 * kv_dim * kv_elem_bytes + qsa_extra + 32;
+        return full_layers
+            .saturating_mul(pool_tokens)
+            .saturating_mul(row_bytes)
+            .saturating_add(160 << 20);
+    }
     0
 }
 
@@ -369,7 +448,24 @@ fn main() -> anyhow::Result<()> {
         std::env::set_var("LK_NO_SUFFIX_DRAFT", "1");
     }
 
+    if args.cpu_experts && args.no_cpu_experts {
+        anyhow::bail!("--cpu-experts and --no-cpu-experts cannot both be set");
+    }
+    let ple_mode = basalt::PleIoMode::parse(&args.ple_io)?;
+    if args.pin_experts && args.bg_pin_experts {
+        anyhow::bail!("--pin-experts and --bg-pin-experts cannot both be set");
+    }
+    if args.no_stage_experts && (args.pin_experts || args.bg_pin_experts) {
+        anyhow::bail!("--no-stage-experts and --pin-experts/--bg-pin-experts cannot both be set");
+    }
+    if args.stage_engram && args.no_warm_engram {
+        anyhow::bail!("--stage-engram and --no-warm-engram cannot both be set");
+    }
     models::install_global();
+    let is_basalt = std::path::Path::new(&args.model)
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
+    let eff_host_experts = args.host_experts || is_basalt;
     #[cfg(feature = "cuda")]
     let mut cuda_backend: Option<Arc<backend_cuda::CudaBackend>> = None;
     #[allow(unused_assignments)]
@@ -378,12 +474,11 @@ fn main() -> anyhow::Result<()> {
         "cuda" => {
             #[cfg(feature = "cuda")]
             {
-                let is_basalt_model = args.model.ends_with(".basalt");
-                let use_cpu_experts = !args.no_cpu_experts
-                    && (args.cpu_experts || (args.host_experts && is_basalt_model));
+                let use_cpu_experts =
+                    !args.no_cpu_experts && (args.cpu_experts || (eff_host_experts && is_basalt));
                 let b = Arc::new(backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
                     device: args.device,
-                    host_experts: args.host_experts,
+                    host_experts: eff_host_experts,
                     cpu_experts: use_cpu_experts,
                     ..Default::default()
                 })?);
@@ -418,25 +513,65 @@ fn main() -> anyhow::Result<()> {
         other => anyhow::bail!("unknown backend {other}"),
     };
     let t0 = std::time::Instant::now();
-    // a .basalt pack (Hy4-flash) carries its own metadata; GGUF files go
-    // through the GGUF loader
-    let is_basalt = args.model.ends_with(".basalt");
+    // a .basalt pack (Hy4-flash / DeepSeek-V4.1 / Qwen4) carries its own metadata;
+    // GGUF files go through the GGUF loader
     let mut staged_experts_bytes = 0u64;
     let mut staged_engram_bytes = 0u64;
     let mut engram_disk_bytes = 0u64;
     let mut vision_disk_bytes = 0u64;
+    let mut eff_ple_mode = ple_mode;
     let (config, model, mut tokenizer, basalt_pack, _experts_staged) = if is_basalt {
         let mut pack = basalt::Pack::open(&args.model)?;
-        engram_disk_bytes = pack.section_len("engram");
-        vision_disk_bytes = pack.section_len("vision");
+        let experts_bytes_init = pack.experts_section_bytes() as u64;
+        let engram_bytes_init = pack.engram_or_ple_bytes();
+        #[cfg(feature = "cuda")]
+        if eff_ple_mode == basalt::PleIoMode::Auto {
+            let mem_total = host_mem_total_bytes();
+            let auto_direct = engram_bytes_init > 0
+                && !args.stage_engram
+                && mem_total > 0
+                && experts_bytes_init
+                    .saturating_add(engram_bytes_init)
+                    .saturating_add(24 << 30)
+                    > mem_total;
+            eff_ple_mode = if auto_direct {
+                basalt::PleIoMode::Direct
+            } else {
+                basalt::PleIoMode::Mmap
+            };
+            tracing::info!(
+                mode = ?eff_ple_mode,
+                experts_gib = experts_bytes_init as f64 / 1073741824.0,
+                engram_gib = engram_bytes_init as f64 / 1073741824.0,
+                mem_total_gib = mem_total as f64 / 1073741824.0,
+                "auto-resolved --ple-io mode"
+            );
+        }
+        #[cfg(not(feature = "cuda"))]
+        if eff_ple_mode == basalt::PleIoMode::Auto {
+            let _ = (experts_bytes_init, engram_bytes_init);
+            eff_ple_mode = basalt::PleIoMode::Mmap;
+        }
+        pack.set_ple_io(eff_ple_mode)?;
+        if eff_ple_mode == basalt::PleIoMode::Direct && !args.stage_engram {
+            pack.advise_engram_dontneed();
+            #[cfg(feature = "cuda")]
+            if let (Some(cuda), Some((f, off))) = (&cuda_backend, pack.engram_direct_reader()) {
+                cuda.set_ple_direct_file(f, off);
+            }
+        }
+        engram_disk_bytes = pack.engram_or_ple_bytes();
+        vision_disk_bytes = pack
+            .section_len("vision/mmproj")
+            .max(pack.section_len("vision"));
         let mut config = pack.config()?;
-        apply_scheduler_overrides(&mut config, &args)?;
+        apply_scheduler_overrides(&mut config, &args, eff_host_experts)?;
         let experts_bytes = pack.experts_section_bytes();
         let skip_stage_experts = {
             #[cfg(feature = "cuda")]
             {
                 let mut skip = args.no_stage_experts;
-                let engram_bytes = pack.section_len("engram");
+                let engram_bytes = pack.engram_or_ple_bytes();
                 // Non-NVFP4 packs (e.g. DeepSeek-V4.1 STQ PAIR1 / MXFP4 / IQ*) benefit
                 // strictly from exclusive VRAM + tightly-packed Tier-2 HostExpertCache
                 // placement rather than duplicating ~35 GiB of VRAM-resident experts in RAM.
@@ -452,13 +587,15 @@ fn main() -> anyhow::Result<()> {
                         "non-NVFP4 .basalt pack: preferring exclusive VRAM + tight Tier-2 RAM placement over full expert duplication"
                     );
                 }
-                // Check host RAM budget above --ram-reserve-mib + Engram page-cache floor:
+                // Check host RAM budget above --ram-reserve-mib + Engram/PLE page-cache floor:
                 // if the full experts section doesn't comfortably fit, fall back to exclusive VRAM/RAM + 3-tier SSD offload.
                 if !skip && experts_bytes > 0 {
                     let avail = backend_cuda::host_cache::mem_available_bytes();
                     let reserve = args.ram_reserve_mib.saturating_mul(1048576);
                     let engram_floor = if engram_bytes > 0 && !args.stage_engram {
-                        ((engram_bytes / 4) as usize).clamp(16 << 30, 32 << 30)
+                        ((engram_bytes / 4) as usize)
+                            .clamp(16 << 30, 32 << 30)
+                            .min(engram_bytes as usize)
                     } else {
                         0
                     };
@@ -471,8 +608,13 @@ fn main() -> anyhow::Result<()> {
                     let experts_bytes_u64 = experts_bytes as u64;
                     let (free_vram, _total_vram) = cuda.memory_info()?;
                     let est_kv = estimate_model_kv_bytes(&config);
+                    let dense_reserve = if config.model.qwen4.is_some() {
+                        3u64 << 30
+                    } else {
+                        9u64 << 30
+                    };
                     let vram_for_experts =
-                        (free_vram as u64).saturating_sub(est_kv.saturating_add(9 << 30));
+                        (free_vram as u64).saturating_sub(est_kv.saturating_add(dense_reserve));
                     let all_experts_fit_vram =
                         experts_bytes_u64 > 0 && vram_for_experts >= experts_bytes_u64;
                     let mostly_fits_vram =
@@ -518,11 +660,16 @@ fn main() -> anyhow::Result<()> {
                 if let Some(ram) = pack.experts_ram() {
                     backend.register_host_memory(ram.as_ptr(), ram.len())?;
                 }
+            } else if args.bg_pin_experts {
+                if let Some(ram) = pack.experts_ram() {
+                    backend.register_host_memory_async(ram.as_ptr(), ram.len())?;
+                }
             }
             tracing::info!(
                 gib = bytes as f64 / 1073741824.0,
                 secs = t.elapsed().as_secs_f64(),
                 pinned = args.pin_experts,
+                bg_pinned = args.bg_pin_experts,
                 "experts staged in NUMA-striped RAM"
             );
             staged_experts_bytes = bytes as u64;
@@ -540,8 +687,15 @@ fn main() -> anyhow::Result<()> {
                 "engram table staged in RAM"
             );
         }
+        let dspark_profile_resolved = args.dspark_profile.clone().or_else(|| {
+            if config.model.deepseek41.is_some() {
+                discover_default_profile("deepseek41-dspark-3x128.prof")
+            } else {
+                None
+            }
+        });
         let dspark_rank_override: Option<Vec<(usize, usize)>> =
-            if let Some(ref prof_path) = args.dspark_profile {
+            if let Some(ref prof_path) = dspark_profile_resolved {
                 Some(
                     engine_core::profile::parse_expert_profile(std::path::Path::new(prof_path), 0)?
                         .ranked,
@@ -550,6 +704,9 @@ fn main() -> anyhow::Result<()> {
                 None
             };
         let want_dspark = args.spec != Some(0) && config.model.deepseek41.is_some();
+        if args.dspark.is_some() && config.model.deepseek41.is_none() {
+            anyhow::bail!("--dspark is only supported for deepseek41 models");
+        }
         let ext_dspark = if want_dspark {
             if let Some(ref dspark_path) = args.dspark {
                 if !std::path::Path::new(dspark_path).exists() {
@@ -654,9 +811,19 @@ fn main() -> anyhow::Result<()> {
         let loader = gguf::GgufLoader::new(&args.model);
         let info = loader.inspect()?;
         let mut config = info.config.clone();
-        apply_scheduler_overrides(&mut config, &args)?;
+        apply_scheduler_overrides(&mut config, &args, eff_host_experts)?;
+        if args.dspark.is_some() && config.model.deepseek41.is_none() {
+            anyhow::bail!("--dspark is only supported for deepseek41 models");
+        }
+        let dspark_profile_resolved = args.dspark_profile.clone().or_else(|| {
+            if config.model.deepseek41.is_some() {
+                discover_default_profile("deepseek41-dspark-3x128.prof")
+            } else {
+                None
+            }
+        });
         let dspark_rank_override: Option<Vec<(usize, usize)>> =
-            if let Some(ref prof_path) = args.dspark_profile {
+            if let Some(ref prof_path) = dspark_profile_resolved {
                 Some(
                     engine_core::profile::parse_expert_profile(std::path::Path::new(prof_path), 0)?
                         .ranked,
@@ -704,7 +871,10 @@ fn main() -> anyhow::Result<()> {
         tracing::info!(arch = %config.model.architecture, weights = n, "model loaded from {}", args.model);
         // Warm Qwen4 host-resident PLE table (20.7 GiB) into the OS page cache in
         // the background so cold-boot decode does not stall on NVMe major faults.
-        if config.model.qwen4.is_some() && !args.no_warm_engram {
+        if config.model.qwen4.is_some()
+            && !args.no_warm_engram
+            && ple_mode != basalt::PleIoMode::Direct
+        {
             let shards = info.shard_paths.clone();
             let _ = std::thread::Builder::new()
                 .name("ple-warm".into())
@@ -746,7 +916,8 @@ fn main() -> anyhow::Result<()> {
         if model.supports_dfly2(backend.as_ref()) {
             model.dfly2_max_draft_tokens().min(5)
         } else if model.supports_mtp(backend.as_ref())
-            || (config.model.deepseek41.is_some() && !args.no_suffix_draft)
+            || ((config.model.deepseek41.is_some() || config.model.qwen4.is_some())
+                && !args.no_suffix_draft)
         {
             4
         } else {
@@ -768,7 +939,8 @@ fn main() -> anyhow::Result<()> {
         Arc::clone(&backend),
     )
     .context("failed to initialize engine (KV cache allocation)")?;
-    if args.overlap {
+    let use_overlap = args.overlap || !args.no_overlap;
+    if use_overlap {
         let stream = Arc::new(engines::ForwardStream::new(Arc::clone(&backend)));
         engine = engine.with_stream(stream);
     }
@@ -784,14 +956,24 @@ fn main() -> anyhow::Result<()> {
     // the exclusive Tier-2 RAM cache with Tier-3 SSD fallback).
     #[cfg(feature = "cuda")]
     if let Some(cuda) = cuda_backend.clone() {
+        let expert_profile_resolved = args.expert_profile.clone().or_else(|| {
+            if config.model.deepseek41.is_some() {
+                discover_default_profile("deepseek41-40x384.prof")
+            } else {
+                None
+            }
+        });
         let tier_opts = tier_setup::TierSetupOpts {
-            host_experts: args.host_experts,
+            host_experts: eff_host_experts,
             no_stage_experts: args.no_stage_experts,
             stage_engram: args.stage_engram,
+            ple_direct: eff_ple_mode == basalt::PleIoMode::Direct,
+            pin_experts: args.pin_experts,
+            bg_pin_experts: args.bg_pin_experts,
             expert_slots: args.expert_slots,
             vram_reserve_mib: args.vram_reserve_mib,
             ram_reserve_mib: args.ram_reserve_mib,
-            expert_profile: args.expert_profile.as_deref(),
+            expert_profile: expert_profile_resolved.as_deref(),
             experts_staged: _experts_staged,
         };
         tier_setup::init_cuda_expert_tiers(
@@ -804,6 +986,9 @@ fn main() -> anyhow::Result<()> {
     }
 
     let vision = load_vision_encoder(&args, basalt_pack.as_ref())?;
+    if vision.is_none() {
+        vision_disk_bytes = 0;
+    }
 
     let total_routed_experts = basalt_pack
         .as_ref()
@@ -820,7 +1005,9 @@ fn main() -> anyhow::Result<()> {
                 })
                 .unwrap_or(0)
         });
-    let experts_all_vram = args.backend == "cuda" && !args.host_experts && total_routed_experts > 0;
+    let experts_all_vram = args.backend == "cuda"
+        && total_routed_experts > 0
+        && (!eff_host_experts || engine.all_experts_gpu_resident());
     let startup_facts = telemetry::MemStartupFacts {
         staged_experts_bytes,
         staged_engram_bytes,
@@ -831,7 +1018,11 @@ fn main() -> anyhow::Result<()> {
     };
 
     if let Some(pack) = basalt_pack.as_ref() {
-        if args.backend == "cuda" && !args.stage_engram && !args.no_warm_engram {
+        if args.backend == "cuda"
+            && !args.stage_engram
+            && !args.no_warm_engram
+            && eff_ple_mode != basalt::PleIoMode::Direct
+        {
             pack.spawn_engram_warmer();
         }
     }
@@ -865,10 +1056,26 @@ fn main() -> anyhow::Result<()> {
         model_id: args.model.clone(),
         next_id: std::sync::atomic::AtomicU64::new(1),
         vision,
+        allow_remote_image_urls: args.allow_remote_image_urls,
+        vision_sem: Arc::new(tokio::sync::Semaphore::new(4)),
         telemetry,
         mem_reporter,
     });
     http::serve(state, &args.host, args.port)
+}
+
+fn discover_default_profile(filename: &str) -> Option<String> {
+    let candidates = [
+        format!("refs/basalt/data/profiles/{filename}"),
+        format!("../basalt/data/profiles/{filename}"),
+    ];
+    for c in candidates {
+        if std::path::Path::new(&c).is_file() {
+            tracing::info!(profile = %c, "auto-discovered default routing profile");
+            return Some(c);
+        }
+    }
+    None
 }
 
 fn load_vision_encoder(
@@ -892,12 +1099,22 @@ fn load_vision_encoder(
     if let Some(pack) = basalt_pack {
         if pack.has_vision() {
             let tv = std::time::Instant::now();
-            if let Some(enc) = pack.load_vision_encoder()? {
-                tracing::info!(
-                    secs = tv.elapsed().as_secs_f64(),
-                    "embedded vision/mmproj encoder loaded (CPU AVX2, 0 B VRAM)"
-                );
-                return Ok(Some(Arc::new(enc)));
+            match pack.load_vision_encoder() {
+                Ok(Some(enc)) => {
+                    tracing::info!(
+                        secs = tv.elapsed().as_secs_f64(),
+                        "embedded vision/mmproj encoder loaded (CPU AVX2, 0 B VRAM)"
+                    );
+                    return Ok(Some(Arc::new(enc)));
+                }
+                Ok(None) => {}
+                Err(engine_core::EngineError::UnsupportedArchitecture(msg)) => {
+                    tracing::info!(
+                        reason = %msg,
+                        "skipping unsupported embedded vision/mmproj encoder (text-only serving)"
+                    );
+                }
+                Err(e) => return Err(e.into()),
             }
         }
     }

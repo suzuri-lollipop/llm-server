@@ -1,7 +1,22 @@
 //! Thin C ABI declarations for CUDA kernels (`lk_cuda.cu`) and `LK_CUDA_DISABLE=1` stubs.
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LkMxfp4ExpDesc {
+    pub gate: *const u8,
+    pub up: *const u8,
+    pub down: *const u8,
+    pub sc_g: f32,
+    pub sc_u: f32,
+    pub sc_d: f32,
+    pub first: i32,
+    pub me: i32,
+    pub pad: i32,
+}
+
 #[cfg(cuda_kernels)]
 mod inner {
+    use super::LkMxfp4ExpDesc;
     use std::ffi::{c_char, c_void};
     extern "C" {
         pub fn lk_cuda_init(
@@ -582,6 +597,7 @@ mod inner {
         pub fn lk_cuda_host_register(p: *mut c_void, bytes: usize) -> i32;
         #[allow(dead_code)]
         pub fn lk_cuda_host_unregister(p: *mut c_void) -> i32;
+        pub fn lk_host_stream_memcpy_nt(dst: *mut c_void, src: *const c_void, bytes: usize);
         pub fn lk_cuda_host_register_mapped(
             page_ptr: *mut c_void,
             page_len: usize,
@@ -1388,6 +1404,51 @@ mod inner {
             d0_out: *mut f32,
             n_elems: i32,
         ) -> i32;
+        pub fn lk_peer_decode_ring_acquire(
+            main_dev: i32,
+            peer_dev: i32,
+            h_x_pinned: *const f32,
+            n_elems: i32,
+            out_slot: *mut i32,
+            out_seq: *mut u32,
+        ) -> i32;
+        pub fn lk_wait_and_add_dual_mapped(
+            main_dev: i32,
+            peer_dev: i32,
+            peer_slot: i32,
+            peer_seq: u32,
+            cpu_slot: i32,
+            cpu_seq: u32,
+            d0_out: *mut f32,
+            n_elems: i32,
+        ) -> i32;
+        pub fn lk_cuda_stq_moe_peer_decode_ring_exec(
+            main_dev: i32,
+            peer_dev: i32,
+            ring_slot: i32,
+            ring_seq: u32,
+            m: i32,
+            hidden: i32,
+            ffn: i32,
+            limit: f32,
+            blob_ptrs: *const *const c_void,
+            is_host: *const u8,
+            blob_bytes: *const usize,
+            gu_rates: *const i32,
+            up_rates: *const i32,
+            d_rates: *const i32,
+            exp_first: *const i32,
+            exp_len: *const i32,
+            n_experts: i32,
+            pair_tokens: *const i32,
+            pair_weights: *const f32,
+            n_pairs: i32,
+            shexp_gate: *const u8,
+            shexp_up: *const u8,
+            shexp_down: *const u8,
+            shexp_ffn: i32,
+            shexp_limit: f32,
+        ) -> i32;
         pub fn lk_add_inplace(dst: *mut f32, src: *const f32, n: i32) -> i32;
         pub fn lk_add_fp16_inplace(dst: *mut f32, src_fp16: *const c_void, n: i32) -> i32;
         pub fn lk_f32_to_fp16(src: *const f32, dst_fp16: *mut c_void, n: i32) -> i32;
@@ -1770,6 +1831,7 @@ mod inner {
             scale: f32,
             out: *mut f32,
         ) -> i32;
+        #[allow(dead_code)]
         pub fn lk_build_q8_screen2(
             w_q8: *const u8,
             codes: *mut u32,
@@ -1777,6 +1839,7 @@ mod inner {
             rows: i32,
             cols: i32,
         ) -> i32;
+        #[allow(dead_code)]
         pub fn lk_q8_screen2_argmax(
             x: *const f32,
             w_q8: *const u8,
@@ -1787,6 +1850,7 @@ mod inner {
             rows: i32,
             out_keys: *mut u64,
         ) -> i32;
+        #[allow(dead_code)]
         pub fn lk_q8_screen2_sample(
             x: *const f32,
             w_q8: *const u8,
@@ -2150,6 +2214,7 @@ mod inner {
             pair_weights: *const f32,
             n_pairs: i32,
         ) -> i32;
+        #[allow(dead_code)]
         pub fn lk_cuda_stq_moe_peer_prep(
             main_dev: i32,
             peer_dev: i32,
@@ -2157,6 +2222,7 @@ mod inner {
             m: i32,
             hidden: i32,
         ) -> i32;
+        #[allow(dead_code)]
         pub fn lk_cuda_stq_moe_peer_exec(
             main_dev: i32,
             peer_dev: i32,
@@ -2176,6 +2242,83 @@ mod inner {
             pair_tokens: *const i32,
             pair_weights: *const f32,
             n_pairs: i32,
+        ) -> i32;
+        pub fn lk_peer_sync_all() -> i32;
+        pub fn lk_peer_d2h(
+            peer_dev: i32,
+            dst_host: *mut c_void,
+            src_dev: *const c_void,
+            bytes: usize,
+        ) -> i32;
+        pub fn lk_cuda_stq_moe_peer_exec_ex(
+            main_dev: i32,
+            peer_dev: i32,
+            m: i32,
+            hidden: i32,
+            ffn: i32,
+            limit: f32,
+            copyback_f16: i32,
+            blob_ptrs: *const *const c_void,
+            is_host: *const u8,
+            blob_bytes: *const usize,
+            gu_rates: *const i32,
+            up_rates: *const i32,
+            d_rates: *const i32,
+            exp_first: *const i32,
+            exp_len: *const i32,
+            n_experts: i32,
+            pair_tokens: *const i32,
+            pair_weights: *const f32,
+            n_pairs: i32,
+            shexp_gate: *const u8,
+            shexp_up: *const u8,
+            shexp_down: *const u8,
+            shexp_ffn: i32,
+            shexp_limit: f32,
+        ) -> i32;
+        #[allow(dead_code)]
+        pub fn lk_test_omma_nvfp4_m16n8k64(
+            x: *const f32,
+            w_nvfp4: *const u8,
+            out: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+            passes: i32,
+        ) -> i32;
+        pub fn lk_gpu_local_moe_nvfp4_tc(
+            d_x: *const f32,
+            d_out: *mut f32,
+            m: i32,
+            hidden: i32,
+            ffn: i32,
+            limit: f32,
+            top_k: i32,
+            n_experts: i32,
+            d_layer_blobs: *const *const c_void,
+            d_layer_scales: *const f32,
+            d_topk_ids: *const u32,
+            d_topk_weights: *const f32,
+        ) -> i32;
+        pub fn lk_mla_unabsorbed_prefill(
+            q: *const f32,
+            wkb: *const u8,
+            wvb: *const u8,
+            kc: *const c_void,
+            kv_mode: i32,
+            sinks: *const f32,
+            gather_slots: *const i32,
+            cu_seqlens: *const i32,
+            seq_lens: *const i32,
+            seq_kv_off: *const i32,
+            seq_kv_lo: *const i32,
+            seq_kv_cnt: *const i32,
+            n_tokens: i32,
+            n_heads: i32,
+            n_kv_total: i32,
+            scale: f32,
+            window: i32,
+            out: *mut f32,
         ) -> i32;
         #[allow(dead_code)]
         pub fn lk_cuda_stq_moe_peer_launch(
@@ -2198,6 +2341,218 @@ mod inner {
             pair_tokens: *const i32,
             pair_weights: *const f32,
             n_pairs: i32,
+        ) -> i32;
+        pub fn lk_dsv41_hc_post_dual(
+            x1: *const f32,
+            x2: *const f32,
+            residual: *const f32,
+            post: *const f32,
+            comb: *const f32,
+            out: *mut f32,
+            n_tokens: i32,
+            hc: i32,
+            d: i32,
+        ) -> i32;
+        pub fn lk_dsv41_hc_post_hc4_inplace(
+            x1: *const f32,
+            x2: *const f32,
+            residual_inout: *mut f32,
+            post: *const f32,
+            comb: *const f32,
+            n_tokens: i32,
+            d: i32,
+        ) -> i32;
+        pub fn lk_dsv41_hc_collapse_rmsnorm(
+            x: *const f32,
+            pre: *const f32,
+            gamma: *const f32,
+            out: *mut f32,
+            n_tokens: i32,
+            hc: i32,
+            d: i32,
+            eps: f32,
+        ) -> i32;
+        pub fn lk_dsv41_engram_apply(
+            x: *const f32,
+            kv: *const f32,
+            gamma: *const f32,
+            out: *mut f32,
+            n_tokens: i32,
+            hc: i32,
+            d: i32,
+            eps: f32,
+        ) -> i32;
+        pub fn lk_dequant_mxfp8_rows_to_f32(src: *const u8, dst: *mut f32, n_blocks: i32) -> i32;
+        pub fn lk_dequant_iq4_nl_rows_to_f32(src: *const u8, dst: *mut f32, n_blocks: i32) -> i32;
+        pub fn lk_dequant_q5_k_rows_to_f32(src: *const u8, dst: *mut f32, n_blocks: i32) -> i32;
+        pub fn lk_dequant_q6_k_rows_to_f32(src: *const u8, dst: *mut f32, n_blocks: i32) -> i32;
+        pub fn lk_cuda_gemv_mxfp4_multi(
+            x: *const f32,
+            w0: *const u8,
+            w1: *const u8,
+            w2: *const u8,
+            w3: *const u8,
+            o0: *mut f32,
+            o1: *mut f32,
+            o2: *mut f32,
+            o3: *mut f32,
+            n0: i32,
+            n1: i32,
+            n2: i32,
+            n3: i32,
+            nmat: i32,
+            m: i32,
+            k: i32,
+        ) -> i32;
+        pub fn lk_cuda_moe_mxfp4_grouped(
+            x: *const f32,
+            out: *mut f32,
+            hidden: i32,
+            ffn: i32,
+            limit: f32,
+            host_descs: *const LkMxfp4ExpDesc,
+            n_experts: i32,
+            host_toks: *const i32,
+            host_wts: *const f32,
+            n_pairs: i32,
+        ) -> i32;
+        pub fn lk_dsv41_attn_output_a_strided(
+            x: *const f32,
+            w_ptrs: *const *const u8,
+            dtype: i32,
+            g_cnt: i32,
+            m: i32,
+            d_g: i32,
+            r_o: i32,
+            out: *mut f32,
+        ) -> i32;
+        pub fn lk_hy4_engram_kv_apply(
+            x: *const f32,
+            kv: *const f32,
+            kv_b: *const f32,
+            engram_gate: *const f32,
+            pre_gamma: *const f32,
+            hc_scale: *const f32,
+            valid: *const f32,
+            out: *mut f32,
+            n_tokens: i32,
+            hc: i32,
+            n: i32,
+            eps: f32,
+        ) -> i32;
+        pub fn lk_hy4_idx_stage_copy_split(
+            v_buf: *const f32,
+            g_buf: *const f32,
+            stage: *mut f32,
+            src_rows: *const i32,
+            dst_rows: *const i32,
+            n_copy: i32,
+            idx_dim: i32,
+        ) -> i32;
+        pub fn lk_hy4_idx_pool_fuse_split_f16(
+            v_buf: *const f32,
+            g_buf: *const f32,
+            stage: *const f32,
+            mem_srcs: *const i32,
+            dst_pool_slots: *const i32,
+            pool_pos: *const i32,
+            ape: *const f32,
+            norm_w: *const f32,
+            n_pools: i32,
+            kpool: i32,
+            idx_dim: i32,
+            rope_dim: i32,
+            theta: f32,
+            eps: f32,
+            pool_f16: *mut c_void,
+        ) -> i32;
+        pub fn lk_hy4_idx_pool_fuse_split_mrope_f16(
+            v_buf: *const f32,
+            g_buf: *const f32,
+            stage: *const f32,
+            mem_srcs: *const i32,
+            dst_pool_slots: *const i32,
+            pool_pos3: *const i32,
+            ape: *const f32,
+            norm_w: *const f32,
+            n_pools: i32,
+            kpool: i32,
+            idx_dim: i32,
+            rope_dim: i32,
+            s1: i32,
+            s2: i32,
+            theta: f32,
+            eps: f32,
+            pool_f16: *mut c_void,
+        ) -> i32;
+        pub fn lk_build_quant_screen2(
+            dtype: i32,
+            w: *const u8,
+            codes: *mut u32,
+            scales_f16: *mut c_void,
+            rows: i32,
+            cols: i32,
+        ) -> i32;
+        pub fn lk_quant_screen2_argmax(
+            dtype: i32,
+            x: *const f32,
+            w: *const u8,
+            codes: *const u32,
+            scales_f16: *const c_void,
+            m: i32,
+            cols: i32,
+            rows: i32,
+            out_keys: *mut u64,
+        ) -> i32;
+        pub fn lk_quant_screen2_sample(
+            dtype: i32,
+            x: *const f32,
+            w: *const u8,
+            codes: *const u32,
+            scales_f16: *const c_void,
+            m: i32,
+            cols: i32,
+            rows: i32,
+            temps: *const f32,
+            top_ks: *const i32,
+            top_ps: *const f32,
+            seeds: *const u64,
+            out_keys: *mut u64,
+            out_nsupp: *mut u32,
+            out_ids: *mut u32,
+            out_probs: *mut f32,
+            out_draft_prob: *mut f32,
+        ) -> i32;
+        pub fn lk_dspark_gather_embed_u32(
+            dtype: i32,
+            table: *const u8,
+            ids: *const u32,
+            out: *mut f32,
+            m: i32,
+            cols: i32,
+            vocab: i32,
+        ) -> i32;
+        pub fn lk_dspark_argmax_step_u32(
+            logits: *const f32,
+            prev_ids: *mut u32,
+            out_toks: *mut u32,
+            m: i32,
+            vocab: i32,
+        ) -> i32;
+        pub fn lk_dspark_stochastic_step_u32(
+            logits: *const f32,
+            m: i32,
+            vocab: i32,
+            temps: *const f32,
+            top_ks: *const i32,
+            top_ps: *const f32,
+            seeds: *const u64,
+            prev_ids: *mut u32,
+            out_toks: *mut u32,
+            out_nsupp: *mut u32,
+            out_ids: *mut u32,
+            out_probs: *mut f32,
+            out_draft_prob: *mut f32,
         ) -> i32;
     }
 }
@@ -2996,6 +3351,11 @@ mod inner {
     #[allow(dead_code)]
     pub unsafe fn lk_cuda_host_unregister(_: *mut c_void) -> i32 {
         -1
+    }
+    pub unsafe fn lk_host_stream_memcpy_nt(dst: *mut c_void, src: *const c_void, bytes: usize) {
+        if !dst.is_null() && !src.is_null() && bytes > 0 {
+            std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, bytes);
+        }
     }
     pub unsafe fn lk_cuda_host_register_mapped(
         _: *mut c_void,
@@ -3859,6 +4219,59 @@ mod inner {
         -1
     }
     pub unsafe fn lk_peer_moe_join_f16(_: i32, _: i32, _: *mut f32, _: i32) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_peer_decode_ring_acquire(
+        _: i32,
+        _: i32,
+        _: *const f32,
+        _: i32,
+        _: *mut i32,
+        _: *mut u32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_wait_and_add_dual_mapped(
+        _: i32,
+        _: i32,
+        _: i32,
+        _: u32,
+        _: i32,
+        _: u32,
+        _: *mut f32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_cuda_stq_moe_peer_decode_ring_exec(
+        _: i32,
+        _: i32,
+        _: i32,
+        _: u32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: *const *const c_void,
+        _: *const u8,
+        _: *const usize,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: *const i32,
+        _: *const f32,
+        _: i32,
+        _: *const u8,
+        _: *const u8,
+        _: *const u8,
+        _: i32,
+        _: f32,
+    ) -> i32 {
         -1
     }
     pub unsafe fn lk_add_inplace(_: *mut f32, _: *const f32, _: i32) -> i32 {
@@ -4779,10 +5192,11 @@ mod inner {
     ) -> i32 {
         -1
     }
+    #[allow(dead_code)]
     pub unsafe fn lk_cuda_stq_moe_peer_prep(_: i32, _: i32, _: *const f32, _: i32, _: i32) -> i32 {
         -1
     }
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub unsafe fn lk_cuda_stq_moe_peer_exec(
         _: i32,
         _: i32,
@@ -4802,6 +5216,93 @@ mod inner {
         _: *const i32,
         _: *const f32,
         _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_peer_sync_all() -> i32 {
+        -1
+    }
+    pub unsafe fn lk_peer_d2h(_: i32, _: *mut c_void, _: *const c_void, _: usize) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_cuda_stq_moe_peer_exec_ex(
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: i32,
+        _: *const *const c_void,
+        _: *const u8,
+        _: *const usize,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: *const i32,
+        _: *const f32,
+        _: i32,
+        _: *const u8,
+        _: *const u8,
+        _: *const u8,
+        _: i32,
+        _: f32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(dead_code)]
+    pub unsafe fn lk_test_omma_nvfp4_m16n8k64(
+        _: *const f32,
+        _: *const u8,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_gpu_local_moe_nvfp4_tc(
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: i32,
+        _: i32,
+        _: *const *const c_void,
+        _: *const f32,
+        _: *const u32,
+        _: *const f32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_mla_unabsorbed_prefill(
+        _: *const f32,
+        _: *const u8,
+        _: *const u8,
+        _: *const c_void,
+        _: i32,
+        _: *const f32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: i32,
+        _: *mut f32,
     ) -> i32 {
         -1
     }
@@ -4826,6 +5327,273 @@ mod inner {
         _: *const i32,
         _: *const f32,
         _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_dsv41_hc_post_dual(
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_dsv41_hc_post_hc4_inplace(
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+        _: *const f32,
+        _: *const f32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_dsv41_hc_collapse_rmsnorm(
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_dsv41_engram_apply(
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+    ) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_dequant_mxfp8_rows_to_f32(_: *const u8, _: *mut f32, _: i32) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_dequant_iq4_nl_rows_to_f32(_: *const u8, _: *mut f32, _: i32) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_dequant_q5_k_rows_to_f32(_: *const u8, _: *mut f32, _: i32) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_dequant_q6_k_rows_to_f32(_: *const u8, _: *mut f32, _: i32) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_cuda_gemv_mxfp4_multi(
+        _: *const f32,
+        _: *const u8,
+        _: *const u8,
+        _: *const u8,
+        _: *const u8,
+        _: *mut f32,
+        _: *mut f32,
+        _: *mut f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_cuda_moe_mxfp4_grouped(
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: *const super::LkMxfp4ExpDesc,
+        _: i32,
+        _: *const i32,
+        _: *const f32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_dsv41_attn_output_a_strided(
+        _: *const f32,
+        _: *const *const u8,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: *mut f32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_hy4_engram_kv_apply(
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_hy4_idx_stage_copy_split(
+        _: *const f32,
+        _: *const f32,
+        _: *mut f32,
+        _: *const i32,
+        _: *const i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_hy4_idx_pool_fuse_split_f16(
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const f32,
+        _: *const f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: f32,
+        _: *mut c_void,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_hy4_idx_pool_fuse_split_mrope_f16(
+        _: *const f32,
+        _: *const f32,
+        _: *const f32,
+        _: *const i32,
+        _: *const i32,
+        _: *const i32,
+        _: *const f32,
+        _: *const f32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: f32,
+        _: f32,
+        _: *mut c_void,
+    ) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_build_quant_screen2(
+        _: i32,
+        _: *const u8,
+        _: *mut u32,
+        _: *mut c_void,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_quant_screen2_argmax(
+        _: i32,
+        _: *const f32,
+        _: *const u8,
+        _: *const u32,
+        _: *const c_void,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: *mut u64,
+    ) -> i32 {
+        -1
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn lk_quant_screen2_sample(
+        _: i32,
+        _: *const f32,
+        _: *const u8,
+        _: *const u32,
+        _: *const c_void,
+        _: i32,
+        _: i32,
+        _: i32,
+        _: *const f32,
+        _: *const i32,
+        _: *const f32,
+        _: *const u64,
+        _: *mut u64,
+        _: *mut u32,
+        _: *mut u32,
+        _: *mut f32,
+        _: *mut f32,
+    ) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_dspark_gather_embed_u32(
+        _: i32,
+        _: *const u8,
+        _: *const u32,
+        _: *mut f32,
+        _: i32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_dspark_argmax_step_u32(
+        _: *const f32,
+        _: *mut u32,
+        _: *mut u32,
+        _: i32,
+        _: i32,
+    ) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_dspark_stochastic_step_u32(
+        _: *const f32,
+        _: i32,
+        _: i32,
+        _: *const f32,
+        _: *const i32,
+        _: *const f32,
+        _: *const u64,
+        _: *mut u32,
+        _: *mut u32,
+        _: *mut u32,
+        _: *mut u32,
+        _: *mut f32,
+        _: *mut f32,
     ) -> i32 {
         -1
     }

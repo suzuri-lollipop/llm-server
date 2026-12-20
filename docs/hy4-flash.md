@@ -71,6 +71,8 @@ Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NV
 
 ## 5. 性能 (実測, 2026-12-15, greedy, 実 148 GiB パック)
 
+> モデル横断の Basalt vs llm-server Decode / Prefill 比較表（更新ルール・自動更新 CLI 含む）は [docs/basalt-comparison.md](basalt-comparison.md) にまとめています。
+
 | 項目 | 従来 (lossless / tail-skip 8) | **最適化後 (lossless)** | **最適化後 (`--route-tail-skip 8`)** |
 | :-- | :-- | :-- | :-- |
 | decode, 1 ストリーム (**262k + `--kv int8`**) | — | — | **53.62 tok/s** (262k int8 MLA KV 最適化後; 4,657 tok live sparse decode **~45.8 tok/s**; コールド HTTP 初回 128 tok ~49.9 tok/s, Paris greedy **62.7 tok/s**) |

@@ -110,13 +110,13 @@ fn main() {
     }
     let status = cmd.status().expect("run nvcc");
     if !status.success() {
-        eprintln!("backend-cuda: nvcc failed, building runtime stubs");
-        return;
+        eprintln!("backend-cuda: nvcc failed ({status})");
+        std::process::exit(1);
     }
     let ar = Command::new("ar").arg("rcs").arg(&lib).arg(&obj).status();
     if !ar.map(|s| s.success()).unwrap_or(false) {
-        eprintln!("backend-cuda: ar failed, building runtime stubs");
-        return;
+        eprintln!("backend-cuda: ar failed");
+        std::process::exit(1);
     }
     println!("cargo:rustc-cfg=cuda_kernels");
     println!("cargo:rustc-link-search=native={}", out.display());

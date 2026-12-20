@@ -55,6 +55,23 @@ impl WeightData {
     pub fn expected_bytes(&self) -> Result<usize> {
         let n = self.len();
         let bs = self.dtype.block_size();
+        if bs > 1 && self.shape.len() >= 2 {
+            let cols = self.shape.last().copied().unwrap_or(0);
+            let rows = self.shape[self.shape.len() - 2];
+            if matches!(self.dtype, QuantType::StqPair1(_)) {
+                if !cols.is_multiple_of(16) || !rows.is_multiple_of(16) {
+                    return Err(EngineError::Format(format!(
+                        "tensor with shape {:?} is not aligned to 16x16 STQ tiles of {}",
+                        self.shape, self.dtype
+                    )));
+                }
+            } else if !cols.is_multiple_of(bs) {
+                return Err(EngineError::Format(format!(
+                    "tensor with shape {:?} has trailing dim {cols} not divisible by block size {bs} of {}",
+                    self.shape, self.dtype
+                )));
+            }
+        }
         if !n.is_multiple_of(bs) {
             return Err(EngineError::Format(format!(
                 "tensor with {n} elements is not divisible by block size {bs} of {}",
@@ -64,7 +81,12 @@ impl WeightData {
         let bpb = self.dtype.bytes_per_block().ok_or_else(|| {
             EngineError::Format(format!("{} has no known block layout yet", self.dtype))
         })?;
-        Ok(n / bs * bpb)
+        (n / bs).checked_mul(bpb).ok_or_else(|| {
+            EngineError::Format(format!(
+                "tensor byte size overflows usize for shape {:?}",
+                self.shape
+            ))
+        })
     }
 
     /// Zero-copy view of the rows `[start, end)` (only valid when the row

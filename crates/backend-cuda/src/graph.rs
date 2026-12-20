@@ -17,8 +17,28 @@ use std::sync::Mutex;
 use crate::{check, ffi, DeviceBuffer, EngineError, Result};
 
 /// Reserved `GraphState` owner id for piecewise DFly2 drafter graphs.
-/// Capped to at most 1 live entry at a time and evicted automatically on large prefill.
+/// Capped to `dfly_graph_max_entries()` live entries (default 1 on `<= 32 GiB` GPUs,
+/// 4 on `>= 48 GiB`, override via `LK_DFLY_GRAPH_MAX_ENTRIES`) and evicted automatically on large prefill.
 pub const DFLY_GRAPH_OWNER: u64 = u64::MAX - 1;
+
+/// Reserved `GraphState` owner id for batched pure-decode (`B = 2..=8`) trunk CUDA graphs (`D-2`).
+pub const BATCH_GRAPH_OWNER: u64 = u64::MAX - 2;
+
+fn dfly_graph_max_entries() -> usize {
+    if let Ok(v) = std::env::var("LK_DFLY_GRAPH_MAX_ENTRIES") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            return n.max(1);
+        }
+    }
+    let mut free = 0usize;
+    let mut total = 0usize;
+    let dev = unsafe { ffi::lk_cuda_get_device() };
+    if unsafe { ffi::lk_cuda_memory(dev, &mut free, &mut total) } == 0 && total >= (48usize << 30) {
+        4
+    } else {
+        1
+    }
+}
 
 /// Pinned host memory owned by a site.
 pub struct PinnedBuffer {
@@ -131,6 +151,10 @@ unsafe impl Send for Graph {}
 
 impl Drop for Graph {
     fn drop(&mut self) {
+        if !self.exec.is_null() {
+            crate::flush_pending_cpu_moe();
+            let _ = unsafe { ffi::lk_cuda_stream_synchronize() };
+        }
         unsafe { ffi::lk_cuda_graph_destroy(self.graph, self.exec) };
     }
 }
@@ -155,7 +179,7 @@ struct GraphEntry {
     /// Intermediate scratch buffers baked into `graph`; pinned here for the
     /// lifetime of `graph` so `Mode::Idle` / `arena.cache` / `pool_drain_idle`
     /// can never alias or free them. Returned to `POOL` when the entry drops.
-    scratch: Vec<DeviceBuffer>,
+    scratch: crate::CaptureScratch,
     /// Per-size-class peak new allocations observed during `Warming`, used to
     /// top up the thread-local buffer pool before `Capturing` without leaking
     /// high-water marks across unrelated steps or subtracting externally live
@@ -246,8 +270,45 @@ impl GraphState {
             let epoch = crate::pool_drain_epoch();
             let mut entries = self.entries.lock().unwrap();
             if owner == DFLY_GRAPH_OWNER {
-                entries
-                    .retain(|&(o, t, n), _| o != DFLY_GRAPH_OWNER || (t == tag && n == n_tokens));
+                let max_dfly = dfly_graph_max_entries();
+                if max_dfly <= 1 {
+                    entries.retain(|&(o, t, n), _| {
+                        o != DFLY_GRAPH_OWNER || (t == tag && n == n_tokens)
+                    });
+                } else if !entries.contains_key(&key) {
+                    let cur_cnt = entries
+                        .keys()
+                        .filter(|&&(o, _, _)| o == DFLY_GRAPH_OWNER)
+                        .count();
+                    if cur_cnt >= max_dfly {
+                        let drop_n = cur_cnt - max_dfly + 1;
+                        let victims: Vec<(u64, u32, usize)> = entries
+                            .keys()
+                            .copied()
+                            .filter(|&(o, t, n)| {
+                                o == DFLY_GRAPH_OWNER && !(t == tag && n == n_tokens)
+                            })
+                            .take(drop_n)
+                            .collect();
+                        for v in victims {
+                            entries.remove(&v);
+                        }
+                    }
+                }
+            } else if owner == BATCH_GRAPH_OWNER && !entries.contains_key(&key) {
+                let cur_cnt = entries
+                    .keys()
+                    .filter(|&&(o, _, _)| o == BATCH_GRAPH_OWNER)
+                    .count();
+                if cur_cnt >= 8 {
+                    if let Some(victim) = entries
+                        .keys()
+                        .copied()
+                        .find(|&(o, _, _)| o == BATCH_GRAPH_OWNER)
+                    {
+                        entries.remove(&victim);
+                    }
+                }
             }
             let any_live_graph = entries
                 .values()
@@ -672,6 +733,8 @@ impl GraphState {
                 let start_epoch = self.capture_start_epoch.load(Ordering::Acquire);
                 let now_epoch = crate::pool_drain_epoch();
                 if now_epoch != start_epoch {
+                    crate::flush_pending_cpu_moe();
+                    let _ = unsafe { ffi::lk_cuda_stream_synchronize() };
                     unsafe { ffi::lk_cuda_graph_destroy(graph, exec) };
                     drop(scratch);
                     if let Some(ent) = self.entries.lock().unwrap().get_mut(&key) {

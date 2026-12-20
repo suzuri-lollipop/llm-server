@@ -16,7 +16,7 @@
 | **実 Qwen4-35B-A3B on CUDA** (RTX PRO 4000 Blackwell 24 GB / Q8_0 dense + Q4_K experts 常駐 / `--context-len 262144 --kv int8`) | 非投機 **119.1 tok/s** (4K live QSA **108.7 tok/s**)、in-file `blk.40` MTP **261.4 tok/s** (`--spec 4`) / **282.8 tok/s** (`--spec 5`, 4K live QSA **257.6 tok/s**, 0 mismatches; コールド 32 tok 自然プロンプト 138〜152、HTTP ストリーミング ~191 tok/s)。CPU 参照との max logit 差 **1.43e-5** (FP32 KV) / **4.65e-3** (int8 KV 合成実次元) |
 | 実 Qwen4-35B-A3B on CPU (Xeon E5-2699 v4 ×2, 44 物理コア, Q8_0) | decode **3.9 tok/s** (最適化前は 2.0) |
 | **Hy4-flash 148.5 GiB (Basalt `.basalt` パック)** on CUDA (`--context-len 262144 --kv int8`、継続的バッチング) | 1 列 **53.62 tok/s** (`--route-tail-skip 8`, 262k int8 MLA KV) / lossless (`--stage-engram`) **51.55–52.12 tok/s** (TTFT **238.7 ms**、`>4k` live sparse decode **63.72 tok/s**) ・ 4 列集計 lossless **84.12 tok/s** / tail-skip **110.9 tok/s** ・ 8 列集計 lossless **113.75–114.75 tok/s** / tail-skip **167.3 tok/s** ・ 単独 3.5k prefill **628.7 tok/s** (warm **637.0**) / `>4k` live sparse prefill **633.4 tok/s** (+9.0%) / 並列 prefill 合計 **633.5 tok/s** (+9.3%) / 起動 **31.6 s**・RSS **146.2 GiB** ([docs/hy4-flash.md](docs/hy4-flash.md) §5) |
-| **DeepSeek-V4.1-Flash (`deepseek41`)** (GGUF `MXFP4`/`IQ1`–`IQ4` + `.basalt` v5/v8 `STQ-Trellis PAIR1` + `MXFP8` Engram + 3 階層 VRAM/RAM/SSD オフロード) | `llama.cpp` オラクル F32 **1.907e-6** / CUDA ⇄ CPU MXFP4 **4.335e-3** / `.basalt` v8 STQ+MXFP8 3 階層 **1.331e-4**（すべて `argmax_mm=0`、`sm_86` + `sm_120a` 両ビルド確認） |
+| **DeepSeek-V4.1-Flash-1214 (`314.67 GiB` `.basalt` v8 `STQ-2.7bpw`)** (`--context-len 1048576 --kv fp4`, `temp=1.0, top_p=0.95`, lossless, `runs=3` 中央値, 2× RTX PRO 4000 Blackwell + Dual Xeon) | **`--spec 5` (DSpark) で Basalt v0.10.0 `max(peer, split)` に対し全 7 負荷・21/21 指標勝利**: Decode **25.05–29.93 tok/s** (`1.09x–1.26x`) / TTFT **1,802–12,757 ms** (`1.28x–1.93x` 高速) / 16k Prefill **1,346.4 tok/s** (`1.39x`, `--spec 0`: **1,399.4 tok/s / 27.46 tok/s**)。`2,557` VRAM スロット (`--spec 0`: `2,777`), `tier hit rate 80.1%`, `O_DIRECT` Engram, `DS-11` Causal SWA Cone (`0.000e0` CPU / `8.345e-7` CUDA) — [docs/basalt-comparison.md](docs/basalt-comparison.md) §2.3 / [docs/ir/05-deepseek41.md](docs/ir/05-deepseek41.md) §7 |
 | 合成 MoE (256 tok prefill + 32 tok decode) | CUDA **785 tok/s** decode / **14.3k tok/s** prefill vs CPU 56 tok/s |
 | サービング | OpenAI 互換 + Anthropic 互換、SSE ストリーミング動作 |
 | 性能目標 | RTX PRO 4000 1 枚で **300 tok/s** ([docs/perf.md](docs/perf.md)) |
@@ -39,10 +39,14 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/jso
 # 24 GB GPU: experts を Q4_K に再量子化して常駐、262k + int8 KV + in-file MTP (docs/perf.md §2)
 ./target/release/llm-server --model models/qwen4-35b-a3b-gguf/Q8_0-q4k-experts/Qwen4-35B-A3B-Q8_0Q4K-00001-of-00002.gguf \
     --backend cuda --context-len 262144 --kv int8 --port 8080
+# Qwen4-35B-A3B (Basalt NVFP4 パック 32 GiB): 262k + int8 KV + NVFP4 ExpertTier + 0-VRAM SuffixDrafter
+./target/release/llm-server --model models/Qwen4-35B-A3B-NVFP4.basalt --backend cuda --host-experts \
+    --context-len 262144 --kv int8 --max-seqs 1 --kv-blocks 16384 --decode-prefill-tokens 16 --port 8080
 
 # Hy4-flash (Basalt パック 148.5 GiB): 262k + int8 MLA KV + ホットティア + NUMA CPU ティア (docs/hy4-flash.md)
+# バックグラウンド pin (`--bg-pin-experts`) やページキャッシュ汚染を抑える `--ple-io direct` も指定可能
 ./target/release/llm-server --model models/Hy4-flash-NVFP4.basalt --backend cuda --host-experts \
-    --context-len 262144 --kv int8 --route-tail-skip 8 \
+    --context-len 262144 --kv int8 --route-tail-skip 8 --bg-pin-experts \
     --expert-profile refs/basalt/data/profiles/hy4flash-42x512.prof --port 8080 --max-seqs 8
 
 # DeepSeek-V4.1-Flash (GGUF 分割シャード / Basalt v5・v8 STQ パック、3 階層オフロード + .prof 記録)
@@ -79,7 +83,7 @@ Rust / C・C++ / アセンブリの単一選択ではなく、責務ごとに 3 
 
 1. **オーケストレーション・ランタイム層 (Rust)** — API サーバ、トークナイザ、スケジューラ、KV ページ管理、重みローダ、MoE オフロード制御。データ競合をコンパイル時に排除し、単一バイナリで配布できるため。
 2. **計算カーネル層 (C / C++ / CUDA)** — 推論速度の大半は行列演算とメモリアクセスの品質で決まるため、カーネルは C/C++/CUDA で書き、Rust からは**薄い C ABI** (FFI) 経由で呼ぶ。境界は `crates/kernels-c` と `crates/backend-cuda/build.rs`。
-3. **ホットスポット最適化層 (AVX2+FMA intrinsics / x86_64 インラインアセンブリ / インライン PTX)** — プロファイラでボトルネックと判明した最内ループのみ (`lk_dot_f32` の 4-acc AVX2+FMA インラインアセンブリ、NVFP4 Q8_0 活性量子化 MoE、Engram E4M3 先読み LUT ギャザー、CUDA 側 `cvt.rn.f16x2.e2m1x2` / `cp.async.bulk.prefetch.L2.global` インライン PTX)。エンジン全体をアセンブリで書くと新モデル追従で破綻するため、適用範囲を意図的に絞っています。
+3. **ホットスポット最適化層 (AVX2+FMA intrinsics / x86_64 インラインアセンブリ / インライン PTX)** — プロファイラでボトルネックと判明した最内ループのみ (`lk_dot_f32` の 4-acc AVX2+FMA インラインアセンブリ、L1 タイル化 NVFP4 Q8_0 活性量子化 MoE、AVX2 `Q5_K`/`Q6_K` GEMV、Engram E4M3 先読み LUT ギャザー、CUDA 側 Blackwell ネイティブ FP4 `mma.sync.aligned.m16n8k64...kind::mxf4nvf4.block_scale` (`OMMA.SF`) / `cvt.rn.f16x2.e2m1x2` / `cp.async.bulk.prefetch.L2.global` インライン PTX)。エンジン全体をアセンブリで書くと新モデル追従で破綻するため、適用範囲を意図的に絞っています。
 
 ### 1 リクエストの一生
 
@@ -115,7 +119,7 @@ HTTP (crates/server/src/http.rs)
   * **競合防止の設計制約 (不変条件)** — KV キャッシュとリカレント状態のデータ操作・スナップショットは**すべて Forward ストリーム上に直列化**する。overlap してよいのは *enqueue* まで (`engines/src/stream.rs`)。
   * **PD 分離の拡張口** — `KVConnector` trait + `NoopKVConnector` をスケジューラ境界に予約 (単一ノードでは no-op)。
 * **課題② Prefill が遅い**
-  * トークン数が閾値を超えたら decode 用 GEMV ではなく**タイル GEMM (テンソルコア)** へ自動切替 (Q8_0 `m ≥ 24` / Q4_0 `m ≥ 32` / Q4_K・NVFP4 `m ≥ 16`。`LK_NO_TC_GEMM` / `LK_NO_TC_PREFILL` で無効化して A/B 比較可能)。attention は現状 online-softmax の素朴実装で、Prefill 特化 FlashAttention は未実装 (下の「未対応 / 残作業」)。
+  * トークン数が閾値を超えたら decode 用 GEMV ではなく**タイル GEMM (テンソルコア)** へ自動切替 (`Q8_0` `m ≥ 7` / `m == 6 && k ≥ 8192`、`PackedQ8R` `m ≥ 12`、`Q4_K` `m ≥ 9`、`Q4_0` `m ≥ 32`、`NVFP4` 等 `m ≥ 16`。`LK_NO_TC_GEMM` / `LK_NO_TC_PREFILL` で無効化して A/B 比較可能)。Attention 側も Blackwell Tensor Core FlashMLA-Prefill (`k_mla_attention_tc_mh16`) と GQA TC FlashAttention (`k_flash_attn_prefill_tc<0|1|2|3>`) を実装済み (Unabsorbed SWA FlashAttention 等は継続最適化)。
   * **Ragged tensor** — バッチ内全トークンを長さ `[total_tokens]` の 1 次元に詰め、パディング FLOPs をゼロに (`cu_seqlens_q`)。
   * **Radix 木でプレフィックス KV を再利用** — ヒットした接頭辞の prefill 計算自体を飛ばす (`kv-cache/src/radix.rs`)。
 * **課題③ 並列スループットが落ちる**
@@ -130,7 +134,7 @@ HTTP (crates/server/src/http.rs)
 | crate | 役割 |
 | :-- | :-- |
 | `engine-core` | 共通 Base 層: `EngineConfig`、`ComputeBackend`、`CausalLM` + 能力トレイト、`ModelRegistry`、`SequenceRequest` |
-| `gguf` | GGUF v3 パーサ / ライタ / 逆量子化 (F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K〜Q6_K) / 分割ファイル / `hy4` 設定 |
+| `gguf` | GGUF v3 パーサ / ライタ / 逆量子化 (`dequant_oracle` 23 種: F16/BF16, Q4_0〜Q8_0, Q2_K〜Q6_K, IQ1〜IQ4, MXFP4, NVFP4, E4M3; + F32/MXFP8/STQ 等) / 分割ファイル / `hy4`・`deepseek41` 設定 |
 | `basalt` | `.basalt` v2 コンテナ (Hy4-flash パック) のリーダ: セクション / meta / dense.index / experts.layout、ゼロコピー重み、エキスパートと Engram の RAM staging |
 | `backend-cpu` | 純 Rust CPU FP32 参照バックエンド (paged attention、packed GEMV、AVX2 カーネル呼出、argmax / temperature / top-p / top-k サンプリング) |
 | `kernels-c` | C/AVX2+FMA・x86_64 インライン ASM カーネル (Q8_0 / Q4_0 / Q4_K / NVFP4 GEMV・MoE、FP32 4-acc dot、Engram E4M3 先読み LUT ギャザー) — Rust⇄C/ASM の FFI 境界 |
@@ -138,9 +142,9 @@ HTTP (crates/server/src/http.rs)
 | `kv-cache` | 参照カウントのブロックプール、ブロックテーブル、Radix プレフィックスキャッシュ |
 | `scheduler` | Chunked Prefill (decode 優先・予算分離)、RECOMPUTE プリエンプション、`KVConnector` |
 | `engines` | Engine A `LowLatencyEngine` (n-gram 投機、ホットスワップ) / Engine B `HighThroughputEngine` + `ForwardStream` (overlap) |
-| `models` | Llama / Qwen3 系 dense、Qwen3-MoE / Qwen2-MoE、Qwen4 (`qwen4exp`)、Hy4-flash (`hy4flash`)、DFly2 ドラフター、統一コンストラクタ |
-| `llm-tokenizer` | GGUF / `tokenizer.json` からのトークナイザ、Jinja チャットテンプレート (tools / thinking 対応、dialect 判定) |
-| `server` | OpenAI 互換 (`/v1/chat/completions`、`/v1/completions`、`/v1/models`) と Anthropic 互換 (`/v1/messages`)、`/health`、`/metrics`、SSE、ツール呼び出し / reasoning の増分パース |
+| `models` | Llama / Qwen3 系 dense、Qwen3-MoE / Qwen2-MoE、Qwen4 (`qwen4exp`)、Hy4-flash (`hy4flash`)、DeepSeek-V4.1 (`deepseek41`)、DFly2 / DSpark ドラフター、統一コンストラクタ |
+| `llm-tokenizer` | GGUF (`gpt2` / `llama` / `spm`)・`tokenizer.json` からのトークナイザ、Jinja チャットテンプレート (tools / thinking 対応、dialect 判定、非信頼テキスト無害化) |
+| `server` | OpenAI 互換 (`/v1/chat/completions`, `/v1/completions`, `/v1/models`) と Anthropic 互換 (`/v1/messages`)、`/health`, `/metrics`, `/slots`, `/v1/meminfo`、SSE、思考・ツール呼び出し (Hy4 / XML / JSON / DSML) 増分パース、画像入力 (`--mmproj` / `.basalt` Vision) |
 | `verify` | 数値検証ハーネス (f64 参照、llama.cpp オラクル、CUDA⇄CPU、スケジューラ不変性、合成モデル生成) |
 | `bench` | TTFT / prefill / decode tok/s、インターリーブ A/B 比較 (Welch t 検定) |
 
@@ -150,8 +154,9 @@ HTTP (crates/server/src/http.rs)
 | :-- | :-- | :-- |
 | Dense | `llama` `qwen2` `qwen3` `mistral` `mistral3` `smollm3` `granite` `olmo2` | CPU / CUDA 動作 |
 | MoE | `qwen2moe` `qwen3moe` `mixtral` `phimoe` `granite_moe` | CPU / CUDA 動作 |
-| Qwen4 | `qwen4exp` / `qwen4` (hyper-connections、gated DeltaNet、gated attention + QSA sparse indexer、PLE n-gram 埋め込み、MoE + 共有エキスパート、in-file `blk.40` MTP) | 合成 + 実モデルでオラクル一致。CUDA 262k + int8 KV + MTP 実装済み |
-| Hy4-flash | `hy4flash` / `hy_v4_flash` (恒等 hyper-connections、吸収 MLA + sink + int8 KV、sparse / sliding-window 層、Engram、潜在 MoE 512 専門家、DFly2 ドラフター) | 合成 GGUF は llama.cpp と bit 級一致。実パックは `.basalt` から CUDA 262k + int8 KV で継続バッチング |
+| Qwen4 | `qwen4exp` / `qwen4` (hyper-connections、gated DeltaNet、gated attention + QSA sparse indexer、PLE n-gram 埋め込み、MoE + 共有エキスパート、in-file `blk.40` MTP) | GGUF (合成 + 実モデルでオラクル一致、CUDA 262k + int8 KV + MTP) および `.basalt` v2 パック (`Qwen4-35B-A3B-NVFP4.basalt` / `Qwen3.8-Flash-Next-Basalt`: NVFP4 `ExpertTier` + `dense_i8`/`head_i8`/`hc_fp8` + `IQ4_NL` PLE + `SuffixDrafter`) 対応 |
+| Hy4-flash | `hy4flash` / `hy_v4_flash` (恒等 hyper-connections、吸収 MLA + sink + fp8/int8 KV、sparse / sliding-window 層、Engram、潜在 MoE 512 専門家、DFly2 ドラフター、ViT 画像入力 + 3D M-RoPE) | 合成 GGUF は llama.cpp と bit 級一致。実パックは `.basalt` から CUDA 262k で継続バッチング |
+| DeepSeek-V4.1 | `deepseek41` (`dspark` ドラフター含む。MLA + 512 エキスパート MoE / STQ `PAIR1`・`MXFP4`・`IQ*` + `MXFP8` Engram + `fp4` 圧縮 KV) | GGUF / `.basalt` v2 (3 階層 SSD オフロード対応)。合成モデルで llama.cpp オラクル & 3 階層 CUDA⇄CPU 一致 |
 | フォーマット | GGUF v3 (単一 / 分割シャード)、`.basalt` v2 パック | HF Safetensors は未対応 (数値参照は llama.cpp / f64) |
 
 ---
@@ -162,11 +167,11 @@ HTTP (crates/server/src/http.rs)
 
 | 分類 | フラグ |
 | :-- | :-- |
-| モデル | `--model <gguf\|.basalt>`、`--tokenizer <HF dir>`、`--chat-template <jinja>` |
+| モデル | `--model <gguf\|.basalt>`、`--tokenizer <HF dir>`、`--chat-template <jinja>`、`--mmproj <gguf>` (外付け Vision プロジェクタ)、`--allow-remote-image-urls` (既定 off、SSRF 防御のため opt-in) |
 | バックエンド | `--backend cpu\|cuda`、`--device N`、`--threads N` (rayon)、`--no-c-kernels` (CPU/ホスト側 C・AVX2・ASM カーネル無効)、`--f32-weights` |
-| KV / スケジューラ | `--kv auto\|f32\|f16\|int8` (`--kv-cache-dtype` エイリアス)、`--kv-blocks`、`--block-size`、`--context-len`、`--max-seqs`、`--max-batched-tokens`、`--max-prefill-tokens`、`--chunk-cap`、`--decode-prefill-tokens`、`--decode-prefill-interval`、`--overlap`(既定 on) |
-| 投機的デコード | `--spec N` (`.basalt` の DFly2 は既定 5、Qwen4 in-file `blk.40` MTP は既定 4、0 で無効)、`--no-suffix-draft` (3-gram `SuffixDrafter` 無効)。n-gram は Engine A で常時 |
-| MoE / Hy4 (CUDA) | `--host-experts`、`--cpu-experts` / `--no-cpu-experts`、`--no-decode-pcie-split`、`--expert-slots`、`--vram-reserve-mib` (既定 1536)、`--expert-profile <file.prof>`、`--no-stage-experts`、`--pin-experts`、`--stage-engram` / `--no-warm-engram` |
+| KV / スケジューラ | `--kv auto\|fp4\|fp8\|int8\|f16\|f32` (`--kv-cache-dtype` エイリアス)、`--kv-blocks`、`--block-size`、`--context-len`、`--max-seqs`、`--max-batched-tokens`、`--max-prefill-tokens`、`--chunk-cap`、`--decode-prefill-tokens`、`--decode-prefill-interval`、`--overlap` (既定 on) / `--no-overlap` |
+| 投機的デコード | `--spec N` (`.basalt` の DFly2 / DSpark は既定 5、Qwen4 in-file `blk.40` MTP は既定 4、0 で無効)、`--no-suffix-draft` (3-gram `SuffixDrafter` 無効)、`--dspark <gguf>`、`--draft-experts N` (既定 32、0 で全 128)、`--dspark-profile <file.prof>` |
+| MoE / Hy4 / DeepSeek41 (CUDA) | `--host-experts`、`--cpu-experts` / `--no-cpu-experts`、`--no-decode-pcie-split`、`--expert-slots`、`--vram-reserve-mib` (既定 1536)、`--ram-reserve-mib` (既定 4096)、`--expert-profile <file.prof>`、`--record-expert-profile <file.prof>`、`--no-stage-experts`、`--pin-experts`、`--stage-engram` / `--no-warm-engram` |
 | 損失的ルーティング | `--route-tail-skip R` (既定 0)、`--route-prior L` (既定 0) — 既定は品質優先。速度優先の構成例は [docs/hy4-flash.md](docs/hy4-flash.md) §6 |
 | ネットワーク | `--host 127.0.0.1`、`--port 8080` |
 
@@ -175,7 +180,7 @@ HTTP (crates/server/src/http.rs)
 * `POST /v1/chat/completions` — `messages`、`temperature`、`top_p`、`top_k`、`max_tokens` / `max_completion_tokens`、`stop` (文字列 / 配列)、`seed`、`stream`、`tools` / `tool_choice`、`enable_thinking` / `reasoning_effort` / `chat_template_kwargs`
 * `POST /v1/completions` — `prompt` (文字列 / 配列)、同上のサンプリング指定 (ツール指定・解析なしの素のストリーム)
 * `POST /v1/messages` — Anthropic 形式 (`system`、`messages`、`max_tokens` 必須、`stop_sequences`、`temperature` / `top_p` / `top_k`、`tools` / `tool_choice`、`thinking`、`reasoning_effort`、`stream`)
-* `GET /v1/models` (`context_length`・対応モデルでは `supported_reasoning_efforts` を公開)、`GET /health` (エンジン生存監視、停止時 503)、`GET /metrics` (スケジューラ設定と KV ブロック数などの実行時値)
+* `GET /v1/models` (`context_length`・`vision`・対応モデルでは `supported_reasoning_efforts` を公開)、`GET /health` (エンジン生存監視、停止時 503)、`GET /metrics` (スケジューラ設定・実行統計・履歴 JSON)、`GET /slots` (スロット別の状態と `tok/s`)、`GET /v1/meminfo` (ホスト RAM・GPU VRAM・Tier 詳細)
 
 ### ツール呼び出しと思考 (reasoning) の分離
 
@@ -184,7 +189,7 @@ HTTP (crates/server/src/http.rs)
 | dialect | 思考タグ | ツール呼び出し |
 | :-- | :-- | :-- |
 | Hy4-flash | `<think:opensource>` … `</think:opensource>` (サフィックスはテンプレートから抽出) | `<tool_calls:opensource><tool_call:opensource>名前<arg_key:opensource>…<arg_value:opensource>…` |
-| 標準 (Qwen4 / Qwen3 / DeepSeek ほか) | `<think>` … `</think>` | `<tool_call><function=名前><parameter=…>` XML、または JSON |
+| 標準 (Qwen4 / Qwen3 / DeepSeek ほか) | `<think>` … `</think>`、`<\|channel>thought` … `<channel\|>` | `<tool_call><function=名前><parameter=…>` XML、`<｜DSML｜invoke ...>`、または JSON |
 
 * OpenAI 系: 応答に `message.reasoning_content` と `message.tool_calls` を返し、ツールが出たら `finish_reason` は `tool_calls`。ストリームでは `delta.reasoning_content` と索引付き `delta.tool_calls`。
 * Anthropic 系: `thinking` / `text` / `tool_use` の content block として出し分け、ストリームでは `thinking_delta` / `text_delta` / `input_json_delta`。
@@ -213,9 +218,10 @@ SSE ストリーミングは両方の形式で動作します。既定で `127.0
 
 | ゲート | 結果 |
 | :-- | :-- |
-| 逆量子化 12 種 vs ggml `dequantize_row_*` | 最大相対誤差 **0** |
+| 逆量子化 23 種 vs ggml `dequantize_row_*` (`dequant_oracle`) | 最大相対誤差 **0** |
 | 単一トークン logits vs 独立 f64 参照 | 最大誤差 **4.6e-6** |
 | greedy トークン列 vs llama.cpp (11 量子化 + 合成 dense/MoE × F32/Q4_K_M/Q6_K/Q8_0) | 全ステップ **argmax 一致** |
+| DeepSeek-V4.1 (`deepseek41`) vs llama.cpp & 3 階層 CUDA⇄CPU | `2tok/24tok F32` **2.6e-6 / 1.9e-6**、3 階層 vs full GPU **0.000e0** (bit-identical)、STQ `PAIR1` **1.33e-4**、`argmax_mm=0` |
 | Qwen4 (`qwen4exp`) vs llama.cpp (合成モデル) | 多層構成でも max logit 差 ~2.5e-4、argmax 全一致 (`docs/review/REVIEW.md` で decay 順序バグを修正済み) |
 | CUDA (GEMV / GEMM / paged attention, packed Q8_0/Q4_0/Q4_K) vs CPU FP32 | 最大 logit 誤差 **3e-6** |
 | chunked prefill / バッチ / プリエンプション / prefix 共有 vs full prefill | **bit-identical** |
@@ -233,7 +239,13 @@ cargo run --release -p verify --example profile -- model.gguf 8 4           # �
 cargo run --release -p backend-cpu --example gbench -- 8192 2048 20 44      # GEMV マイクロベンチ
 cargo run -p gguf --example dump -- model.gguf --tensors --shards           # GGUF メタデータ / テンソル / 分割
 cargo run -p llm-tokenizer --example tokenize -- model.gguf                 # トークン ID (--template で Jinja)
+
+# Basalt 対比表 (Decode / Prefill) の記録と docs/basalt-comparison.md 自動更新
+python3 tools/bench/basalt_compare.py record-bench --model model.gguf --backend cuda --kv int8 --spec 5 --update-doc
+python3 tools/bench/basalt_compare.py ab-http --model-key <key> --basalt-launch "<basalt cmd>" --ours-launch "<llm-server cmd>" --update-doc
 ```
+
+> 速度に影響する改善を行った場合は、上記コマンド等で**各モデルの公式推奨サンプリングパラメータ (`temperature`, `top_p`, `min_p`, `top_k`, `min_k`)** を用いて実測し、[docs/basalt-comparison.md](docs/basalt-comparison.md) のモデル別 Decode / Prefill 比較表を同じ変更内で更新してください ([AGENTS.md](AGENTS.md) §1・§4.3)。`bench` および `basalt_compare.py` は既定で公式推奨値を自動適用します。
 
 ## 自己改善ループ (Phase 5)
 
@@ -264,19 +276,21 @@ cmake -B refs/llama.cpp/build -S refs/llama.cpp -DGGML_CUDA=OFF -DLLAMA_CURL=OFF
 | [docs/plan.md](docs/plan.md) | 設計の由来となったバックエンド調査、フェーズ計画、設計確定用の初期スケッチ |
 | [docs/ir/](docs/ir/README.md) | Phase 1 の解析仕様書 (クリーンルーム、コードコピーなし) |
 | [docs/models.md](docs/models.md) | 実モデル対応計画とダウンロード手順、検証基準 |
+| [docs/basalt-comparison.md](docs/basalt-comparison.md) | **Basalt vs llm-server モデル別 Decode / Prefill 性能対比表**（改善ごとに更新） |
 | [docs/perf.md](docs/perf.md) | 300 tok/s へのマイルストーンと計測方法 |
 | [docs/hy4-flash.md](docs/hy4-flash.md) | Hy4-flash / `.basalt` パックの実装・性能・制限 |
 | [docs/p2p.md](docs/p2p.md) | GPU P2P が「有効に見えるのに壊れる」問題 (IOMMU / BAR1) と本エンジンの自動保護 |
-| [docs/review/REVIEW.md](docs/review/REVIEW.md) | コードレビュー報告 (修正した実バグと計画準拠チェック) |
+| [docs/review/REVIEW.md](docs/review/REVIEW.md) | 初期コードレビュー報告 (実バグ修正と計画準拠チェック) |
+| [docs/review/IMPROVEMENTS.md](docs/review/IMPROVEMENTS.md) | コードベース全体の改善点調査と Wave 1〜6 実装状況 |
 
 ## 未対応 / 残作業
 
-* **HiCache (階層 KV)** — Radix のみ実装、`PreemptionMode::Swap` は予約。
-* **Prefill 特化 FlashAttention タイルカーネル** — 現状は online-softmax の素朴実装 (正しさは検証済み、性能設計が未完)。
+* **HiCache (階層 KV)** — Radix のみ実装、`PreemptionMode::Swap` は明示拒否 (予約)。
+* **Attention 残課題** — FlashMLA-TC (`k_mla_attention_tc_mh16`)・GQA TC FlashAttention (`k_flash_attn_prefill_tc`) は実装済み。Unabsorbed SWA FlashAttention (`D_qk=192, D_v=128`) 等が残課題。
 * **Placeholder 先読み型の Overlap Scheduler** — ストリーム直列化までは実装済み、vLLM AsyncScheduler 相当の先読みは未実装。
 * **AVX-512 / ARM NEON・SME** — AVX2 のみ。
-* **外部 DFlash2 ドラフター (Safetensors)** — n-gram、`.basalt` の DFly2、Qwen4 in-file `blk.40` MTP (DeltaNet/conv ロールバック込み) は実装済み。RadixArk DFlash2 は Safetensors ローダと併せて未着手。
-* **HF Safetensors ローダ**、**画像入力 (`SupportsVision` / Hy4 vision)**、**NVFP4 checkpoint の直接ロード**、**PD 分離** — 未着手 (拡張口は確保)。
+* **外部 DFlash2 ドラフター (Safetensors)** — n-gram、`.basalt` の DFly2 / DSpark (`--dspark`)、Qwen4 in-file `blk.40` MTP (DeltaNet/conv ロールバック込み) は実装済み。RadixArk DFlash2 は Safetensors ローダと併せて未着手。
+* **HF Safetensors ローダ**、**汎用画像入力** (`.basalt` / `--mmproj` の Hy4-flash ViT + 3D M-RoPE + OpenAI/Anthropic 画像 API は実装済み；汎用 GGUF `mmproj` や動画/音声は未着手)、**NVFP4 checkpoint の直接ロード**、**PD 分離**。
 
 優先度順のフォローアップは [docs/review/REVIEW.md](docs/review/REVIEW.md) §5 と [docs/perf.md](docs/perf.md) §3 に従います。
 

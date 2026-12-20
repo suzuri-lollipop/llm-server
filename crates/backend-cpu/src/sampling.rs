@@ -18,20 +18,26 @@ pub fn argmax(row: &[f32]) -> u32 {
 
 /// Sample one token id from `row`.
 ///
-/// Exact order: `top_k` (if > 0) -> temperature scaling -> `top_p` nucleus
-/// truncation (if < 1.0) -> multinomial draw.
+/// Exact order: `top_k` (if > 0, floored by `min_k`) -> temperature scaling ->
+/// `min_p` relative threshold (if > 0, floored by `min_k`) -> `top_p` nucleus
+/// truncation (if < 1.0, floored by `min_k`) -> multinomial draw.
 pub fn sample(row: &[f32], params: &SamplingParams, rng: &mut SmallRng) -> u32 {
     if row.is_empty() {
         return 0;
     }
-    if params.is_greedy() || params.top_k == 1 {
+    if params.is_greedy() || (params.top_k == 1 && params.min_k <= 1) {
         return argmax(row);
     }
     let temp = params.temperature.max(1e-6);
     let inv_t = 1.0f32 / temp;
 
     // Fast path: pure temperature + top_p without sorting the entire vocab.
-    if params.top_k == 0 && params.top_p < 1.0 && row.len() > 2048 {
+    if params.top_k == 0
+        && params.top_p < 1.0
+        && params.min_p <= 0.0
+        && params.min_k <= 1
+        && row.len() > 2048
+    {
         let max = row
             .iter()
             .copied()
@@ -103,33 +109,54 @@ pub fn sample(row: &[f32], params: &SamplingParams, rng: &mut SmallRng) -> u32 {
     if candidates.is_empty() {
         return 0;
     }
-    if params.top_k > 0 && params.top_k < candidates.len() {
+    let min_keep = params.min_k.max(1).min(candidates.len());
+    let eff_top_k = if params.top_k > 0 {
+        params.top_k.max(min_keep)
+    } else {
+        0
+    };
+    if eff_top_k > 0 && eff_top_k < candidates.len() {
         // partial sort: keep the k largest
-        candidates.select_nth_unstable_by(params.top_k - 1, |a, b| {
+        candidates.select_nth_unstable_by(eff_top_k - 1, |a, b| {
             b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
         });
-        candidates.truncate(params.top_k);
+        candidates.truncate(eff_top_k);
     }
-    if params.top_p < 1.0 {
+    if params.min_p > 0.0 || params.top_p < 1.0 {
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let max = candidates[0].1;
-        let weights: Vec<f32> = candidates
+        let mut weights: Vec<f32> = candidates
             .iter()
             .map(|(_, v)| ((v - max) * inv_t).exp())
             .collect();
+        if params.min_p > 0.0 {
+            let keep_min_p = weights
+                .iter()
+                .take_while(|&&w| w >= params.min_p)
+                .count()
+                .max(min_keep)
+                .min(candidates.len());
+            candidates.truncate(keep_min_p);
+            weights.truncate(keep_min_p);
+        }
         let total: f64 = weights.iter().map(|&w| w as f64).sum();
         if !total.is_finite() || total <= 0.0 {
             return candidates[0].0 as u32;
         }
-        let mut cum = 0.0f64;
-        let mut keep = candidates.len();
-        for (i, &w) in weights.iter().enumerate() {
-            cum += w as f64;
-            if cum / total > params.top_p as f64 {
-                keep = i + 1;
-                break;
+        let (keep, cum) = if params.top_p < 1.0 {
+            let mut c = 0.0f64;
+            let mut k = candidates.len();
+            for (i, &w) in weights.iter().enumerate() {
+                c += w as f64;
+                if i + 1 >= min_keep && c / total > params.top_p as f64 {
+                    k = i + 1;
+                    break;
+                }
             }
-        }
+            (k, c)
+        } else {
+            (candidates.len(), total)
+        };
         let r = (rng.next_f32() as f64) * cum;
         let mut acc = 0.0f64;
         for (&(idx, _), &w) in candidates[..keep].iter().zip(&weights[..keep]) {
@@ -204,7 +231,12 @@ impl SmallRng {
 fn target_distribution(row: &[f32], params: &SamplingParams) -> Vec<(u32, f64)> {
     let temp = params.temperature.max(1e-6);
     let inv_t = 1.0f32 / temp;
-    if params.top_k == 0 && params.top_p < 1.0 && row.len() > 2048 {
+    if params.top_k == 0
+        && params.top_p < 1.0
+        && params.min_p <= 0.0
+        && params.min_k <= 1
+        && row.len() > 2048
+    {
         let max = row
             .iter()
             .copied()
@@ -269,16 +301,22 @@ fn target_distribution(row: &[f32], params: &SamplingParams) -> Vec<(u32, f64)> 
     if candidates.is_empty() {
         return vec![(0, 1.0)];
     }
-    if params.top_k > 0 && params.top_k < candidates.len() {
-        candidates.select_nth_unstable_by(params.top_k - 1, |a, b| {
+    let min_keep = params.min_k.max(1).min(candidates.len());
+    let eff_top_k = if params.top_k > 0 {
+        params.top_k.max(min_keep)
+    } else {
+        0
+    };
+    if eff_top_k > 0 && eff_top_k < candidates.len() {
+        candidates.select_nth_unstable_by(eff_top_k - 1, |a, b| {
             b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
         });
-        candidates.truncate(params.top_k);
+        candidates.truncate(eff_top_k);
     }
-    if params.top_p < 1.0 {
+    if params.min_p > 0.0 || params.top_p < 1.0 {
         candidates.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let max = candidates[0].1;
-        let weights: Vec<f64> = candidates
+        let mut weights: Vec<f64> = candidates
             .iter()
             .map(|&(_, v)| {
                 let dz = (max - v) * inv_t;
@@ -289,19 +327,34 @@ fn target_distribution(row: &[f32], params: &SamplingParams) -> Vec<(u32, f64)> 
                 }
             })
             .collect();
+        if params.min_p > 0.0 {
+            let keep_min_p = weights
+                .iter()
+                .take_while(|&&w| w >= params.min_p as f64)
+                .count()
+                .max(min_keep)
+                .min(candidates.len());
+            candidates.truncate(keep_min_p);
+            weights.truncate(keep_min_p);
+        }
         let total: f64 = weights.iter().sum();
         if !total.is_finite() || total <= 0.0 {
             return vec![(candidates[0].0 as u32, 1.0)];
         }
-        let mut cum = 0.0f64;
-        let mut keep = candidates.len();
-        for (i, &w) in weights.iter().enumerate() {
-            cum += w;
-            if cum / total > params.top_p as f64 {
-                keep = i + 1;
-                break;
+        let (keep, cum) = if params.top_p < 1.0 {
+            let mut c = 0.0f64;
+            let mut k = candidates.len();
+            for (i, &w) in weights.iter().enumerate() {
+                c += w;
+                if i + 1 >= min_keep && c / total > params.top_p as f64 {
+                    k = i + 1;
+                    break;
+                }
             }
-        }
+            (k, c)
+        } else {
+            (candidates.len(), total)
+        };
         let inv = 1.0 / cum;
         return candidates[..keep]
             .iter()
@@ -708,5 +761,48 @@ mod tests {
                 "{label}: emp_accept={emp_accept:.4} vs exact_accept={exact_accept:.4}"
             );
         }
+    }
+
+    #[test]
+    fn min_p_and_min_k_filtering_matches_target_distribution() {
+        // Logits at temp=1.0 -> weights relative to max: [1.0, 0.5, 0.05, 0.01]
+        let logits = [0.0f32, 0.5f32.ln(), 0.05f32.ln(), 0.01f32.ln()];
+        let p_minp = SamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.2,
+            min_k: 1,
+            ..Default::default()
+        };
+        let dist = target_distribution(&logits, &p_minp);
+        assert_eq!(dist.len(), 2, "min_p=0.2 must keep only tokens 0 and 1");
+        let mut rng = SmallRng::new(99);
+        for _ in 0..200 {
+            let tok = sample(&logits, &p_minp, &mut rng);
+            assert!(tok == 0 || tok == 1, "unexpected token {tok}");
+        }
+
+        // min_k=3 must preserve at least 3 tokens even under aggressive min_p=0.9 / top_p=0.1.
+        let p_mink = SamplingParams {
+            temperature: 1.0,
+            top_p: 0.1,
+            top_k: 1,
+            min_p: 0.9,
+            min_k: 3,
+            ..Default::default()
+        };
+        let dist_k = target_distribution(&logits, &p_mink);
+        assert_eq!(dist_k.len(), 3, "min_k=3 must keep top 3 tokens");
+        let mut saw_2 = false;
+        let mut rng2 = SmallRng::new(123);
+        for _ in 0..400 {
+            let tok = sample(&logits, &p_mink, &mut rng2);
+            assert!(tok <= 2, "token {tok} should be excluded");
+            if tok == 2 {
+                saw_2 = true;
+            }
+        }
+        assert!(saw_2, "min_k=3 must allow drawing the 3rd token");
     }
 }

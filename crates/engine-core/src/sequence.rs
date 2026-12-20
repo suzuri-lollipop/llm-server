@@ -42,6 +42,9 @@ pub enum SequenceStatus {
 pub struct SequenceRequest {
     pub request_id: u64,
     pub prompt_tokens: Vec<u32>,
+    /// Original prompt length captured when the request entered the engine
+    /// (preserved across `reset_for_recompute` so `max_tokens` never resets).
+    pub initial_prompt_len: usize,
     pub generated_tokens: Vec<u32>,
     pub num_computed_tokens: usize,
     pub sampling: SamplingParams,
@@ -58,9 +61,11 @@ pub struct SequenceRequest {
 
 impl SequenceRequest {
     pub fn new(request_id: u64, prompt_tokens: Vec<u32>) -> Self {
+        let initial_prompt_len = prompt_tokens.len();
         Self {
             request_id,
             prompt_tokens,
+            initial_prompt_len,
             generated_tokens: Vec::new(),
             num_computed_tokens: 0,
             sampling: SamplingParams::default(),
@@ -124,6 +129,11 @@ impl SequenceRequest {
         self.prompt_tokens.len() + self.generated_tokens.len()
     }
 
+    /// Total tokens generated for this request across any RECOMPUTE preemptions.
+    pub fn total_generated_tokens(&self) -> usize {
+        self.num_tokens().saturating_sub(self.initial_prompt_len)
+    }
+
     /// Tokens that do not have KV yet.
     pub fn num_uncomputed_tokens(&self) -> usize {
         self.num_tokens() - self.num_computed_tokens.min(self.num_tokens())
@@ -161,11 +171,15 @@ impl SequenceRequest {
     /// Maximum tokens this request may generate, considering `max_tokens`
     /// (`0` = unlimited) and the context length.
     pub fn max_generate_tokens(&self, context_len: usize) -> usize {
-        let room = context_len.saturating_sub(self.prompt_tokens.len());
+        let room = context_len.saturating_sub(self.num_tokens());
         if self.sampling.max_tokens == 0 {
             room
         } else {
-            room.min(self.sampling.max_tokens)
+            room.min(
+                self.sampling
+                    .max_tokens
+                    .saturating_sub(self.total_generated_tokens()),
+            )
         }
     }
 }
@@ -181,8 +195,11 @@ mod tests {
         req.generated_tokens = vec![9, 8];
         assert!(req.is_decoding());
         assert_eq!(req.remaining_prefill_tokens(), 0);
+        assert_eq!(req.total_generated_tokens(), 2);
         req.reset_for_recompute();
         assert_eq!(req.prompt_tokens, vec![1, 2, 3, 4, 9, 8]);
+        assert_eq!(req.initial_prompt_len, 4);
+        assert_eq!(req.total_generated_tokens(), 2);
         assert_eq!(req.num_computed_tokens, 0);
         assert_eq!(req.remaining_prefill_tokens(), 6);
         assert!(!req.is_decoding());

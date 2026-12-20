@@ -527,6 +527,19 @@ impl Hy4ForCausalLM {
             (Some(vt), r_masked)
         };
         let kv = be.linear(&r, &ln.engram_kv, p)?; // [T, n*(hc+1)]
+        if let Some(fused) = be.hy4_engram_kv_apply(
+            x,
+            &kv,
+            &ln.engram_kv_b,
+            &ln.engram_gate,
+            &ln.engram_pre_gamma,
+            &ln.engram_hc_scale,
+            valid_t.as_ref(),
+            hc,
+            ENGRAM_EPS,
+        )? {
+            return Ok(fused);
+        }
         let kv = be.add_bias(&kv, &ln.engram_kv_b)?;
         let (key, value) = be.split_cols(&kv, n * hc)?; // key [T, hc*n], value [T, n]
         drop(kv);
@@ -776,12 +789,39 @@ impl Hy4ForCausalLM {
             h4.rope_theta
         };
         let ln = &self.layer_names[layer];
-        // Fuse q_a, kv_a_mqa, and attn_gate over the same `cur`
-        let projs = be.linears(cur, &[&ln.attn_q_a, &ln.attn_kv_a_mqa, &ln.attn_gate], p)?;
+        let is_idx = h4.is_indexed(layer);
+        // Fuse q_a, kv_a_mqa, attn_gate (and indexer.attn_k on indexed layers, `HY-1`) over `cur`.
+        let projs = if is_idx {
+            be.linears(
+                cur,
+                &[
+                    &ln.attn_q_a,
+                    &ln.attn_kv_a_mqa,
+                    &ln.attn_gate,
+                    &ln.indexer_attn_k,
+                ],
+                p,
+            )?
+        } else {
+            be.linears(cur, &[&ln.attn_q_a, &ln.attn_kv_a_mqa, &ln.attn_gate], p)?
+        };
         let (qr_raw, kv_pe, gate_raw) = (&projs[0], &projs[1], &projs[2]);
+        let pre_ik = if is_idx { Some(&projs[3]) } else { None };
         // q: low-rank query, per head [nope | rope]
         let qr = be.rmsnorm(qr_raw, &ln.attn_q_a_norm, self.eps())?;
-        let q_raw = be.linear(&qr, &ln.attn_q_b, p)?; // [T, H*key_mla]
+        let longest = ctx.seq_lens.iter().copied().max().unwrap_or(0) as usize;
+        let idx_needs_q = is_idx
+            && longest
+                > (h4.indexer_top_k / h4.indexer_kpool - usize::from(h4.indexer_select_tail))
+                    * h4.indexer_kpool;
+        let (q_raw, pre_iq) = if idx_needs_q {
+            let mut qb_pair = be.linears(&qr, &[&ln.attn_q_b, &ln.indexer_attn_q_b], p)?;
+            let iq_raw = qb_pair.pop().unwrap();
+            let q_r = qb_pair.pop().unwrap();
+            (q_r, Some(iq_raw))
+        } else {
+            (be.linear(&qr, &ln.attn_q_b, p)?, None)
+        };
         let q = self.apply_rope_tail(
             be,
             &q_raw,
@@ -830,8 +870,19 @@ impl Hy4ForCausalLM {
         };
         // sparse selection for long contexts
         let export_rows = export_sel.as_ref().map(|(r, _, _)| *r);
-        let sel_result = if h4.is_indexed(layer) {
-            self.indexer_select(be, cur, &qr, positions, ctx, layer, p, export_rows)?
+        let sel_result = if is_idx {
+            self.indexer_select(
+                be,
+                cur,
+                &qr,
+                pre_ik,
+                pre_iq.as_ref(),
+                positions,
+                ctx,
+                layer,
+                p,
+                export_rows,
+            )?
         } else {
             IndexerSelection::Dense
         };
@@ -913,6 +964,8 @@ impl Hy4ForCausalLM {
         be: &dyn ComputeBackend,
         cur: &TensorHandle,
         qr: &TensorHandle,
+        pre_ik: Option<&TensorHandle>,
+        pre_iq: Option<&TensorHandle>,
         positions: &[u32],
         ctx: &ForwardContext,
         layer: usize,
@@ -925,22 +978,29 @@ impl Hy4ForCausalLM {
         let kpool = h4.indexer_kpool;
         let main = ln.attn_lp.as_str();
         let cache_prefix = ln.idx_lp.as_str();
-        // key side of the new tokens
-        let ik = be.linear(cur, &ln.indexer_attn_k, p)?;
-        let ik = be.rmsnorm(&ik, &ln.indexer_k_norm, self.eps())?;
+        // key side of the new tokens (reuses fused 4-way `indexer.attn_k` when provided)
+        let ik_owned;
+        let ik_raw = match pre_ik {
+            Some(k) => k,
+            None => {
+                ik_owned = be.linear(cur, &ln.indexer_attn_k, p)?;
+                &ik_owned
+            }
+        };
+        let ik = be.rmsnorm(ik_raw, &ln.indexer_k_norm, self.eps())?;
         let vg = be.linears(&ik, &[&ln.indexer_comp_v, &ln.indexer_comp_g], p)?;
-        let packed = be.concat_cols(&vg[0], &vg[1])?; // [T, 2*idx_dim]
         let longest = ctx.seq_lens.iter().copied().max().unwrap_or(0) as usize;
         // a query at rank r sees r / kpool pools before it; every pool fits
         // while r < kpool * (top_k / kpool - select_tail)
         let keep_pools = h4.indexer_top_k / kpool - usize::from(h4.indexer_select_tail);
 
-        // Fast incremental path: stores ONLY completed 4-token FP16 pooled keys
-        // (16x smaller than raw FP32 [val|gate] cache, O(1) per decode token!)
-        // and scores paged pooled keys directly on GPU up to 262k+ context.
-        let used_incremental = be.hy4_indexer_update_pools(
+        // Fast incremental path (`HY-1`): reads split `(v, g)` directly without `concat_cols`,
+        // stores ONLY completed 4-token FP16 pooled keys (16x smaller than raw FP32 cache,
+        // O(1) per decode token!) and scores paged pooled keys directly on GPU up to 262k+ ctx.
+        let used_incremental = be.hy4_indexer_update_pools_split(
             main,
-            &packed,
+            &vg[0],
+            &vg[1],
             positions,
             ctx,
             &ln.indexer_comp_ape,
@@ -957,9 +1017,24 @@ impl Hy4ForCausalLM {
             }
             let heads = h4.indexer_heads;
             let rope = h4.rope_dim;
-            let iq = be.linear(qr, &ln.indexer_attn_q_b, p)?;
-            let iq =
-                self.apply_rope_tail(be, &iq, positions, ctx, heads, idx_dim, rope, h4.rope_theta)?;
+            let iq_owned;
+            let iq_raw = match pre_iq {
+                Some(q) => q,
+                None => {
+                    iq_owned = be.linear(qr, &ln.indexer_attn_q_b, p)?;
+                    &iq_owned
+                }
+            };
+            let iq = self.apply_rope_tail(
+                be,
+                iq_raw,
+                positions,
+                ctx,
+                heads,
+                idx_dim,
+                rope,
+                h4.rope_theta,
+            )?;
             let w = be.linear(cur, &ln.indexer_proj, p)?;
             let w = be.scale(&w, 1.0 / ((idx_dim * heads) as f32).sqrt())?;
             let max_sel = (keep_pools + 1) * kpool;
@@ -1034,6 +1109,7 @@ impl Hy4ForCausalLM {
         }
 
         // Generic / CPU fallback: keep raw [val|gate] rows in a shadow KV cache.
+        let packed = be.concat_cols(&vg[0], &vg[1])?; // [T, 2*idx_dim]
         let blocks = be.kv_num_blocks(main).ok_or_else(|| {
             EngineError::Backend(format!(
                 "no KV cache for {main}; allocate it before the first forward"

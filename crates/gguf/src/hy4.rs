@@ -89,22 +89,45 @@ pub fn read_config(file: &GgufFile) -> Result<EngineConfig> {
             .collect();
         let ngram = u("ple.ngram_size")?;
         let heads = u("ple.heads_per_ngram")?;
+        let head_dim_e = u("embedding_length_per_layer_input")?;
+        let mult = need(u64s(ak("ple.layer_multipliers")), "ple.layer_multipliers")?;
+        let offs = need(u64s(ak("ple.head_offsets")), "ple.head_offsets")?;
+        let sizes = need(u64s(ak("ple.head_vocab_sizes")), "ple.head_vocab_sizes")?;
+        let pad_id = need(
+            ak("engram.pad_token_id").and_then(GgufValue::as_u64),
+            "engram.pad_token_id",
+        )? as u32;
+        let token_map: Vec<i32> = need(i64s(ak("engram.token_map")), "engram.token_map")?
+            .into_iter()
+            .map(|v| v as i32)
+            .collect();
+        let n_cols = ngram
+            .checked_sub(1)
+            .and_then(|d| d.checked_mul(heads))
+            .unwrap_or(0);
+        if n_cols == 0
+            || head_dim_e == 0
+            || mult.len() != e_layers.len() * ngram
+            || offs.len() != e_layers.len() * n_cols
+            || sizes.len() != e_layers.len() * n_cols
+            || e_layers.iter().any(|&l| l >= layers)
+            || sizes.contains(&0)
+            || (pad_id as usize) >= token_map.len()
+        {
+            return Err(EngineError::Format(format!(
+                "{ARCH}: inconsistent Engram metadata"
+            )));
+        }
         Some(EngramConfig {
-            layers: e_layers.clone(),
+            layers: e_layers,
             ngram_size: ngram,
             heads_per_ngram: heads,
-            head_dim: u("embedding_length_per_layer_input")?,
-            layer_multipliers: need(u64s(ak("ple.layer_multipliers")), "ple.layer_multipliers")?,
-            head_offsets: need(u64s(ak("ple.head_offsets")), "ple.head_offsets")?,
-            head_vocab_sizes: need(u64s(ak("ple.head_vocab_sizes")), "ple.head_vocab_sizes")?,
-            pad_token_id: need(
-                ak("engram.pad_token_id").and_then(GgufValue::as_u64),
-                "engram.pad_token_id",
-            )? as u32,
-            token_map: need(i64s(ak("engram.token_map")), "engram.token_map")?
-                .into_iter()
-                .map(|v| v as i32)
-                .collect(),
+            head_dim: head_dim_e,
+            layer_multipliers: mult,
+            head_offsets: offs,
+            head_vocab_sizes: sizes,
+            pad_token_id: pad_id,
+            token_map,
         })
     } else {
         None
@@ -158,6 +181,26 @@ pub fn read_config(file: &GgufFile) -> Result<EngineConfig> {
             })
             .unwrap_or([0, 0, 0]),
     };
+    if !(1..=8).contains(&hy4.hc_count) {
+        return Err(EngineError::UnsupportedArchitecture(format!(
+            "{ARCH}: hyper_connection.count={} unsupported",
+            hy4.hc_count
+        )));
+    }
+    if hy4.key_length_mla < hy4.rope_dim || hy4.value_length_mla == 0 {
+        return Err(EngineError::Format(format!(
+            "{ARCH}: invalid MLA geometry (key_length_mla={}, value_length_mla={}, rope_dim={})",
+            hy4.key_length_mla, hy4.value_length_mla, hy4.rope_dim
+        )));
+    }
+    if hy4.is_indexed.iter().any(|&b| b)
+        && (!(1..=4).contains(&hy4.indexer_kpool) || hy4.indexer_top_k < hy4.indexer_kpool)
+    {
+        return Err(EngineError::Format(format!(
+            "{ARCH}: invalid indexed attention config (kpool={}, top_k={})",
+            hy4.indexer_kpool, hy4.indexer_top_k
+        )));
+    }
     let max_heads = head_counts.iter().copied().max().unwrap_or(1);
     let model = ModelConfig {
         architecture: ARCH.into(),
@@ -215,13 +258,18 @@ pub fn weight_names(
     let d = &t.dims;
     let is_expert = name.starts_with("blk.") && name.ends_with("_exps.weight");
     if is_expert {
+        if d.len() != 3 {
+            return Err(EngineError::Format(format!(
+                "{name}: expected 3D _exps tensor, got {:?}",
+                d
+            )));
+        }
         let (latent, ffn, n_e) = (d[0] as usize, d[1] as usize, d[2] as usize);
         let layer: usize = stem
             .split('.')
             .nth(1)
-            .unwrap()
-            .parse()
-            .map_err(|_| EngineError::Format(format!("{name}: cannot read the layer")))?;
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| EngineError::Format(format!("{name}: cannot read the layer")))?;
         let (proj, rows, cols) = if stem.ends_with("ffn_down_exps") {
             ("down", latent, ffn)
         } else if stem.ends_with("ffn_up_exps") {
@@ -274,6 +322,12 @@ pub fn load_tensor(
     let mut n = 0;
     let stem = t.name.trim_end_matches(".weight").trim_end_matches(".bias");
     if stem.ends_with("_exps") {
+        if w.shape.len() != 3 {
+            return Err(EngineError::Format(format!(
+                "{}: expected 3D _exps tensor, got {:?}",
+                t.name, w.shape
+            )));
+        }
         // ggml dims {inner, outer, experts}: the row-major weight is
         // [experts, outer, inner] and every expert's [outer, inner] block
         // is contiguous (gate / up: [ffn, latent]; down: [latent, ffn])
@@ -285,7 +339,11 @@ pub fn load_tensor(
         } else {
             "gate"
         };
-        let layer: usize = stem.split('.').nth(1).unwrap().parse().unwrap_or(0);
+        let layer: usize = stem
+            .split('.')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| EngineError::Format(format!("{}: cannot read the layer", t.name)))?;
         let flat = WeightData::new(vec![n_e * rows, cols], w.dtype, w.data.clone())?;
         for e in 0..n_e {
             let part = flat.rows(e * rows, (e + 1) * rows)?;
@@ -306,7 +364,17 @@ pub fn load_tensor(
     if w.shape.len() == 3 && (stem.ends_with("attn_k_b") || stem.ends_with("attn_v_b")) {
         // the row-major weight is [heads, middle, innermost]
         let (heads, mid, inner) = (w.shape[0], w.shape[1], w.shape[2]);
-        let bpb = w.dtype.bytes_per_block().unwrap() * (inner / w.dtype.block_size());
+        let bpb_unit = w.dtype.bytes_per_block().ok_or_else(|| {
+            EngineError::Format(format!("{}: unsupported dtype {}", t.name, w.dtype))
+        })?;
+        let bs = w.dtype.block_size();
+        if !inner.is_multiple_of(bs) {
+            return Err(EngineError::Format(format!(
+                "{}: inner dim {inner} not divisible by block size {bs}",
+                t.name
+            )));
+        }
+        let bpb = bpb_unit * (inner / bs);
         let block = mid * bpb;
         // the whole tensor as [heads * middle, innermost] rows (fused kernels)
         backend.load_weight(
@@ -327,8 +395,17 @@ pub fn load_tensor(
     for (name, shape) in &names {
         if name.ends_with(".pre") || name.ends_with(".post") {
             let hc = shape[0];
-            let half = hc * w.dtype.bytes_per_block().unwrap();
+            let bpb_unit = w.dtype.bytes_per_block().ok_or_else(|| {
+                EngineError::Format(format!("{}: unsupported dtype {}", t.name, w.dtype))
+            })?;
+            let half = hc * bpb_unit;
             let start = if name.ends_with(".post") { half } else { 0 };
+            if start + half > w.data.len() {
+                return Err(EngineError::Format(format!(
+                    "{}: buffer too small for pre/post split",
+                    t.name
+                )));
+            }
             let data = w.data.slice(start..start + half);
             backend.load_weight(name, WeightData::new(shape.clone(), w.dtype, data)?)?;
         } else {

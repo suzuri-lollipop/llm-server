@@ -803,6 +803,88 @@ impl ModelConfig {
     pub fn kv_bytes_per_token(&self, dtype_bytes: usize) -> usize {
         2 * self.num_layers * self.num_kv_heads() * self.head_dim() * dtype_bytes
     }
+
+    /// Official recommended sampling parameters for this model family.
+    ///
+    /// Used as the default sampling configuration for performance benchmarks so
+    /// that throughput and speculative acceptance reflect official serving
+    /// settings rather than greedy (`temperature == 0.0`).
+    pub fn recommended_sampling(&self) -> (&'static str, SamplingParams) {
+        let arch = self.architecture.to_ascii_lowercase();
+        if self.qwen4.is_some() || matches!(arch.as_str(), "qwen4exp" | "qwen4") {
+            (
+                "qwen4-official-thinking",
+                SamplingParams {
+                    temperature: 1.0,
+                    top_p: 0.95,
+                    top_k: 20,
+                    min_p: 0.0,
+                    min_k: 1,
+                    ..SamplingParams::default()
+                },
+            )
+        } else if self.hy4.is_some() || matches!(arch.as_str(), "hy4flash" | "hy_v4_flash") {
+            (
+                "hy4-flash-official",
+                SamplingParams {
+                    temperature: 0.9,
+                    top_p: 1.0,
+                    top_k: 0,
+                    min_p: 0.0,
+                    min_k: 1,
+                    ..SamplingParams::default()
+                },
+            )
+        } else if self.deepseek41.is_some() || arch == "deepseek41" {
+            (
+                "deepseek41-official",
+                SamplingParams {
+                    temperature: 1.0,
+                    top_p: 0.95,
+                    top_k: 0,
+                    min_p: 0.0,
+                    min_k: 1,
+                    ..SamplingParams::default()
+                },
+            )
+        } else if matches!(arch.as_str(), "qwen3" | "qwen3moe") {
+            (
+                "qwen3-official-thinking",
+                SamplingParams {
+                    temperature: 0.6,
+                    top_p: 0.95,
+                    top_k: 20,
+                    min_p: 0.0,
+                    min_k: 1,
+                    ..SamplingParams::default()
+                },
+            )
+        } else if matches!(arch.as_str(), "qwen2" | "qwen2moe") {
+            (
+                "qwen2.5-official",
+                SamplingParams {
+                    temperature: 0.7,
+                    top_p: 0.80,
+                    top_k: 20,
+                    min_p: 0.0,
+                    min_k: 1,
+                    ..SamplingParams::default()
+                },
+            )
+        } else {
+            (
+                "llama-official",
+                SamplingParams {
+                    temperature: 0.6,
+                    top_p: 0.90,
+                    top_k: 0,
+                    min_p: 0.0,
+                    min_k: 1,
+                    ..SamplingParams::default()
+                },
+            )
+        }
+    }
 }
 
 /// What to do with a running sequence when the KV pool runs dry.
@@ -863,6 +945,51 @@ impl SchedulerConfig {
             context_len,
             preemption_mode: PreemptionMode::Recompute,
         }
+    }
+
+    /// Validate scheduler configuration fail-closed before initializing an engine.
+    pub fn validate(&self) -> crate::Result<()> {
+        if self.preemption_mode == PreemptionMode::Swap {
+            return Err(crate::EngineError::InvalidArgument(
+                "PreemptionMode::Swap is not implemented; use PreemptionMode::Recompute".into(),
+            ));
+        }
+        if self.block_size == 0 {
+            return Err(crate::EngineError::InvalidArgument(
+                "scheduler.block_size must be >= 1".into(),
+            ));
+        }
+        if self.num_kv_blocks == 0 {
+            return Err(crate::EngineError::InvalidArgument(
+                "scheduler.num_kv_blocks must be >= 1".into(),
+            ));
+        }
+        if self.max_num_seqs == 0 {
+            return Err(crate::EngineError::InvalidArgument(
+                "scheduler.max_num_seqs must be >= 1".into(),
+            ));
+        }
+        if self.max_num_batched_tokens == 0 {
+            return Err(crate::EngineError::InvalidArgument(
+                "scheduler.max_num_batched_tokens must be >= 1".into(),
+            ));
+        }
+        if self.max_prefill_tokens == 0 {
+            return Err(crate::EngineError::InvalidArgument(
+                "scheduler.max_prefill_tokens must be >= 1".into(),
+            ));
+        }
+        if self.per_request_chunk_cap == 0 {
+            return Err(crate::EngineError::InvalidArgument(
+                "scheduler.per_request_chunk_cap must be >= 1".into(),
+            ));
+        }
+        if self.context_len == 0 {
+            return Err(crate::EngineError::InvalidArgument(
+                "scheduler.context_len must be >= 1".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -1086,6 +1213,10 @@ pub struct SamplingParams {
     pub top_p: f32,
     /// Top-k sampling; `0` disables it.
     pub top_k: usize,
+    /// Min-p probability floor relative to the top token probability (`0.0` disables it).
+    pub min_p: f32,
+    /// Minimum number of top candidates preserved by `top_k`/`min_p`/`top_p` (`1` = default).
+    pub min_k: usize,
     /// Fixed seed for sampling; `None` seeds from entropy.
     pub seed: Option<u64>,
     /// Generation stops when any of these strings appears in the output text
@@ -1102,6 +1233,8 @@ impl Default for SamplingParams {
             temperature: 0.0,
             top_p: 1.0,
             top_k: 0,
+            min_p: 0.0,
+            min_k: 1,
             seed: None,
             stop: Vec::new(),
             ignore_eos: false,

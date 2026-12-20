@@ -7,6 +7,11 @@
 use engine_core::QuantType;
 use verify::synthetic_deepseek41::{write_deepseek41, DeepSeek41Shape};
 
+static ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(feature = "cuda")]
+static CUDA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn oracle_dir() -> String {
     format!("{}/../../refs/llama.cpp", env!("CARGO_MANIFEST_DIR"))
 }
@@ -115,6 +120,8 @@ fn deepseek41_matches_llama_cpp() {
 
 #[test]
 fn deepseek41_scheduler_and_cuda_parity() {
+    #[cfg(feature = "cuda")]
+    let _cuda_guard = CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let sh = DeepSeek41Shape::default();
     for (tag, quant) in [("f32", QuantType::F32), ("mxfp4", QuantType::Mxfp4)] {
         let dir = std::env::temp_dir().join(format!("dsv41sc-{}-{tag}", std::process::id()));
@@ -182,6 +189,7 @@ fn deepseek41_scheduler_and_cuda_parity() {
 #[cfg(feature = "cuda")]
 #[test]
 fn deepseek41_three_tier_offload_and_prof_parity() {
+    let _cuda_guard = CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let sh = DeepSeek41Shape::default();
     let dir = std::env::temp_dir().join(format!("dsv41t3-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -364,6 +372,8 @@ fn write_basalt_v2(path: &std::path::Path, sections: &[(&str, Vec<u8>)]) {
 /// (both full-VRAM and 3-tier VRAM/RAM/SSD offload!).
 #[test]
 fn deepseek41_basalt_v8_stq_pair1_and_mxfp8_engram_end_to_end() {
+    #[cfg(feature = "cuda")]
+    let _cuda_guard = CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let sh = DeepSeek41Shape {
         layers: 2,
         n: 128,
@@ -642,6 +652,8 @@ fn deepseek41_basalt_v8_stq_pair1_and_mxfp8_engram_end_to_end() {
 ///    bit-identical staged vs unstaged parity, and CUDA CPU-STQ-miss vs GPU-STQ-miss parity.
 #[test]
 fn deepseek41_logit_rows_radix_ratio2_and_basalt_v8_staging_parity() {
+    #[cfg(feature = "cuda")]
+    let _cuda_guard = CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use engine_core::{SamplingParams, SequenceRequest};
     use engines::HighThroughputEngine;
 
@@ -778,7 +790,9 @@ fn deepseek41_logit_rows_radix_ratio2_and_basalt_v8_staging_parity() {
             max_tokens: 4,
             temperature: 0.7,
             top_p: 0.9,
+            min_p: 0.0,
             top_k: 8,
+            min_k: 1,
             seed: Some(42),
             stop: Vec::new(),
             ignore_eos: true,
@@ -1110,6 +1124,8 @@ fn deepseek41_logit_rows_radix_ratio2_and_basalt_v8_staging_parity() {
 /// and `HighThroughputEngine` `RadixCache` + SWA snapshot restoration.
 #[test]
 fn deepseek41_fp4_kv_and_swa_ring_parity() {
+    #[cfg(feature = "cuda")]
+    let _cuda_guard = CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "cuda")]
     use engine_core::{ComputeBackend, KvDtype, SamplingParams, SequenceRequest};
     #[cfg(feature = "cuda")]
@@ -1658,6 +1674,8 @@ fn build_synthetic_dspark_gguf(sh: &DeepSeek41Shape, seed: u64) -> Vec<u8> {
 
 #[test]
 fn deepseek41_dspark_and_suffix_speculative_parity() {
+    #[cfg(feature = "cuda")]
+    let _cuda_guard = CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     use engine_core::{ComputeBackend, SamplingParams, SequenceRequest};
     use engines::HighThroughputEngine;
 
@@ -1995,6 +2013,453 @@ fn deepseek41_dspark_and_suffix_speculative_parity() {
             eng_gpu_dsp.scheduler().metrics.cache_hit_tokens,
             eng_gpu_dsp.spec_metrics().drafted,
             eng_gpu_dsp.spec_metrics().accepted
+        );
+
+        // Stochastic 1-sync GPU-chained DSpark (`temp=1.0, top_p=0.95, top_k=0`) parity vs CPU!
+        let stoch_sp = [SamplingParams {
+            temperature: 1.0,
+            top_p: 0.95,
+            top_k: 0,
+            min_p: 0.0,
+            min_k: 1,
+            seed: Some(12345),
+            ..SamplingParams::greedy(5)
+        }];
+        let stoch_seeds = [101u64, 202, 303, 404, 505];
+        let dummy_h_cpu = cpu_prop_be
+            .host_tensor(1, sh.n, vec![0.0f32; sh.n])
+            .unwrap();
+        let prop_s_cpu = model_pc
+            .draft_block_stochastic(
+                cpu_prop_be.as_ref(),
+                &[42],
+                &[prompt_1[prompt_1.len() - 1]],
+                &[prompt_1.len() as u32],
+                &dummy_h_cpu,
+                &[prompt_1.len() as i32],
+                &[],
+                0,
+                16,
+                &[],
+                &[],
+                5,
+                0.0,
+                None,
+                Some(&stoch_sp),
+                Some(&stoch_seeds),
+            )
+            .unwrap();
+        let prop_s_gpu = model_pg
+            .draft_block_stochastic(
+                cuda_prop_be.as_ref(),
+                &[42],
+                &[prompt_1[prompt_1.len() - 1]],
+                &[prompt_1.len() as u32],
+                &dummy_h_gpu,
+                &[prompt_1.len() as i32],
+                &[],
+                0,
+                16,
+                &[],
+                &[],
+                5,
+                0.0,
+                None,
+                Some(&stoch_sp),
+                Some(&stoch_seeds),
+            )
+            .unwrap();
+        assert_eq!(prop_s_gpu.tokens[0].len(), prop_s_cpu.tokens[0].len());
+        assert_eq!(
+            prop_s_gpu.distributions[0].len(),
+            prop_s_cpu.distributions[0].len()
+        );
+        for s in 0..prop_s_cpu.tokens[0].len() {
+            let dc = &prop_s_cpu.distributions[0][s];
+            let dg = &prop_s_gpu.distributions[0][s];
+            assert!(!dg.ids.is_empty() && dg.ids.len() <= engine_core::MAX_DRAFT_SUPP);
+            assert!(dg.ids.windows(2).all(|w| w[0] < w[1]));
+            let sum_q: f32 = dg.probs.iter().sum();
+            assert!((sum_q - 1.0).abs() < 1e-4, "sum_q={sum_q}");
+            assert_eq!(
+                dg.ids.len(),
+                dc.ids.len(),
+                "stochastic step {s} support len mismatch: gpu={} cpu={}",
+                dg.ids.len(),
+                dc.ids.len()
+            );
+            let max_p_diff = dg
+                .probs
+                .iter()
+                .zip(&dc.probs)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_p_diff < 2e-3,
+                "stochastic step {s} max_p_diff={max_p_diff:.3e}"
+            );
+        }
+        eprintln!(
+            "CUDA DSpark stochastic 1-sync parity PASS: cpu_toks={:?} gpu_toks={:?}",
+            prop_s_cpu.tokens[0], prop_s_gpu.tokens[0]
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deepseek41_subchunk_attention_2300_parity() {
+    #[cfg(feature = "cuda")]
+    let _cuda_guard = CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use engine_core::ComputeBackend;
+    use engine_core::ForwardContext;
+    models::install_global();
+    let dir = std::env::temp_dir().join(format!("dsv41-subchunk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("subchunk.gguf");
+
+    let sh = DeepSeek41Shape {
+        layers: 2,
+        n: 64,
+        hc: 4,
+        sinkhorn_iters: 20,
+        heads: 2,
+        head_dim: 32,
+        rope: 8,
+        q_lora: 32,
+        o_groups: 1,
+        o_lora: 32,
+        window: 16,
+        idx_heads: 2,
+        idx_dim: 32,
+        top_k: 8,
+        cand_block_size: 4,
+        cand_top_k_blocks: 4,
+        experts: 2,
+        used: 1,
+        expert_ffn: 32,
+        vocab: 64,
+        engram_layers: vec![],
+        compress_ratios: vec![2, 1],
+        kv_source_layers: vec![0, 1],
+        idx_source_layers: vec![0, 1],
+        cand_source_layer: None,
+    };
+    write_deepseek41(&gguf_path, &sh, QuantType::F32, 31415).unwrap();
+    let total_t = 2300usize;
+    let tokens: Vec<u32> = (0..total_t)
+        .map(|i| ((i * 7 + 3) % sh.vocab) as u32)
+        .collect();
+    let slots: Vec<i32> = (0..total_t as i32).collect();
+    let positions: Vec<u32> = (0..total_t as u32).collect();
+    let tables: Vec<i32> = (0..160).collect();
+
+    let run_once = |be: std::sync::Arc<dyn ComputeBackend>, split: Option<usize>| -> Vec<f32> {
+        let loader = gguf::GgufLoader::new(&gguf_path);
+        let info = loader.inspect().unwrap();
+        let mut cfg = info.config.clone();
+        cfg.scheduler.context_len = 4096;
+        cfg.scheduler.num_kv_blocks = 160;
+        cfg.scheduler.block_size = 16;
+        let model = engine_core::registry::build_global(&cfg, "").unwrap();
+        loader.load(&info, be.as_ref()).unwrap();
+        for l in 0..sh.layers {
+            be.allocate_kv_cache(&format!("blk.{l}.attn"), 160, 16, 1, sh.head_dim)
+                .unwrap();
+        }
+        let seq_ids = [1u64];
+        let last_logits = if let Some(s) = split {
+            let c0 = ForwardContext {
+                profile: engine_core::KernelDispatchProfile::HighThroughputBatched,
+                cu_seqlens_q: &[0, s as i32],
+                slot_mapping: &slots[..s],
+                seq_lens: &[s as i32],
+                block_tables: &tables,
+                max_blocks_per_seq: 160,
+                max_seq_len: s,
+                block_size: 16,
+                backend: be.as_ref(),
+                seq_ids: &seq_ids,
+                history: &[],
+                logit_rows: Some(&[]),
+                vision_embeds: &[],
+                mrope_positions: None,
+                seq_mrope: None,
+                mrope_sections: [0; 3],
+            };
+            let _ = model.forward(&tokens[..s], &positions[..s], &c0).unwrap();
+            let c1 = ForwardContext {
+                profile: engine_core::KernelDispatchProfile::HighThroughputBatched,
+                cu_seqlens_q: &[0, (total_t - s) as i32],
+                slot_mapping: &slots[s..],
+                seq_lens: &[total_t as i32],
+                block_tables: &tables,
+                max_blocks_per_seq: 160,
+                max_seq_len: total_t,
+                block_size: 16,
+                backend: be.as_ref(),
+                seq_ids: &seq_ids,
+                history: &[],
+                logit_rows: None,
+                vision_embeds: &[],
+                mrope_positions: None,
+                seq_mrope: None,
+                mrope_sections: [0; 3],
+            };
+            model.forward(&tokens[s..], &positions[s..], &c1).unwrap()
+        } else {
+            let c = ForwardContext {
+                profile: engine_core::KernelDispatchProfile::HighThroughputBatched,
+                cu_seqlens_q: &[0, total_t as i32],
+                slot_mapping: &slots,
+                seq_lens: &[total_t as i32],
+                block_tables: &tables,
+                max_blocks_per_seq: 160,
+                max_seq_len: total_t,
+                block_size: 16,
+                backend: be.as_ref(),
+                seq_ids: &seq_ids,
+                history: &[],
+                logit_rows: None,
+                vision_embeds: &[],
+                mrope_positions: None,
+                seq_mrope: None,
+                mrope_sections: [0; 3],
+            };
+            model.forward(&tokens, &positions, &c).unwrap()
+        };
+        be.get_floats(&last_logits).unwrap()
+    };
+
+    let cpu_single = run_once(verify::cpu_backend(), None);
+    let cpu_split = run_once(verify::cpu_backend(), Some(1000));
+    let cpu_diff = cpu_single
+        .iter()
+        .zip(&cpu_split)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    eprintln!("subchunk T=2300 CPU single vs 1000+1300: max={cpu_diff:.3e}");
+    assert_eq!(
+        cpu_diff, 0.0,
+        "CPU sub-chunk attention T=2300 must be bit-identical"
+    );
+
+    #[cfg(feature = "cuda")]
+    if let (Ok(c1), Ok(c2)) = (
+        backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+            packed: true,
+            ..Default::default()
+        }),
+        backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+            packed: true,
+            ..Default::default()
+        }),
+    ) {
+        let gpu_single = run_once(std::sync::Arc::new(c1), None);
+        let gpu_split = run_once(std::sync::Arc::new(c2), Some(1000));
+        let gpu_vs_cpu = gpu_single
+            .iter()
+            .zip(&cpu_single)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let gpu_diff = gpu_single
+            .iter()
+            .zip(&gpu_split)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "subchunk T=2300 CUDA single vs 1000+1300: max={gpu_diff:.3e} | gpu vs cpu: max={gpu_vs_cpu:.3e}"
+        );
+        assert!(gpu_diff < 1e-4, "CUDA sub-chunk diff={gpu_diff:.3e}");
+        assert!(gpu_vs_cpu < 1e-3, "CUDA vs CPU diff={gpu_vs_cpu:.3e}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deepseek41_causal_swa_cone_parity() {
+    let _env_guard = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "cuda")]
+    let _cuda_guard = CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    struct EnvGuard {
+        key: &'static str,
+        prev: Option<std::ffi::OsString>,
+    }
+    impl EnvGuard {
+        fn set(key: &'static str, val: &str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::set_var(key, val);
+            Self { key, prev }
+        }
+        fn remove(key: &'static str) -> Self {
+            let prev = std::env::var_os(key);
+            std::env::remove_var(key);
+            Self { key, prev }
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            if let Some(ref v) = self.prev {
+                std::env::set_var(self.key, v);
+            } else {
+                std::env::remove_var(self.key);
+            }
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("dsv41-cone-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let gguf_path = dir.join("cone.gguf");
+
+    // `yl = 3`, `window = 4`, `block_size = 16`, `T = 48`:
+    // `tail_anchor = 48 - (4 + 16) = 28`, `cone_span = (6 - 3) * 3 = 9`, `cut = 19 > 0`.
+    let sh = DeepSeek41Shape {
+        layers: 6,
+        n: 64,
+        hc: 4,
+        sinkhorn_iters: 20,
+        heads: 2,
+        head_dim: 32,
+        rope: 8,
+        q_lora: 32,
+        o_groups: 1,
+        o_lora: 32,
+        window: 4,
+        idx_heads: 2,
+        idx_dim: 32,
+        top_k: 4,
+        cand_block_size: 2,
+        cand_top_k_blocks: 4,
+        experts: 4,
+        used: 2,
+        expert_ffn: 32,
+        vocab: 64,
+        engram_layers: vec![1],
+        compress_ratios: vec![0, 2, 2, 1, 1, 1],
+        kv_source_layers: vec![1, 3],
+        idx_source_layers: vec![1, 3, 5],
+        cand_source_layer: Some(3),
+    };
+    write_deepseek41(&gguf_path, &sh, QuantType::F32, 20261).unwrap();
+
+    let prompt: Vec<u32> = (0..48).map(|i| ((i * 5 + 3) % sh.vocab) as u32).collect();
+    let steps = 4;
+
+    // 1. CPU reference: full forward vs causal SWA cone (`LK_FORCE_PROMPT_SKIP=1`)
+    let cpu_loaded = verify::load_model(&gguf_path, verify::cpu_backend()).unwrap();
+    let cpu_full = {
+        let _g1 = EnvGuard::set("LK_NO_PROMPT_SKIP", "1");
+        let _g2 = EnvGuard::remove("LK_FORCE_PROMPT_SKIP");
+        verify::low_latency_logits(&cpu_loaded, &prompt, steps, |c| {
+            c.scheduler.block_size = 16;
+            c.scheduler.num_kv_blocks = 64;
+            c.scheduler.context_len = 1024;
+        })
+        .unwrap()
+    };
+    let cpu_cone = {
+        let _g1 = EnvGuard::remove("LK_NO_PROMPT_SKIP");
+        let _g2 = EnvGuard::set("LK_FORCE_PROMPT_SKIP", "1");
+        verify::low_latency_logits(&cpu_loaded, &prompt, steps, |c| {
+            c.scheduler.block_size = 16;
+            c.scheduler.num_kv_blocks = 64;
+            c.scheduler.context_len = 1024;
+        })
+        .unwrap()
+    };
+    let dc = verify::compare_logits(&cpu_full, &cpu_cone);
+    eprintln!(
+        "causal_swa_cone CPU T=48 (cut=19, +4 decode): max={:.3e} mean={:.3e} mm={}",
+        dc.max_abs, dc.mean_abs, dc.argmax_mismatches
+    );
+    assert!(dc.passes(1e-6), "CPU causal SWA cone mismatch: {:?}", dc);
+
+    // 2. CUDA HighThroughputEngine (`has_swa_ring() == true`, default cone enabled)
+    #[cfg(feature = "cuda")]
+    {
+        use engine_core::{ComputeBackend, SamplingParams, SequenceRequest};
+        use engines::HighThroughputEngine;
+
+        let run_cuda_ht = |disable_skip: bool| -> Vec<Vec<f32>> {
+            let _g1 = if disable_skip {
+                EnvGuard::set("LK_NO_PROMPT_SKIP", "1")
+            } else {
+                EnvGuard::remove("LK_NO_PROMPT_SKIP")
+            };
+            let _g2 = EnvGuard::remove("LK_FORCE_PROMPT_SKIP");
+            let cuda_be = backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
+                packed: true,
+                ..Default::default()
+            })
+            .unwrap();
+            let loaded = verify::load_model(&gguf_path, std::sync::Arc::new(cuda_be)).unwrap();
+            let mut cfg = loaded.info.config.clone();
+            cfg.scheduler.block_size = 16;
+            cfg.scheduler.num_kv_blocks = 64;
+            cfg.scheduler.context_len = 1024;
+            cfg.scheduler.max_prefill_tokens = 128;
+            cfg.scheduler.per_request_chunk_cap = 128;
+            cfg.scheduler.max_num_batched_tokens = 128;
+            let mut engine = HighThroughputEngine::new(
+                cfg,
+                std::sync::Arc::clone(&loaded.model),
+                std::sync::Arc::clone(&loaded.backend),
+            )
+            .unwrap();
+            assert!(
+                engine.has_swa_ring(),
+                "expected SWA ring active on CUDA HighThroughputEngine"
+            );
+            let req = SequenceRequest::new(1, prompt.clone())
+                .with_sampling(SamplingParams::greedy(steps));
+            engine.enqueue(req).unwrap();
+            let mut got = Vec::new();
+            for _ in 0..64 {
+                if got.len() >= steps {
+                    break;
+                }
+                let Some(ticket) = engine.submit_step().unwrap() else {
+                    break;
+                };
+                let rows = engine.last_logits_rows.clone();
+                let outs = engine.collect_step(ticket).unwrap();
+                let logits = engine.last_logits.clone().unwrap();
+                for (r, &id) in rows.iter().enumerate() {
+                    if id == 1
+                        && outs.iter().any(|o| {
+                            matches!(
+                                o,
+                                scheduler::StepOutput::Token { request_id, .. }
+                                    | scheduler::StepOutput::Finished { request_id, .. }
+                                if *request_id == 1
+                            )
+                        })
+                    {
+                        got.push(verify::logits_row(&loaded.backend, &logits, r).unwrap());
+                    }
+                }
+            }
+            assert_eq!(got.len(), steps);
+            let _ = std::mem::size_of::<&dyn ComputeBackend>();
+            got
+        };
+
+        let gpu_full = run_cuda_ht(true);
+        let gpu_cone = run_cuda_ht(false);
+        let dg = verify::compare_logits(&gpu_full, &gpu_cone);
+        let dgc = verify::compare_logits(&cpu_full, &gpu_cone);
+        eprintln!(
+            "causal_swa_cone CUDA T=48 (cut=19, +4 decode): cone-vs-full max={:.3e} mm={} | cone-vs-cpu max={:.3e} mm={}",
+            dg.max_abs, dg.argmax_mismatches, dgc.max_abs, dgc.argmax_mismatches
+        );
+        assert!(dg.passes(1e-4), "CUDA causal SWA cone mismatch: {:?}", dg);
+        assert!(
+            dgc.passes(1e-3),
+            "CUDA causal SWA cone vs CPU mismatch: {:?}",
+            dgc
         );
     }
 

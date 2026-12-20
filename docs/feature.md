@@ -1,6 +1,6 @@
 # 未実装・未最適化機能カタログ (`feature.md`)
 
-このドキュメントは、現在の実装（ベースライン: `HEAD f6af57c` および作業ツリーの未コミット変更 `IR-05`）をコードレベルで精査したうえで、**まだ実装・最適化していない項目**を **デコード (Decode)**・**プレフィル (Prefill)**・**その他関連サブシステム** に分けて整理した一覧である。
+このドキュメントは、初期ベースライン (`HEAD f6af57c`) 以降にコミット・統合された実装（`IR-05`、Wave 1〜6、DeepSeek-V4.1 `.basalt` 3 階層オフロード + `fp4` 圧縮 KV、`IMPROVEMENTS.md` Waves 1〜6）を §0 に整理したうえで、**まだ実装・最適化していない項目**を **デコード (Decode)**・**プレフィル (Prefill)**・**その他関連サブシステム** に分けて整理した一覧である。
 
 > [!NOTE]
 > 実装済み項目を二重開発・誤認識しないよう、§0 に現時点の実装済みベースラインを明記し、§1〜§3 ではその先に残っている未着手・改善余地のみを記載している。関連設計・性能記録は [README.md](../README.md)、[docs/plan.md](plan.md)、[docs/perf.md](perf.md)、[docs/hy4-flash.md](hy4-flash.md)、[docs/p2p.md](p2p.md) を参照。
@@ -20,7 +20,7 @@
 | **投機的デコード・ヘッド** | `Q8Screen2` 2-bit スクリーニング `lm_head`、DFly2 2 ステップ GPU ヘッド (`dfly_head_two_steps_*`)＋opt-in 区分 CUDA Graph (`LK_DFLY_GRAPH=1`)、3-gram `SuffixDrafter`、Qwen4 `blk.40` In-File MTP＋DeltaNet/Conv リカレント状態ロールバック |
 | **サービング・HTTP** | ステップ `N-1` detokenize / SSE 送信とステップ `N` GPU forward のオーバーラップ (`crates/server/src/engine_thread.rs:398-409`)、HTTP クライアント切断検知時の自動 `engine.abort` (`engine_thread.rs:331-339`)、OpenAI (`/v1/chat/completions`, `/v1/completions`)・Anthropic (`/v1/messages`)・`/metrics` |
 
-### 0.2 作業ツリー WIP（`IR-05`: 未コミット実装済み）
+### 0.2 統合済み機能（`IR-05` / DeepSeek-V4.1 / Qwen4 `.basalt` / `IMPROVEMENTS.md` Waves 1〜6）
 
 | 機能 | 実装概要・主要箇所 |
 | :--- | :--- |
@@ -90,6 +90,19 @@
 | **D-4a / P-6c / P-7** | **ネイティブ FP8 (`E4M3`) KV キャッシュ (`--kv fp8` / `LK_KV_DTYPE=fp8`)** | `KvDtype::Fp8`、CPU 参照 `f32_to_e4m3_sat`/`e4m3_to_f32`、CUDA `KvStorage::MlaFp8` (640 B/row) & `StdFp8` (16B 整列 E4M3)、`lk_kv_write_single_fp8_mla` / `lk_mla_attention_fp8` (TC FlashMLA `<2>`・2 段 `cp.async.cg` デコード/mq2・DFly2 `kc_mode=3`)、`lk_kv_write_fp8` / `lk_attention_hd_fp8` (GQA 共有 Split-K)・`k_flash_attn_prefill_tc<3>` (`cp.async.cg` prefill) | `MlaFp8` (`seq=32k, H=32`): decode `0.455→0.372 ms/L` (**1.22x vs Int8** / vs `F16` `0.391 ms/L`)、prefill `T=2048` `185.621→178.976 ms/L` (**-3.6%**); `StdFp8` (`seq=32k, 16:2 hd=256`): decode **`0.308 ms/L`** (`F16` `0.370 ms/L` 比 **1.20x**, `StdInt8` 同等＋グループスケール不要) |
 | **P-2 (ハイブリッド)** | **Direct-NVFP4-TC × `cuBLAS-FP16` 自動クロスオーバー + `k_dfly_mla_attention_mh16` 修正** | `LK_MOE_CUBLAS_MIN_ME` (既定 `96`, `0` で Direct-only) による重量エキスパート (`exp_len >= 96`) の自動 `cuBLAS-FP16` 切替 (`k_gather_fp16_rows` で FP16 直接入力対応・GPU0/GPU1 両対応＋遅延 `cublas` 確保)、および `k_dfly_mla_attention_mh16` の `width=1` 負スクラッチタグスキップ不具合 (`s_slots[j] < 0` → `== (-0x7fffffff - 1)`) を修正 | `NVFP4 resident MoE prefill` (`T=2048, 3072×1536`): uniform `m_e=256` `17.960→10.641 ms/L` (**1.69x**, `-40.8%`)、skewed `m_e=16..512` `17.788→10.274 ms/L` (**1.73x**, `-42.2%`) |
 
+### 0.9 Wave 7 追加実装済み（Hy4-flash & DeepSeek-V4.1 全最適化 Wave 1〜6 完了）
+
+> RTX PRO 4000 Blackwell (`sm_120a`) ×2 + Dual Xeon 環境で全 CI (`scripts/ci.sh`・`verify sched --tolerance 0` 0.000e0・`verify cross` 全 5 合成モデル `mm=0`・`deepseek41_oracle` 6/6・`hy4_oracle` 1/1・`speculative` 8/8・`backend-cuda` 85/85) および `wave7_hy4_and_dsv41_ab_speed` 実測で検証済み。
+
+| ID | 領域 | 実装概要・主要シンボル | 実測効果 (`wave7_hy4_and_dsv41_ab_speed` / 数値パリティ) |
+| :--- | :--- | :--- | :--- |
+| **D-1 / P-2 / P-3** | **Blackwell ネイティブ FP4 TC (`OMMA.SF`)・`BM=16`・ゼロ同期任意 `m` GPU MoE** | `mma.sync.aligned.m16n8k64...kind::mxf4nvf4.block_scale` (`LK_NO_NATIVE_FP4_TC`, `LK_NVFP4_W4A4`, `LK_NVFP4_OMMA_PASSES`)、`BM=16` タイル切替 (`m_e <= 16`)、`lk_gpu_local_moe_nvfp4_tc` (任意 `m` ゼロ同期デバイス完結 MoE) | `16×1536×3072` W4A4 `0.021–0.022 ms` (**1.03x–1.07x vs cuBLAS-FP16**・ゼロ展開スクラッチ); `native_fp4_omma_sf` / `gpu_local_moe_nvfp4_tc` 全通過 |
+| **P-6a / P-6b** | **Unabsorbed MLA FlashAttention-TC + FlashMLA `cp.async`** | `k_mla_unabsorbed_prefill_tc` (`D_qk=192, D_v=128`, `LK_NO_UNABSORBED_MLA=1` で切替可) + `k_mla_attention_tc_mh16` `cp.async.cg` 先行 DMA 化 | `unabsorbed_mla_matches_cpu` (`F16`/`Int8`/`Fp8`) 全通過 |
+| **P-5 / P-1b / P-1c / P-1e / D-2 / D-3b / D-5 / S-1 / S-4** | **Hy4 パイプライン・グラフ・スケジューリング・I/O 刷新** | L1 タイル化 AVX2 `NVFP4 down` (`P-5`)、4-way ホスト MoE マイクロバッチ (`P-1c`, `LK_NO_MOE_MICROBATCH`)、GPU0 遅延共有エキスパート (`P-1b`)、GPU PCIe NUMA ステージング (`P-1e`, `LK_GPU_NUMA_NODE`)、Trunk/DFly2 CUDA Graph 拡張 (`D-2`, `LK_DFLY_GRAPH_MAX_ENTRIES`)、シーケンス別適応 `k_b` EMA (`D-3b`)、非同期 placeholder 先読みオーバーラップ (`S-1`, `LK_NO_ASYNC_OVERLAP`)、バックグラウンド pin (`D-5a`, `--bg-pin-experts`)、`miss_ema` 昇格 (`D-5b`)、`--ple-io direct` (`S-4`, `LK_PLE_IO`) | `lookahead_overlap_matches_sync_step_bit_identical` (`0.000e0`)、`verify sched --tolerance 0` (`0.000e0`)、`ple_io_direct_matches_mmap`、`nvfp4_down_rows_q8_tiled_matches_scalar` 全通過 |
+| **DS-1 / DS-6** | **DeepSeek-V4.1 16-Head 共有 KV Split-K + TC FlashAttention + TC Sparse Indexer** | `k_dsv41_attention_mqa_splitkv` (512T 16-head 共有 KV 動的 Split-K)、`k_dsv41_attention_tc` (`mma.sync.m16n8k16`, 37.7 KiB SMEM 再利用)、`k_dsv41_indexer_scores_tc<128,4>/<256,1>` | MQA Prefill (`T=128, seq=4096`): `F16` `30.241→2.275 ms/L` (**13.29x**), `Fp4` `33.238→3.842 ms/L` (**8.65x**); TC Indexer (`T=64, vis=2048`): `F16` `0.919→0.177 ms/L` (**5.19x**), `Fp4` `0.876→0.190 ms/L` (**4.61x**) |
+| **DS-2 / DS-3 / DS-4 / DS-5** | **DeepSeek-V4.1 MoE・STQ・Engram・mHC/射影融合** | `dsv41_held_cache`＋mapped doorbell＋`--route-tail-skip R`＋`lk_dsv41_hc_post_dual` (`DS-2`)；STQ ゼロコピー pin DMA (`is_host==2`)＋`k_stq_{hadamard_pre,pair1_gemv}_dual`＋永続 `StqCpuScratch`＋並列 AVX2 `MXFP4` CPU ミス (`DS-3`)；ゼロ割当 Engram 履歴＋生 `MXFP8`/`IQ4_NL` H2D GPU 展開 (`0e0`)＋単一パス `lk_dsv41_engram_apply` (`DS-4`)；`lk_dsv41_hc_collapse_rmsnorm`＋ゼロ転置 `lk_dsv41_attn_output_a_strided`＋`MXFP4` `linears` 融合 (`DS-5`) | `dsv41_engram_apply` `0.117→0.013 ms` (**8.83x**); 生 `MXFP8`/`IQ4_NL` 展開 `0e0`; `deepseek41_oracle` 6/6 (`mm=0`, `sched 0.000e0`) |
+| **DS-7 / HY-1 / HY-2 / HY-3** | **DSpark・`Q5_K`/`Q6_K`/`IQ*` GEMV・Hy4/DFly2 追加融合** | `acc[8]` `Q5_K`/`Q6_K`/`IQ*` GEMV、協調ワープ FP16 逆量子化、AVX2 `lk_gemv_{q5_k,q6_k}`、GPU 2-bit `Q8Screen2` (`Q6_K`/`MXFP4`)＋`DeepSeek41ForCausalLM::forward_export_greedy`、`cached_token_embedding`、4-head 共有 KV `k_dspark_block_attention_4h`、1-sync `dspark_chain_head`＋`propose_dspark_stochastic` (`DS-7`)；Hy4 4-way/2-way `linears`＋`hy4_indexer_update_pools_split` (`HY-1`)、単一パス `lk_hy4_engram_kv_apply` (`HY-2`)、`dfly_head_n_steps` (`HY-3`, `LK_DFLY_HEAD_STEPS`) | `Q8Screen2` (`V=128k, K=2048`): `MXFP4` **8.58x (`m=1`) / 16.96x (`m=4`)**、`Q6_K` **3.39x (`m=1`) / 4.83x (`m=4`)**；`hy4_engram_kv_apply` `0.084→0.017 ms` (**4.96x**); `wave5_dspark_quant_and_hy4_fusions_match_cpu` 全通過 |
+
 ---
 
 ## 1. 未実装・未最適化項目：デコード (Decode)
@@ -157,10 +170,10 @@
 
 ### D-4. KV キャッシュ量子化・Attention デコードカーネルの未実装領域
 
-#### D-4a. ネイティブ FP8 (`E4M3`, `--kv fp8`) および 4-bit `NVFP4` KV キャッシュ
+#### D-4a. 4-bit 圧縮 KV (`--kv fp4`) および汎用 4-bit (`NVFP4` / `Q4_0`) KV キャッシュ
 * **現状の実装箇所と制約**:
-  * **Wave 6 実装済み (`--kv fp8` / `LK_KV_DTYPE=fp8`)**: `KvDtype::Fp8` (`crates/engine-core/src/config.rs`)、CPU OCP E4M3fn 参照 (`backend-cpu/src/lib.rs`, `hy4.rs`)、CUDA `KvStorage::MlaFp8` (640 B/row = 512d E4M3 + 64d FP16 RoPE) および `KvStorage::StdFp8` (16B 整列 E4M3) を実装し、MLA (`0.372 ms/L` at `32k`, vs `MlaInt8` `1.22x`)・標準 GQA (`0.308 ms/L` at `32k`, vs `F16` `1.20x`)・DFly2 (`kc_mode=3`) の全経路で動作済み。
-  * **未実装の残り**: 262k 以上でさらにメモリを半減する 4-bit グループ量子化 KV（`NVFP4` / `Q4_0` KV）オプションのみ。
+  * **実装済み**: `--kv fp8` / `LK_KV_DTYPE=fp8` (`MlaFp8` / `StdFp8`) に加え、DeepSeek-V4.1 向けのネイティブ `--kv fp4` (MXFP8 ウィンドウ + NVFP4 圧縮 KV + MXFP4 インデクサ) が `crates/engine-core/src/config.rs` 等に実装済み。
+  * **未実装の残り**: 汎用 GQA / Hy4 モデルの超長文 (262k+) 向け 4-bit グループ量子化 KV（`NVFP4` / `Q4_0` KV）オプション。
 * **未実装・改善内容**:
   * さらなる VRAM 節約が必要な構成向けの 4-bit グループ量子化 KV（`NVFP4` / `Q4_0` KV）オプション。
 * **期待効果 / 対象環境**: 超長文 (262k+) 構成での KV メモリ半減・同時並列バッチ数上限拡大。
@@ -353,10 +366,10 @@
   * `verify sched` 相当の bit-exact 再現テストの整備。
 * **期待効果 / 対象環境**: Qwen4-35B-A3B のマルチターン対話・長システムプロンプト環境で TTFT を劇的に削減。
 
-### S-4. 3 階層オフロード (VRAM / Host RAM / NVMe SSD `io_uring`・`O_DIRECT`)
+### S-4. 階層オフロード拡張 (`io_uring` / `O_DIRECT`、GGUF MoE・Engram 展開)
 * **現状の実装箇所と制約**:
-  * Hy4-flash (`148.5 GiB` `.basalt`) は現状、`--stage-engram`／ページキャッシュ (59 GiB)＋ホストエキスパート (135 GiB) を載せられる大容量システム RAM (256 GiB+)、または 96 GB 単一 GPU が前提になっている。
-  * Engram 参照や低頻度エキスパートを NVMe SSD から直接引く際のページキャッシュ汚染抑制 (`--ple-io direct` / `O_DIRECT` 非同期読込) や、128 GB 未満の RAM 環境向けの 3 階層ティアリングが未実装。
+  * **DeepSeek-V4.1 / `.basalt` 実装済み**: `crates/server/src/tier_setup.rs` と `crates/backend-cuda/src/host_cache.rs` に、GPU VRAM + 排他 RAM ステージング + 3 階層 SSD バッキングコールドエキスパートキャッシュ (`--ram-reserve-mib`) が実装済み。
+  * **残課題**: Hy4-flash (`59 GiB` Engram を含む) で 128 GB 未満 RAM 構成向けにページキャッシュ汚染を抑える `--ple-io direct` (`io_uring` / `pread` `O_DIRECT` 非同期読込) と、全 `.basalt` / GGUF 大容量 MoE への完全一般化は未着手。
 * **未実装・改善内容**:
   * `io_uring` / `pread` (`O_DIRECT`) を用いた Engram (`E4M3`) およびコールド MoE エキスパートの NVMe SSD ストリーミング。
   * Tier-1 (VRAM) / Tier-2 (Host RAM) / Tier-3 (NVMe SSD) の 3 階層配置スケジューラ。

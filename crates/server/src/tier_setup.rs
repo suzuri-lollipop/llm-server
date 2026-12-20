@@ -14,6 +14,9 @@ pub(crate) struct TierSetupOpts<'a> {
     pub(crate) host_experts: bool,
     pub(crate) no_stage_experts: bool,
     pub(crate) stage_engram: bool,
+    pub(crate) ple_direct: bool,
+    pub(crate) pin_experts: bool,
+    pub(crate) bg_pin_experts: bool,
     pub(crate) expert_slots: Option<usize>,
     pub(crate) vram_reserve_mib: usize,
     pub(crate) ram_reserve_mib: usize,
@@ -63,7 +66,7 @@ fn init_basalt_expert_tiers(
     }
 
     let min_reserve_mib = if config.model.deepseek41.is_some() {
-        2400usize
+        4224usize
     } else if config.model.hy4.is_some() && config.scheduler.max_prefill_tokens >= 2048 {
         2048usize
     } else {
@@ -90,51 +93,81 @@ fn init_basalt_expert_tiers(
     }
 
     let total_routed_experts = pack.total_routed_experts();
-    let slots = cuda.init_expert_tier(slot_bytes, opts.expert_slots, reserve_bytes)?;
-    tracing::info!(
-        slots,
-        gib = (slots * slot_bytes) as f64 / 1073741824.0,
-        "expert tier on the GPU"
-    );
+    let min_blob = pack.min_expert_blob_bytes();
+    let use_packed_vram = min_blob > 0 && min_blob < slot_bytes && opts.expert_slots.is_none();
 
     let mut ordered_candidates: Vec<(usize, usize)> = Vec::new();
     let mut warmed = 0usize;
-    if slots > 0 {
+    let slots = if use_packed_vram {
         if let Some(prof) = opts.expert_profile {
             let parsed = engine_core::profile::parse_expert_profile(Path::new(prof), first_moe)?;
             ordered_candidates = parsed.ranked;
-            warmed = cuda.warm_expert_tier_pairs(&ordered_candidates, &|l, e| {
-                let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
-                Ok((b.as_ptr(), b.len()))
-            })?;
-            tracing::info!(warmed, "expert tier warmed from the routing profile");
-        } else if !opts.experts_staged {
-            // Tight RAM without a .prof: claim VRAM homes first (interleaved across layers)
-            // so exclusive RAM staging never duplicates VRAM-resident experts.
+        } else {
             ordered_candidates = interleaved_expert_order(first_moe, num_layers, num_experts);
-            warmed = cuda.warm_expert_tier_pairs(&ordered_candidates, &|l, e| {
+        }
+        append_missing_experts(&mut ordered_candidates, first_moe, num_layers, num_experts);
+        let n = cuda.init_and_warm_expert_tier_packed(
+            slot_bytes,
+            reserve_bytes,
+            &ordered_candidates,
+            &|l, e| {
                 let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
                 Ok((b.as_ptr(), b.len()))
-            })?;
-            tracing::info!(warmed, "expert tier pre-warmed for exclusive RAM placement");
+            },
+        )?;
+        warmed = n;
+        tracing::info!(
+            slots = n,
+            min_blob,
+            max_blob = slot_bytes,
+            "expert tier tightly packed (256B aligned) and warmed on GPU0/GPU1"
+        );
+        n
+    } else {
+        let slots = cuda.init_expert_tier(slot_bytes, opts.expert_slots, reserve_bytes)?;
+        tracing::info!(
+            slots,
+            gib = (slots * slot_bytes) as f64 / 1073741824.0,
+            "expert tier on the GPU"
+        );
+        if slots > 0 {
+            if let Some(prof) = opts.expert_profile {
+                let parsed =
+                    engine_core::profile::parse_expert_profile(Path::new(prof), first_moe)?;
+                ordered_candidates = parsed.ranked;
+                warmed = cuda.warm_expert_tier_pairs(&ordered_candidates, &|l, e| {
+                    let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
+                    Ok((b.as_ptr(), b.len()))
+                })?;
+                tracing::info!(warmed, "expert tier warmed from the routing profile");
+            } else if !opts.experts_staged {
+                ordered_candidates = interleaved_expert_order(first_moe, num_layers, num_experts);
+                warmed = cuda.warm_expert_tier_pairs(&ordered_candidates, &|l, e| {
+                    let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
+                    Ok((b.as_ptr(), b.len()))
+                })?;
+                tracing::info!(warmed, "expert tier pre-warmed for exclusive RAM placement");
+            }
+            if total_routed_experts > 0
+                && slots >= total_routed_experts
+                && warmed < total_routed_experts
+            {
+                let pairs = pack.routed_expert_pairs();
+                let extra = cuda.warm_expert_tier_pairs(&pairs, &|l, e| {
+                    let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
+                    Ok((b.as_ptr(), b.len()))
+                })?;
+                warmed += extra;
+                tracing::info!(
+                    warmed,
+                    extra,
+                    "expert tier auto-warmed to 100% GPU residency"
+                );
+            }
         }
-        if total_routed_experts > 0
-            && slots >= total_routed_experts
-            && warmed < total_routed_experts
-        {
-            let pairs = pack.routed_expert_pairs();
-            let extra = cuda.warm_expert_tier_pairs(&pairs, &|l, e| {
-                let b = cuda.weight_blob(&format!("blk.{l}.experts.{e}.blob"))?;
-                Ok((b.as_ptr(), b.len()))
-            })?;
-            warmed += extra;
-            tracing::info!(
-                warmed,
-                extra,
-                "expert tier auto-warmed to 100% GPU residency"
-            );
-        }
-    }
+        slots
+    };
+    let _ = slots;
 
     if total_routed_experts > 0 && warmed >= total_routed_experts {
         models::dfly2::set_gpu_resident_cost_hint(true);
@@ -183,6 +216,9 @@ fn init_basalt_ram_cache(
     // Drop any stale file page cache (experts + prior-run engram) before
     // allocating the exclusive Tier-2 anonymous arena across NUMA sockets.
     pack.advise_experts_dontneed();
+    if opts.ple_direct {
+        pack.advise_engram_dontneed();
+    }
     if !opts.stage_engram {
         pack.advise_engram_dontneed();
     }
@@ -196,9 +232,15 @@ fn init_basalt_ram_cache(
     let vram_homes = cuda.resident_experts();
     let total_experts = num_layers.saturating_sub(first_moe) * num_experts;
     let non_vram = total_experts.saturating_sub(vram_homes.len());
-    let engram_bytes = pack.section_len("engram");
+    let engram_bytes = pack.engram_or_ple_bytes();
     let engram_reserve = if engram_bytes > 0 && !opts.stage_engram {
-        ((engram_bytes / 6) as usize).clamp(8 << 30, 24 << 30)
+        if opts.ple_direct {
+            (512usize << 20).min(engram_bytes as usize)
+        } else {
+            ((engram_bytes / 6) as usize)
+                .clamp(8 << 30, 24 << 30)
+                .min(engram_bytes as usize)
+        }
     } else {
         0
     };
@@ -239,7 +281,19 @@ fn init_basalt_ram_cache(
         }
     }
 
-    let all_experts_fit_tight = all_tight_bytes <= ram_budget;
+    let auto_pin = opts.ple_direct
+        && std::env::var_os("LK_NO_AUTO_PIN").is_none()
+        && all_tight_bytes > 0
+        && all_tight_bytes.saturating_add(20 << 30) <= ram_budget;
+    let want_pin_layout = opts.pin_experts || opts.bg_pin_experts || auto_pin;
+    let pin_headroom = if opts.pin_experts || opts.bg_pin_experts {
+        48 << 30
+    } else if auto_pin {
+        20 << 30
+    } else {
+        16 << 30
+    };
+    let all_experts_fit_tight = all_tight_bytes.saturating_add(pin_headroom) <= ram_budget;
     let empty_skip = HashSet::new();
     let (dyn_slots, tight_budget, skip_set) = if all_experts_fit_tight {
         (0usize, ram_budget, &empty_skip)
@@ -257,9 +311,66 @@ fn init_basalt_ram_cache(
         cache.register(l, e, src);
     }
     let t_ram = std::time::Instant::now();
-    let (warmed_ram, arena_bytes) =
-        cache.warm_exclusive_tight(&ordered_candidates, skip_set, tight_budget)?;
+    tracing::info!(
+        candidates = ordered_candidates.len(),
+        skip_vram = skip_set.len(),
+        tight_budget_gib = tight_budget as f64 / 1073741824.0,
+        "starting StaticWarmArena sequential pread warm"
+    );
+    let (warmed_ram, arena_bytes) = cache.warm_exclusive_tight_opts(
+        &ordered_candidates,
+        skip_set,
+        tight_budget,
+        want_pin_layout,
+    )?;
+    let warm_secs = t_ram.elapsed().as_secs_f64();
+    tracing::info!(
+        ram_warmed = warmed_ram,
+        ram_gib = arena_bytes as f64 / 1073741824.0,
+        secs = warm_secs,
+        gb_s = (arena_bytes as f64 / 1e9) / warm_secs.max(1e-6),
+        "StaticWarmArena sequential pread warm completed"
+    );
     pack.advise_experts_dontneed();
+    if opts.ple_direct {
+        pack.advise_engram_dontneed();
+    }
+    if arena_bytes >= (1 << 30) && want_pin_layout && std::env::var_os("LK_NO_PIN_ARENA").is_none()
+    {
+        if let Some((ptr, len, chunk_used)) = cache.static_arena_pin_plan() {
+            if opts.bg_pin_experts && !opts.pin_experts {
+                if let Err(e) =
+                    cuda.register_host_memory_async_with_plan(ptr, len, Some(chunk_used))
+                {
+                    tracing::warn!(error = %e, "background pinning of StaticWarmArena skipped");
+                } else {
+                    tracing::info!(
+                        gib = len as f64 / 1073741824.0,
+                        "background progressive cudaHostRegister started for StaticWarmArena"
+                    );
+                }
+            } else {
+                let planned_bytes: usize = chunk_used.iter().sum();
+                let t_pin = std::time::Instant::now();
+                match cuda.register_host_memory_sync(ptr, len, Some(&chunk_used)) {
+                    Ok(()) => {
+                        let pinned_bytes = cuda.pinned_host_bytes();
+                        tracing::info!(
+                            pinned_gib = pinned_bytes as f64 / 1073741824.0,
+                            planned_gib = planned_bytes as f64 / 1073741824.0,
+                            virtual_gib = len as f64 / 1073741824.0,
+                            secs = t_pin.elapsed().as_secs_f64(),
+                            auto_pin,
+                            "synchronous cudaHostRegisterPortable completed for StaticWarmArena"
+                        );
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "synchronous pinning of StaticWarmArena failed");
+                    }
+                }
+            }
+        }
+    }
     cuda.init_host_expert_cache(cache);
     let ssd_cold = if all_experts_fit_tight {
         total_experts.saturating_sub(warmed_ram)

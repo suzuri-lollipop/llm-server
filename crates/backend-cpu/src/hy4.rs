@@ -383,7 +383,7 @@ pub(crate) fn moe_blob(
                     }
                 };
                 let mut d = vec![0f32; n * hidden];
-                if be.options.use_c_kernels && kernels_c::cpu_supported() {
+                if be.options.use_c_kernels && kernels_c::c_kernels_enabled() {
                     unsafe {
                         kernels_c::stq_pair1_expert_avx2(
                             blob_bytes, gu_r, up_r, d_r, &xe, n, hidden, ff, limit, &mut d,

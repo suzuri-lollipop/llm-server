@@ -609,13 +609,13 @@ impl GgufValue {
     pub fn as_u64(&self) -> Option<u64> {
         Some(match self {
             GgufValue::U8(v) => *v as u64,
-            GgufValue::I8(v) => *v as u64,
+            GgufValue::I8(v) => u64::try_from(*v).ok()?,
             GgufValue::U16(v) => *v as u64,
-            GgufValue::I16(v) => *v as u64,
+            GgufValue::I16(v) => u64::try_from(*v).ok()?,
             GgufValue::U32(v) => *v as u64,
-            GgufValue::I32(v) => *v as u64,
+            GgufValue::I32(v) => u64::try_from(*v).ok()?,
             GgufValue::U64(v) => *v,
-            GgufValue::I64(v) => *v as u64,
+            GgufValue::I64(v) => u64::try_from(*v).ok()?,
             GgufValue::Bool(v) => *v as u64,
             _ => return None,
         })
@@ -725,6 +725,11 @@ impl<'a> Reader<'a> {
     }
 
     fn value(&mut self, vt: GgufValueType) -> Result<GgufValue, EngineError> {
+        self.value_depth(vt, 0)
+    }
+
+    fn value_depth(&mut self, vt: GgufValueType, depth: usize) -> Result<GgufValue, EngineError> {
+        const MAX_ARRAY_DEPTH: usize = 4;
         Ok(match vt {
             GgufValueType::U8 => GgufValue::U8(self.take(1)?[0]),
             GgufValueType::I8 => GgufValue::I8(self.take(1)?[0] as i8),
@@ -742,6 +747,11 @@ impl<'a> Reader<'a> {
             GgufValueType::Bool => GgufValue::Bool(self.take(1)?[0] != 0),
             GgufValueType::String => GgufValue::String(self.string()?),
             GgufValueType::Array => {
+                if depth >= MAX_ARRAY_DEPTH {
+                    return Err(EngineError::Format(
+                        "nested GGUF array exceeds maximum depth".into(),
+                    ));
+                }
                 let et = GgufValueType::from_u32(self.u32()?)
                     .ok_or_else(|| EngineError::Format("bad array element type".into()))?;
                 let n_u64 = self.u64()?;
@@ -749,10 +759,11 @@ impl<'a> Reader<'a> {
                 if n_u64 > rem {
                     return Err(EngineError::Format("array length exceeds file".into()));
                 }
-                let n = n_u64 as usize;
+                let n = usize::try_from(n_u64)
+                    .map_err(|_| EngineError::Format("array length overflow".into()))?;
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
-                    v.push(self.value(et)?);
+                    v.push(self.value_depth(et, depth + 1)?);
                 }
                 GgufValue::Array(v)
             }

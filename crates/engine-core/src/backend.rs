@@ -599,6 +599,57 @@ pub trait ComputeBackend: Send + Sync {
         self.host_tensor(t, heads * head_dim, data)
     }
 
+    /// Owned variant of `rope_tail_yarn` allowing backends to rotate the trailing
+    /// `rot_dim` channels in-place when `x` is uniquely owned and `rot_dim` is even.
+    #[allow(clippy::too_many_arguments)]
+    fn rope_tail_yarn_owned(
+        &self,
+        x: TensorHandle,
+        positions: &[u32],
+        heads: usize,
+        head_dim: usize,
+        rot_dim: usize,
+        freq_base: f32,
+        freq_scale: f32,
+        ext_factor: f32,
+        beta_fast: f32,
+        beta_slow: f32,
+        n_ctx_orig: usize,
+        inverse: bool,
+    ) -> Result<TensorHandle> {
+        self.rope_tail_yarn(
+            &x, positions, heads, head_dim, rot_dim, freq_base, freq_scale, ext_factor, beta_fast,
+            beta_slow, n_ctx_orig, inverse,
+        )
+    }
+
+    /// Allocate a `[rows, cols]` 2D tensor whose contents will be overwritten via
+    /// `copy_into_rows` (avoids keeping chunk Vecs + `concat_rows` duplicate live).
+    fn alloc_2d_uninit(&self, rows: usize, cols: usize) -> Result<TensorHandle> {
+        self.host_tensor(rows, cols, vec![0.0f32; rows * cols])
+    }
+
+    /// Copy `src` `[src_rows, cols]` into rows `dst_row_offset..dst_row_offset + src_rows`
+    /// of `dst` `[dst_rows, cols]`, updating `dst` in-place when uniquely owned.
+    fn copy_into_rows(
+        &self,
+        dst: TensorHandle,
+        dst_row_offset: usize,
+        src: &TensorHandle,
+    ) -> Result<TensorHandle> {
+        let (dst_rows, cols) = dst.try_dims2("copy_into_rows dst")?;
+        let (src_rows, src_cols) = src.try_dims2("copy_into_rows src")?;
+        if cols != src_cols || dst_row_offset + src_rows > dst_rows {
+            return Err(crate::EngineError::TensorShape(format!(
+                "copy_into_rows: src [{src_rows}, {src_cols}] at {dst_row_offset} into dst [{dst_rows}, {cols}]"
+            )));
+        }
+        let mut v = self.get_floats(&dst)?;
+        let sv = self.get_floats(src)?;
+        v[dst_row_offset * cols..(dst_row_offset + src_rows) * cols].copy_from_slice(&sv);
+        self.host_tensor(dst_rows, cols, v)
+    }
+
     /// DeepSeek-V4.1 mHC Sinkhorn-Knopp mixer: from `mixes` `[T, (2 + hc) * hc]`,
     /// `scale` `[3]` (`scale_prefix`), and `base` `[(2 + hc) * hc]` (`base_prefix`),
     /// produces `(pre [T, hc], post [T, hc], comb [T, hc * hc])`.
@@ -729,6 +780,48 @@ pub trait ComputeBackend: Send + Sync {
         self.host_tensor(t, hc * d, out)
     }
 
+    /// DeepSeek-V4.1 mHC post-mix expansion fused with `(x1 + x2)` (`DS-2`):
+    /// avoids an intermediate `add(moe, shared)` kernel launch and `[T, D]` buffer.
+    fn dsv41_hc_post_add(
+        &self,
+        x1: &TensorHandle,
+        x2: &TensorHandle,
+        residual: &TensorHandle,
+        post: &TensorHandle,
+        comb: &TensorHandle,
+        hc: usize,
+    ) -> Result<TensorHandle> {
+        let sum = self.add(x1, x2)?;
+        self.dsv41_hc_post(&sum, residual, post, comb, hc)
+    }
+
+    /// Consuming variant of [`Self::dsv41_hc_post`] that allows backends to
+    /// update `residual` in place when it is uniquely owned.
+    fn dsv41_hc_post_owned(
+        &self,
+        x: &TensorHandle,
+        residual: TensorHandle,
+        post: &TensorHandle,
+        comb: &TensorHandle,
+        hc: usize,
+    ) -> Result<TensorHandle> {
+        self.dsv41_hc_post(x, &residual, post, comb, hc)
+    }
+
+    /// Consuming variant of [`Self::dsv41_hc_post_add`] that allows backends to
+    /// update `residual` in place when it is uniquely owned.
+    fn dsv41_hc_post_add_owned(
+        &self,
+        x1: &TensorHandle,
+        x2: &TensorHandle,
+        residual: TensorHandle,
+        post: &TensorHandle,
+        comb: &TensorHandle,
+        hc: usize,
+    ) -> Result<TensorHandle> {
+        self.dsv41_hc_post_add(x1, x2, &residual, post, comb, hc)
+    }
+
     /// DeepSeek-V4.1 mHC pre-mix collapse:
     /// `out[t, j] = sum_{s=0..hc-1} pre[t, s] * x[t, s * d + j]`.
     fn dsv41_hc_collapse(
@@ -739,6 +832,128 @@ pub trait ComputeBackend: Send + Sync {
     ) -> Result<TensorHandle> {
         let weighted = self.mul_group_scale(x, pre, hc)?;
         self.scale(&self.group_mean(&weighted, hc)?, hc as f32)
+    }
+
+    /// DeepSeek-V4.1 fused mHC pre-mix collapse + RMSNorm (`DS-5`):
+    /// computes `rmsnorm(dsv41_hc_collapse(x, pre, hc), norm_prefix, eps)` in one pass.
+    fn dsv41_hc_collapse_rmsnorm(
+        &self,
+        x: &TensorHandle,
+        pre: &TensorHandle,
+        norm_prefix: &str,
+        hc: usize,
+        eps: f32,
+    ) -> Result<TensorHandle> {
+        let c = self.dsv41_hc_collapse(x, pre, hc)?;
+        self.rmsnorm(&c, norm_prefix, eps)
+    }
+
+    /// DeepSeek-V4.1 fused Engram apply (`DS-4`):
+    /// replaces `split_cols(kv)` + `rmsnorm_groups(x, gate)` + `rmsnorm_plain(k)` +
+    /// `ple_gate` + `add_grouped_scale(x, v, g)` with a single pass.
+    fn dsv41_engram_apply(
+        &self,
+        x: &TensorHandle,
+        kv: &TensorHandle,
+        gate_prefix: &str,
+        hc: usize,
+        eps: f32,
+    ) -> Result<TensorHandle> {
+        let (t, xd) = x.try_dims2("dsv41_engram_apply x")?;
+        let d = xd / hc;
+        let (key, value) = self.split_cols(kv, hc * d)?;
+        let xn_gated = self.rmsnorm_groups(x, gate_prefix, hc, eps)?;
+        let key_flat = self.reshape(&key, t * hc, d)?;
+        let key_norm = self.reshape(&self.rmsnorm_plain(&key_flat, eps)?, t, hc * d)?;
+        let gate = self.ple_gate(&xn_gated, &key_norm, hc)?;
+        self.add_grouped_scale(x, &value, &gate, hc)
+    }
+
+    /// Apply fused DeepSeek-V4.1 Engram modulation to rows `row_offset..row_offset+cnt` of `x`.
+    /// Takes `x` by value so unique buffers can update in-place without doubling `[T, H*D]`.
+    fn dsv41_engram_apply_slice(
+        &self,
+        x: TensorHandle,
+        row_offset: usize,
+        kv: &TensorHandle,
+        gate_prefix: &str,
+        hc: usize,
+        eps: f32,
+    ) -> Result<TensorHandle> {
+        let (t, _) = x.try_dims2("dsv41_engram_apply_slice x")?;
+        let (cnt, _) = kv.try_dims2("dsv41_engram_apply_slice kv")?;
+        if row_offset == 0 && cnt == t {
+            return self.dsv41_engram_apply(&x, kv, gate_prefix, hc, eps);
+        }
+        let mut parts = Vec::with_capacity(3);
+        if row_offset > 0 {
+            parts.push(self.slice_rows(&x, 0, row_offset)?);
+        }
+        let x_sub = self.slice_rows(&x, row_offset, cnt)?;
+        parts.push(self.dsv41_engram_apply(&x_sub, kv, gate_prefix, hc, eps)?);
+        if row_offset + cnt < t {
+            parts.push(self.slice_rows(&x, row_offset + cnt, t - (row_offset + cnt))?);
+        }
+        let refs: Vec<&TensorHandle> = parts.iter().collect();
+        self.stack_rows(&refs)
+    }
+
+    /// Cached single-token embedding lookup (e.g. DSpark `mask_token_id` in `token_embd`)
+    /// backed by a non-pooled persistent device buffer on CUDA so repeated draft rounds
+    /// avoid host gather + H2D re-upload without colliding with `reset_pool()`.
+    fn cached_token_embedding(&self, token_id: u32, weight_name: &str) -> Result<TensorHandle> {
+        self.embedding(&[token_id], weight_name)
+    }
+
+    /// 1-sync GPU-chained DSpark Markov + confidence + argmax head over `i_beg..w` (`DS-7`).
+    /// Returns `Ok(Some((tokens_per_seq, confs_per_seq)))` when executed on device, or `Ok(None)`
+    /// to fall back to the step-by-step host-orchestrated loop.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    fn dspark_chain_head(
+        &self,
+        _h_pre: &TensorHandle,
+        _base_logits: &TensorHandle,
+        _seeds: &[u32],
+        _bsz: usize,
+        _w: usize,
+        _i_beg: usize,
+        _conf_threshold: f32,
+        _has_markov: bool,
+        _has_conf: bool,
+        _profile: KernelDispatchProfile,
+    ) -> Result<Option<(Vec<Vec<u32>>, Vec<Vec<f32>>)>> {
+        Ok(None)
+    }
+
+    /// 1-sync GPU-chained stochastic DSpark Markov + confidence + sparse-Q sampling head
+    /// over `i_beg..w`, matching `sample_dspark_sparse_q` (`top_k -> temp -> top_p -> multinomial`).
+    /// Returns `Ok(Some((tokens, confs, dists)))` on success or `Ok(None)` for host fallback.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    fn dspark_chain_head_stochastic(
+        &self,
+        _h_pre: &TensorHandle,
+        _base_logits: &TensorHandle,
+        _seeds: &[u32],
+        _bsz: usize,
+        _w: usize,
+        _i_beg: usize,
+        _conf_threshold: f32,
+        _has_markov: bool,
+        _has_conf: bool,
+        _sampling: &[SamplingParams],
+        _step_seeds: &[u64],
+        _max_k: usize,
+        _profile: KernelDispatchProfile,
+    ) -> Result<
+        Option<(
+            Vec<Vec<u32>>,
+            Vec<Vec<f32>>,
+            Vec<Vec<crate::model::DraftSparseDist>>,
+        )>,
+    > {
+        Ok(None)
     }
 
     /// DeepSeek-V4.1 `ratio == 2` compressed-KV pooling on odd token positions:
@@ -897,6 +1112,22 @@ pub trait ComputeBackend: Send + Sync {
             }
         }
         Ok((ids, weights))
+    }
+
+    /// Variant of [`Self::dsv41_route_topk`] allowing GPU backends to piggyback the
+    /// MoE input activation D2H onto the same route doorbell synchronization.
+    #[allow(clippy::too_many_arguments)]
+    fn dsv41_route_topk_with_x(
+        &self,
+        logits: &TensorHandle,
+        _x_for_moe: Option<&TensorHandle>,
+        bias_prefix: Option<&str>,
+        layer: usize,
+        k: usize,
+        normalize: bool,
+        scale: f32,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.dsv41_route_topk(logits, bias_prefix, layer, k, normalize, scale)
     }
 
     /// DeepSeek-V4.1 2-level sparse compressed-KV indexer.
@@ -1343,6 +1574,37 @@ pub trait ComputeBackend: Send + Sync {
         profile: KernelDispatchProfile,
     ) -> Result<TensorHandle>;
 
+    /// Evaluate sparse MoE experts together with an optional shared expert so
+    /// multi-GPU backends can offload the shared expert onto the peer GPU while
+    /// overlapping with local and CPU routed experts.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_blob_with_shared(
+        &self,
+        x: &TensorHandle,
+        experts_prefix: &str,
+        topk_ids: &[u32],
+        topk_weights: &[f32],
+        clamp_routed: f32,
+        shared_gate: &str,
+        shared_up: &str,
+        shared_down: &str,
+        clamp_shared: f32,
+        profile: KernelDispatchProfile,
+    ) -> Result<(TensorHandle, Option<TensorHandle>)> {
+        let moe = self.moe_blob(
+            x,
+            experts_prefix,
+            topk_ids,
+            topk_weights,
+            clamp_routed,
+            profile,
+        )?;
+        let gu = self.linears(x, &[shared_gate, shared_up], profile)?;
+        let act = self.silu_mul_clamped(&gu[0], &gu[1], clamp_shared)?;
+        let sh = self.linear(&act, shared_down, profile)?;
+        Ok((moe, Some(sh)))
+    }
+
     /// Paged rows of a cache layer: write `rows` (`[n, head_dim]`) to the
     /// slots (one row per slot). The cache has one "head" of `head_dim`.
     fn kv_write_rows(&self, layer_prefix: &str, rows: &TensorHandle, slots: &[i32]) -> Result<()>;
@@ -1491,6 +1753,25 @@ pub trait ComputeBackend: Send + Sync {
         _hc_scale_prefix: &str,
         _valid: Option<&TensorHandle>,
         _hc: usize,
+    ) -> Result<Option<TensorHandle>> {
+        Ok(None)
+    }
+
+    /// Single-pass fused Hy4-flash post-`engram_kv`-GEMM kernel (`HY-2`):
+    /// fuses `add_bias(kv_b) + split_cols(key|value) + rmsnorm_groups(x, engram_gate) +
+    /// norm_streams(key) + ple_gate + rmsnorm(value, pre_gamma) + hy4_engram_apply`.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_engram_kv_apply(
+        &self,
+        _x: &TensorHandle,
+        _kv: &TensorHandle,
+        _kv_b_prefix: &str,
+        _engram_gate_prefix: &str,
+        _pre_gamma_prefix: &str,
+        _hc_scale_prefix: &str,
+        _valid: Option<&TensorHandle>,
+        _hc: usize,
+        _eps: f32,
     ) -> Result<Option<TensorHandle>> {
         Ok(None)
     }
@@ -2094,6 +2375,27 @@ pub trait ComputeBackend: Send + Sync {
         Ok(None)
     }
 
+    /// Generalized `n_steps` (`2..=5`) GPU-chained greedy DFly2 draft head (`HY-3`):
+    /// executes `n_steps` back-to-back on device with device-side Q8_0 embedding lookup
+    /// and a single stream synchronization at the end.
+    /// Returns `(probs_per_step[step][b], ids_per_step[step][b])` or `Ok(None)`.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    fn dfly_head_n_steps(
+        &self,
+        _state: &TensorHandle,
+        _seed_emb: &TensorHandle,
+        _bsz: usize,
+        _width: usize,
+        _n_steps: usize,
+        _eps: f32,
+        _embd_prefix: &str,
+        _head_prefix: &str,
+        _profile: KernelDispatchProfile,
+    ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<u32>>)>> {
+        Ok(None)
+    }
+
     /// Probabilistic counterpart of [`Self::dfly_head_two_steps`]: executes
     /// steps 0 and 1 back-to-back on device using stochastic screened draft
     /// sampling (`d_0 ~ Q_0`, GPU Q8_0 embed lookup for `d_0`, `d_1 ~ Q_1`)
@@ -2287,6 +2589,40 @@ pub trait ComputeBackend: Send + Sync {
         _eps: f32,
     ) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Split `(v, g)` counterpart of [`Self::hy4_indexer_update_pools`] (`HY-1`),
+    /// avoiding `concat_cols(v, g)` on all indexed layers when supported.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_indexer_update_pools_split(
+        &self,
+        layer_prefix: &str,
+        v: &TensorHandle,
+        g: &TensorHandle,
+        positions: &[u32],
+        ctx: &ForwardContext,
+        ape_prefix: &str,
+        norm_prefix: &str,
+        kpool: usize,
+        idx_dim: usize,
+        rope_dim: usize,
+        rope_theta: f32,
+        eps: f32,
+    ) -> Result<bool> {
+        let packed = self.concat_cols(v, g)?;
+        self.hy4_indexer_update_pools(
+            layer_prefix,
+            &packed,
+            positions,
+            ctx,
+            ape_prefix,
+            norm_prefix,
+            kpool,
+            idx_dim,
+            rope_dim,
+            rope_theta,
+            eps,
+        )
     }
 
     /// Score all visible cached pooled keys of `layer_prefix` (paged via
@@ -2528,6 +2864,18 @@ pub trait ComputeBackend: Send + Sync {
     /// stay in RAM). Backends without zero-copy access ignore it.
     fn register_host_memory(&self, _ptr: *const u8, _len: usize) -> Result<()> {
         Ok(())
+    }
+
+    /// Progressively page-lock a host range in 64 MiB chunks on a background
+    /// thread so server startup does not block (`--bg-pin-experts`).
+    fn register_host_memory_async(&self, ptr: *const u8, len: usize) -> Result<()> {
+        self.register_host_memory(ptr, len)
+    }
+
+    /// True when the backend can capture a trunk CUDA graph for a forward pass
+    /// with `n_tokens` tokens across `batch_size` concurrent sequences.
+    fn can_capture_trunk_graph(&self, _n_tokens: usize, _batch_size: usize) -> bool {
+        false
     }
 
     /// Block until all queued work finished.

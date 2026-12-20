@@ -79,6 +79,20 @@ impl ComputeBackend for Traced {
     fn linear(&self, x: &TensorHandle, p: &str, pr: KernelDispatchProfile) -> Result<TensorHandle> {
         tr!(self, "linear", x, p => self.inner.linear(x, p, pr))
     }
+    fn linears(
+        &self,
+        input: &TensorHandle,
+        prefixes: &[&str],
+        profile: KernelDispatchProfile,
+    ) -> Result<Vec<TensorHandle>> {
+        let outs = self.inner.linears(input, prefixes, profile)?;
+        let mut calls = self.rec.calls.lock().unwrap();
+        for (i, (p, out)) in prefixes.iter().zip(&outs).enumerate() {
+            let v = self.inner.get_floats(out)?;
+            calls.push((format!("linears.{i}.{p}"), v));
+        }
+        Ok(outs)
+    }
     fn lm_head(&self, x: &TensorHandle, pr: KernelDispatchProfile) -> Result<TensorHandle> {
         tr!(self, "lm_head", x => self.inner.lm_head(x, pr))
     }
@@ -110,6 +124,12 @@ impl ComputeBackend for Traced {
     }
     fn gather_rows(&self, x: &TensorHandle, rows: &[u32]) -> Result<TensorHandle> {
         tr!(self, "gather_rows", x, rows => self.inner.gather_rows(x, rows))
+    }
+    fn slice_rows(&self, input: &TensorHandle, start: usize, count: usize) -> Result<TensorHandle> {
+        tr!(self, "slice_rows", input, start, count => self.inner.slice_rows(input, start, count))
+    }
+    fn concat_rows(&self, parts: &[&TensorHandle]) -> Result<TensorHandle> {
+        tr!(self, "concat_rows", parts => self.inner.concat_rows(parts))
     }
     fn silu(&self, x: &TensorHandle) -> Result<TensorHandle> {
         tr!(self, "silu", x => self.inner.silu(x))
@@ -158,6 +178,29 @@ impl ComputeBackend for Traced {
         tr!(self, "silu_mul_clamped", g, u => self.inner.silu_mul_clamped(g, u, limit))
     }
     #[allow(clippy::too_many_arguments)]
+    fn mla_block(
+        &self,
+        q: &TensorHandle,
+        k: &TensorHandle,
+        layer_prefix: &str,
+        wk_b_prefix: &str,
+        wv_b_prefix: &str,
+        ctx: &ForwardContext,
+        kv_lora: usize,
+        key_mla: usize,
+        nope: usize,
+        value_mla: usize,
+        scale_dim: usize,
+        sinks_prefix: &str,
+        window: usize,
+        selected: Option<&[Vec<i32>]>,
+    ) -> Result<TensorHandle> {
+        tr!(self, "mla_block", q, k, layer_prefix => self.inner.mla_block(
+            q, k, layer_prefix, wk_b_prefix, wv_b_prefix, ctx, kv_lora, key_mla, nope,
+            value_mla, scale_dim, sinks_prefix, window, selected,
+        ))
+    }
+    #[allow(clippy::too_many_arguments)]
     fn mla_attention(
         &self,
         q: &TensorHandle,
@@ -182,6 +225,33 @@ impl ComputeBackend for Traced {
         profile: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
         tr!(self, "moe_blob", input, prefix => self.inner.moe_blob(input, prefix, topk_ids, topk_weights, limit, profile))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn moe_blob_with_shared(
+        &self,
+        x: &TensorHandle,
+        experts_prefix: &str,
+        topk_ids: &[u32],
+        topk_weights: &[f32],
+        clamp_routed: f32,
+        shared_gate: &str,
+        shared_up: &str,
+        shared_down: &str,
+        clamp_shared: f32,
+        profile: KernelDispatchProfile,
+    ) -> Result<(TensorHandle, Option<TensorHandle>)> {
+        self.inner.moe_blob_with_shared(
+            x,
+            experts_prefix,
+            topk_ids,
+            topk_weights,
+            clamp_routed,
+            shared_gate,
+            shared_up,
+            shared_down,
+            clamp_shared,
+            profile,
+        )
     }
     fn kv_write_rows(&self, layer_prefix: &str, rows: &TensorHandle, slots: &[i32]) -> Result<()> {
         self.inner.kv_write_rows(layer_prefix, rows, slots)
@@ -210,6 +280,28 @@ impl ComputeBackend for Traced {
         groups: usize,
     ) -> Result<TensorHandle> {
         tr!(self, "hc_combine", res, block, inject => self.inner.hc_combine(res, block, inject, groups))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix(
+        &self,
+        res: &TensorHandle,
+        norm: &str,
+        down_inject: &str,
+        up: &str,
+        groups: usize,
+        eps: f32,
+    ) -> Result<Option<(TensorHandle, TensorHandle)>> {
+        match self.inner.hc_mix(res, norm, down_inject, up, groups, eps)? {
+            Some((mixed, inject)) => {
+                let vm = self.inner.get_floats(&mixed)?;
+                let vi = self.inner.get_floats(&inject)?;
+                let mut calls = self.rec.calls.lock().unwrap();
+                calls.push(("hc_mix.mixed".into(), vm));
+                calls.push(("hc_mix.inject".into(), vi));
+                Ok(Some((mixed, inject)))
+            }
+            None => Ok(None),
+        }
     }
     fn gdn_log_decay_weights(
         &self,
@@ -299,8 +391,56 @@ impl ComputeBackend for Traced {
             Err(e) => Err(e),
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn moe_with_shared(
+        &self,
+        input: &TensorHandle,
+        router_logits: &TensorHandle,
+        prefix: &str,
+        k: usize,
+        normalize: bool,
+        shared_prefix: &str,
+        shared_gate_prefix: &str,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        tr!(self, "moe_with_shared", input, prefix => self.inner.moe_with_shared(
+            input, router_logits, prefix, k, normalize, shared_prefix, shared_gate_prefix, profile,
+        ))
+    }
     fn argmax(&self, l: &TensorHandle) -> Result<Vec<u32>> {
         self.inner.argmax(l)
+    }
+    fn argmax_linear(
+        &self,
+        input: &TensorHandle,
+        prefix: &str,
+        profile: KernelDispatchProfile,
+    ) -> Result<Vec<u32>> {
+        let out = self.inner.argmax_linear(input, prefix, profile)?;
+        self.rec.calls.lock().unwrap().push((
+            "argmax_linear".into(),
+            out.iter().map(|&id| id as f32).collect(),
+        ));
+        Ok(out)
+    }
+    fn argmax_linear_device(
+        &self,
+        input: &TensorHandle,
+        prefix: &str,
+        profile: KernelDispatchProfile,
+    ) -> Result<Option<TensorHandle>> {
+        let Some(keys) = self.inner.argmax_linear_device(input, prefix, profile)? else {
+            return Ok(None);
+        };
+        let ids = self.inner.read_argmax_keys(&keys)?;
+        self.rec.calls.lock().unwrap().push((
+            "argmax_linear_device".into(),
+            ids.iter().map(|&id| id as f32).collect(),
+        ));
+        Ok(Some(keys))
+    }
+    fn read_argmax_keys(&self, keys: &TensorHandle) -> Result<Vec<u32>> {
+        self.inner.read_argmax_keys(keys)
     }
     fn sample_next_tokens(
         &self,
@@ -501,6 +641,29 @@ impl ComputeBackend for Traced {
         tr!(self, "dsv41_hc_post", x, residual, post, comb, hc =>
             self.inner.dsv41_hc_post(x, residual, post, comb, hc))
     }
+    fn dsv41_hc_post_owned(
+        &self,
+        x: &TensorHandle,
+        residual: TensorHandle,
+        post: &TensorHandle,
+        comb: &TensorHandle,
+        hc: usize,
+    ) -> Result<TensorHandle> {
+        tr!(self, "dsv41_hc_post", x, residual, post, comb, hc =>
+            self.inner.dsv41_hc_post_owned(x, residual, post, comb, hc))
+    }
+    fn dsv41_hc_post_add_owned(
+        &self,
+        x1: &TensorHandle,
+        x2: &TensorHandle,
+        residual: TensorHandle,
+        post: &TensorHandle,
+        comb: &TensorHandle,
+        hc: usize,
+    ) -> Result<TensorHandle> {
+        tr!(self, "dsv41_hc_post_add", x1, x2, residual, post, comb, hc =>
+            self.inner.dsv41_hc_post_add_owned(x1, x2, residual, post, comb, hc))
+    }
     fn dsv41_hc_collapse(
         &self,
         x: &TensorHandle,
@@ -533,6 +696,26 @@ impl ComputeBackend for Traced {
     ) -> Result<(Vec<u32>, Vec<f32>)> {
         self.inner
             .dsv41_route_topk(logits, bias_prefix, layer, k, normalize, scale)
+    }
+    fn dsv41_route_topk_with_x(
+        &self,
+        logits: &TensorHandle,
+        x_for_moe: Option<&TensorHandle>,
+        bias_prefix: Option<&str>,
+        layer: usize,
+        k: usize,
+        normalize: bool,
+        scale: f32,
+    ) -> Result<(Vec<u32>, Vec<f32>)> {
+        self.inner.dsv41_route_topk_with_x(
+            logits,
+            x_for_moe,
+            bias_prefix,
+            layer,
+            k,
+            normalize,
+            scale,
+        )
     }
     fn dsv41_pool_and_stage_ratio2(
         &self,
@@ -811,6 +994,15 @@ impl ComputeBackend for Traced {
     }
     fn synchronize(&self) {
         self.inner.synchronize()
+    }
+    fn begin_step(&self, request_id: u64, input_ids: &[u32]) {
+        self.inner.begin_step(request_id, input_ids);
+    }
+    fn begin_step_tagged(&self, request_id: u64, tag: u32, input_ids: &[u32]) {
+        self.inner.begin_step_tagged(request_id, tag, input_ids);
+    }
+    fn end_step(&self) -> Result<()> {
+        self.inner.end_step()
     }
 }
 

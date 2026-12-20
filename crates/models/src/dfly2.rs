@@ -568,45 +568,104 @@ pub fn propose_dfly2_stochastic_with_mask(
                     prev_emb = be.embedding(&step1_ids, "token_embd")?;
                 }
             }
-        } else if let Some((probs0, ids0, probs1, ids1)) = be.dfly_head_two_steps(
-            &state,
-            &prev_emb,
-            bsz,
-            width,
-            eps,
-            "token_embd",
-            "output",
-            p,
-        )? {
-            let mut next_active_0 = Vec::with_capacity(bsz);
-            for b in 0..bsz {
-                let prob = probs0[b];
-                cum_prob[b] *= prob;
-                let min_p = eff_conf_threshold * 0.5;
-                if !(eff_conf_threshold > 0.0 && prob < min_p) {
-                    tokens[b].push(ids0[b]);
-                    confidences[b].push(prob);
-                    next_active_0.push(b);
+        } else {
+            let n_chained = std::env::var("LK_DFLY_HEAD_STEPS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(2, 5))
+                .unwrap_or_else(|| {
+                    if early_stop.is_none() && eff_conf_threshold <= 0.30 {
+                        max_k.min(4)
+                    } else {
+                        2
+                    }
+                })
+                .min(max_k)
+                .min(5);
+            if let Some((probs_all, ids_all)) = be.dfly_head_n_steps(
+                &state,
+                &prev_emb,
+                bsz,
+                width,
+                n_chained,
+                eps,
+                "token_embd",
+                "output",
+                p,
+            )? {
+                let mut cur_active: Vec<usize> = (0..bsz).collect();
+                for s in 0..n_chained {
+                    let mut next_active = Vec::with_capacity(cur_active.len());
+                    let min_p = if s == 0 {
+                        eff_conf_threshold * 0.5
+                    } else {
+                        eff_conf_threshold
+                    };
+                    for &b in &cur_active {
+                        let prob = probs_all[s][b];
+                        cum_prob[b] *= prob;
+                        if !(eff_conf_threshold > 0.0
+                            && (prob < min_p || (s > 0 && cum_prob[b] < cum_floor)))
+                        {
+                            tokens[b].push(ids_all[s][b]);
+                            confidences[b].push(prob);
+                            next_active.push(b);
+                        }
+                    }
+                    cur_active = next_active;
+                    if cur_active.is_empty() {
+                        break;
+                    }
                 }
-            }
-            let mut next_active_1 = Vec::with_capacity(next_active_0.len());
-            let mut step1_ids = Vec::with_capacity(next_active_0.len());
-            for &b in &next_active_0 {
-                let prob = probs1[b];
-                cum_prob[b] *= prob;
-                if !(eff_conf_threshold > 0.0
-                    && (prob < eff_conf_threshold || cum_prob[b] < cum_floor))
-                {
-                    tokens[b].push(ids1[b]);
-                    confidences[b].push(prob);
-                    next_active_1.push(b);
-                    step1_ids.push(ids1[b]);
+                active_idx = cur_active;
+                start_step = n_chained;
+                if start_step < max_k && !active_idx.is_empty() {
+                    let last_ids: Vec<u32> = active_idx
+                        .iter()
+                        .map(|&b| ids_all[n_chained - 1][b])
+                        .collect();
+                    prev_emb = be.embedding(&last_ids, "token_embd")?;
                 }
-            }
-            active_idx = next_active_1;
-            start_step = 2;
-            if start_step < max_k && !active_idx.is_empty() {
-                prev_emb = be.embedding(&step1_ids, "token_embd")?;
+            } else if let Some((probs0, ids0, probs1, ids1)) = be.dfly_head_two_steps(
+                &state,
+                &prev_emb,
+                bsz,
+                width,
+                eps,
+                "token_embd",
+                "output",
+                p,
+            )? {
+                let mut next_active_0 = Vec::with_capacity(bsz);
+                for b in 0..bsz {
+                    let prob = probs0[b];
+                    cum_prob[b] *= prob;
+                    let min_p = eff_conf_threshold * 0.5;
+                    if !(eff_conf_threshold > 0.0 && prob < min_p) {
+                        tokens[b].push(ids0[b]);
+                        confidences[b].push(prob);
+                        next_active_0.push(b);
+                    }
+                }
+                let mut next_active_1 = Vec::with_capacity(next_active_0.len());
+                let mut step1_ids = Vec::with_capacity(next_active_0.len());
+                for &b in &next_active_0 {
+                    let prob = probs1[b];
+                    cum_prob[b] *= prob;
+                    if !(eff_conf_threshold > 0.0
+                        && (prob < eff_conf_threshold || cum_prob[b] < cum_floor))
+                    {
+                        tokens[b].push(ids1[b]);
+                        confidences[b].push(prob);
+                        next_active_1.push(b);
+                        step1_ids.push(ids1[b]);
+                    }
+                }
+                active_idx = next_active_1;
+                start_step = 2;
+                if start_step < max_k && !active_idx.is_empty() {
+                    prev_emb = be.embedding(&step1_ids, "token_embd")?;
+                }
             }
         }
     }
@@ -851,6 +910,8 @@ pub struct DraftPolicy {
     gpu_resident_override: Option<bool>,
     /// Curve mode currently baked into unseen entries of `cost_ms`.
     applied_gpu_resident: bool,
+    /// True when drafting with a parallel 1-pass block drafter (e.g. DeepSeek-V4.1 DSpark).
+    block_drafter: bool,
 }
 
 impl Default for DraftPolicy {
@@ -870,6 +931,11 @@ impl DraftPolicy {
     /// Calibrated prior round-cost multiplier shape when 100% of routed MoE experts
     /// reside in local/peer GPU VRAM (zero CPU MoE / PCIe expert misses).
     const PRIOR_SHAPE_GPU_RESIDENT: [f64; 9] = [1.0, 1.0, 1.04, 1.08, 1.12, 1.16, 1.20, 1.25, 1.30];
+    /// Calibrated prior round-cost multiplier shape for parallel 1-pass block drafters
+    /// on host-offloaded DeepSeek-V4.1 STQ tiers (fitted to measured server points:
+    /// w=1 -> 43ms, w=3.6 -> 95ms, w=5.7 -> 145ms).
+    const PRIOR_SHAPE_BLOCK_DRAFTER: [f64; 9] =
+        [1.0, 1.0, 1.22, 1.40, 1.58, 1.78, 2.00, 2.24, 2.50];
 
     pub fn new() -> Self {
         let mut bin_ok = [0.0; 9];
@@ -904,7 +970,21 @@ impl DraftPolicy {
             rounds: 0,
             gpu_resident_override,
             applied_gpu_resident: use_gpu,
+            block_drafter: false,
         }
+    }
+
+    /// Select the parallel 1-pass block-drafter round-cost prior curve (e.g. DSpark).
+    pub fn with_block_drafter(mut self, enabled: bool) -> Self {
+        self.block_drafter = enabled;
+        let base = self.anchor_base_ms();
+        let shape = *self.prior_shape();
+        for w in 1..=8 {
+            if self.cost_seen[w] == 0 {
+                self.cost_ms[w] = base * shape[w];
+            }
+        }
+        self
     }
 
     #[inline]
@@ -918,6 +998,8 @@ impl DraftPolicy {
     fn prior_shape(&self) -> &[f64; 9] {
         if self.is_gpu_resident() {
             &Self::PRIOR_SHAPE_GPU_RESIDENT
+        } else if self.block_drafter {
+            &Self::PRIOR_SHAPE_BLOCK_DRAFTER
         } else {
             &Self::PRIOR_SHAPE
         }
@@ -925,7 +1007,7 @@ impl DraftPolicy {
 
     #[inline]
     fn effective_cost_ms(&self, w: usize) -> f64 {
-        if self.cost_seen[w] == 0 && self.is_gpu_resident() != self.applied_gpu_resident {
+        if self.cost_seen[w] == 0 {
             self.anchor_base_ms() * self.prior_shape()[w]
         } else {
             self.cost_ms[w]
@@ -995,7 +1077,12 @@ impl DraftPolicy {
         let total = (dfly_confs.len() + lookup_len).min(7);
         let lrate = self.lookup_rate(lookup_match_len);
         let mut best_k = 0usize;
-        let mut best_tps = 1.0 / self.effective_cost_ms(1).max(1.0);
+        let k0_cost = if self.block_drafter {
+            (self.effective_cost_ms(2) * 0.92).max(self.effective_cost_ms(1))
+        } else {
+            self.effective_cost_ms(1)
+        };
+        let mut best_tps = 1.0 / k0_cost.max(1.0);
         let mut exp_tok = 1.0;
         let mut prod = 1.0;
         for i in 0..total {
@@ -1033,7 +1120,12 @@ impl DraftPolicy {
     pub fn effective_max_k(&self, hard_cap: usize) -> usize {
         let cap = hard_cap.clamp(1, 7);
         // Keep full width early on and periodically every 16 rounds to probe.
-        if self.rounds < 12 || self.rounds.is_multiple_of(16) {
+        let warmup_rounds = if self.block_drafter && !self.is_gpu_resident() {
+            3
+        } else {
+            12
+        };
+        if self.rounds < warmup_rounds || self.rounds.is_multiple_of(16) {
             return cap;
         }
         // Use high-but-realistic confidence (0.95) rather than 0.999 so stochastic
@@ -1103,7 +1195,12 @@ impl DraftPolicy {
     pub fn choose_k(&self, confs: &[f32]) -> usize {
         let max_k = confs.len().min(7);
         let mut best_k = 0usize;
-        let mut best_tps = 1.0 / self.effective_cost_ms(1).max(1.0);
+        let k0_cost = if self.block_drafter {
+            (self.effective_cost_ms(2) * 0.92).max(self.effective_cost_ms(1))
+        } else {
+            self.effective_cost_ms(1)
+        };
+        let mut best_tps = 1.0 / k0_cost.max(1.0);
         let mut exp_tok = 1.0;
         let mut prod = 1.0;
         for (i, &c) in confs.iter().enumerate().take(max_k) {
@@ -1130,11 +1227,17 @@ impl DraftPolicy {
         let mut all_wt = 0.0;
         for w in 1..=8 {
             if self.cost_seen[w] > 0 {
-                let weight = (self.cost_seen[w].min(8)) as f64;
+                let age = self.rounds.saturating_sub(self.last_seen_round[w]);
+                let recency = if self.block_drafter {
+                    1.0 / (1.0 + age as f64)
+                } else {
+                    1.0
+                };
+                let weight = ((self.cost_seen[w].min(8)) as f64) * recency;
                 let norm = self.cost_ms[w] / shape[w];
                 all_sum += norm * weight;
                 all_wt += weight;
-                if self.rounds.saturating_sub(self.last_seen_round[w]) <= 24 {
+                if age <= 24 {
                     fresh_sum += norm * weight;
                     fresh_wt += weight;
                 }
@@ -1169,7 +1272,12 @@ impl DraftPolicy {
                 // lock directly onto the machine's true round timescale (e.g. ~250ms on
                 // host-offloaded DeepSeek-V4.1 vs ~26ms on Hy4-flash).
                 let prior_w = self.anchor_base_ms() * shape[w];
-                if any_seen && round_ms > prior_w * 1.8 {
+                if !any_seen {
+                    let base = round_ms / shape[w];
+                    for j in 1..=8 {
+                        self.cost_ms[j] = base * shape[j];
+                    }
+                } else if round_ms > prior_w * 1.8 {
                     self.cost_ms[w] = prior_w * 0.75 + (prior_w * 1.8) * 0.25;
                 } else {
                     self.cost_ms[w] = round_ms;
@@ -1202,23 +1310,36 @@ impl DraftPolicy {
                 }
             }
             // Symmetric downward baseline drift tracking (e.g. cold expert tier /
-            // cold Engram warming up): when any warm window `w` has at least
-            // three observations showing a >=10% lower normalized baseline than
+            // cold Engram warming up): when any warm window `w` has enough
+            // observations showing a >=10% lower normalized baseline than
             // stale windows `j != w`, pull stale `cost_ms[j]` downward so cold
             // startup latency cannot distort relative window costs.
-            if self.cost_seen[w] >= 3 {
+            let down_trigger = self.cost_seen[w] >= 2
+                || (self.block_drafter && self.cost_seen[w] >= 1 && self.rounds >= 8);
+            if down_trigger {
                 let obs_norm = self.cost_ms[w] / shape[w];
                 for j in 1..=8 {
                     if j == w {
                         continue;
                     }
                     if self.cost_seen[j] > 0
-                        && self.rounds.saturating_sub(self.last_seen_round[j]) >= 4
+                        && self.rounds.saturating_sub(self.last_seen_round[j]) >= 2
                     {
                         let norm_j = self.cost_ms[j] / shape[j];
                         if obs_norm < norm_j * 0.90 {
                             let target_j = obs_norm * shape[j];
-                            self.cost_ms[j] = self.cost_ms[j] * 0.70 + target_j * 0.30;
+                            self.cost_ms[j] = self.cost_ms[j] * 0.60 + target_j * 0.40;
+                        }
+                    }
+                }
+            }
+
+            if self.block_drafter && w >= 2 {
+                for j in (w + 1)..=8 {
+                    if self.cost_seen[j] > 0 && self.last_seen_round[w] >= self.last_seen_round[j] {
+                        let cap = self.cost_ms[w] * (shape[j] / shape[w]) * 1.03;
+                        if self.cost_ms[j] > cap {
+                            self.cost_ms[j] = cap;
                         }
                     }
                 }
@@ -1240,7 +1361,13 @@ impl DraftPolicy {
             // Anchor-relative non-compounding cap: prevents cold-start / transient
             // spikes on stale larger windows from compounding `stale_slack^(j-w)`
             // across multiple steps and locking out `w >= 3`.
-            let stale_slack = if self.is_gpu_resident() { 1.08 } else { 1.16 };
+            let stale_slack = if self.block_drafter {
+                1.03
+            } else if self.is_gpu_resident() {
+                1.08
+            } else {
+                1.16
+            };
             let live_slack = if self.is_gpu_resident() { 1.22 } else { 1.28 };
             let cur_norm = self.cost_ms[w] / shape[w];
             for j in 2..=8 {
@@ -1253,6 +1380,20 @@ impl DraftPolicy {
                     let cap = base * shape[j] * live_slack;
                     if self.cost_ms[j] > cap {
                         self.cost_ms[j] = cap;
+                    }
+                }
+            }
+            // For parallel 1-pass block drafters, anchor unobserved smaller windows `j < w`
+            // directly from `cost_ms[w]` so stale cold-startup costs never push `cost_ms[w]`
+            // upward through the non-decreasing enforcement loop.
+            if self.block_drafter && w >= 2 {
+                let w_norm = self.cost_ms[w] / shape[w];
+                for j in 1..w {
+                    if self.cost_seen[j] == 0 {
+                        let cap = w_norm * shape[j];
+                        if self.cost_ms[j] > cap {
+                            self.cost_ms[j] = cap;
+                        }
                     }
                 }
             }
@@ -1296,7 +1437,9 @@ mod tests {
         }
         // Make w=5,6 artificially very expensive -> effective_max_k should shrink
         p.cost_ms[5] = 200.0;
+        p.cost_seen[5] = 1;
         p.cost_ms[6] = 250.0;
+        p.cost_seen[6] = 1;
         p.rounds = 17; // non-probe round
         let eff = p.effective_max_k(5);
         assert!(eff <= 3, "expected effective_max_k <= 3, got {eff}");
@@ -1427,6 +1570,38 @@ mod tests {
         assert!(
             pick >= 2,
             "warm normal-temp phase must pick k >= 2, got {pick} (cost_ms={:?})",
+            p.cost_ms
+        );
+    }
+
+    #[test]
+    fn draft_policy_block_drafter_recovers_from_cold_warmup() {
+        let mut p = DraftPolicy::new().with_block_drafter(true);
+        // Simulate cold Tier-1 startup rounds at w=5 (~180 ms/round).
+        for _ in 0..4 {
+            p.observe(&[0.62, 0.58, 0.55, 0.52], 2, 180.0);
+        }
+        let cold_w5 = p.cost_ms[5];
+        // Once Tier-1 warms up, smaller window w=3 drops to ~86 ms/round.
+        p.rounds = 10;
+        p.observe(&[0.62, 0.58], 1, 86.0);
+        assert!(
+            p.cost_ms[5] < cold_w5 * 0.70,
+            "block drafter w=5 must recover immediately from cold startup: cold={cold_w5:.1}ms now={:.1}ms",
+            p.cost_ms[5]
+        );
+        // Moderate stochastic confidence trims low-return tail tokens 3-4 on host-offloaded STQ.
+        let pick_mod = p.choose_k(&[0.65, 0.60, 0.52, 0.45]);
+        assert!(
+            (1..=3).contains(&pick_mod),
+            "block drafter must trim moderate stochastic tail, got {pick_mod} (cost_ms={:?})",
+            p.cost_ms
+        );
+        // High confidence still unlocks longer draft blocks.
+        let pick_hi = p.choose_k(&[0.92, 0.90, 0.88, 0.85]);
+        assert!(
+            pick_hi >= 3,
+            "block drafter must keep k >= 3 on high confidence, got {pick_hi} (cost_ms={:?})",
             p.cost_ms
         );
     }

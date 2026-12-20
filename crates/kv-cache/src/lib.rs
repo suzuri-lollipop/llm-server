@@ -74,8 +74,17 @@ impl BlockPool {
 
     /// Remove an owner. Returns `true` when the block became free.
     pub fn decrease_ref(&mut self, block: i32) -> bool {
-        let rc = &mut self.refcounts[block as usize];
-        *rc = rc.saturating_sub(1);
+        if block < 0 {
+            return false;
+        }
+        let Some(rc) = self.refcounts.get_mut(block as usize) else {
+            return false;
+        };
+        if *rc == 0 {
+            debug_assert!(false, "double decrease_ref on free block {block}");
+            return false;
+        }
+        *rc -= 1;
         if *rc == 0 {
             self.free.push_back(block);
             true
@@ -241,6 +250,10 @@ mod tests {
         let mut t = KvBlockTable::new();
         t.blocks.push(b);
         t.free(&mut p);
+        assert_eq!(p.num_free_blocks(), 3);
+        // Negative / out-of-range ids must be ignored without panicking or double-freeing.
+        assert!(!p.decrease_ref(-1));
+        assert!(!p.decrease_ref(99));
         assert_eq!(p.num_free_blocks(), 3);
     }
 

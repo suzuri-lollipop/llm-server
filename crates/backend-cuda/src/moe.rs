@@ -518,6 +518,7 @@ impl CudaBackend {
         limit: f32,
         tier: &Arc<ExpertTier>,
     ) -> Result<TensorHandle> {
+        self.flush_pending_ring_add()?;
         let (out, _) = self
             .moe_blob_tier_with_shared(x, by_expert, prefix, m, hidden, limit, tier, None, None)?;
         Ok(out)
@@ -643,6 +644,7 @@ impl CudaBackend {
         };
         let mut deferred_fills: Vec<(usize, *const u8, usize)> = Vec::new();
         let _tier_pin_guard = PinnedTierGuard(tier.as_ref());
+        let mut _hc_pin_guard = crate::host_cache::HostCachePinGuard::new(host_cache.as_deref());
         for (e, members) in by_expert.iter().enumerate() {
             if members.is_empty() {
                 continue;
@@ -654,15 +656,25 @@ impl CudaBackend {
             let mut resident = tier.lookup(layer, e);
             let mut resolved_ptr = meta.blob_ptr;
             let mut resolved_len = meta.blob_len;
+            let mut is_dynamic_hc = false;
             if resident.is_none() {
                 if let Some(hc) = &host_cache {
-                    let (hp, hl) = hc.get_or_load_pinned(layer, e)?;
-                    resolved_ptr = hp;
-                    resolved_len = hl;
+                    if let Some((hp, hl)) = hc.static_get(layer, e) {
+                        resolved_ptr = hp;
+                        resolved_len = hl;
+                    } else {
+                        let (hp, hl) = hc.get_or_load_pinned(layer, e)?;
+                        resolved_ptr = hp;
+                        resolved_len = hl;
+                        is_dynamic_hc = true;
+                    }
                 }
             }
             if resident.is_none() && !self.options.cpu_experts {
                 // no CPU tier: the expert is filled now and runs on the GPU
+                if is_dynamic_hc {
+                    _hc_pin_guard.mark_gpu_dma();
+                }
                 resident = tier.miss(layer, e, resolved_ptr, resolved_len, true, false)?;
             }
             match resident {
@@ -711,6 +723,9 @@ impl CudaBackend {
                 None => {
                     if use_tc_prefill && members.len() >= 9 {
                         // Split streamed missed experts 50/50 between GPU0 and GPU1!
+                        if is_dynamic_hc {
+                            _hc_pin_guard.mark_gpu_dma();
+                        }
                         let to_peer = peer_dev_opt.is_some() && (stream_rr & 1) == 1;
                         stream_rr += 1;
                         if to_peer {
@@ -736,6 +751,9 @@ impl CudaBackend {
                         }
                         let _ = tier.miss(layer, e, meta.blob_ptr, meta.blob_len, false, false)?;
                     } else {
+                        if is_dynamic_hc {
+                            _hc_pin_guard.mark_cpu_pin();
+                        }
                         cpu_jobs.push((resolved_ptr as usize, sc, members.as_slice()));
                         cpu_pairs += members.len();
                         if deferred_fills.len() < max_fills_this_layer {
@@ -766,6 +784,7 @@ impl CudaBackend {
         //    When `pre_copied_x_pinned` is provided (from single-sync `hy4_ffn_fused`),
         //    `x` is ALREADY in pinned host RAM -> ZERO D2H sync!
         let t_d2h0 = std::time::Instant::now();
+        let mut d2h_guard = None;
         let cpu_handle = if !cpu_jobs.is_empty() {
             if let Some(xh) = pre_copied_x_pinned {
                 let handle = cpu_pool::NumaExpertPool::global()
@@ -786,7 +805,7 @@ impl CudaBackend {
                 )?;
                 let handle = cpu_pool::NumaExpertPool::global()
                     .dispatch(xh, &cpu_jobs, m, hidden, ffn_n, limit);
-                drop(d2h_buf);
+                d2h_guard = Some(d2h_buf);
                 Some((std::time::Instant::now(), handle))
             }
         } else {
@@ -869,7 +888,23 @@ impl CudaBackend {
         let mut peer_launched = peer_launched;
         if !tc_blobs.is_empty() || !ptc_blobs.is_empty() {
             tier.wait_bg_fill_idle();
-            let hp_flag = i32::from(self.host_locked.load(std::sync::atomic::Ordering::Relaxed));
+            let blob_len_est = meta_table
+                .experts
+                .iter()
+                .flatten()
+                .next()
+                .map(|e| e.blob_len)
+                .unwrap_or(0);
+            let all_tc_pinned = self.is_host_range_pinned(0, 0)
+                || (tc_blobs
+                    .iter()
+                    .zip(tc_is_host.iter())
+                    .all(|(&p, &h)| h == 0 || self.is_host_range_pinned(p, blob_len_est))
+                    && ptc_blobs
+                        .iter()
+                        .zip(ptc_is_host.iter())
+                        .all(|(&p, &h)| h == 0 || self.is_host_range_pinned(p, blob_len_est)));
+            let hp_flag = i32::from(all_tc_pinned);
             if !ptc_blobs.is_empty() {
                 let pdev = peer_dev_opt.expect("peer device");
                 let zero_out = i32::from(peer_launched.is_none());
@@ -967,6 +1002,7 @@ impl CudaBackend {
             let mut h2d_buf = self.cpu_h2d_pinned.lock().expect("h2d pinned");
             let dst = h2d_buf.as_f32_slice_mut(m * hidden)?;
             handle.join_into(dst);
+            drop(d2h_guard);
             l2_prefetch.stop();
             cpu_pure_us = t_cpu_only.elapsed().as_micros() as u64;
             let d_cpu = DeviceBuffer::alloc(m * hidden)?;
@@ -1021,13 +1057,7 @@ impl CudaBackend {
             }
         }
         tier.unpin_all();
-        if let Some(hc) = &host_cache {
-            // If large-M TC prefill streamed directly from pinned host slots, wait for stream before unpinning.
-            if !tc_blobs.is_empty() || !ptc_blobs.is_empty() {
-                unsafe { ffi::lk_cuda_stream_synchronize() };
-            }
-            hc.unpin_all();
-        }
+        drop(_hc_pin_guard);
         drop(meta_table);
         if self.hy4_profile && layer == 1 {
             eprintln!(
@@ -1084,6 +1114,7 @@ impl CudaBackend {
             ffn_n
         } else {
             self.weight("blk.1.experts.0.gate")
+                .or_else(|_| self.weight("blk.0.experts.0.gate"))
                 .map(|w| w.rows())
                 .unwrap_or(1536)
         };
@@ -1548,13 +1579,29 @@ impl CudaBackend {
         };
 
         let n_out = t * k;
-        let can_gpu_moe = self.gpu_moe_dispatch
+        let can_gpu_moe_small = self.gpu_moe_dispatch
             && m <= 512
             && n_out <= 512
             && self.route_tail_skip == 0
             && !self.hy4_profile
             && tier.is_layer_fully_local(layer, e);
-        if can_gpu_moe {
+        let ffn_n_probe = self
+            .weight(&format!("{experts_prefix}.0.gate"))
+            .map(|w| w.rows())
+            .unwrap_or(1536);
+        // Zero-sync GPU-resident MoE TC prefill (`P-3`) for arbitrary `m > 32` when
+        // all experts of `layer` fit locally in GPU0 VRAM (no host route D2H sync!).
+        let can_gpu_moe_tc = self.gpu_moe_dispatch
+            && !can_gpu_moe_small
+            && m <= 4096
+            && e <= 1024
+            && !self.no_direct_nvfp4_tc
+            && (hidden & 63) == 0
+            && (ffn_n_probe & 63) == 0
+            && self.graph.mode() == graph::Mode::Idle
+            && !self.hy4_profile
+            && tier.is_layer_fully_local(layer, e);
+        if can_gpu_moe_small || can_gpu_moe_tc {
             if let Some((d_layer_blobs, d_layer_scales)) =
                 self.ensure_layer_gpu_moe_table(&tier, layer, experts_prefix, e)?
             {
@@ -1606,30 +1653,49 @@ impl CudaBackend {
                 let shared_out = self.linear(&act_sh, shared_down_prefix, profile)?;
                 drop(act_sh);
 
-                let ffn_n = self
-                    .weight(&format!("{experts_prefix}.0.gate"))
-                    .map(|w| w.rows())
-                    .unwrap_or(1536);
+                let ffn_n = ffn_n_probe;
                 let out = DeviceBuffer::zeroed(m * hidden)?;
-                check(
-                    unsafe {
-                        ffi::lk_gpu_local_moe_nvfp4(
-                            x.as_ptr(),
-                            out.as_mut_ptr(),
-                            m as i32,
-                            hidden as i32,
-                            ffn_n as i32,
-                            limit,
-                            k as i32,
-                            e as i32,
-                            d_layer_blobs.as_ptr() as *const *const c_void,
-                            d_layer_scales.as_ptr(),
-                            d_both.as_ptr() as *const u32,
-                            d_both.as_ptr().add(n_out),
-                        )
-                    },
-                    "gpu local moe nvfp4",
-                )?;
+                if can_gpu_moe_small {
+                    check(
+                        unsafe {
+                            ffi::lk_gpu_local_moe_nvfp4(
+                                x.as_ptr(),
+                                out.as_mut_ptr(),
+                                m as i32,
+                                hidden as i32,
+                                ffn_n as i32,
+                                limit,
+                                k as i32,
+                                e as i32,
+                                d_layer_blobs.as_ptr() as *const *const c_void,
+                                d_layer_scales.as_ptr(),
+                                d_both.as_ptr() as *const u32,
+                                d_both.as_ptr().add(n_out),
+                            )
+                        },
+                        "gpu local moe nvfp4",
+                    )?;
+                } else {
+                    check(
+                        unsafe {
+                            ffi::lk_gpu_local_moe_nvfp4_tc(
+                                x.as_ptr(),
+                                out.as_mut_ptr(),
+                                m as i32,
+                                hidden as i32,
+                                ffn_n as i32,
+                                limit,
+                                k as i32,
+                                e as i32,
+                                d_layer_blobs.as_ptr() as *const *const c_void,
+                                d_layer_scales.as_ptr(),
+                                d_both.as_ptr() as *const u32,
+                                d_both.as_ptr().add(n_out),
+                            )
+                        },
+                        "gpu local moe nvfp4 tc",
+                    )?;
+                }
                 drop(d_both);
                 drop(x);
                 drop(latent);
@@ -1744,15 +1810,22 @@ impl CudaBackend {
             )?;
         }
 
-        // 3. BEFORE awaiting the event, enqueue the ENTIRE shared expert on GPU0!
-        //    GPU0 executes g_sh + u_sh + silu_mul + shared_down while host awaits
-        //    route doorbell / event and dispatches CPU + GPU1! Also overlaps with
-        //    layer L-1's in-flight pipelined CPU MoE!
-        let sh_gu = self.linears(cur, &[shared_gate_prefix, shared_up_prefix], profile)?;
-        let act_sh = self.silu_mul(&sh_gu[0], &sh_gu[1])?;
-        drop(sh_gu);
-        let shared_out = self.linear(&act_sh, shared_down_prefix, profile)?;
-        drop(act_sh);
+        // 3. For decode (`m <= 64`), enqueue the shared expert on GPU0 BEFORE awaiting
+        //    the route doorbell so GPU0 hides host doorbell wait latency. For large-batch
+        //    prefill (`m > 64`, `P-1b`), defer the shared expert until AFTER `NumaExpertPool`
+        //    async dispatch + GPU0/GPU1 TC pipeline launch so 40-core CPU MoE starts immediately
+        //    after `x` D2H and overlaps 100% with GPU0 Shared Expert + TC prefill!
+        let defer_shared = m > 64 && e <= TIER_GRID_EXPERTS;
+        let mut shared_out_opt = if !defer_shared {
+            let sh_gu = self.linears(cur, &[shared_gate_prefix, shared_up_prefix], profile)?;
+            let act_sh = self.silu_mul(&sh_gu[0], &sh_gu[1])?;
+            drop(sh_gu);
+            let s_out = self.linear(&act_sh, shared_down_prefix, profile)?;
+            drop(act_sh);
+            Some(s_out)
+        } else {
+            None
+        };
 
         // 4. Join any in-flight pipelined CPU MoE from layer L-1 BEFORE blocking
         //    on layer L's route + latent D2H event (guarantees GPU0 never stalls
@@ -1939,6 +2012,10 @@ impl CudaBackend {
 
             let can_step_fill = tier.begin_layer(layer)?;
             let _tier_pin_guard = PinnedTierGuard(tier.as_ref());
+            let host_cache = self.host_expert_cache();
+            let mut _hc_pin_guard =
+                crate::host_cache::HostCachePinGuard::new(host_cache.as_deref());
+            let mut hc_dynamic_miss = false;
             let meta_table = self.get_expert_meta(experts_prefix, max_ex)?;
             let use_tc_prefill = m > 16 && !self.no_tc_prefill;
             let peer_dev_opt = tier.peer_device();
@@ -1998,8 +2075,32 @@ impl CudaBackend {
                 })?;
                 let sc = meta.scales;
                 let mut resident = tier.lookup_fast(layer, ex);
-                if resident.is_none() && !self.options.cpu_experts {
-                    resident = tier.miss(layer, ex, meta.blob_ptr, meta.blob_len, true, false)?;
+                let mut resolved_ptr = meta.blob_ptr;
+                let mut resolved_len = meta.blob_len;
+                let mut perm_ptr = meta.blob_ptr;
+                let mut perm_len = meta.blob_len;
+                let mut is_dynamic_hc = false;
+                if resident.is_none() {
+                    if let Some((hp, hl)) =
+                        host_cache.as_ref().and_then(|hc| hc.static_get(layer, ex))
+                    {
+                        let l = hl.min(meta.blob_len);
+                        resolved_ptr = hp;
+                        resolved_len = l;
+                        perm_ptr = hp;
+                        perm_len = l;
+                    } else if let Some(hc) = &host_cache {
+                        let (hp, hl) = hc.get_or_load_pinned(layer, ex)?;
+                        resolved_ptr = hp;
+                        resolved_len = hl.min(meta.blob_len);
+                        is_dynamic_hc = true;
+                    }
+                    if !self.options.cpu_experts {
+                        if is_dynamic_hc {
+                            _hc_pin_guard.mark_gpu_dma();
+                        }
+                        resident = tier.miss(layer, ex, resolved_ptr, resolved_len, true, false)?;
+                    }
                 }
                 match resident {
                     Some(slot) if tier.is_peer(slot) => {
@@ -2051,10 +2152,13 @@ impl CudaBackend {
                         }
                     }
                     None => {
-                        cpu_jobs.push((meta.blob_ptr as usize, sc, start, end));
+                        if is_dynamic_hc {
+                            hc_dynamic_miss = true;
+                        }
+                        cpu_jobs.push((resolved_ptr as usize, sc, start, end));
                         cpu_pairs += members.len();
                         if deferred_fills.len() < max_fills_this_layer {
-                            deferred_fills.push((ex, meta.blob_ptr, meta.blob_len));
+                            deferred_fills.push((ex, perm_ptr, perm_len));
                         } else {
                             unrecorded_misses += 1;
                         }
@@ -2068,7 +2172,18 @@ impl CudaBackend {
                 1536
             };
 
-            let host_pinned = self.host_locked.load(std::sync::atomic::Ordering::Relaxed);
+            let blob_len_est = meta_table
+                .experts
+                .iter()
+                .flatten()
+                .next()
+                .map(|e| e.blob_len)
+                .unwrap_or(0);
+            let host_pinned = self.is_host_range_pinned(0, 0)
+                || (!cpu_jobs.is_empty()
+                    && cpu_jobs
+                        .iter()
+                        .all(|&(p, _, _, _)| self.is_host_range_pinned(p, blob_len_est)));
             let n_links = if peer_dev_opt.is_some() { 2 } else { 1 };
             let res_tc_gpu0 = tc_blobs.len();
             let res_pairs_gpu0 = tc_tokens.len();
@@ -2204,6 +2319,15 @@ impl CudaBackend {
                         self.pcie_decode_pairs
                             .fetch_add(dec_pcie_pairs as u64, std::sync::atomic::Ordering::Relaxed);
                     }
+                }
+            }
+
+            if hc_dynamic_miss {
+                if !cpu_jobs.is_empty() {
+                    _hc_pin_guard.mark_cpu_pin();
+                }
+                if tc_host_count > 0 || !dec_pcie0_blobs.is_empty() || !dec_pcie1_blobs.is_empty() {
+                    _hc_pin_guard.mark_gpu_dma();
                 }
             }
 
@@ -2560,6 +2684,21 @@ impl CudaBackend {
                 check(rc1, "peer moe decode pcie stream")?;
             }
 
+            // Deferred Shared Expert for `m > 64` (`P-1b`): enqueued on GPU0 AFTER CPU MoE
+            // dispatch & GPU0/GPU1 TC pipelines so Shared Expert overlaps 100% with CPU wait!
+            let shared_out = match shared_out_opt.take() {
+                Some(s) => s,
+                None => {
+                    let sh_gu =
+                        self.linears(cur, &[shared_gate_prefix, shared_up_prefix], profile)?;
+                    let act_sh = self.silu_mul(&sh_gu[0], &sh_gu[1])?;
+                    drop(sh_gu);
+                    let s_out = self.linear(&act_sh, shared_down_prefix, profile)?;
+                    drop(act_sh);
+                    s_out
+                }
+            };
+
             // GPU0 L2 Cache Read-Ahead during GPU0's idle wait behind CPU MoE
             let mut l2_prefetch = L2PrefetchGuard::new();
             if (pipelined_cpu.is_some() || sync_cpu.is_some())
@@ -2615,12 +2754,14 @@ impl CudaBackend {
                 )?;
                 *PENDING_CPU_MOE.lock().expect("pending cpu moe") = Some(PendingCpuMoe {
                     handle,
+                    is_decode: m <= 8,
                     cpu_experts: cpu_jobs.len(),
                     cpu_pairs,
                     cpu_expert_us: Arc::clone(&self.cpu_expert_us),
                     cpu_expert_pairs: Arc::clone(&self.cpu_expert_pairs),
                     cpu_expert_layers: Arc::clone(&self.cpu_expert_layers),
                     decode_split: Some(Arc::clone(&self.decode_split)),
+                    stq_decode_calib: None,
                 });
                 HAS_PENDING_CPU_MOE.store(true, std::sync::atomic::Ordering::Release);
             } else if let Some((handle, is_f16)) = sync_cpu {
@@ -2656,6 +2797,7 @@ impl CudaBackend {
                 }
             }
             tier.unpin_all();
+            drop(_hc_pin_guard);
             drop(meta_table);
             drop(scratch);
             drop(d2h_buf);
@@ -2749,74 +2891,6 @@ impl CudaBackend {
             return Ok(Some((moe, shared_out)));
         }
 
-        let mut ids: Vec<u32> = rh[..n_out].to_vec();
-        let mut wts: Vec<f32> = rh[n_out..].iter().map(|&u| f32::from_bits(u)).collect();
-        drop(route_buf);
-
-        let n_expert = ids
-            .iter()
-            .copied()
-            .max()
-            .map(|id| id as usize + 1)
-            .unwrap_or(0);
-        let tail_skip = self.route_tail_skip;
-        if tail_skip >= 1 && tail_skip < k && m * k <= 512 {
-            let held = tier.held_experts(layer, n_expert);
-            let mut tail = vec![false; m * k];
-            for tok in 0..m {
-                for j in 0..k {
-                    let i = tok * k + j;
-                    let wi = wts[i];
-                    let rank = (0..k)
-                        .filter(|&jj| {
-                            let wj = wts[tok * k + jj];
-                            wj > wi || (wj == wi && tok * k + jj < i)
-                        })
-                        .count();
-                    tail[i] = rank >= tail_skip;
-                }
-            }
-            for i in 0..m * k {
-                let ex = ids[i] as usize;
-                if ex >= n_expert || held[ex] {
-                    continue;
-                }
-                let all_tail = (0..m * k).filter(|&j| ids[j] == ids[i]).all(|j| tail[j]);
-                if all_tail {
-                    ids[i] = u32::MAX;
-                    wts[i] = 0.0;
-                }
-            }
-        }
-
-        let mut by_expert: Vec<Vec<(usize, f32)>> = vec![Vec::new(); n_expert];
-        for tok in 0..m {
-            for j in 0..k {
-                let ex = ids[tok * k + j] as usize;
-                if ex < n_expert {
-                    by_expert[ex].push((tok, wts[tok * k + j]));
-                }
-            }
-        }
-
-        // 5. True 3-way overlap: CPU + GPU1 read pre-copied pinned `xh` directly
-        //    (zero 2nd D2H sync!), while GPU0 executes local experts right behind `shared_out`!
-        let xh = d2h_buf.as_f32_slice_mut(m * hidden)?;
-        let (moe, _) = self.moe_blob_tier_with_shared(
-            &x,
-            &by_expert,
-            experts_prefix,
-            m,
-            hidden,
-            limit,
-            &tier,
-            None,
-            Some(xh),
-        )?;
-        drop(d2h_buf);
-        drop(x);
-        drop(latent);
-        let moe = self.linear(&moe, routed_up_prefix, profile)?;
-        Ok(Some((moe, shared_out)))
+        Ok(None)
     }
 }

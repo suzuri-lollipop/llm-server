@@ -15,6 +15,7 @@
 | 2 | **NVFP4** | [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | Safetensors (NVFP4 experts, キャリブレーション済み scale) | 32 GB 級 GPU 1 枚に収まる配布。FP4 パスの検証対象 | 未対応 (量子化形式未実装) |
 | 2 | DFlash2 ドラフト | [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | Safetensors (ドラフトヘッド) | 投機的デコード用の補助モデル。単体では動かさず NVFP4 / BF16 に併用 | 未対応 (`SupportsMTP` フックのみ) |
 | 3 | **Unsloth GGUF** | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | GGUF (`qwen4exp`) | **GGUF の基準**。llama.cpp オラクル比較・量子化検証はこのリポジトリで行う | **対応済み** — Q8_0 (CPU) および Q8_0+Q4_K experts (CUDA 262k + int8 KV + QSA + in-file `blk.40` MTP 最大 282.8 tok/s) で検証済み (§7) |
+| 3.5 | **Basalt NVFP4 パック** | [jesdga/Qwen4-35B-A3B-Basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) / [jesdga/Qwen3.8-Flash-Next-Basalt](https://huggingface.co/jesdga/Qwen3.8-Flash-Next-Basalt) | `.basalt` v2 (`qwen4exp`: NVFP4 experts v6 + `dense_i8` / `head_i8` / `hc_fp8` + `IQ4_NL` PLE) | 32 GiB 単一ファイル配布。GPU `ExpertTier` 自動常駐 + 0-VRAM `SuffixDrafter` | **対応済み** — `Qwen4-35B-A3B-NVFP4.basalt` で CUDA 262k + int8 KV 動作検証済み (§7.2) |
 | 4 | 無検閲 GGUF | [orcarouter/Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/orcarouter/Qwen4-35B-A3B-abliterated-GGUF) | GGUF | 派生 (abliterated)。ロード・生成の互換性のみ検証 | 未検証 (③ と同じ形式なので動作するはず) |
 | 4 | 無検閲 GGUF | [huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF](https://huggingface.co/huihui-ai/Huihui-Qwen4-35B-A3B-abliterated-GGUF) | GGUF | 同上 | 未検証 (同上) |
 
@@ -55,7 +56,7 @@
 | `Q8_0/` | **品質参照** (量子化版の物差し、PLE テーブルも Q8_0) | 対応可 |
 | `UD-Q4_K_XL/` | **標準構成** (動的 2 シャード、33.74 GiB、各種ベンチの実績最多) | 対応可 (Q4_K / Q6_K 混在) |
 | `UD-Q4_K_M`, `UD-Q5_K_M`, `UD-Q5_K_XL`, `UD-Q6_K_XL` | 中間ビット幅 | 対応可 |
-| `UD-IQ4_XS`, `UD-IQ3_S`, `UD-IQ3_XXS`, `UD-IQ2_M`, `UD-IQ2_XXS`, `UD-IQ1_M`, `UD-IQ1_S` | 低ビット i-quant | **未対応** (`crates/gguf` に IQ 系逆量子化が無い) |
+| `UD-IQ4_XS`, `UD-IQ3_S`, `UD-IQ3_XXS`, `UD-IQ2_M`, `UD-IQ2_XXS`, `UD-IQ1_M`, `UD-IQ1_S` | 低ビット i-quant | **対応済み** (`crates/gguf` で逆量子化実装・`dequant_oracle` 一致、CPU/CUDA カーネル実装済み；§8 参照) |
 
 * ほとんどの量子化は `-00001-of-00002.gguf` / `-00002-of-00002.gguf` の 2 シャード分割。**分割 GGUF のロード**は実モデル対応で最初に必要になる機能です。
 * 同梱ファイル: `MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf` (in-file MTP ドラフター、別ロード)、`mmproj-BF16.gguf` (ビジョン、`qwen3vl_merger`、`SupportsVision` は予約のみ)。
@@ -83,9 +84,9 @@
 | 3.5 | **分割 GGUF** (`-00001-of-NNNNN.gguf`) のロード | **対応済み** (`gguf::file::open_shards`): ファイル番号は 1 始まり、`split.no` は 0 始まり | — |
 | 3.6 | **Safetensors ローダー** | 未実装 (plan.md §3 の Base 層にのみ記載) | ① ② |
 | 3.7 | **FP8 / NVFP4 の逆量子化とカーネル** | `QuantType::Nvfp4` / `E4M3` は Hy4-flash 向けに bit-exact 逆量子化・CUDA/AVX2 カーネル実装済み。Safetensors 向け block-FP8 ローダーは未対応 | ① FP8, ② |
-| 3.8 | **IQ 系 i-quant** の逆量子化 | `crates/gguf` に無い | ③ の低ビット版 |
-| 3.9 | **DFlash2 / MTP ドラフター** | **in-file `blk.40` MTP 対応済み**: DeltaNet/conv リカレント状態のスナップショット・ロールバック付きで実装 (`--spec 4` 既定 / 最大 5、CPU `0.000e0` / CUDA `1.11e-6`〜`2.31e-3`)。外部 Safetensors DFlash2 は未対応 | ② の DFlash2 |
-| 3.10 | **MoE オフロード** (VRAM / RAM / SSD) | Hy4-flash 向け GPU ティア + NUMA CPU ティアは実装済み。Qwen4 35B は Q4_K experts で 24 GB VRAM 常駐、SSD オフロードは未着手 | 大容量 MoE |
+| 3.8 | **IQ 系 i-quant** の逆量子化 | **対応済み**: `IQ4_NL`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `IQ2_XXS`, `IQ1_S`, `IQ1_M` を `crates/gguf/src/dequant.rs` (`dequant_oracle` max rel 0)・AVX2/CUDA カーネルに実装済み | — |
+| 3.9 | **DFlash2 / MTP ドラフター** | **in-file `blk.40` MTP・DSpark 対応済み**: DeltaNet/conv リカレント状態のスナップショット・ロールバック付き Qwen4 `blk.40` MTP (`--spec 4`)、`.basalt` DFly2、DeepSeek-V4.1 `DSpark` (`--dspark`) を実装。外部 Safetensors DFlash2 は未対応 | ② の DFlash2 |
+| 3.10 | **MoE オフロード** (VRAM / RAM / SSD) | **対応済み (`.basalt`)**: Hy4-flash・DeepSeek-V4.1 (`.basalt`) 向け GPU ティア + NUMA CPU ティア + 3 階層 SSD コールドエキスパートキャッシュ (`HostExpertCache`・`--ram-reserve-mib`) 実装済み (§8) | — |
 | 3.12 | **CUDA バックエンドの Qwen4 層** | **対応済み**: attention (head_dim 256, タイルカーネル, grouped-64 int8 KV, QSA top-k), DeltaNet (インラインスナップショット付き), hyper-connection (exact-FP32 sub-warp), PLE, MoE (IEEE-754 `__half2` Q4_K + 共有エキスパート内蔵), in-file `blk.40` MTP。RTX PRO 4000 Blackwell で 262k + int8 KV 非投機 **119.1 tok/s** / MTP **261.4〜282.8 tok/s** (`docs/perf.md`) | — |
 | 3.11 | **F16 / BF16 のメモリ** | 16 bit 浮動小数点テンソルは 1 MiB 以上なら packed のまま保持し GEMV で行変換 (36B パラメータの F16 展開を避ける)。小さいテンソルは F32 に展開 | ① BF16 (GGUF 化時) |
 
@@ -178,6 +179,21 @@ python3 refs/llama.cpp/convert_hf_to_gguf.py models/Qwen4-35B-A3B --outfile mode
 | `speculative.rs` リカレント状態ロールバック (`qwen4_recurrent_spec_rollback_{cpu,cuda}`) | CPU **0.000e0** / CUDA FP32 KV **1.110e-6** / CUDA int8 KV **2.312e-3** (5/5 PASS) |
 | `bench run` 非投機ベース (`prompt 512` / `4096 live QSA`) | **119.1 tok/s** / **108.7 tok/s** |
 | `bench run` in-file `blk.40` MTP (`--spec 5` / `--spec 4`, `--verify-spec`) | Rust コード 512p: **282.8 / 261.4 tok/s**、QA 512p: **274.1 / 263.6 tok/s**、文章 512p: **246.9 / 244.3 tok/s**、4K live QSA: **257.6 / 242.4 tok/s** (すべて **0 mismatches**)。コールド 32p 自然プロンプト (`--spec 4`): **138〜152 tok/s** (accept 38〜43%) |
+
+### 7.2 `.basalt` v2 パック (`qwen4exp`: `Qwen4-35B-A3B-NVFP4.basalt` / `Qwen3.8-Flash-Next-Basalt`)
+
+`jesdga/Qwen4-35B-A3B-Basalt` (`Qwen4-35B-A3B-NVFP4.basalt`, 34.4 GB) および `jesdga/Qwen3.8-Flash-Next-Basalt` (`Qwen3.8-FN-NVFP4-DQ6_K.basalt`) の `.basalt` v2 パックに直接対応しています。
+
+* **メタデータ / 重みロード**: `meta.arch` 省略時に `meta.gguf_kv["general.architecture"] == "qwen4exp"` へフォールバック。`dense_i8` (BF16 の QSA `indexer.{q,k}_proj` は `dense` プールを優先) / `head_i8` / `hc_fp8` (E4M3FN + BF16 スケール、`hc_*_inject` と結合) を Q8_0 へロードし、`dense.index` の `kind=5` FP16 (`ple_conv1d`) および `gguf` セクションの `IQ4_NL` PLE テーブル (ホスト常駐 + バックグラウンド page-cache ウォーミング) を処理します。
+* **NVFP4 MoE + 自動エキスパートティア**: `.basalt` モデルでは CUDA 起動時に自動で `--host-experts` 経路に入り、KV キャッシュ確保後の空き VRAM (単 GPU またはピア GPU 含む) に NVFP4 `ExpertTier` を展開・全量常駐します (`--expert-profile qwen4exp-40x256.prof` / `qwen4exp-48x512.prof` 対応、`--record-expert-profile` 対応)。
+* **テキスト専用サービングと投機デコード**: 同梱の `vision/mmproj` (`qwen3vl_merger`) はテキスト専用サービング時にフェイルセーフにスキップ (画像入力や明示的 `--mmproj` はフェイルクローズ)。未仕様の `q2_0` MTP セクションはフェイルクローズでスキップし、0-VRAM の損失なし `SuffixDrafter` (`--spec 4` 既定、`--spec 0` / `--no-suffix-draft` で無効化可) を有効化します。
+* **チャットテンプレート**: `.jinja` セクションや `tokenizer.chat_template` が省略され `tokenizer.chat_protocol == "qwen4"` のみ記載されるパックでも、クリーンルーム Qwen4 ChatML テンプレート (`<think>` / `enable_thinking` / `reasoning_effort` / `tools` 対応) を自動適用します。
+
+| 検証項目 (RTX PRO 4000 Blackwell 24 GB, `--context-len 262144 --kv-blocks 16384 --kv int8 --max-seqs 1 --host-experts`) | 実測結果 |
+| :-- | :-- |
+| 合成 `qwen4exp` `.basalt` テスト (`cargo test --release -p verify --features cuda --test qwen4_basalt`) | スケジューラ不変性 PASS、CUDA 全量ティア vs CPU **max \|Δ\| 3.538e-3** (`argmax_mm = 0`)、部分ティア + `HostExpertCache` **max \|Δ\| 4.242e-3** (`argmax_mm = 0`) |
+| 起動・VRAM 常駐 (`Qwen4-35B-A3B-NVFP4.basalt`, 34.4 GB) | 起動 **16.0 s**、単 GPU 上に **10,240 / 10,240** NVFP4 エキスパート (16.875 GiB) + 262k int8 KV が **100.0% VRAM 常駐** (`live_bytes = 21.28 GiB / 23.43 GiB`、`tier_misses = 0`、`cpu_pairs = 0`) |
+| ライブ HTTP 生成 (`/v1/chat/completions`, SSE, `/v1/messages`, `SuffixDrafter --spec 4`) | 日本語 thinking (`東京`) / 英語 `enable_thinking: false` (**75.7 tok/s**) / 日本語 SSE / Anthropic `/v1/messages` (`17 * 23 = 391`, **72.9 tok/s**) すべて `stop` / `end_turn` で正常完了 |
 | HTTP サーバ (`/health`, `/v1/chat/completions`, `/v1/messages`, stream true/false) | 全経路 PASS (既定 `spec_k=4`、Rust コードストリーミング 128 tok で **~191 tok/s**, accept 60.3%) |
 
 開発用ツール: `cargo run -p gguf --example dump -- <file.gguf> [--tensors|--shards]` (メタデータ・テンソル一覧)、`cargo run -p llm-tokenizer --example tokenize -- <file.gguf>` (トークン ID、`--template` でチャットテンプレートを書き出し)、`refs/oracle/llama_tokenize` (llama.cpp 側のトークナイザ、`LLAMA_ORACLE_SPECIAL=1` で特殊トークンを解析)。

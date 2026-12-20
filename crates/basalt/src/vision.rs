@@ -500,7 +500,42 @@ impl Hy4VisionEncoder {
     /// Decode PNG/JPEG/GIF/BMP/WebP image bytes and run the full Hy4-flash
     /// vision pipeline -> `[oh * (ow + 1), proj_dim]`.
     pub fn encode_image_bytes(&self, bytes: &[u8]) -> Result<EncodedImage> {
-        let img = image::load_from_memory(bytes)
+        const MAX_INPUT_PIXELS: u64 = 64 << 20;
+        let hdr_reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| {
+                EngineError::InvalidArgument(format!("failed to inspect image header: {e}"))
+            })?;
+        let (hdr_w, hdr_h) = hdr_reader.into_dimensions().map_err(|e| {
+            EngineError::InvalidArgument(format!("failed to read image dimensions: {e}"))
+        })?;
+        if hdr_w == 0 || hdr_h == 0 {
+            return Err(EngineError::InvalidArgument(
+                "image dimensions must be non-zero".into(),
+            ));
+        }
+        let px = (hdr_w as u64).saturating_mul(hdr_h as u64);
+        if px > MAX_INPUT_PIXELS {
+            return Err(EngineError::InvalidArgument(format!(
+                "image {hdr_w}x{hdr_h} exceeds maximum supported 64 megapixels"
+            )));
+        }
+        let aspect = (hdr_w.max(hdr_h) as f64) / (hdr_w.min(hdr_h) as f64);
+        if aspect > 200.0 {
+            return Err(EngineError::InvalidArgument(format!(
+                "image aspect ratio {aspect:.1} exceeds maximum 200:1"
+            )));
+        }
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(hdr_w);
+        limits.max_image_height = Some(hdr_h);
+        limits.max_alloc = Some(256u64 * 1024 * 1024);
+        let mut dec_reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .map_err(|e| EngineError::InvalidArgument(format!("failed to decode image: {e}")))?;
+        dec_reader.limits(limits);
+        let img = dec_reader
+            .decode()
             .map_err(|e| EngineError::InvalidArgument(format!("failed to decode image: {e}")))?
             .to_rgb8();
         let (w, h) = (img.width() as usize, img.height() as usize);
@@ -1439,7 +1474,7 @@ fn linear_bias(x: &[f32], m: usize, w: &WeightMatrix, bias: &[f32]) -> Vec<f32> 
                 WeightMatrix::Bf16 { data, .. } => {
                     let row_bytes = in_dim * 2;
                     #[cfg(target_arch = "x86_64")]
-                    if use_avx2 && nr == 4 {
+                    if use_avx2 && nr == 4 && (data.as_ptr() as usize).is_multiple_of(2) {
                         let w_ptr = data.as_ptr() as *const u16;
                         let x0 = unsafe { x.as_ptr().add(r0 * in_dim) };
                         let x1 = unsafe { x.as_ptr().add((r0 + 1) * in_dim) };

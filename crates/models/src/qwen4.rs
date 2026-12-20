@@ -25,17 +25,147 @@ use std::collections::HashMap;
 
 use engine_core::{
     CausalLM, ComputeBackend, EngineConfig, ForwardContext, KernelDispatchProfile, ModelConfig,
-    Qwen4Config, Result, RopeType, SupportsMTP, SupportsRecurrentState, TensorHandle,
+    Qwen4Config, Result, RopeType, SupportsMTP, SupportsMoE, SupportsRecurrentState, TensorHandle,
     VerifyForwardOutput,
 };
+
+struct Qwen4LayerNames {
+    attn_cache: String,
+    blob_prefix: String,
+    blob_probe: String,
+    suffixes: HashMap<&'static str, String>,
+}
+
+impl Qwen4LayerNames {
+    fn new(prefix: &str, mp: &str, layer: usize) -> Self {
+        let lp = format!("{mp}.layers.{layer}");
+        let blob_prefix = join(prefix, &format!("blk.{layer}.experts"));
+        let blob_probe = format!("{blob_prefix}.0.gate");
+        let attn_cache = format!("{lp}.self_attn");
+        const LAYER_SUFFIXES: &[&str] = &[
+            "hc_attn.norm",
+            "hc_attn.down_inject",
+            "hc_attn.down",
+            "hc_attn.inject",
+            "hc_attn.up",
+            "hc_ffn.norm",
+            "hc_ffn.down_inject",
+            "hc_ffn.down",
+            "hc_ffn.inject",
+            "hc_ffn.up",
+            "ple.key_proj",
+            "ple.norm_key",
+            "ple.norm_query",
+            "ple.value_proj",
+            "ple.norm_conv",
+            "ple.conv",
+            "ple.conv1d",
+            "linear_attn.qkv_proj",
+            "linear_attn.gate_proj",
+            "linear_attn.beta_proj",
+            "linear_attn.alpha_proj",
+            "linear_attn.conv",
+            "linear_attn.conv1d",
+            "linear_attn.dt_bias",
+            "linear_attn.a_log",
+            "linear_attn.state",
+            "linear_attn.norm",
+            "linear_attn.out_proj",
+            "self_attn.q_proj",
+            "self_attn.gate_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.q_norm",
+            "self_attn.k_norm",
+            "self_attn.o_proj",
+            "self_attn.indexer.q_proj",
+            "self_attn.indexer.k_proj",
+            "self_attn.indexer.q_norm",
+            "self_attn.indexer.k_norm",
+            "mlp.gate_proj",
+            "mlp.up_proj",
+            "mlp.down_proj",
+            "mlp.gate",
+            "mlp.experts",
+            "mlp.shared_expert",
+            "mlp.shared_expert_gate",
+            "mlp.shared_expert.gate_proj",
+            "mlp.shared_expert.up_proj",
+            "mlp.shared_expert.down_proj",
+            "nextn.hnorm",
+            "nextn.enorm",
+            "nextn.eh_proj",
+            "nextn.hc_head.norm",
+            "nextn.hc_head.down_inject",
+            "nextn.hc_head.down",
+            "nextn.hc_head.inject",
+            "nextn.hc_head.up",
+        ];
+        let mut suffixes = HashMap::with_capacity(LAYER_SUFFIXES.len() + 1);
+        suffixes.insert("self_attn", attn_cache.clone());
+        for &s in LAYER_SUFFIXES {
+            suffixes.insert(s, format!("{lp}.{s}"));
+        }
+        Self {
+            attn_cache,
+            blob_prefix,
+            blob_probe,
+            suffixes,
+        }
+    }
+}
+
+struct Qwen4Names {
+    embed_tokens: String,
+    ple_table: String,
+    lm_head: String,
+    head_suffixes: HashMap<&'static str, String>,
+    layers: Vec<Qwen4LayerNames>,
+}
+
+impl Qwen4Names {
+    fn new(cfg: &ModelConfig, prefix: &str) -> Self {
+        let mp = join(prefix, "model");
+        let embed_tokens = format!("{mp}.embed_tokens");
+        let ple_table = format!("{mp}.ple_table");
+        let lm_head = if cfg.tie_word_embeddings {
+            embed_tokens.clone()
+        } else {
+            join(prefix, "lm_head")
+        };
+        const HEAD_SUFFIXES: &[&str] = &[
+            "hc_head.norm",
+            "hc_head.down_inject",
+            "hc_head.down",
+            "hc_head.inject",
+            "hc_head.up",
+        ];
+        let mut head_suffixes = HashMap::with_capacity(HEAD_SUFFIXES.len());
+        for &s in HEAD_SUFFIXES {
+            head_suffixes.insert(s, format!("{mp}.{s}"));
+        }
+        // Include 0..=num_layers so optional in-file MTP block (layer = num_layers) is precomputed.
+        let layers = (0..=cfg.num_layers)
+            .map(|l| Qwen4LayerNames::new(prefix, &mp, l))
+            .collect();
+        Self {
+            embed_tokens,
+            ple_table,
+            lm_head,
+            head_suffixes,
+            layers,
+        }
+    }
+}
 
 pub struct Qwen4ForCausalLM {
     cfg: ModelConfig,
     q4: Qwen4Config,
     prefix: String,
-    /// Layer-scoped weight names, interned once so the decode step's
-    /// host glue does not format ~1,600 strings per token.
-    name_cache: std::sync::Mutex<HashMap<String, HashMap<&'static str, &'static str>>>,
+    names: Qwen4Names,
+    /// Routed expert ids from the most recent forward pass per trunk layer
+    /// (used by `--record-expert-profile` / `SupportsMoE::last_expert_usage`).
+    last_usage: std::sync::Mutex<Vec<Vec<u32>>>,
 }
 
 fn join(prefix: &str, name: &str) -> String {
@@ -65,24 +195,31 @@ fn add_host(be: &dyn ComputeBackend, a: &TensorHandle, b: &TensorHandle) -> Resu
 
 impl Qwen4ForCausalLM {
     pub fn new(config: &EngineConfig, prefix: &str) -> Self {
+        let n_layers = config.model.num_layers;
         Self {
             cfg: config.model.clone(),
             q4: config.model.qwen4.clone().expect("qwen4 config"),
             prefix: prefix.to_string(),
-            name_cache: std::sync::Mutex::new(HashMap::new()),
+            names: Qwen4Names::new(&config.model, prefix),
+            last_usage: std::sync::Mutex::new(vec![Vec::new(); n_layers]),
         }
     }
 
-    /// `"{lp}.{suffix}"`, interned (allocated once per layer and suffix).
-    fn n(&self, lp: &str, suffix: &'static str) -> &'static str {
-        let mut cache = self.name_cache.lock().expect("name cache");
-        let entry = cache.entry(lp.to_string()).or_default();
-        if let Some(n) = entry.get(suffix) {
-            return n;
+    #[inline]
+    fn n(&self, layer: Option<usize>, suffix: &str) -> &str {
+        match layer {
+            Some(l) => self.names.layers[l]
+                .suffixes
+                .get(suffix)
+                .map(String::as_str)
+                .expect("precomputed qwen4 layer weight suffix"),
+            None => self
+                .names
+                .head_suffixes
+                .get(suffix)
+                .map(String::as_str)
+                .expect("precomputed qwen4 head weight suffix"),
         }
-        let owned: &'static str = Box::leak(format!("{lp}.{suffix}").into_boxed_str());
-        entry.insert(suffix, owned);
-        owned
     }
 
     /// Hyper-connection mixer over the residual `res` `[T, hc*n]`.
@@ -92,7 +229,7 @@ impl Qwen4ForCausalLM {
         &self,
         be: &dyn ComputeBackend,
         res: &TensorHandle,
-        lp: &str,
+        layer: Option<usize>,
         w_norm: &'static str,
         w_down_inject: &'static str,
         w_down: &'static str,
@@ -103,9 +240,9 @@ impl Qwen4ForCausalLM {
     ) -> Result<(TensorHandle, TensorHandle)> {
         let hc = self.q4.hc_count;
         let inv_hc = 1.0 / hc as f32;
-        let merged = self.n(lp, w_down_inject);
-        let norm_name = self.n(lp, w_norm);
-        let up_name = self.n(lp, w_up);
+        let merged = self.n(layer, w_down_inject);
+        let norm_name = self.n(layer, w_norm);
+        let up_name = self.n(layer, w_up);
         if has_inject && be.has_weight(merged) {
             if let Some((mixed, inject)) =
                 be.hc_mix(res, norm_name, merged, up_name, hc, self.cfg.rms_norm_eps)?
@@ -126,11 +263,11 @@ impl Qwen4ForCausalLM {
             )
         } else if has_inject {
             // files with separate down / inject tensors
-            let lo = scale_host(be, &linear(be, &xn, self.n(lp, w_down), p)?, inv_hc)?;
-            let inject = scale_host(be, &linear(be, &xn, self.n(lp, w_inject), p)?, inv_hc)?;
+            let lo = scale_host(be, &linear(be, &xn, self.n(layer, w_down), p)?, inv_hc)?;
+            let inject = scale_host(be, &linear(be, &xn, self.n(layer, w_inject), p)?, inv_hc)?;
             (lo, inject)
         } else {
-            let lo = scale_host(be, &linear(be, &xn, self.n(lp, w_down), p)?, inv_hc)?;
+            let lo = scale_host(be, &linear(be, &xn, self.n(layer, w_down), p)?, inv_hc)?;
             (lo, TensorHandle::matrix(0, 0, Arc::new(Vec::<f32>::new())))
         };
         let lo = be.silu(&lo)?;
@@ -157,10 +294,11 @@ impl Qwen4ForCausalLM {
         be: &dyn ComputeBackend,
         res: &TensorHandle,
         table_rows: &TensorHandle,
-        lp: &str,
+        layer: usize,
         ctx: &ForwardContext,
         p: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
+        let lp = Some(layer);
         let hc = self.q4.hc_count;
         let key = be.rmsnorm_groups(
             &linear(be, table_rows, self.n(lp, "ple.key_proj"), p)?,
@@ -199,10 +337,11 @@ impl Qwen4ForCausalLM {
         &self,
         be: &dyn ComputeBackend,
         cur: &TensorHandle,
-        lp: &str,
+        layer: usize,
         ctx: &ForwardContext,
         p: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
+        let lp = Some(layer);
         let (hv, hk, d) = (
             self.q4.ssm_num_v_heads,
             self.q4.ssm_num_k_heads,
@@ -224,7 +363,7 @@ impl Qwen4ForCausalLM {
             .map_err(|_| engine_core::EngineError::TensorShape("linears: 4 outputs".into()))?; // qkv: [T, (2Hk+Hv)D]
         if alpha.shape()[1] != hv {
             return Err(engine_core::EngineError::WeightShape {
-                prefix: format!("{lp}.linear_attn.alpha_proj"),
+                prefix: self.n(lp, "linear_attn.alpha_proj").to_string(),
                 expected: vec![hv],
                 got: vec![alpha.shape()[1]],
             });
@@ -257,11 +396,12 @@ impl Qwen4ForCausalLM {
         &self,
         be: &dyn ComputeBackend,
         cur: &TensorHandle,
-        lp: &str,
+        layer: usize,
         positions: &[u32],
         ctx: &ForwardContext,
         p: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
+        let lp = Some(layer);
         let (dh, eps) = (self.cfg.head_dim(), self.cfg.rms_norm_eps);
         let [q, gate, k, v] = be
             .linears(
@@ -300,7 +440,7 @@ impl Qwen4ForCausalLM {
                 eps,
             )?,
         );
-        let a = be.attention(&q, &k, &v, self.n(lp, "self_attn"), ctx)?;
+        let a = be.attention(&q, &k, &v, &self.names.layers[layer].attn_cache, ctx)?;
         let a = be.mul_sigmoid(&a, &gate)?;
         linear(be, &a, self.n(lp, "self_attn.o_proj"), p)
     }
@@ -343,12 +483,12 @@ impl Qwen4ForCausalLM {
         &self,
         be: &dyn ComputeBackend,
         cur: &TensorHandle,
-        lp: &str,
         layer: usize,
         positions: &[u32],
         ctx: &ForwardContext,
         p: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
+        let lp = Some(layer);
         let (dh, eps) = (self.cfg.head_dim(), self.cfg.rms_norm_eps);
         let [q, gate, k, v] = be
             .linears(
@@ -390,6 +530,7 @@ impl Qwen4ForCausalLM {
             )?,
         );
         let kpool = self.q4.qsa_compress(layer);
+        let attn_cache = &self.names.layers[layer].attn_cache;
         let a = if kpool > 0 {
             let top_k = self.q4.qsa_top_k.ok_or_else(|| {
                 engine_core::EngineError::UnsupportedArchitecture(
@@ -425,7 +566,7 @@ impl Qwen4ForCausalLM {
                 &v,
                 &q_idx,
                 &k_raw,
-                self.n(lp, "self_attn"),
+                attn_cache,
                 self.n(lp, "self_attn.indexer.k_norm"),
                 positions,
                 ctx,
@@ -436,7 +577,7 @@ impl Qwen4ForCausalLM {
                 eps,
             )?
         } else {
-            be.attention(&q, &k, &v, self.n(lp, "self_attn"), ctx)?
+            be.attention(&q, &k, &v, attn_cache, ctx)?
         };
         let a = be.mul_sigmoid(&a, &gate)?;
         linear(be, &a, self.n(lp, "self_attn.o_proj"), p)
@@ -446,9 +587,10 @@ impl Qwen4ForCausalLM {
         &self,
         be: &dyn ComputeBackend,
         cur: &TensorHandle,
-        lp: &str,
+        layer: usize,
         p: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
+        let lp = Some(layer);
         if self.cfg.num_experts == 0 {
             let (g, u) = (
                 linear(be, cur, self.n(lp, "mlp.gate_proj"), p)?,
@@ -458,6 +600,37 @@ impl Qwen4ForCausalLM {
         }
         let k = self.cfg.num_experts_per_tok;
         let router = linear(be, cur, self.n(lp, "mlp.gate"), p)?;
+        let ln = &self.names.layers[layer];
+        if be.has_weight(&ln.blob_probe) {
+            let (ids, weights) = be.topk_softmax(&router, k, self.cfg.normalize_expert_weights)?;
+            if let Ok(mut usage) = self.last_usage.lock() {
+                if layer < usage.len() {
+                    usage[layer] = ids.clone();
+                }
+            }
+            let mut out = be.moe_blob(cur, &ln.blob_prefix, &ids, &weights, 0.0, p)?;
+            if self.cfg.shared_expert_intermediate_size > 0 {
+                let [g_sh, u_sh] = be
+                    .linears(
+                        cur,
+                        &[
+                            self.n(lp, "mlp.shared_expert.gate_proj"),
+                            self.n(lp, "mlp.shared_expert.up_proj"),
+                        ],
+                        p,
+                    )?
+                    .try_into()
+                    .map_err(|_| {
+                        engine_core::EngineError::TensorShape("linears: 2 outputs".into())
+                    })?;
+                let act_sh = be.silu_mul(&g_sh, &u_sh)?;
+                let down_sh = linear(be, &act_sh, self.n(lp, "mlp.shared_expert.down_proj"), p)?;
+                let sg = be.sigmoid(&linear(be, cur, self.n(lp, "mlp.shared_expert_gate"), p)?)?;
+                let sh_out = be.mul_rows(&down_sh, &sg)?;
+                out = add_host(be, &out, &sh_out)?;
+            }
+            return Ok(out);
+        }
         // the shared expert rides along as one more always-selected expert
         if self.cfg.shared_expert_intermediate_size > 0 {
             return be.moe_with_shared(
@@ -541,30 +714,29 @@ impl Qwen4ForCausalLM {
         let be = ctx.backend;
         let p = ctx.profile;
         let hc = self.q4.hc_count;
-        let mp = join(&self.prefix, "model");
-        let emb = be.embedding(input_ids, &format!("{mp}.embed_tokens"))?;
+        let emb = be.embedding(input_ids, &self.names.embed_tokens)?;
         let mut res = be.repeat_groups(&emb, hc)?; // [T, hc*n]
         for l in 0..self.cfg.num_layers {
-            let lp = format!("{mp}.layers.{l}");
+            let lp = Some(l);
             if self.q4.is_ple(l) {
                 let table_rows = be
-                    .weight_shape(&format!("{mp}.ple_table"))
+                    .weight_shape(&self.names.ple_table)
                     .map(|s| s[0])
                     .unwrap_or(1);
                 let rows = self.ple_rows(input_ids, ctx, table_rows);
                 // heads are gathered separately and concatenated per token
-                let gathered = be.embedding(&rows, &format!("{mp}.ple_table"))?;
+                let gathered = be.embedding(&rows, &self.names.ple_table)?;
                 let table = be.reshape(
                     &gathered,
                     input_ids.len(),
                     self.q4.ple_num_heads() * self.q4.ple.as_ref().map(|c| c.head_dim).unwrap_or(0),
                 )?;
-                res = self.ple(be, &res, &table, &lp, ctx, p)?;
+                res = self.ple(be, &res, &table, l, ctx, p)?;
             }
             let (cur, inject) = self.hc_mix(
                 be,
                 &res,
-                &lp,
+                lp,
                 "hc_attn.norm",
                 "hc_attn.down_inject",
                 "hc_attn.down",
@@ -574,9 +746,9 @@ impl Qwen4ForCausalLM {
                 true,
             )?;
             let cur = if self.q4.is_recurrent(l) {
-                self.linear_attention(be, &cur, &lp, ctx, p)?
+                self.linear_attention(be, &cur, l, ctx, p)?
             } else {
-                self.full_attention(be, &cur, &lp, l, positions, ctx, p)?
+                self.full_attention(be, &cur, l, positions, ctx, p)?
             };
             res = self.hc_combine(be, &res, &cur, &inject)?;
             if l + 1 == self.cfg.num_layers {
@@ -594,7 +766,7 @@ impl Qwen4ForCausalLM {
             let (cur, inject) = self.hc_mix(
                 be,
                 &res,
-                &lp,
+                lp,
                 "hc_ffn.norm",
                 "hc_ffn.down_inject",
                 "hc_ffn.down",
@@ -603,7 +775,7 @@ impl Qwen4ForCausalLM {
                 p,
                 true,
             )?;
-            let cur = self.ffn(be, &cur, &lp, p)?;
+            let cur = self.ffn(be, &cur, l, p)?;
             res = self.hc_combine(be, &res, &cur, &inject)?;
         }
         Ok(Some(res))
@@ -622,28 +794,27 @@ impl Qwen4ForCausalLM {
         p: KernelDispatchProfile,
     ) -> Result<TensorHandle> {
         let l = self.cfg.num_layers;
-        let mp = join(&self.prefix, "model");
-        let lp = format!("{mp}.layers.{l}");
+        let lp = Some(l);
         let hc = self.q4.hc_count;
         let n = self.cfg.hidden_size;
         let eps = self.cfg.rms_norm_eps;
         let t_len = tokens.len();
 
-        let e = be.embedding(tokens, &format!("{mp}.embed_tokens"))?;
+        let e = be.embedding(tokens, &self.names.embed_tokens)?;
         // Single RMSNorm across the full `hc * n` residual, and `n` for token embd.
-        let h_norm = be.rmsnorm(h, self.n(&lp, "nextn.hnorm"), eps)?;
-        let e_norm = be.rmsnorm(&e, self.n(&lp, "nextn.enorm"), eps)?;
+        let h_norm = be.rmsnorm(h, self.n(lp, "nextn.hnorm"), eps)?;
+        let e_norm = be.rmsnorm(&e, self.n(lp, "nextn.enorm"), eps)?;
         let e_rep = be.repeat_groups(&e_norm, hc)?;
         let e_2d = be.reshape(&e_rep, t_len * hc, n)?;
         let h_2d = be.reshape(&h_norm, t_len * hc, n)?;
         let eh_in = be.concat_cols(&e_2d, &h_2d)?; // [T * hc, 2 * n]
-        let res_2d = linear(be, &eh_in, self.n(&lp, "nextn.eh_proj"), p)?; // [T * hc, n]
+        let res_2d = linear(be, &eh_in, self.n(lp, "nextn.eh_proj"), p)?; // [T * hc, n]
         let mut res = be.reshape(&res_2d, t_len, hc * n)?;
 
         let (cur, inject) = self.hc_mix(
             be,
             &res,
-            &lp,
+            lp,
             "hc_attn.norm",
             "hc_attn.down_inject",
             "hc_attn.down",
@@ -652,13 +823,13 @@ impl Qwen4ForCausalLM {
             p,
             true,
         )?;
-        let cur = self.full_attention_dense(be, &cur, &lp, positions, ctx, p)?;
+        let cur = self.full_attention_dense(be, &cur, l, positions, ctx, p)?;
         res = self.hc_combine(be, &res, &cur, &inject)?;
 
         let (cur, inject) = self.hc_mix(
             be,
             &res,
-            &lp,
+            lp,
             "hc_ffn.norm",
             "hc_ffn.down_inject",
             "hc_ffn.down",
@@ -667,7 +838,7 @@ impl Qwen4ForCausalLM {
             p,
             true,
         )?;
-        let cur = self.ffn(be, &cur, &lp, p)?;
+        let cur = self.ffn(be, &cur, l, p)?;
         self.hc_combine(be, &res, &cur, &inject)
     }
 
@@ -677,13 +848,11 @@ impl Qwen4ForCausalLM {
         h_last: &TensorHandle,
         p: KernelDispatchProfile,
     ) -> Result<u32> {
-        let l = self.cfg.num_layers;
-        let mp = join(&self.prefix, "model");
-        let lp = format!("{mp}.layers.{l}");
+        let lp = Some(self.cfg.num_layers);
         let (cur, _) = self.hc_mix(
             be,
             h_last,
-            &lp,
+            lp,
             "nextn.hc_head.norm",
             "nextn.hc_head.down_inject",
             "nextn.hc_head.down",
@@ -692,7 +861,7 @@ impl Qwen4ForCausalLM {
             p,
             false,
         )?;
-        let ids = be.argmax_linear(&cur, "lm_head", p)?;
+        let ids = be.argmax_linear(&cur, &self.names.lm_head, p)?;
         Ok(ids[0])
     }
 }
@@ -714,7 +883,6 @@ impl CausalLM for Qwen4ForCausalLM {
     ) -> Result<TensorHandle> {
         let be = ctx.backend;
         let p = ctx.profile;
-        let mp = join(&self.prefix, "model");
         let default_ids: Vec<u32>;
         let last_ids: &[u32] = match ctx.logit_rows {
             Some(r) => r,
@@ -742,7 +910,7 @@ impl CausalLM for Qwen4ForCausalLM {
         let (cur, _) = self.hc_mix(
             be,
             &last_res,
-            &mp,
+            None,
             "hc_head.norm",
             "hc_head.down_inject",
             "hc_head.down",
@@ -751,7 +919,11 @@ impl CausalLM for Qwen4ForCausalLM {
             p,
             false,
         )?;
-        be.lm_head(&cur, p)
+        if self.prefix.is_empty() {
+            be.lm_head(&cur, p)
+        } else {
+            linear(be, &cur, &self.names.lm_head, p)
+        }
     }
 
     fn supports_export_forward(&self) -> bool {
@@ -767,7 +939,6 @@ impl CausalLM for Qwen4ForCausalLM {
     ) -> Result<VerifyForwardOutput> {
         let be = ctx.backend;
         let p = ctx.profile;
-        let mp = join(&self.prefix, "model");
         let res = self
             .forward_trunk(input_ids, positions, ctx, None)?
             .expect("full trunk residual");
@@ -792,7 +963,7 @@ impl CausalLM for Qwen4ForCausalLM {
         let (cur, _) = self.hc_mix(
             be,
             &rows_res,
-            &mp,
+            None,
             "hc_head.norm",
             "hc_head.down_inject",
             "hc_head.down",
@@ -801,7 +972,11 @@ impl CausalLM for Qwen4ForCausalLM {
             p,
             false,
         )?;
-        let logits = be.lm_head(&cur, p)?;
+        let logits = if self.prefix.is_empty() {
+            be.lm_head(&cur, p)?
+        } else {
+            linear(be, &cur, &self.names.lm_head, p)?
+        };
         Ok(VerifyForwardOutput {
             logits,
             hidden: rows_res,
@@ -821,7 +996,6 @@ impl CausalLM for Qwen4ForCausalLM {
     ) -> Result<VerifyForwardOutput> {
         let be = ctx.backend;
         let p = ctx.profile;
-        let mp = join(&self.prefix, "model");
         let res = self
             .forward_trunk(input_ids, positions, ctx, None)?
             .expect("full trunk residual");
@@ -846,7 +1020,7 @@ impl CausalLM for Qwen4ForCausalLM {
         let (cur, _) = self.hc_mix(
             be,
             &rows_res,
-            &mp,
+            None,
             "hc_head.norm",
             "hc_head.down_inject",
             "hc_head.down",
@@ -855,7 +1029,7 @@ impl CausalLM for Qwen4ForCausalLM {
             p,
             false,
         )?;
-        if let Some(keys) = be.argmax_linear_device(&cur, "lm_head", p)? {
+        if let Some(keys) = be.argmax_linear_device(&cur, &self.names.lm_head, p)? {
             return Ok(VerifyForwardOutput {
                 logits: TensorHandle::matrix(0, 0, Arc::new(Vec::<f32>::new())),
                 hidden: rows_res,
@@ -865,7 +1039,11 @@ impl CausalLM for Qwen4ForCausalLM {
                 greedy_argmax_keys: Some(keys),
             });
         }
-        let logits = be.lm_head(&cur, p)?;
+        let logits = if self.prefix.is_empty() {
+            be.lm_head(&cur, p)?
+        } else {
+            linear(be, &cur, &self.names.lm_head, p)?
+        };
         Ok(VerifyForwardOutput {
             logits,
             hidden: rows_res,
@@ -888,9 +1066,7 @@ impl CausalLM for Qwen4ForCausalLM {
         if !self.q4.mtp_block {
             return false;
         }
-        let mp = join(&self.prefix, "model");
-        let lp = format!("{mp}.layers.{}", self.cfg.num_layers);
-        backend.has_weight(self.n(&lp, "nextn.eh_proj"))
+        backend.has_weight(self.n(Some(self.cfg.num_layers), "nextn.eh_proj"))
     }
 
     fn mtp_max_draft_tokens(&self) -> usize {
@@ -1047,13 +1223,15 @@ impl CausalLM for Qwen4ForCausalLM {
         input_ids: &[u32],
         backend: &dyn ComputeBackend,
     ) -> Result<TensorHandle> {
-        backend.embedding(input_ids, &join(&self.prefix, "model.embed_tokens"))
+        backend.embedding(input_ids, &self.names.embed_tokens)
     }
 
     fn kv_cache_layer_prefix(&self, layer: usize) -> String {
-        format!("{}.model.layers.{layer}.self_attn", self.prefix)
-            .trim_start_matches('.')
-            .to_string()
+        self.names
+            .layers
+            .get(layer)
+            .map(|l| l.attn_cache.clone())
+            .unwrap_or_else(|| join(&self.prefix, &format!("model.layers.{layer}.self_attn")))
     }
 
     fn layer_needs_kv_cache(&self, layer: usize) -> bool {
@@ -1062,6 +1240,35 @@ impl CausalLM for Qwen4ForCausalLM {
 
     fn has_recurrent_state(&self) -> bool {
         self.q4.is_recurrent.iter().any(|&r| r) || self.q4.ple.is_some()
+    }
+
+    fn as_moe(&self) -> Option<&dyn SupportsMoE> {
+        (self.cfg.num_experts > 0).then_some(self)
+    }
+}
+
+impl SupportsMoE for Qwen4ForCausalLM {
+    fn num_experts(&self) -> usize {
+        self.cfg.num_experts
+    }
+
+    fn experts_per_tok(&self) -> usize {
+        self.cfg.num_experts_per_tok
+    }
+
+    fn expert_prefix(&self, layer: usize, expert: usize) -> String {
+        if let Some(ln) = self.names.layers.get(layer) {
+            format!("{}.{expert}", ln.blob_prefix)
+        } else {
+            join(&self.prefix, &format!("blk.{layer}.experts.{expert}"))
+        }
+    }
+
+    fn last_expert_usage(&self, layer: usize) -> Vec<u32> {
+        self.last_usage
+            .lock()
+            .map(|u| u.get(layer).cloned().unwrap_or_default())
+            .unwrap_or_default()
     }
 }
 

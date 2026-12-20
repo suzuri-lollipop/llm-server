@@ -2,6 +2,8 @@
 
 対象は Basalt が RTX PRO 4000 Blackwell 1 枚で Qwen4-35B-A3B を NVFP4 で動かした Community run (2026-12、`refs/basalt/docs/community/runs/qwen4-35b-a3b/`) です。本ドキュメントはその構成を分解し、本エンジンがどこまで来ていて何が残っているかを数値で示します。
 
+> モデル横断の Basalt vs llm-server Decode / Prefill 対比表および毎回の更新ルールは [docs/basalt-comparison.md](basalt-comparison.md) を参照してください。
+
 ## 1. 目標の数字 (Basalt, RTX PRO 4000 Blackwell, 1 枚)
 
 | 項目 | Basalt の計測 | 条件 |
@@ -105,4 +107,4 @@ cargo run --release -p verify --example profile -- models/qwen4-35b-a3b-gguf/Q8_
 cargo run --release -p backend-cpu --example gbench -- 8192 2048 20 44
 ```
 
-`bench run` は `--prompt-text` による任意プロンプト投入に対応済みです。Basalt と同じ 3 種 (会話 / 文章 / 構造化) の組み込みプリセット追加は今後の課題です。
+`bench run` は `--prompt-text` による任意プロンプト投入、および Basalt と同じ 3 種 (`--prompt-preset conversation|prose|structured`) の組み込みプリセットに対応済みです。自動計測・[docs/basalt-comparison.md](basalt-comparison.md) の対比表更新には `python3 tools/bench/basalt_compare.py` を使用します。

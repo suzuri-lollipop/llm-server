@@ -6,6 +6,7 @@ license.workspace = true
 description = "Numerical verification harness: logit equivalence against the FP32 reference, llama.cpp oracle and across backends/schedulers"
 
 [dependencies]
+basalt.workspace = true
 engine-core.workspace = true
 gguf.workspace = true
 backend-cpu.workspace = true
@@ -17,12 +18,9 @@ clap.workspace = true
 anyhow.workspace = true
 
 [dev-dependencies]
-basalt.workspace = true
 llm-tokenizer.workspace = true
 sha2 = "0.10"
 serde_json.workspace = true
-
-backend-cpu.workspace = true
 
 [features]
 default = []

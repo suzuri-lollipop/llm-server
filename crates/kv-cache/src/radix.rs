@@ -188,10 +188,17 @@ impl RadixCache {
             if common == 0 {
                 return;
             }
+            if common < self.nodes[child].key.len() {
+                self.split_node(child, common);
+            }
+            if pos < from && pos + common > from {
+                self.split_node(child, from - pos);
+            }
+            let step = self.nodes[child].key.len();
             if pos >= from {
                 self.nodes[child].ref_count += 1;
             }
-            pos += common;
+            pos += step;
             node = child;
             if pos >= tokens.len() {
                 return;
@@ -218,7 +225,14 @@ impl RadixCache {
             if common == 0 {
                 break;
             }
-            pos += common;
+            let need = matched - pos;
+            if common < self.nodes[child].key.len() || need < self.nodes[child].key.len() {
+                let split_at = common.min(need);
+                if split_at > 0 && split_at < self.nodes[child].key.len() {
+                    self.split_node(child, split_at);
+                }
+            }
+            pos += self.nodes[child].key.len();
             node = child;
             self.nodes[node].ref_count = self.nodes[node].ref_count.saturating_sub(1);
         }
@@ -253,6 +267,9 @@ impl RadixCache {
                     for &b in &node_blocks {
                         pool.increase_ref(b).expect("inserting live blocks");
                     }
+                    self.stats.nodes += 1;
+                    self.stats.cached_tokens += take;
+                    self.stats.cached_blocks += node_blocks.len();
                     let id = self.alloc_node(Node {
                         key,
                         blocks: node_blocks,
@@ -268,7 +285,6 @@ impl RadixCache {
                 }
             }
         }
-        self.recompute_stats();
     }
 
     /// Split `id` into a node holding the first `at` tokens (block aligned)
@@ -298,7 +314,7 @@ impl RadixCache {
         self.nodes[id].blocks.truncate(nb);
         let first = self.nodes[right_id].key[..self.block_size].to_vec();
         self.nodes[id].children.insert(first, right_id);
-        self.recompute_stats();
+        self.stats.nodes += 1;
     }
 
     /// Evict up to `num_blocks` blocks of unreferenced leaves (LRU).
@@ -317,8 +333,12 @@ impl RadixCache {
             }
             let Some(v) = victim else { break };
             let blocks = std::mem::take(&mut self.nodes[v].blocks);
+            let key_len = self.nodes[v].key.len();
             freed += blocks.len();
             self.stats.evictions += 1;
+            self.stats.nodes = self.stats.nodes.saturating_sub(1);
+            self.stats.cached_tokens = self.stats.cached_tokens.saturating_sub(key_len);
+            self.stats.cached_blocks = self.stats.cached_blocks.saturating_sub(blocks.len());
             let parent = self.nodes[v].parent.unwrap_or(0);
             let first = self.nodes[v].key[..self.block_size].to_vec();
             self.nodes[parent].children.remove(&first);
@@ -329,7 +349,6 @@ impl RadixCache {
                 pool.decrease_ref(b);
             }
         }
-        self.recompute_stats();
         freed
     }
 
@@ -345,30 +364,11 @@ impl RadixCache {
             for b in blocks {
                 pool.decrease_ref(b);
             }
-            n.key.clear();
-            n.children.clear();
-            n.ref_count = 0;
         }
+        self.nodes.truncate(1);
         self.nodes[0].children.clear();
         self.free.clear();
         self.stats = RadixStats::default();
-    }
-
-    fn recompute_stats(&mut self) {
-        let mut tokens = 0usize;
-        let mut blocks = 0usize;
-        let mut nodes = 0usize;
-        for n in &self.nodes[1..] {
-            if n.blocks.is_empty() {
-                continue;
-            }
-            nodes += 1;
-            tokens += n.key.len();
-            blocks += n.blocks.len();
-        }
-        self.stats.cached_tokens = tokens;
-        self.stats.cached_blocks = blocks;
-        self.stats.nodes = nodes;
     }
 }
 
@@ -471,5 +471,24 @@ mod tests {
         assert_eq!(m, 8);
         let (m2, _) = cache.prefix_match(&b, &mut pool);
         assert_eq!(m2, 8);
+    }
+
+    #[test]
+    fn lock_prefix_splits_at_from_and_reset_truncates_nodes() {
+        let mut pool = BlockPool::new(16);
+        let mut cache = RadixCache::new(bs());
+        let p: Vec<u32> = (0..8).collect();
+        let mut t = table(&mut pool, 8);
+        cache.insert(&p, &t.blocks.clone(), &mut pool);
+        assert_eq!(cache.stats().nodes, 1);
+        cache.lock_prefix(&p, 4);
+        assert_eq!(cache.stats().nodes, 2);
+        cache.release_match(&p, 8, &[], &mut pool);
+        cache.reset(&mut pool);
+        assert_eq!(cache.nodes.len(), 1);
+        assert_eq!(cache.stats().nodes, 0);
+        assert_eq!(cache.stats().cached_blocks, 0);
+        t.free(&mut pool);
+        assert_eq!(pool.num_free_blocks(), 16);
     }
 }

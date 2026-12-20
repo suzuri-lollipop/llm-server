@@ -152,6 +152,35 @@ impl ExpertBackingSource {
         }
     }
 
+    pub(crate) fn file_hint(&self) -> Option<&FileRangeHint> {
+        match self {
+            Self::Contiguous { file_hint, .. } => file_hint.as_ref(),
+            Self::ThreeTensors { .. } => None,
+        }
+    }
+
+    /// Read directly via `pread` (`FileExt::read_exact_at`) when backed by a contiguous
+    /// file range so startup avoids random file-mmap page faults and lock contention.
+    pub fn copy_into_pread(&self, dst: &mut [u8], release_fadvise: bool) -> Result<usize> {
+        #[cfg(target_os = "linux")]
+        if let Self::Contiguous {
+            file_hint: Some(h), ..
+        } = self
+        {
+            use std::os::unix::fs::FileExt;
+            let n = self.byte_len();
+            if h.len as usize == n && dst.len() >= n {
+                h.file.read_exact_at(&mut dst[..n], h.offset)?;
+                if release_fadvise {
+                    h.advise_dontneed();
+                }
+                return Ok(n);
+            }
+        }
+        let _ = release_fadvise;
+        self.copy_into(dst)
+    }
+
     /// Copy the full expert payload into `dst` (which must have length >= `byte_len()`).
     pub fn copy_into(&self, dst: &mut [u8]) -> Result<usize> {
         let n = self.byte_len();
@@ -211,6 +240,9 @@ struct HostSlotBuffer {
     is_mmap: bool,
 }
 
+pub(crate) const PIN_CHUNK_SHIFT: usize = 28; // 256 MiB
+pub(crate) const PIN_CHUNK: usize = 1 << PIN_CHUNK_SHIFT;
+
 unsafe impl Send for HostSlotBuffer {}
 unsafe impl Sync for HostSlotBuffer {}
 
@@ -229,14 +261,25 @@ impl HostSlotBuffer {
         #[cfg(target_os = "linux")]
         {
             let ptr = unsafe {
-                libc::mmap(
+                let mut p = libc::mmap(
                     std::ptr::null_mut(),
                     len,
                     libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
                     -1,
                     0,
-                )
+                );
+                if p == libc::MAP_FAILED {
+                    p = libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                        -1,
+                        0,
+                    );
+                }
+                p
             };
             if ptr != libc::MAP_FAILED {
                 unsafe {
@@ -308,6 +351,8 @@ struct StaticWarmArena {
     grid: Vec<(usize, usize)>,
     /// Fallback map for indices outside `GRID_LAYERS x GRID_EXPERTS`.
     overflow: HashMap<(usize, usize), (usize, usize)>,
+    /// Populated byte length (page-aligned high-water mark) inside each 64 MiB chunk.
+    chunk_used: Vec<usize>,
     count: usize,
 }
 
@@ -568,13 +613,25 @@ impl HostExpertCache {
         skip_vram: &HashSet<(usize, usize)>,
         ram_budget_bytes: usize,
     ) -> Result<(usize, usize)> {
+        self.warm_exclusive_tight_opts(ordered_candidates, skip_vram, ram_budget_bytes, false)
+    }
+
+    /// Like [`Self::warm_exclusive_tight`], optionally inserting 64 MiB chunk-boundary
+    /// padding when `avoid_chunk_straddle` is true (used only with `cudaHostRegister`).
+    pub fn warm_exclusive_tight_opts(
+        &self,
+        ordered_candidates: &[(usize, usize)],
+        skip_vram: &HashSet<(usize, usize)>,
+        ram_budget_bytes: usize,
+        avoid_chunk_straddle: bool,
+    ) -> Result<(usize, usize)> {
         if ram_budget_bytes == 0 || self.static_arena.get().is_some() {
             return Ok((0, 0));
         }
         let sources = self.sources.read().expect("host cache sources");
-        let mut plan: Vec<(usize, usize, usize, usize, ExpertBackingSource)> = Vec::new();
+        let mut eligible: Vec<(usize, usize, usize, ExpertBackingSource)> = Vec::new();
         let mut seen: HashSet<(usize, usize)> = HashSet::new();
-        let mut cur_off = 0usize;
+        let mut cur_off_est = 0usize;
         for &(l, e) in ordered_candidates {
             if skip_vram.contains(&(l, e)) || !seen.insert((l, e)) {
                 continue;
@@ -587,28 +644,87 @@ impl HostExpertCache {
                 continue;
             }
             let aligned = blen.div_ceil(4096) * 4096;
-            if cur_off.saturating_add(aligned) > ram_budget_bytes {
+            if cur_off_est.saturating_add(aligned) > ram_budget_bytes {
                 break;
             }
-            plan.push((l, e, cur_off, blen, src.clone()));
-            cur_off += aligned;
+            eligible.push((l, e, blen, src.clone()));
+            cur_off_est += aligned;
         }
         drop(sources);
-        let count = plan.len();
-        if count == 0 {
+        if eligible.is_empty() {
             return Ok((0, 0));
         }
+
+        // Prevent blobs from straddling 256 MiB `cudaHostRegister` chunk boundaries when the
+        // physical expert total keeps >= 16 GiB headroom inside `ram_budget_bytes`.
+        // Virtual alignment gaps are untouched `MAP_NORESERVE` pages (0 B physical RAM).
+        let mut plan: Vec<(usize, usize, usize, usize, ExpertBackingSource)> =
+            Vec::with_capacity(eligible.len());
+        let mut cur_off = 0usize;
+        let avoid_ok =
+            avoid_chunk_straddle && ram_budget_bytes >= cur_off_est.saturating_add(16 << 30);
+        if avoid_ok {
+            for &(l, e, blen, ref src) in &eligible {
+                let aligned = blen.div_ceil(4096) * 4096;
+                if aligned <= PIN_CHUNK
+                    && (cur_off >> PIN_CHUNK_SHIFT) != ((cur_off + aligned - 1) >> PIN_CHUNK_SHIFT)
+                {
+                    cur_off = ((cur_off >> PIN_CHUNK_SHIFT) + 1) << PIN_CHUNK_SHIFT;
+                }
+                plan.push((l, e, cur_off, blen, src.clone()));
+                cur_off += aligned;
+            }
+        }
+        if !avoid_ok {
+            plan.clear();
+            cur_off = 0;
+            for (l, e, blen, src) in eligible {
+                let aligned = blen.div_ceil(4096) * 4096;
+                plan.push((l, e, cur_off, blen, src));
+                cur_off += aligned;
+            }
+        }
+        let count = plan.len();
         let buffer = HostSlotBuffer::alloc(cur_off)?;
         let base_addr = buffer.as_mut_ptr() as usize;
-        let nthr = std::thread::available_parallelism()
-            .map(|n| n.get().min(24))
-            .unwrap_or(4)
-            .min(count);
+        // Sort load order by backing file offset and partition into contiguous ranges
+        // across 8 threads so NVMe sees sequential queue-depth-8 reads via `pread`.
+        let mut order: Vec<usize> = (0..count).collect();
+        order.sort_unstable_by_key(|&i| plan[i].4.file_hint().map_or(u64::MAX, |h| h.offset));
+        let nthr = 8usize.min(count);
         #[cfg(target_os = "linux")]
         let (node0_cpus, node1_cpus) = (parse_numa_node_cpus(0), parse_numa_node_cpus(1));
+        #[cfg(target_os = "linux")]
+        if !node0_cpus.is_empty() && !node1_cpus.is_empty() && cur_off > 0 {
+            // Interleave every 4 KiB page of the arena 50/50 across NUMA nodes 0 & 1
+            // so single-pass sequential copies stay at full NVMe speed while every
+            // missed expert pulls from all 8 DDR4 channels on dual-socket Xeon.
+            const MPOL_INTERLEAVE: libc::c_int = 3;
+            let nodemask: libc::c_ulong = 0b11;
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_mbind,
+                    base_addr as *mut libc::c_void,
+                    cur_off,
+                    MPOL_INTERLEAVE,
+                    &nodemask as *const libc::c_ulong,
+                    64usize,
+                    0u32,
+                )
+            };
+            if rc != 0 {
+                eprintln!(
+                    "HostExpertCache: SYS_mbind(MPOL_INTERLEAVE) returned errno={:?}; using socket-pinned fallback",
+                    std::io::Error::last_os_error().raw_os_error()
+                );
+            }
+        }
         let err: Mutex<Option<EngineError>> = Mutex::new(None);
         std::thread::scope(|s| {
             for t in 0..nthr {
+                let start = t * count / nthr;
+                let end = (t + 1) * count / nthr;
+                let slice = &order[start..end];
                 let plan_ref = &plan;
                 let err_ref = &err;
                 #[cfg(target_os = "linux")]
@@ -618,26 +734,81 @@ impl HostExpertCache {
                     None
                 };
                 s.spawn(move || {
-                    // Pin even/odd workers 50/50 across dual NUMA sockets and stripe
-                    // round-robin so both memory controllers hold ~50% of the arena
-                    // (eliminates single-node kswapd pressure & doubles CPU DRAM BW!).
                     #[cfg(target_os = "linux")]
                     if let Some(c) = cpus {
                         pin_current_thread_to_cpus(c);
                     }
-                    for idx in (t..count).step_by(nthr) {
+                    #[cfg(target_os = "linux")]
+                    let mut sweep_fd_start: Option<(
+                        std::os::unix::io::RawFd,
+                        u64,
+                    )> = None;
+                    #[cfg(target_os = "linux")]
+                    let mut last_fd_end = 0u64;
+                    #[cfg(target_os = "linux")]
+                    let mut sweep_cnt = 0usize;
+                    #[cfg(target_os = "linux")]
+                    let flush_fadvise = |sweep: &mut Option<(std::os::unix::io::RawFd, u64)>,
+                                         end: u64| {
+                        if let Some((fd, start)) = sweep.take() {
+                            let start_page = (start / 4096) * 4096;
+                            let end_page = (end / 4096) * 4096;
+                            if end_page > start_page {
+                                unsafe {
+                                    libc::posix_fadvise(
+                                        fd,
+                                        start_page as libc::off_t,
+                                        (end_page - start_page) as libc::off_t,
+                                        libc::POSIX_FADV_DONTNEED,
+                                    );
+                                }
+                            }
+                        }
+                    };
+                    for &idx in slice {
                         let (_, _, off, blen, ref src) = plan_ref[idx];
                         let dst = unsafe {
                             std::slice::from_raw_parts_mut((base_addr + off) as *mut u8, blen)
                         };
-                        if let Err(e) = src.copy_into(dst) {
+                        if let Err(e) = src.copy_into_pread(dst, false) {
+                            #[cfg(target_os = "linux")]
+                            flush_fadvise(&mut sweep_fd_start, last_fd_end);
                             let mut g = err_ref.lock().expect("warm tight err");
                             if g.is_none() {
                                 *g = Some(e);
                             }
                             return;
                         }
+                        #[cfg(target_os = "linux")]
+                        if let Some(h) = src.file_hint() {
+                            use std::os::unix::io::AsRawFd;
+                            let fd = h.file.as_raw_fd();
+                            let h_end = h.offset.saturating_add(h.len);
+                            match sweep_fd_start {
+                                Some((cur_fd, _)) if cur_fd == fd => {
+                                    last_fd_end = last_fd_end.max(h_end);
+                                    sweep_cnt += 1;
+                                    if sweep_cnt >= 64 {
+                                        flush_fadvise(&mut sweep_fd_start, last_fd_end);
+                                        sweep_cnt = 0;
+                                    }
+                                }
+                                Some(_) => {
+                                    flush_fadvise(&mut sweep_fd_start, last_fd_end);
+                                    sweep_fd_start = Some((fd, h.offset));
+                                    last_fd_end = h_end;
+                                    sweep_cnt = 1;
+                                }
+                                None => {
+                                    sweep_fd_start = Some((fd, h.offset));
+                                    last_fd_end = h_end;
+                                    sweep_cnt = 1;
+                                }
+                            }
+                        }
                     }
+                    #[cfg(target_os = "linux")]
+                    flush_fadvise(&mut sweep_fd_start, last_fd_end);
                 });
             }
         });
@@ -646,17 +817,27 @@ impl HostExpertCache {
         }
         let mut grid = vec![(0usize, 0usize); GRID_LAYERS * GRID_EXPERTS];
         let mut overflow = HashMap::new();
+        let n_chunks = cur_off.div_ceil(PIN_CHUNK);
+        let mut chunk_used = vec![0usize; n_chunks];
         for &(l, e, off, blen, _) in &plan {
             if l < GRID_LAYERS && e < GRID_EXPERTS {
                 grid[l * GRID_EXPERTS + e] = (off, blen);
             } else {
                 overflow.insert((l, e), (off, blen));
             }
+            let aligned = blen.div_ceil(4096) * 4096;
+            let ci = off >> PIN_CHUNK_SHIFT;
+            let chunk_start = ci << PIN_CHUNK_SHIFT;
+            let end_in_chunk = off.saturating_add(aligned).saturating_sub(chunk_start);
+            if end_in_chunk <= PIN_CHUNK && end_in_chunk > chunk_used[ci] {
+                chunk_used[ci] = end_in_chunk;
+            }
         }
         let _ = self.static_arena.set(StaticWarmArena {
             buffer,
             grid,
             overflow,
+            chunk_used,
             count,
         });
         Ok((count, cur_off))
@@ -890,6 +1071,21 @@ impl HostExpertCache {
         Ok((self.slot_ptr(slot) as *const u8, written))
     }
 
+    /// Return the base pointer and byte length of the immutable `StaticWarmArena`, if populated.
+    pub fn static_arena_range(&self) -> Option<(*const u8, usize)> {
+        self.static_arena
+            .get()
+            .map(|a| (a.buffer.as_ptr(), a.buffer.len))
+    }
+
+    /// Return `(base_ptr, total_len, chunk_used)` so `register_host_memory_sync` pins only
+    /// populated page-aligned prefixes of each 64 MiB chunk without faulting alignment gaps.
+    pub fn static_arena_pin_plan(&self) -> Option<(*const u8, usize, Vec<usize>)> {
+        self.static_arena
+            .get()
+            .map(|a| (a.buffer.as_ptr(), a.buffer.len, a.chunk_used.clone()))
+    }
+
     pub fn stats(&self) -> HostCacheStats {
         let static_cnt = self.static_arena.get().map_or(0, |a| a.count);
         HostCacheStats {
@@ -901,6 +1097,48 @@ impl HostExpertCache {
             ssd_bytes: self.ssd_bytes.load(Ordering::Relaxed),
             evictions: self.evictions.load(Ordering::Relaxed),
         }
+    }
+}
+
+/// RAII guard for dynamic Tier-2 RAM cache pins (`HostExpertCache::get_or_load_pinned`).
+/// Ensures pending CPU MoE doorbell work and GPU stream DMA reads from dynamic Tier-2
+/// buffers complete before unpinning slots or clearing `cold_scratch`.
+pub(crate) struct HostCachePinGuard<'a> {
+    hc: Option<&'a HostExpertCache>,
+    need_gpu_sync: bool,
+    need_cpu_flush: bool,
+}
+
+impl<'a> HostCachePinGuard<'a> {
+    pub(crate) fn new(hc: Option<&'a HostExpertCache>) -> Self {
+        Self {
+            hc,
+            need_gpu_sync: false,
+            need_cpu_flush: false,
+        }
+    }
+
+    pub(crate) fn mark_gpu_dma(&mut self) {
+        self.need_gpu_sync = true;
+    }
+
+    pub(crate) fn mark_cpu_pin(&mut self) {
+        self.need_cpu_flush = true;
+    }
+}
+
+impl Drop for HostCachePinGuard<'_> {
+    fn drop(&mut self) {
+        let Some(hc) = self.hc else {
+            return;
+        };
+        if self.need_cpu_flush || self.need_gpu_sync {
+            crate::tier::flush_pending_cpu_moe();
+        }
+        if self.need_gpu_sync {
+            let _ = unsafe { crate::ffi::lk_cuda_stream_synchronize() };
+        }
+        hc.unpin_all();
     }
 }
 

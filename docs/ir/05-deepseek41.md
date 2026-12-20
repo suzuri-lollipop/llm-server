@@ -117,3 +117,41 @@
   - `v5`: 層単位均一 GGUF ブロック (`[gate | up | down]`)
   - `v6`: 層単位均一 NVFP4 (`[gate | up | down | 16B FP32 scales]`)
   - `v8`: エキスパート単位可変ビット幅タイト配置（`STQ PAIR1`, `type_id` `192..212` = 1.50..4.00 bpw, `[gate | up | down | suh_g | svh_g | suh_u | svh_u | suh_d | svh_d]` F16 ベクトル付属）
+
+---
+
+## 7. マルチ GPU・CPU 協調実行と参照リポジトリ引用
+
+クリーンルーム原則に従い、以下の参照リポジトリ・論文からアルゴリズム仕様のみを抽出し、Rust/C/CUDA/AVX2 で独自に再実装した（ソースコードのコピーは含まない）。
+
+### 7.1 `DS-11` Exact Causal SWA Receptive-Field Cone と主要最適化
+
+- **`DS-11` Causal SWA Receptive-Field Cone** (`crates/models/src/deepseek41.rs`):
+  - 最終圧縮 KV ソース層 $\ell_y = 20$ より上の層 $\ell \in [20, 39]$ がすべて同一の `kv_source == Some(20)`、`compress_ratio == 1`、`topk_source >= 20`、`candidate_source_layer >= 20` かつ Engram なしであるとき、層 20 の `update_compressed_kv` を全 $T$ トークンに対して実行して `blk.20.comp` を 100% 構築した後、層 $\ell \in [20, 39]$ の Attention / FFN 計算を末尾 `[cut .. T)` のみへ厳密縮小する。
+  - `tail_anchor = min(T - (W_swa + block_size), min(rows), min(inject_rows))`、`cone_span = (L - yl) * (W_swa - 1)`、`cut = tail_anchor.saturating_sub(cone_span)`（$L=40, \ell_y=20, W_{\text{swa}}=128, \text{bs}=16$ では末尾 $2,684$ トークン）。`blk.{2,8,14,20}.comp` 全量、全層の SWA テール、DSpark ターゲット特徴、出力 logits は数学的に完全等価（単体テスト `deepseek41_causal_swa_cone_parity`: CPU `max=0.000e0`, CUDA `cone-vs-full max=8.345e-7 mm=0`）。`LK_NO_PROMPT_SKIP=1` で無効化、`LK_FORCE_PROMPT_SKIP=1` で SWA リング非使用バックエンドでも強制検証可。
+  - 併せて `HighThroughputEngine::save_swa_snapshots_before_update` で `deepseek41` の中間 `SWA_SNAPSHOT_LANDMARKS` は `lm + bs >= new_computed` のときのみ保存し、循環 SWA リング上書き・Causal Cone 後の陳腐化スナップショット登録を防止。
+- **4 KiB ページ統合 `O_DIRECT` Engram リーダ + `POSIX_FADV_DONTNEED`**:
+  - 247 GiB RAM 環境で 171.54 GiB エキスパート + 125.89 GiB `Q5_K` Engram を共存させる際、`--ple-io direct` を自動選択し、16 スレッド `lk-ple-io` プールと 4 KiB ページ結合 `O_DIRECT` 読み込みおよび `advise_engram_dontneed()` でページキャッシュ膨張・スワップを回避。
+- **AVX2 STQ カーネル & 2 スロープ自己校正プレフィルコストモデル**:
+  - `crates/kernels-c/kernels/quant_gemv.c`: `stq_matvec_m1_pairbands` および 16-YMM `stq_matvec_mN_2tile`（トレリス重みを 2 つの N タイル間で 1 回だけ復号し、`me > 4` で線形コスト償却）。
+  - `crates/backend-cuda/src/moe_stq.rs`: プレフィル時の単一傾きを 2 スロープモデル `base_us (380) + pair_small_us (22) * min(me, 4) + pair_large_us (7) * max(me - 4, 0)` に分離（`mean_me <= 6` / `> 6` で独立 EMA 校正）。プレフィル中は退避・`FillWorker` DMA をゼロに保ちつつ、生成境界の末尾 2 トークンのみ `tier.note_look(layer, e, 1)` を記録して 1 ラウンド早期昇格させる。
+- **Sunk-cost DSpark ブロックドラフト方針 & 24 GB タイト予約**:
+  - `crates/models/src/dfly2.rs`: ドラフトのサンクコストを考慮した適応打ち切り。
+  - `crates/server/src/tier_setup.rs` (`min_reserve_mib = 4224`)・`crates/backend-cuda/src/lib.rs` (`peer_raw` 予約 `1664 MiB`): GPU0 `772` + GPU1 `1,785` = **`2,557` スロット**の 256 B アライン密充填 Tier-1 VRAM 常駐（`dsv_solo_chunk = 17664` 単一パス実行）。
+
+### 7.2 参照リポジトリ引用（クリーンルーム）
+
+- **Basalt v0.10.0** (`../basalt` `main` `f22d9717b` / タグ `v0.10.0` `a4cfc94f7`, `docs/changelog/{0.8.0,0.10.0}.md`, `src/core/expert_tier_lookup.cpp`, `src/models/deepseek41/{prefill.cpp,prefill_plan.hpp,prefill_ffn_stq.cpp,stq_peer_prefill.cpp,memory_plan.cpp}`):
+  - `prefill.cpp` / `prefill_plan.hpp` (`far_below`): 最終圧縮 KV ソース層以降の Causal SWA 受容野コーン切り詰め（`DS-11` の着想元）。
+  - `src/core/expert_tier_lookup.cpp`: 被害スロット熱度マージン付き昇格判定 (`admit_margin` / `#2422`)、非退避プレフィル単発ミス処理、層単位固定スロット所有 (`layer_slots`)、未参照 `.prof` スロット (`looks == 0`) のベストフィット退避 (`cap < best_cap`)、統一セッション参照カウンタ (`looks[candidate] >= looks[victim] + 1`)。
+  - `prefill_ffn_stq.cpp` / `stq_peer_prefill.cpp` / `memory_plan.cpp`: 混合ビット幅 v8 層におけるバイト長優先 CPU / PCIe 振り分け、プレフィル活性の事前 FP16 ステージング (`#2405`)、幾何形状ベースの厳密 VRAM 予約 (`#2161` / `#2404`)。
+- **Strata** (`../strata` commit `209be8e61`, `docs/DISJOINT_EXPERT_CACHE.md`, `docs/DEEPSEEK41.md`):
+  - プライマリ GPU とピア GPU 間で `(layer, expert)` の排他的（disjoint）常駐を保証し、重複昇格による実効 VRAM 容量低下を防止。
+- **FreeToken** (`../freetoken` commit `9cacd08`, `README.md`, Yang et al. 2026 `arXiv:2608.16157`):
+  - 帯域適応型 CPU–GPU 協調実行 ($q^\star$ water-filling ポリシー) に基づき、`max(T_CPU, T_GPU0, T_GPU1)` を最小化するミス分割。
+- **Project Maya** (`../maya` commit `da5cc2a1`, `README.md`):
+  - 24 GB カード向けのタイトなワークスペース予約方針 (`Maya-S24`: エキスパート領域拡張優先) と実測レイテンシ EMA による自己校正の設計思想。
+- **llama.cpp** (`../llama.cpp` commit `749db7f03`, `src/llama-kv-cache-dsv4.{h,cpp}`, `src/models/{deepseek41.cpp,dflash.cpp}`):
+  - `deepseek41` / `dflash` の数値検証オラクル、および圧縮 KV / Engram の大規模ホスト I/O 境界設計の参照。
+- **SGLang** (`../sglang` commit `99fd01047d`, `python/sglang/srt/mem_cache/{radix_cache,pure_swa_radix_cache,unified_radix_cache}.py`) & **vLLM** (`../vllm` commit `9338831806`, `vllm/v1/spec_decode/`):
+  - SWA + Radix/Prefix Cache 共存時のスナップショット境界不変条件、チャンク化プレフィル予算分離、および損失なし Leviathan–Chen 確率的投機検証メトリクス。

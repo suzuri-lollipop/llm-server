@@ -14,6 +14,7 @@ int lk_mla_attention(const float * q, const float * kc, const float * sinks, con
                      const int * selected, const int * n_sel, int max_sel, const int * ring_bases, int ring_cap, int n_tokens, float * out);
 int lk_cuda_host_register(void * p, size_t bytes);
 int lk_cuda_host_unregister(void * p);
+void lk_host_stream_memcpy_nt(void * dst, const void * src, size_t bytes);
 int lk_cuda_copy_fill(void * dst, const void * src, size_t bytes);
 int lk_cuda_copy_event_record();
 int lk_cuda_copy_event_wait();
@@ -456,6 +457,20 @@ int lk_dspark_block_attention(const float * q, const float * k_block,
                               const float * sinks, const int32_t * slots,
                               const int32_t * anchor_pos, float * out,
                               int B, int W, int H, int D, int window, int ring_cap);
+typedef struct LkMxfp4ExpDesc {
+    const uint8_t * gate;
+    const uint8_t * up;
+    const uint8_t * down;
+    float sc_g;
+    float sc_u;
+    float sc_d;
+    int first;
+    int me;
+    int pad;
+} LkMxfp4ExpDesc;
+int lk_cuda_moe_mxfp4_grouped(const float * x, float * out, int hidden, int ffn, float limit,
+                              const LkMxfp4ExpDesc * host_descs, int n_experts,
+                              const int * host_toks, const float * host_wts, int n_pairs);
 int lk_cuda_stq_moe_local_exec(int main_dev, const float * d_x, float * d_out,
                                int m, int hidden, int ffn, float limit,
                                const void * const * blob_ptrs, const uint8_t * is_host,

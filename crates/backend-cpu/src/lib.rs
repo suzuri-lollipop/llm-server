@@ -86,6 +86,8 @@ struct RecurrentLayer {
 }
 
 struct QsaCpuLayer {
+    block_size: usize,
+    num_blocks: usize,
     num_slots: usize,
     idx_dim: usize,
     raw_k: Vec<f32>,
@@ -525,6 +527,12 @@ impl CpuBackend {
                             },
                             engine_core::QuantType::Q4K => unsafe {
                                 kernels_c::gemv_q4_k_avx2(src, xi)
+                            },
+                            engine_core::QuantType::Q5K => unsafe {
+                                kernels_c::gemv_q5_k_avx2(src, xi)
+                            },
+                            engine_core::QuantType::Q6K => unsafe {
+                                kernels_c::gemv_q6_k_avx2(src, xi)
                             },
                             engine_core::QuantType::Mxfp4 => unsafe {
                                 kernels_c::gemv_mxfp4_avx2(src, xi)
@@ -1191,13 +1199,17 @@ impl ComputeBackend for CpuBackend {
             let ql = map
                 .entry(layer_prefix.to_string())
                 .or_insert_with(|| QsaCpuLayer {
+                    block_size: bs,
+                    num_blocks: num_slots / bs.max(1),
                     num_slots,
                     idx_dim,
                     raw_k: vec![0f32; num_slots * idx_dim],
                     raw_pos: vec![0u32; num_slots],
                 });
-            if ql.num_slots != num_slots || ql.idx_dim != idx_dim {
+            if ql.num_slots != num_slots || ql.idx_dim != idx_dim || ql.block_size != bs {
                 *ql = QsaCpuLayer {
+                    block_size: bs,
+                    num_blocks: num_slots / bs.max(1),
                     num_slots,
                     idx_dim,
                     raw_k: vec![0f32; num_slots * idx_dim],
@@ -2457,6 +2469,24 @@ impl ComputeBackend for CpuBackend {
                 l.v.copy_within(src, dst);
             }
         }
+        for ql in self.qsa_raw.lock().expect("qsa_raw poisoned").values_mut() {
+            let bs = ql.block_size;
+            let k_per_block = bs * ql.idx_dim;
+            for (&s, &d) in src_blocks.iter().zip(dst_blocks) {
+                if s < 0 || d < 0 || (s as usize) >= ql.num_blocks || (d as usize) >= ql.num_blocks
+                {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "kv_copy_blocks qsa_raw: {s} -> {d} out of range"
+                    )));
+                }
+                let src_k = (s as usize) * k_per_block..((s as usize) + 1) * k_per_block;
+                let dst_k = (d as usize) * k_per_block;
+                ql.raw_k.copy_within(src_k, dst_k);
+                let src_p = (s as usize) * bs..((s as usize) + 1) * bs;
+                let dst_p = (d as usize) * bs;
+                ql.raw_pos.copy_within(src_p, dst_p);
+            }
+        }
         Ok(())
     }
 
@@ -2603,5 +2633,35 @@ mod tests {
         for (a, e) in out.iter().zip(&expect) {
             assert!((a - e).abs() < 1e-5, "{out:?} vs {expect:?}");
         }
+    }
+
+    #[test]
+    fn kv_copy_blocks_copies_qsa_raw_keys_and_positions() {
+        let be = CpuBackend::default();
+        be.allocate_kv_cache("l0", 4, 2, 1, 4).unwrap();
+        {
+            let mut map = be.qsa_raw.lock().unwrap();
+            let mut raw_k = vec![0f32; 4 * 2 * 3];
+            for (i, v) in raw_k.iter_mut().enumerate() {
+                *v = i as f32 + 1.0;
+            }
+            let raw_pos = vec![10, 11, 20, 21, 0, 0, 0, 0];
+            map.insert(
+                "l0".to_string(),
+                QsaCpuLayer {
+                    block_size: 2,
+                    num_blocks: 4,
+                    num_slots: 8,
+                    idx_dim: 3,
+                    raw_k,
+                    raw_pos,
+                },
+            );
+        }
+        be.kv_copy_blocks(&[1], &[3]).unwrap();
+        let map = be.qsa_raw.lock().unwrap();
+        let ql = &map["l0"];
+        assert_eq!(&ql.raw_k[3 * 6..4 * 6], &ql.raw_k[6..12]);
+        assert_eq!(&ql.raw_pos[3 * 2..4 * 2], &[20, 21]);
     }
 }

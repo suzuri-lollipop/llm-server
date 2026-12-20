@@ -9,9 +9,7 @@ use engine_core::Result;
 
 use crate::cpu_pool;
 use crate::ffi;
-use crate::memory::{
-    check, upload_async_with, DeviceBuffer, PeerSlots, PinnedHostBuf, UPLOAD_ASYNC_DIRECT_MAX,
-};
+use crate::memory::{check, DeviceBuffer, PeerSlots, PinnedHostBuf};
 use crate::CudaWeight;
 
 /// Adaptive estimator for decode/verify & prefill CPU vs dual-GPU PCIe hybrid miss splitting.
@@ -467,17 +465,48 @@ impl Default for MoeScratch {
 /// wakes immediately while the host thread enqueues layer `L` tail and `L+1`.
 pub(crate) struct PendingCpuMoe {
     pub(crate) handle: cpu_pool::CpuJobHandle<'static>,
+    pub(crate) is_decode: bool,
     pub(crate) cpu_experts: usize,
     pub(crate) cpu_pairs: usize,
     pub(crate) cpu_expert_us: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) cpu_expert_pairs: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) cpu_expert_layers: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) decode_split: Option<Arc<Mutex<DecodeSplitTracker>>>,
+    pub(crate) stq_decode_calib: Option<(usize, usize)>,
 }
 
 pub(crate) static HAS_PENDING_CPU_MOE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 pub(crate) static PENDING_CPU_MOE: Mutex<Option<PendingCpuMoe>> = Mutex::new(None);
+pub(crate) static STQ_DECODE_CPU_BASE_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(380);
+pub(crate) static STQ_DECODE_CPU_EXTRA_PAIR_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(40);
+
+#[inline]
+pub(crate) fn update_stq_decode_cpu_ema(n_exp: usize, extra_pairs: usize, pure_us: u64) {
+    if n_exp == 0 || pure_us == 0 || pure_us > 50_000 {
+        return;
+    }
+    let cur_base = STQ_DECODE_CPU_BASE_US.load(std::sync::atomic::Ordering::Relaxed) as f32;
+    let cur_extra = STQ_DECODE_CPU_EXTRA_PAIR_US.load(std::sync::atomic::Ordering::Relaxed) as f32;
+    let pred = (n_exp as f32) * cur_base + (extra_pairs as f32) * cur_extra;
+    if pred > 1.0 {
+        let ratio = ((pure_us as f32) / pred).clamp(0.5, 2.0);
+        let alpha = if ratio > 1.05 { 0.35 } else { 0.18 };
+        let scale = (1.0 - alpha) + alpha * ratio;
+        STQ_DECODE_CPU_BASE_US.store(
+            (cur_base * scale).clamp(80.0, 900.0).round() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        if extra_pairs > 0 {
+            STQ_DECODE_CPU_EXTRA_PAIR_US.store(
+                (cur_extra * scale).clamp(15.0, 350.0).round() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+}
 
 /// Ensure any in-flight pipelined CPU MoE job has completed and released its GPU
 /// doorbell flag before any blocking stream sync or subsequent CPU dispatch.
@@ -491,16 +520,21 @@ pub(crate) fn flush_pending_cpu_moe() -> u64 {
     HAS_PENDING_CPU_MOE.store(false, std::sync::atomic::Ordering::Release);
     if let Some(p) = pending {
         let pure_us = p.handle.wait_done();
-        p.cpu_expert_us
-            .fetch_add(pure_us, std::sync::atomic::Ordering::Relaxed);
-        p.cpu_expert_pairs
-            .fetch_add(p.cpu_pairs as u64, std::sync::atomic::Ordering::Relaxed);
-        p.cpu_expert_layers
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if p.is_decode {
+            p.cpu_expert_us
+                .fetch_add(pure_us, std::sync::atomic::Ordering::Relaxed);
+            p.cpu_expert_pairs
+                .fetch_add(p.cpu_pairs as u64, std::sync::atomic::Ordering::Relaxed);
+            p.cpu_expert_layers
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(ds) = &p.decode_split {
             ds.lock()
                 .expect("decode_split")
                 .observe_cpu(p.cpu_experts, p.cpu_pairs, pure_us);
+        }
+        if let Some((n_exp, extra_pairs)) = p.stq_decode_calib {
+            update_stq_decode_cpu_ema(n_exp, extra_pairs, pure_us);
         }
         return pure_us;
     }
@@ -573,74 +607,163 @@ pub(crate) struct FillRequest {
     pub(crate) src: usize,
     pub(crate) bytes: usize,
     pub(crate) peer_dev: Option<i32>,
+    pub(crate) src_pinned: bool,
 }
 
+pub(crate) const FILL_QUEUE_CAP: usize = 96;
+
+pub(crate) type FillCompletedQueue = Arc<Mutex<Vec<(usize, usize, usize, bool)>>>;
+
 pub(crate) struct FillWorker {
-    pub(crate) tx: Mutex<Option<std::sync::mpsc::SyncSender<FillRequest>>>,
-    pub(crate) busy: Arc<std::sync::atomic::AtomicBool>,
-    pub(crate) completed: Arc<Mutex<Option<(usize, usize, usize)>>>,
-    pub(crate) in_flight_slot: std::sync::atomic::AtomicUsize,
-    pub(crate) handle: Option<std::thread::JoinHandle<()>>,
+    pub(crate) local_tx: Mutex<Option<std::sync::mpsc::SyncSender<FillRequest>>>,
+    pub(crate) peer_tx: Mutex<Option<std::sync::mpsc::SyncSender<FillRequest>>>,
+    pub(crate) local_pending: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) peer_pending: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) has_peer: bool,
+    pub(crate) completed: FillCompletedQueue,
+    pub(crate) handles: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for FillWorker {
     fn drop(&mut self) {
-        if let Ok(mut g) = self.tx.lock() {
+        if let Ok(mut g) = self.local_tx.lock() {
             *g = None;
         }
-        if let Some(h) = self.handle.take() {
+        if let Ok(mut g) = self.peer_tx.lock() {
+            *g = None;
+        }
+        for h in self.handles.drain(..) {
             let _ = h.join();
         }
     }
 }
 
+pub(crate) fn pin_fill_worker_cpu(lane_idx: usize) {
+    // Pin background lanes to reserved housekeeping cores drained by `NumaExpertPool`:
+    //   lane 0/1 -> GPU's local NUMA node core 1 (and its SMT sibling) for FillWorker
+    //   lane 2   -> opposite NUMA node physical core 1 for `lk-stq-peer-exec` (zero collision!)
+    #[cfg(target_os = "linux")]
+    {
+        let gpu_node = crate::cpu_pool::detect_gpu_numa_node();
+        let other_node = if gpu_node == 0 { 1 } else { 0 };
+        let path = if lane_idx == 2 {
+            let p = format!("/sys/devices/system/node/node{other_node}/cpulist");
+            if std::path::Path::new(&p).exists() {
+                p
+            } else {
+                format!("/sys/devices/system/node/node{gpu_node}/cpulist")
+            }
+        } else {
+            format!("/sys/devices/system/node/node{gpu_node}/cpulist")
+        };
+        if let Ok(txt) = std::fs::read_to_string(path) {
+            let mut cpus = Vec::new();
+            for part in txt.trim().split(',') {
+                if let Some((a, b)) = part.split_once('-') {
+                    if let (Ok(s), Ok(e)) = (a.parse::<usize>(), b.parse::<usize>()) {
+                        cpus.extend(s..=e);
+                    }
+                } else if let Ok(c) = part.parse::<usize>() {
+                    cpus.push(c);
+                }
+            }
+            let target = if lane_idx == 1 {
+                cpus.get(cpus.len() / 2 + 1)
+                    .copied()
+                    .or_else(|| cpus.get(1).copied())
+                    .or_else(|| cpus.first().copied())
+            } else {
+                cpus.get(1).copied().or_else(|| cpus.first().copied())
+            };
+            if let Some(cpu) = target {
+                if cpu < libc::CPU_SETSIZE as usize {
+                    unsafe {
+                        let mut set: libc::cpu_set_t = std::mem::zeroed();
+                        libc::CPU_ZERO(&mut set);
+                        libc::CPU_SET(cpu, &mut set);
+                        libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = lane_idx;
+}
+
 impl FillWorker {
-    pub(crate) fn spawn(main_device: i32) -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<FillRequest>(1);
-        let busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let completed = Arc::new(Mutex::new(None));
-        let busy_bg = Arc::clone(&busy);
-        let completed_bg = Arc::clone(&completed);
-        let handle = std::thread::Builder::new()
-            .name("tier-fill-bg".into())
+    #[inline]
+    pub(crate) fn local_has_space(&self) -> bool {
+        self.local_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+            < FILL_QUEUE_CAP
+    }
+
+    #[inline]
+    pub(crate) fn peer_has_space(&self) -> bool {
+        self.has_peer
+            && self.peer_pending.load(std::sync::atomic::Ordering::Acquire) < FILL_QUEUE_CAP
+    }
+
+    #[inline]
+    pub(crate) fn has_capacity(&self) -> bool {
+        self.local_has_space() || self.peer_has_space()
+    }
+
+    #[inline]
+    pub(crate) fn is_idle(&self) -> bool {
+        self.local_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+            == 0
+            && self.peer_pending.load(std::sync::atomic::Ordering::Acquire) == 0
+    }
+
+    fn spawn_lane(
+        name: &'static str,
+        lane_idx: usize,
+        main_device: i32,
+        rx: std::sync::mpsc::Receiver<FillRequest>,
+        pending: Arc<std::sync::atomic::AtomicUsize>,
+        completed: FillCompletedQueue,
+    ) -> Option<std::thread::JoinHandle<()>> {
+        std::thread::Builder::new()
+            .name(name.into())
             .spawn(move || {
                 unsafe {
                     let _ = ffi::lk_cuda_set_device(main_device);
                 }
-                // Pin to node 1's reserved CPU (if dual-socket) so we never contend with
-                // CPU 0 (main engine) or any of the 42 NUMA expert workers.
-                #[cfg(target_os = "linux")]
-                if let Ok(txt) = std::fs::read_to_string("/sys/devices/system/node/node1/cpulist") {
-                    if let Some(first_cpu) = txt
-                        .trim()
-                        .split([',', '-'])
-                        .next()
-                        .and_then(|s| s.parse::<usize>().ok())
-                    {
-                        unsafe {
-                            let mut set: libc::cpu_set_t = std::mem::zeroed();
-                            libc::CPU_ZERO(&mut set);
-                            libc::CPU_SET(first_cpu, &mut set);
-                            libc::sched_setaffinity(
-                                0,
-                                std::mem::size_of::<libc::cpu_set_t>(),
-                                &set,
-                            );
-                        }
-                    }
-                }
+                pin_fill_worker_cpu(lane_idx);
                 let mut staging = PinnedHostBuf::new();
                 while let Ok(req) = rx.recv() {
-                    let ok = if let Ok(staged) = staging.ensure_bytes(req.bytes) {
+                    let src_for_dma: Option<*const c_void> = if req.src_pinned {
+                        Some(req.src as *const c_void)
+                    } else if let Ok(staged) = staging.ensure_bytes(req.bytes) {
                         unsafe {
-                            std::ptr::copy_nonoverlapping(req.src as *const u8, staged, req.bytes);
+                            if req.bytes >= 65536 {
+                                ffi::lk_host_stream_memcpy_nt(
+                                    staged as *mut c_void,
+                                    req.src as *const c_void,
+                                    req.bytes,
+                                );
+                            } else {
+                                std::ptr::copy_nonoverlapping(
+                                    req.src as *const u8,
+                                    staged,
+                                    req.bytes,
+                                );
+                            }
                         }
+                        Some(staged as *const c_void)
+                    } else {
+                        None
+                    };
+                    let ok = if let Some(dma_src) = src_for_dma {
                         if let Some(pdev) = req.peer_dev {
                             let r0 = unsafe {
                                 ffi::lk_peer_copy_fill(
                                     pdev,
                                     req.dst as *mut c_void,
-                                    staged as *const c_void,
+                                    dma_src,
                                     req.bytes,
                                 )
                             };
@@ -657,11 +780,7 @@ impl FillWorker {
                             r2 == 0
                         } else {
                             let r0 = unsafe {
-                                ffi::lk_cuda_copy_fill(
-                                    req.dst as *mut c_void,
-                                    staged as *const c_void,
-                                    req.bytes,
-                                )
+                                ffi::lk_cuda_copy_fill(req.dst as *mut c_void, dma_src, req.bytes)
                             };
                             let r1 = if r0 == 0 {
                                 unsafe { ffi::lk_cuda_copy_event_record() }
@@ -678,24 +797,53 @@ impl FillWorker {
                     } else {
                         false
                     };
-                    if ok {
-                        *completed_bg.lock().expect("fill completed") =
-                            Some((req.slot, req.layer, req.expert));
-                    } else {
-                        // Return slot to free list via sentinel (usize::MAX, 0)
-                        *completed_bg.lock().expect("fill completed") =
-                            Some((req.slot, usize::MAX, 0));
-                    }
-                    busy_bg.store(false, std::sync::atomic::Ordering::Release);
+                    completed
+                        .lock()
+                        .expect("fill completed")
+                        .push((req.slot, req.layer, req.expert, ok));
+                    pending.fetch_sub(1, std::sync::atomic::Ordering::Release);
                 }
             })
-            .ok();
+            .ok()
+    }
+
+    pub(crate) fn spawn(main_device: i32, has_peer: bool) -> Self {
+        let (local_tx, local_rx) = std::sync::mpsc::sync_channel::<FillRequest>(FILL_QUEUE_CAP);
+        let (peer_tx, peer_rx) = std::sync::mpsc::sync_channel::<FillRequest>(FILL_QUEUE_CAP);
+        let local_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peer_pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let completed = Arc::new(Mutex::new(Vec::with_capacity(FILL_QUEUE_CAP * 2)));
+        let mut handles = Vec::with_capacity(2);
+        if let Some(h) = Self::spawn_lane(
+            "tier-fill-local",
+            0,
+            main_device,
+            local_rx,
+            Arc::clone(&local_pending),
+            Arc::clone(&completed),
+        ) {
+            handles.push(h);
+        }
+        if has_peer {
+            if let Some(h) = Self::spawn_lane(
+                "tier-fill-peer",
+                1,
+                main_device,
+                peer_rx,
+                Arc::clone(&peer_pending),
+                Arc::clone(&completed),
+            ) {
+                handles.push(h);
+            }
+        }
         Self {
-            tx: Mutex::new(Some(tx)),
-            busy,
+            local_tx: Mutex::new(Some(local_tx)),
+            peer_tx: Mutex::new(if has_peer { Some(peer_tx) } else { None }),
+            local_pending,
+            peer_pending,
+            has_peer,
             completed,
-            in_flight_slot: std::sync::atomic::AtomicUsize::new(usize::MAX),
-            handle,
+            handles,
         }
     }
 }
@@ -708,6 +856,10 @@ pub struct ExpertTier {
     pub(crate) buffer: DeviceBuffer,
     pub(crate) local_slots: usize,
     pub(crate) peer: Option<PeerSlots>,
+    /// Optional per-slot device pointers and 256B-aligned capacities for tightly
+    /// packed variable-width `.basalt` v8 (e.g. STQ-Trellis) expert tiers.
+    pub(crate) packed_ptrs: Option<Box<[usize]>>,
+    pub(crate) packed_caps: Option<Box<[usize]>>,
     pub(crate) free: Mutex<VecDeque<usize>>,
     pub(crate) resident: Mutex<HashMap<(usize, usize), usize>>,
     /// Lock-free O(1) residency mirror `resident_grid[layer * 1024 + expert] -> slot or -1`.
@@ -718,11 +870,22 @@ pub struct ExpertTier {
     pub(crate) grid_epoch: std::sync::atomic::AtomicU64,
     /// Reverse map `slot -> (layer, expert)` for O(1) eviction.
     pub(crate) slot_owner: Mutex<Vec<Option<(usize, usize)>>>,
+    /// Per-layer resident slot indices (`layer_slots[l]` for packed tiers; empty falls back to clock scan).
+    pub(crate) layer_slots: Vec<Vec<usize>>,
+    /// Unified session lookup count per `(layer, expert)` (`looks[layer * 1024 + expert]`).
+    /// Untouched `.prof`-warmed slots stay at `0`, enabling best-fit eviction & ping-pong immunity.
+    pub(crate) looks: Box<[std::sync::atomic::AtomicU32]>,
+    pub(crate) look_layer_ticks: std::sync::atomic::AtomicU64,
+    pub(crate) last_prompt_decay_tick: std::sync::atomic::AtomicU64,
     /// Per slot: (last use, heat). Heat counts uses (capped) and halves every
     /// `capacity` fills, so an expert that recurs every few tokens keeps its
     /// slot through runs of experts that come once.
     pub(crate) lru: Mutex<Vec<(u64, u32)>>,
-    /// Recent misses per (layer, expert): the second one earns a background fill.
+    /// Recent misses per (layer, expert): fixed-point 8.8 EMA (`D-5b`) with periodic
+    /// halving and hysteresis so one-shot cold misses never thrash hot resident experts.
+    pub(crate) miss_ema: Box<[std::sync::atomic::AtomicU32]>,
+    pub(crate) miss_decay_tick: std::sync::atomic::AtomicU64,
+    /// Fallback miss counter map for out-of-grid `(layer, expert)` coordinates.
     pub(crate) misses_recent: Mutex<HashMap<(usize, usize), u32>>,
     /// Slots a queued kernel of the current layer still reads; eviction skips
     /// them so a later miss cannot overwrite an earlier expert's slot mid-layer.
@@ -731,10 +894,14 @@ pub struct ExpertTier {
     /// Clock hand for O(1) 64-sample approximate-LFU/LRU victim selection
     /// (replaces 9,141-slot linear HashSet scan that cost ~406us/fill).
     pub(crate) evict_hand: std::sync::atomic::AtomicUsize,
-    /// Dedicated background fill worker (pinned to node-1 reserved CPU): does
-    /// pinned memcpy + PCIe DMA + event sync off the critical path (~2us host cost).
+    /// Per-slot in-flight background DMA guard so eviction never reuses an active copy target.
+    pub(crate) in_flight_slots: Box<[std::sync::atomic::AtomicBool]>,
+    /// Set of `(layer, expert)` pairs currently queued/copying on either PCIe worker lane.
+    pub(crate) in_flight_experts: Mutex<HashSet<(usize, usize)>>,
+    /// Dedicated dual-PCIe background fill workers (GPU0 local + GPU1 peer).
     pub(crate) fill_worker: FillWorker,
     pub(crate) freeze_tier: bool,
+    pub(crate) step_fills: std::sync::atomic::AtomicUsize,
     pub filled: std::sync::atomic::AtomicU64,
     pub(crate) clock: std::sync::atomic::AtomicU64,
     pub hits: std::sync::atomic::AtomicU64,
@@ -757,24 +924,46 @@ impl ExpertTier {
             .map(|_| std::sync::atomic::AtomicUsize::new(0))
             .collect::<Vec<_>>()
             .into_boxed_slice();
+        let miss_ema = (0..TIER_GRID_LAYERS * TIER_GRID_EXPERTS)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let looks = (0..TIER_GRID_LAYERS * TIER_GRID_EXPERTS)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
         Ok(Self {
             slot_bytes,
             // DeviceBuffer counts floats
             buffer: DeviceBuffer::alloc((slot_bytes * slots).div_ceil(4))?,
             local_slots: slots,
             peer,
+            packed_ptrs: None,
+            packed_caps: None,
             free: Mutex::new((0..total).collect()),
             resident: Mutex::new(HashMap::new()),
             resident_grid,
             layer_local_count,
             grid_epoch: std::sync::atomic::AtomicU64::new(0),
             slot_owner: Mutex::new(vec![None; total]),
+            layer_slots: Vec::new(),
+            looks,
+            look_layer_ticks: std::sync::atomic::AtomicU64::new(0),
+            last_prompt_decay_tick: std::sync::atomic::AtomicU64::new(0),
             lru: Mutex::new(vec![(0, 0); total]),
+            miss_ema,
+            miss_decay_tick: std::sync::atomic::AtomicU64::new(0),
             misses_recent: Mutex::new(HashMap::new()),
             pinned: Mutex::new((vec![false; total], Vec::with_capacity(128))),
             evict_hand: std::sync::atomic::AtomicUsize::new(0),
-            fill_worker: FillWorker::spawn(main_device),
+            in_flight_slots: (0..total)
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            in_flight_experts: Mutex::new(HashSet::new()),
+            fill_worker: FillWorker::spawn(main_device, peer_slots > 0),
             freeze_tier: std::env::var_os("LK_FREEZE_TIER").is_some(),
+            step_fills: std::sync::atomic::AtomicUsize::new(0),
             filled: std::sync::atomic::AtomicU64::new(0),
             clock: std::sync::atomic::AtomicU64::new(1),
             hits: std::sync::atomic::AtomicU64::new(0),
@@ -824,8 +1013,252 @@ impl ExpertTier {
         }
     }
 
+    /// Allocate raw VRAM buffers on GPU0 (`local_bytes`) and optional Peer GPU1
+    /// (`peer_raw`), tightly pack variable-width experts at 256B alignment using
+    /// weighted Bresenham interleaving, and asynchronously warm all slots.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn new_and_warm_packed(
+        max_slot_bytes: usize,
+        local_bytes: usize,
+        peer_raw: Option<(i32, *mut c_void, usize)>,
+        main_device: i32,
+        pairs: &[(usize, usize)],
+        blob: &dyn Fn(usize, usize) -> Result<(*const u8, usize)>,
+    ) -> Result<(Self, usize)> {
+        let local_buf = DeviceBuffer::alloc_exact_bytes(local_bytes)?;
+        let local_base = local_buf.as_ptr() as usize;
+        let peer_bytes = peer_raw.as_ref().map(|p| p.2).unwrap_or(0);
+        let peer_base = peer_raw.as_ref().map(|p| p.1 as usize).unwrap_or(0);
+        let peer_dev = peer_raw.as_ref().map(|p| p.0);
+
+        let mut seen: HashSet<(usize, usize)> = HashSet::with_capacity(pairs.len());
+        let mut local_plan: Vec<(usize, usize, usize, usize, *const u8, usize, usize)> = Vec::new();
+        let mut peer_plan: Vec<(usize, usize, usize, usize, *const u8, usize, usize)> = Vec::new();
+        let mut local_used = 0usize;
+        let mut peer_used = 0usize;
+        let w_local = local_bytes;
+        let w_peer = peer_bytes;
+        let mut acc_local = 0usize;
+        let mut acc_peer = 0usize;
+
+        for &(l, e) in pairs {
+            if !seen.insert((l, e)) {
+                continue;
+            }
+            let (p, b) = blob(l, e)?;
+            if b == 0 {
+                continue;
+            }
+            let aligned = (b + 255) & !255;
+            let fits_local = local_used.saturating_add(aligned) <= local_bytes;
+            let fits_peer = peer_dev.is_some() && peer_used.saturating_add(aligned) <= peer_bytes;
+            let use_peer = match (fits_local, fits_peer) {
+                (false, false) => {
+                    // Smaller experts later in the profile may still fit the slack tail.
+                    if local_bytes.saturating_sub(local_used) < 1024
+                        && peer_bytes.saturating_sub(peer_used) < 1024
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                (false, true) => true,
+                (true, false) => false,
+                (true, true) => {
+                    acc_local = acc_local.saturating_add(w_local);
+                    acc_peer = acc_peer.saturating_add(w_peer);
+                    if acc_peer >= acc_local {
+                        acc_peer = acc_peer.saturating_sub(w_local.saturating_add(w_peer));
+                        true
+                    } else {
+                        acc_local = acc_local.saturating_sub(w_local.saturating_add(w_peer));
+                        false
+                    }
+                }
+            };
+            let orig_rank = local_plan.len() + peer_plan.len();
+            if use_peer {
+                peer_plan.push((l, e, peer_used, aligned, p, b, orig_rank));
+                peer_used += aligned;
+            } else {
+                local_plan.push((l, e, local_used, aligned, p, b, orig_rank));
+                local_used += aligned;
+            }
+        }
+
+        let local_slots = local_plan.len();
+        let peer_slots = peer_plan.len();
+        let total = local_slots + peer_slots;
+        let peer = peer_raw.map(|(device, ptr, _)| PeerSlots {
+            ptr,
+            device,
+            slots: peer_slots,
+        });
+
+        let mut packed_ptrs = Vec::with_capacity(total);
+        let mut packed_caps = Vec::with_capacity(total);
+        let mut resident = HashMap::with_capacity(total);
+        let mut slot_owner = vec![None; total];
+        let mut layer_slots = vec![Vec::new(); TIER_GRID_LAYERS];
+        let mut lru = vec![(0u64, 0u32); total];
+        let resident_grid: Vec<std::sync::atomic::AtomicI32> = (0..TIER_GRID_LAYERS
+            * TIER_GRID_EXPERTS)
+            .map(|_| std::sync::atomic::AtomicI32::new(-1))
+            .collect();
+        let layer_local_count = (0..TIER_GRID_LAYERS)
+            .map(|_| std::sync::atomic::AtomicUsize::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let miss_ema = (0..TIER_GRID_LAYERS * TIER_GRID_EXPERTS)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        let looks = (0..TIER_GRID_LAYERS * TIER_GRID_EXPERTS)
+            .map(|_| std::sync::atomic::AtomicU32::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+
+        let heat_for = |orig_rank: usize, _l: usize| -> u32 {
+            if orig_rank < total / 4 {
+                4
+            } else if orig_rank < total / 2 {
+                3
+            } else if orig_rank < (total * 3) / 4 {
+                2
+            } else {
+                1
+            }
+        };
+        let used_for =
+            |orig_rank: usize| -> u64 { (total.saturating_sub(orig_rank)).max(1) as u64 };
+
+        for &(l, e, off, cap, src, len, orig_rank) in &local_plan {
+            let dst = local_base + off;
+            let rc =
+                unsafe { ffi::lk_cuda_copy_fill(dst as *mut c_void, src as *const c_void, len) };
+            check(rc, "expert tier packed warm local")?;
+            let slot = packed_ptrs.len();
+            packed_ptrs.push(dst);
+            packed_caps.push(cap);
+            resident.insert((l, e), slot);
+            if l < TIER_GRID_LAYERS && e < TIER_GRID_EXPERTS {
+                resident_grid[l * TIER_GRID_EXPERTS + e]
+                    .store(slot as i32, std::sync::atomic::Ordering::Release);
+                layer_local_count[l].fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
+            slot_owner[slot] = Some((l, e));
+            if l < TIER_GRID_LAYERS {
+                layer_slots[l].push(slot);
+            }
+            lru[slot] = (used_for(orig_rank), heat_for(orig_rank, l));
+        }
+        if let Some(pdev) = peer_dev {
+            for &(l, e, off, cap, src, len, orig_rank) in &peer_plan {
+                let dst = peer_base + off;
+                let rc = unsafe {
+                    ffi::lk_peer_copy_fill(pdev, dst as *mut c_void, src as *const c_void, len)
+                };
+                check(rc, "expert tier packed warm peer")?;
+                let slot = packed_ptrs.len();
+                packed_ptrs.push(dst);
+                packed_caps.push(cap);
+                resident.insert((l, e), slot);
+                if l < TIER_GRID_LAYERS && e < TIER_GRID_EXPERTS {
+                    resident_grid[l * TIER_GRID_EXPERTS + e]
+                        .store(slot as i32, std::sync::atomic::Ordering::Release);
+                }
+                slot_owner[slot] = Some((l, e));
+                if l < TIER_GRID_LAYERS {
+                    layer_slots[l].push(slot);
+                }
+                lru[slot] = (used_for(orig_rank), heat_for(orig_rank, l));
+            }
+        }
+        if local_slots > 0 {
+            check(
+                unsafe { ffi::lk_cuda_copy_event_record() },
+                "packed warm copy event record",
+            )?;
+            check(
+                unsafe { ffi::lk_cuda_copy_event_wait() },
+                "packed warm copy event wait",
+            )?;
+        }
+        if let Some(pdev) = peer_dev {
+            if peer_slots > 0 {
+                check(
+                    unsafe { ffi::lk_peer_copy_event_record(pdev) },
+                    "packed warm peer copy event record",
+                )?;
+                check(
+                    unsafe { ffi::lk_peer_copy_event_wait(pdev) },
+                    "packed warm peer copy event wait",
+                )?;
+            }
+        }
+
+        eprintln!(
+            "expert tier (packed 256B): local {local_slots} ({:.2}/{:.2} GiB) + peer {peer_slots} ({:.2}/{:.2} GiB) = {total} experts",
+            local_used as f64 / 1073741824.0,
+            local_bytes as f64 / 1073741824.0,
+            peer_used as f64 / 1073741824.0,
+            peer_bytes as f64 / 1073741824.0,
+        );
+
+        Ok((
+            Self {
+                slot_bytes: max_slot_bytes,
+                buffer: local_buf,
+                local_slots,
+                peer,
+                packed_ptrs: Some(packed_ptrs.into_boxed_slice()),
+                packed_caps: Some(packed_caps.into_boxed_slice()),
+                free: Mutex::new(VecDeque::new()),
+                resident: Mutex::new(resident),
+                resident_grid,
+                layer_local_count,
+                grid_epoch: std::sync::atomic::AtomicU64::new(1),
+                slot_owner: Mutex::new(slot_owner),
+                layer_slots,
+                looks,
+                look_layer_ticks: std::sync::atomic::AtomicU64::new(0),
+                last_prompt_decay_tick: std::sync::atomic::AtomicU64::new(0),
+                lru: Mutex::new(lru),
+                miss_ema,
+                miss_decay_tick: std::sync::atomic::AtomicU64::new(0),
+                misses_recent: Mutex::new(HashMap::new()),
+                pinned: Mutex::new((vec![false; total], Vec::with_capacity(128))),
+                evict_hand: std::sync::atomic::AtomicUsize::new(0),
+                in_flight_slots: (0..total)
+                    .map(|_| std::sync::atomic::AtomicBool::new(false))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                in_flight_experts: Mutex::new(HashSet::new()),
+                fill_worker: FillWorker::spawn(main_device, peer_slots > 0),
+                freeze_tier: std::env::var_os("LK_FREEZE_TIER").is_some(),
+                step_fills: std::sync::atomic::AtomicUsize::new(0),
+                filled: std::sync::atomic::AtomicU64::new(0),
+                clock: std::sync::atomic::AtomicU64::new((total as u64).saturating_add(2)),
+                hits: std::sync::atomic::AtomicU64::new(0),
+                misses: std::sync::atomic::AtomicU64::new(0),
+            },
+            total,
+        ))
+    }
+
+    #[inline]
+    pub(crate) fn slot_fits(&self, slot: usize, bytes: usize) -> bool {
+        match &self.packed_caps {
+            Some(caps) => slot < caps.len() && caps[slot] >= bytes,
+            None => bytes <= self.slot_bytes,
+        }
+    }
+
     /// Device pointer of a slot (local HBM or the peer GPU over P2P).
     pub(crate) fn slot_ptr(&self, slot: usize) -> *mut u8 {
+        if let Some(ptrs) = &self.packed_ptrs {
+            return ptrs[slot] as *mut u8;
+        }
         if slot < self.local_slots {
             unsafe { (self.buffer.as_mut_ptr() as *mut u8).add(slot * self.slot_bytes) }
         } else {
@@ -970,6 +1403,295 @@ impl ExpertTier {
         self.hits.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Pin all `pin_slots` so queued layer kernels cannot be evicted mid-layer,
+    /// count `pin_slots.len()` hits, and bump LRU recency/heat only for `lru_touch_slots`.
+    pub(crate) fn pin_only_and_count_hits(&self, pin_slots: &[usize], lru_touch_slots: &[usize]) {
+        if pin_slots.is_empty() {
+            return;
+        }
+        if !lru_touch_slots.is_empty() {
+            let n_touch = lru_touch_slots.len() as u64;
+            let base_clock = self
+                .clock
+                .fetch_add(n_touch, std::sync::atomic::Ordering::Relaxed);
+            let mut lru = self.lru.lock().expect("tier lru");
+            for (i, &slot) in lru_touch_slots.iter().enumerate() {
+                if slot < lru.len() {
+                    lru[slot] = (base_clock + i as u64, (lru[slot].1 + 1).min(15));
+                }
+            }
+        }
+        {
+            let mut p = self.pinned.lock().expect("pin");
+            let (flags, list) = &mut *p;
+            for &slot in pin_slots {
+                if slot < flags.len() && !flags[slot] {
+                    flags[slot] = true;
+                    list.push(slot);
+                }
+            }
+        }
+        self.hits
+            .fetch_add(pin_slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Record a miss and bump the lock-free fixed-point 8.8 EMA by `bump` (capped at `2048`).
+    /// Returns the updated EMA value (`0` if frozen or `bump == 0`).
+    #[allow(dead_code)]
+    pub(crate) fn record_miss_and_bump_ema(
+        &self,
+        layer: usize,
+        expert: usize,
+        bump: u32,
+        count_miss: bool,
+    ) -> u32 {
+        if count_miss {
+            self.misses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if self.freeze_tier || bump == 0 {
+            return 0;
+        }
+        if layer < TIER_GRID_LAYERS && expert < TIER_GRID_EXPERTS {
+            let slot_idx = layer * TIER_GRID_EXPERTS + expert;
+            let prev = self.miss_ema[slot_idx].load(std::sync::atomic::Ordering::Relaxed);
+            let next = (prev.saturating_add(bump)).min(2048);
+            self.miss_ema[slot_idx].store(next, std::sync::atomic::Ordering::Relaxed);
+            let tick = self
+                .miss_decay_tick
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if tick.is_multiple_of(4096) {
+                for cell in self.miss_ema.iter() {
+                    let v = cell.load(std::sync::atomic::Ordering::Relaxed);
+                    if v != 0 {
+                        cell.store(v >> 1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            next
+        } else {
+            let mut misses = self.misses_recent.lock().expect("tier misses");
+            let n = misses.entry((layer, expert)).or_insert(0);
+            *n = (*n + 1).min(8);
+            let n = *n;
+            if misses.len() > 4 * self.capacity() {
+                misses.retain(|_, v| *v > 1);
+                for v in misses.values_mut() {
+                    *v >>= 1;
+                }
+            }
+            n * 256
+        }
+    }
+
+    #[inline]
+    pub(crate) fn decay_session_looks(&self, shift: u32) {
+        if self.freeze_tier {
+            return;
+        }
+        for cell in self.looks.iter() {
+            let v = cell.load(std::sync::atomic::Ordering::Relaxed);
+            if v != 0 {
+                cell.store(v >> shift, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn maybe_decay_on_new_prompt(&self) {
+        if self.freeze_tier {
+            return;
+        }
+        let cur = self
+            .look_layer_ticks
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let prev = self
+            .last_prompt_decay_tick
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if cur.saturating_sub(prev) >= 1_600 {
+            self.last_prompt_decay_tick
+                .store(cur, std::sync::atomic::Ordering::Relaxed);
+            self.decay_session_looks(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_look(&self, layer: usize, expert: usize, add: u32) -> u32 {
+        if add == 0 || layer >= TIER_GRID_LAYERS || expert >= TIER_GRID_EXPERTS {
+            return 0;
+        }
+        let idx = layer * TIER_GRID_EXPERTS + expert;
+        let prev = self.looks[idx].load(std::sync::atomic::Ordering::Relaxed);
+        let next = prev.saturating_add(add).min(65535);
+        self.looks[idx].store(next, std::sync::atomic::Ordering::Relaxed);
+        next
+    }
+
+    #[inline]
+    pub(crate) fn tick_decode_looks_decay(&self) {
+        if self.freeze_tier {
+            return;
+        }
+        let tick = self
+            .look_layer_ticks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        if tick.is_multiple_of(10_240) {
+            self.last_prompt_decay_tick
+                .store(tick, std::sync::atomic::Ordering::Relaxed);
+            self.decay_session_looks(1);
+        }
+    }
+
+    #[allow(dead_code, clippy::too_many_arguments)]
+    pub(crate) fn try_async_promote_decode_with_looks(
+        &self,
+        layer: usize,
+        expert: usize,
+        host: *const u8,
+        bytes: usize,
+        src_pinned: bool,
+        cand_looks: u32,
+        max_lane_pending: usize,
+    ) -> Result<Option<usize>> {
+        let allow_local = self
+            .fill_worker
+            .local_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+            < max_lane_pending;
+        let allow_peer = self.fill_worker.has_peer
+            && self
+                .fill_worker
+                .peer_pending
+                .load(std::sync::atomic::Ordering::Acquire)
+                < max_lane_pending;
+        if self.freeze_tier || (!allow_local && !allow_peer) {
+            return Ok(None);
+        }
+        self.commit_completed_fill();
+        self.fill_core_opts(
+            layer,
+            expert,
+            host,
+            bytes,
+            true,
+            src_pinned,
+            u32::MAX,
+            Some(cand_looks),
+            allow_local,
+            allow_peer,
+        )
+    }
+
+    pub(crate) fn try_async_promote_with_looks(
+        &self,
+        layer: usize,
+        expert: usize,
+        host: *const u8,
+        bytes: usize,
+        src_pinned: bool,
+        cand_looks: u32,
+    ) -> Result<Option<usize>> {
+        if self.freeze_tier || !self.fill_worker.has_capacity() {
+            return Ok(None);
+        }
+        self.commit_completed_fill();
+        self.fill_core_opts(
+            layer,
+            expert,
+            host,
+            bytes,
+            true,
+            src_pinned,
+            u32::MAX,
+            Some(cand_looks),
+            true,
+            true,
+        )
+    }
+
+    /// Dispatch a non-blocking background promotion to `FillWorker` if either PCIe queue has room.
+    #[allow(dead_code)]
+    pub(crate) fn try_async_promote(
+        &self,
+        layer: usize,
+        expert: usize,
+        host: *const u8,
+        bytes: usize,
+    ) -> Result<Option<usize>> {
+        self.try_async_promote_opts(layer, expert, host, bytes, false)
+    }
+
+    pub(crate) fn try_async_promote_opts(
+        &self,
+        layer: usize,
+        expert: usize,
+        host: *const u8,
+        bytes: usize,
+        src_pinned: bool,
+    ) -> Result<Option<usize>> {
+        self.try_async_promote_margin_opts(layer, expert, host, bytes, src_pinned, u32::MAX)
+    }
+
+    pub(crate) fn try_async_promote_margin_opts(
+        &self,
+        layer: usize,
+        expert: usize,
+        host: *const u8,
+        bytes: usize,
+        src_pinned: bool,
+        candidate_ema: u32,
+    ) -> Result<Option<usize>> {
+        self.try_async_promote_lanes(
+            layer,
+            expert,
+            host,
+            bytes,
+            src_pinned,
+            candidate_ema,
+            true,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_async_promote_lanes(
+        &self,
+        layer: usize,
+        expert: usize,
+        host: *const u8,
+        bytes: usize,
+        src_pinned: bool,
+        candidate_ema: u32,
+        allow_local_lane: bool,
+        allow_peer_lane: bool,
+    ) -> Result<Option<usize>> {
+        if self.freeze_tier
+            || (!allow_local_lane && !allow_peer_lane)
+            || !self.fill_worker.has_capacity()
+        {
+            return Ok(None);
+        }
+        self.commit_completed_fill();
+        let res = self.fill_margin_lanes_opts(
+            layer,
+            expert,
+            host,
+            bytes,
+            true,
+            src_pinned,
+            candidate_ema,
+            allow_local_lane,
+            allow_peer_lane,
+        )?;
+        if res.is_some() && layer < TIER_GRID_LAYERS && expert < TIER_GRID_EXPERTS {
+            let slot_idx = layer * TIER_GRID_EXPERTS + expert;
+            self.miss_ema[slot_idx].store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(res)
+    }
+
     /// Touch LRU recency and heat for a batch of local slots without pinning
     /// (used periodically by device-dispatched local layers so their slots stay warm).
     pub(crate) fn touch_slots_batch(&self, slots: &[usize]) {
@@ -1019,78 +1741,102 @@ impl ExpertTier {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if fill_now {
             // the expert is needed on the GPU this step: fill on the compute stream
-            let slot = self.fill(layer, expert, host, bytes, false)?;
-            return Ok(Some(slot));
+            return self.fill(layer, expert, host, bytes, false);
         }
         if !allow_async_fill || self.freeze_tier {
             return Ok(None);
         }
-        let recent = {
-            let mut misses = self.misses_recent.lock().expect("tier misses");
-            let n = misses.entry((layer, expert)).or_insert(0);
-            *n = (*n + 1).min(8);
-            let n = *n;
-            if misses.len() > 4 * self.capacity() {
-                misses.retain(|_, v| *v > 1);
-                for v in misses.values_mut() {
-                    *v >>= 1;
+        // Lock-free fixed-point 8.8 EMA (`D-5b`): bump by +256 (1.0 miss), cap at 2048 (8.0),
+        // decay all entries by half every 4096 misses, and require hysteresis `ema >= 640`
+        // (>= 2.5 effective recent misses) before dispatching a background promotion.
+        let promote = if layer < TIER_GRID_LAYERS && expert < TIER_GRID_EXPERTS {
+            let slot_idx = layer * TIER_GRID_EXPERTS + expert;
+            let prev = self.miss_ema[slot_idx].load(std::sync::atomic::Ordering::Relaxed);
+            let next = (prev.saturating_add(256)).min(2048);
+            self.miss_ema[slot_idx].store(next, std::sync::atomic::Ordering::Relaxed);
+            let tick = self
+                .miss_decay_tick
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if tick.is_multiple_of(4096) {
+                for cell in self.miss_ema.iter() {
+                    let v = cell.load(std::sync::atomic::Ordering::Relaxed);
+                    if v != 0 {
+                        cell.store(v >> 1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
-            n
+            if next >= 640 {
+                // Reset after promotion attempt so hysteresis prevents rapid re-queueing.
+                self.miss_ema[slot_idx].store(next >> 1, std::sync::atomic::Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        } else {
+            let recent = {
+                let mut misses = self.misses_recent.lock().expect("tier misses");
+                let n = misses.entry((layer, expert)).or_insert(0);
+                *n = (*n + 1).min(8);
+                let n = *n;
+                if misses.len() > 4 * self.capacity() {
+                    misses.retain(|_, v| *v > 1);
+                    for v in misses.values_mut() {
+                        *v >>= 1;
+                    }
+                }
+                n
+            };
+            recent >= 3
         };
-        if recent < 3 {
+        if !promote {
             return Ok(None);
         }
-        // Only dispatch to the background worker if it is idle (0.002ms non-blocking!).
-        if self
-            .fill_worker
-            .busy
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        // Only dispatch to a background worker if either PCIe queue has room (~2us non-blocking!).
+        if !self.fill_worker.has_capacity() {
             return Ok(None);
         }
         self.commit_completed_fill();
-        let slot = self.fill(layer, expert, host, bytes, true)?;
-        Ok(Some(slot))
+        self.fill(layer, expert, host, bytes, true)
     }
 
-    /// Commit any DMA-completed background fill into `resident` (called before
+    /// Commit any DMA-completed background fills into `resident` (called before
     /// layer lookups and before starting a new background fill).
     pub(crate) fn commit_completed_fill(&self) {
-        let done = self
-            .fill_worker
-            .completed
-            .lock()
-            .expect("fill completed")
-            .take();
-        if let Some((slot, layer, expert)) = done {
-            self.fill_worker
-                .in_flight_slot
-                .store(usize::MAX, std::sync::atomic::Ordering::Release);
-            if layer == usize::MAX {
-                self.free.lock().expect("tier free").push_back(slot);
+        let done: Vec<(usize, usize, usize, bool)> = {
+            let mut g = self.fill_worker.completed.lock().expect("fill completed");
+            if g.is_empty() {
                 return;
             }
-            const MAX_HEAT: u32 = 15;
+            std::mem::take(&mut *g)
+        };
+        const PROMOTE_INIT_HEAT: u32 = 5;
+        let mut resident = self.resident.lock().expect("tier");
+        let mut slot_owner = self.slot_owner.lock().expect("tier owner");
+        let mut lru = self.lru.lock().expect("tier lru");
+        let mut in_flight_exp = self.in_flight_experts.lock().expect("in_flight_experts");
+        let mut free = self.free.lock().expect("tier free");
+        let half_every = (lru.len() * 2).max(2048) as u64;
+        for (slot, layer, expert, ok) in done {
+            if slot < self.in_flight_slots.len() {
+                self.in_flight_slots[slot].store(false, std::sync::atomic::Ordering::Release);
+            }
+            in_flight_exp.remove(&(layer, expert));
+            if !ok || resident.contains_key(&(layer, expert)) {
+                free.push_back(slot);
+                continue;
+            }
             let clock = self
                 .clock
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut resident = self.resident.lock().expect("tier");
-            let mut slot_owner = self.slot_owner.lock().expect("tier owner");
-            let mut lru = self.lru.lock().expect("tier lru");
-            if resident.contains_key(&(layer, expert)) {
-                self.free.lock().expect("tier free").push_back(slot);
-                return;
-            }
             resident.insert((layer, expert), slot);
             self.set_grid(layer, expert, slot as i32);
             slot_owner[slot] = Some((layer, expert));
-            lru[slot] = (clock, MAX_HEAT);
+            lru[slot] = (clock, PROMOTE_INIT_HEAT);
             let filled = self
                 .filled
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                 + 1;
-            let half_every = (lru.len() / 8).clamp(256, 1024) as u64;
             if filled.is_multiple_of(half_every) {
                 for (_, heat) in lru.iter_mut() {
                     *heat >>= 1;
@@ -1100,9 +1846,9 @@ impl ExpertTier {
     }
 
     /// Fill a slot for `(layer, expert)` from host RAM: when `async_` is true,
-    /// dispatches to the background fill worker (~2us host cost) and does not
-    /// expose `(layer, expert)` in `resident` until DMA finishes; when false,
-    /// performs a synchronous stream-ordered fill on the compute stream.
+    /// dispatches to the local or peer background fill worker (~2us host cost)
+    /// and does not expose `(layer, expert)` in `resident` until DMA finishes;
+    /// when false, performs a synchronous stream-ordered fill on the compute stream.
     pub(crate) fn fill(
         &self,
         layer: usize,
@@ -1110,73 +1856,267 @@ impl ExpertTier {
         host: *const u8,
         bytes: usize,
         async_: bool,
-    ) -> Result<usize> {
+    ) -> Result<Option<usize>> {
+        self.fill_opts(layer, expert, host, bytes, async_, false)
+    }
+
+    pub(crate) fn fill_opts(
+        &self,
+        layer: usize,
+        expert: usize,
+        host: *const u8,
+        bytes: usize,
+        async_: bool,
+        src_pinned: bool,
+    ) -> Result<Option<usize>> {
+        self.fill_margin_opts(layer, expert, host, bytes, async_, src_pinned, u32::MAX)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fill_margin_opts(
+        &self,
+        layer: usize,
+        expert: usize,
+        host: *const u8,
+        bytes: usize,
+        async_: bool,
+        src_pinned: bool,
+        candidate_ema: u32,
+    ) -> Result<Option<usize>> {
+        self.fill_margin_lanes_opts(
+            layer,
+            expert,
+            host,
+            bytes,
+            async_,
+            src_pinned,
+            candidate_ema,
+            true,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fill_margin_lanes_opts(
+        &self,
+        layer: usize,
+        expert: usize,
+        host: *const u8,
+        bytes: usize,
+        async_: bool,
+        src_pinned: bool,
+        candidate_ema: u32,
+        allow_local_lane: bool,
+        allow_peer_lane: bool,
+    ) -> Result<Option<usize>> {
+        self.fill_core_opts(
+            layer,
+            expert,
+            host,
+            bytes,
+            async_,
+            src_pinned,
+            candidate_ema,
+            None,
+            allow_local_lane,
+            allow_peer_lane,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_core_opts(
+        &self,
+        layer: usize,
+        expert: usize,
+        host: *const u8,
+        bytes: usize,
+        async_: bool,
+        src_pinned: bool,
+        candidate_ema: u32,
+        cand_looks: Option<u32>,
+        allow_local_lane: bool,
+        allow_peer_lane: bool,
+    ) -> Result<Option<usize>> {
         const MAX_HEAT: u32 = 15;
         let clock = self
             .clock
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let in_flight = self
-            .fill_worker
-            .in_flight_slot
-            .load(std::sync::atomic::Ordering::Acquire);
+        let allow_local = !async_ || (allow_local_lane && self.fill_worker.local_has_space());
+        let allow_peer = !async_ || (allow_peer_lane && self.fill_worker.peer_has_space());
+        if async_ && !allow_local && !allow_peer {
+            return Ok(None);
+        }
+        let lane_ok = |idx: usize| -> bool {
+            if idx < self.local_slots {
+                allow_local
+            } else {
+                allow_peer
+            }
+        };
         let mut resident = self.resident.lock().expect("tier");
         let mut slot_owner = self.slot_owner.lock().expect("tier owner");
         let mut lru = self.lru.lock().expect("tier lru");
         if let Some(&slot) = resident.get(&(layer, expert)) {
             lru[slot] = (clock, MAX_HEAT);
-            return Ok(slot);
+            return Ok(Some(slot));
         }
-        let slot = match self.free.lock().expect("tier free").pop_front() {
-            Some(s) => s,
-            None => {
-                let pinned = self.pinned.lock().expect("pin");
-                let flags = &pinned.0;
-                let n_slots = lru.len();
-                // O(1) 64-sample clock-hand eviction (picks bottom ~1.5% coldest
-                // in <0.3us instead of scanning all 9,141 slots in ~406us).
-                let sample = n_slots.min(64);
-                let start = self
-                    .evict_hand
-                    .fetch_add(sample, std::sync::atomic::Ordering::Relaxed)
-                    % n_slots;
-                let mut best: Option<(usize, (u32, u64))> = None;
-                for off in 0..sample {
-                    let idx = (start + off) % n_slots;
-                    if flags[idx] || idx == in_flight {
-                        continue;
+        let mut in_flight_exp = self.in_flight_experts.lock().expect("in_flight_experts");
+        if async_ && in_flight_exp.contains(&(layer, expert)) {
+            return Ok(None);
+        }
+        let (slot, was_eviction) = {
+            let free_fit = {
+                let mut free = self.free.lock().expect("tier free");
+                free.iter()
+                    .position(|&s| {
+                        lane_ok(s)
+                            && !self.in_flight_slots[s].load(std::sync::atomic::Ordering::Acquire)
+                            && self.slot_fits(s, bytes)
+                    })
+                    .and_then(|pos| free.remove(pos))
+            };
+            match free_fit {
+                Some(s) => (s, false),
+                None => {
+                    let pinned = self.pinned.lock().expect("pin");
+                    let flags = &pinned.0;
+                    let n_slots = lru.len();
+                    if n_slots == 0 {
+                        return Ok(None);
                     }
-                    let (used, heat) = lru[idx];
-                    let key = (heat, used);
-                    if best.is_none_or(|(_, bk)| key < bk) {
-                        best = Some((idx, key));
+                    let use_layer_scan =
+                        layer < self.layer_slots.len() && !self.layer_slots[layer].is_empty();
+                    let Some(s) = (if use_layer_scan {
+                        // Clean-room per-layer best-fit + session `looks` victim selection:
+                        // scans only `layer`'s resident slots (~73), picks untouched `.prof`
+                        // (`looks == 0`) slots best-fit by capacity first, and refuses to
+                        // evict active slots unless `cand_looks >= victim_looks + 1`.
+                        let mut best_layer: Option<(usize, (u32, usize, u64, usize))> = None;
+                        for &idx in &self.layer_slots[layer] {
+                            if flags[idx]
+                                || !lane_ok(idx)
+                                || self.in_flight_slots[idx]
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                || !self.slot_fits(idx, bytes)
+                            {
+                                continue;
+                            }
+                            let vo_looks = match slot_owner[idx] {
+                                Some((ol, oe))
+                                    if ol < TIER_GRID_LAYERS && oe < TIER_GRID_EXPERTS =>
+                                {
+                                    self.looks[ol * TIER_GRID_EXPERTS + oe]
+                                        .load(std::sync::atomic::Ordering::Relaxed)
+                                }
+                                _ => 0,
+                            };
+                            let cap = self
+                                .packed_caps
+                                .as_ref()
+                                .map_or(self.slot_bytes, |c| c[idx]);
+                            let (used, _) = lru[idx];
+                            let key = (vo_looks, if vo_looks == 0 { cap } else { 0 }, used, cap);
+                            if best_layer.is_none_or(|(_, bk)| key < bk) {
+                                best_layer = Some((idx, key));
+                            }
+                        }
+                        match best_layer {
+                            Some((idx, (victim_looks, _, _, _))) => {
+                                if async_ {
+                                    if let Some(cl) = cand_looks {
+                                        if victim_looks > 0 && cl < victim_looks.saturating_add(2) {
+                                            return Ok(None);
+                                        }
+                                    }
+                                }
+                                Some(idx)
+                            }
+                            None => None,
+                        }
+                    } else {
+                        // O(1) 64-sample clock-hand eviction fallback for non-packed uniform tiers.
+                        let hand = self
+                            .evict_hand
+                            .fetch_add(32, std::sync::atomic::Ordering::Relaxed);
+                        let mut best: Option<(usize, (u32, u64))> = None;
+                        let mut consider_range = |lo: usize, hi: usize, max_s: usize| {
+                            let span = hi.saturating_sub(lo);
+                            if span == 0 {
+                                return;
+                            }
+                            let cnt = span.min(max_s);
+                            let base = hand % span;
+                            for off in 0..cnt {
+                                let idx = lo + (base + off) % span;
+                                if flags[idx]
+                                    || !lane_ok(idx)
+                                    || self.in_flight_slots[idx]
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                    || !self.slot_fits(idx, bytes)
+                                {
+                                    continue;
+                                }
+                                let (used, heat) = lru[idx];
+                                let key = (heat, used);
+                                if best.is_none_or(|(_, bk)| key < bk) {
+                                    best = Some((idx, key));
+                                }
+                            }
+                        };
+                        if allow_local
+                            && allow_peer
+                            && self.local_slots > 0
+                            && n_slots > self.local_slots
+                        {
+                            consider_range(0, self.local_slots, 32);
+                            consider_range(self.local_slots, n_slots, 32);
+                        } else if allow_local {
+                            consider_range(0, self.local_slots.min(n_slots), 64);
+                        } else if allow_peer && n_slots > self.local_slots {
+                            consider_range(self.local_slots, n_slots, 64);
+                        }
+                        match best {
+                            Some((idx, (victim_heat, _))) => {
+                                if async_ && victim_heat >= 8 && candidate_ema < 768 {
+                                    return Ok(None);
+                                }
+                                Some(idx)
+                            }
+                            None => (0..n_slots).find(|&idx| {
+                                !flags[idx]
+                                    && lane_ok(idx)
+                                    && !self.in_flight_slots[idx]
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                    && self.slot_fits(idx, bytes)
+                            }),
+                        }
+                    }) else {
+                        return Ok(None);
+                    };
+                    if let Some(old_key) = slot_owner[s].take() {
+                        resident.remove(&old_key);
+                        self.set_grid(old_key.0, old_key.1, -1);
                     }
+                    (s, true)
                 }
-                let s = match best {
-                    Some((idx, _)) => idx,
-                    None => (0..n_slots)
-                        .find(|&idx| !flags[idx] && idx != in_flight)
-                        .expect("all tier slots pinned"),
-                };
-                if let Some(old_key) = slot_owner[s].take() {
-                    resident.remove(&old_key);
-                    self.set_grid(old_key.0, old_key.1, -1);
-                }
-                s
             }
         };
         let dst = self.slot_ptr(slot) as *mut c_void;
         if async_ {
-            // Hand off to background thread; slot stays out of `resident` until DMA completes.
-            self.fill_worker
-                .in_flight_slot
-                .store(slot, std::sync::atomic::Ordering::Release);
-            self.fill_worker
-                .busy
-                .store(true, std::sync::atomic::Ordering::Release);
+            let is_peer = self.is_peer(slot);
+            self.in_flight_slots[slot].store(true, std::sync::atomic::Ordering::Release);
+            in_flight_exp.insert((layer, expert));
+            let pending_cnt = if is_peer {
+                &self.fill_worker.peer_pending
+            } else {
+                &self.fill_worker.local_pending
+            };
+            pending_cnt.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            drop(in_flight_exp);
             drop(lru);
             drop(slot_owner);
             drop(resident);
-            let peer_dev = if self.is_peer(slot) {
+            let peer_dev = if is_peer {
                 self.peer.as_ref().map(|p| p.device)
             } else {
                 None
@@ -1189,25 +2129,31 @@ impl ExpertTier {
                 src: host as usize,
                 bytes,
                 peer_dev,
+                src_pinned,
             };
-            let sent = self
-                .fill_worker
-                .tx
+            let tx_mu = if is_peer {
+                &self.fill_worker.peer_tx
+            } else {
+                &self.fill_worker.local_tx
+            };
+            let sent = tx_mu
                 .lock()
                 .expect("fill tx")
                 .as_ref()
                 .is_some_and(|tx| tx.try_send(req).is_ok());
             if !sent {
-                self.fill_worker
-                    .in_flight_slot
-                    .store(usize::MAX, std::sync::atomic::Ordering::Release);
-                self.fill_worker
-                    .busy
-                    .store(false, std::sync::atomic::Ordering::Release);
+                pending_cnt.fetch_sub(1, std::sync::atomic::Ordering::Release);
+                self.in_flight_slots[slot].store(false, std::sync::atomic::Ordering::Release);
+                self.in_flight_experts
+                    .lock()
+                    .expect("in_flight_experts")
+                    .remove(&(layer, expert));
                 self.free.lock().expect("tier free").push_back(slot);
+                return Ok(None);
             }
-            return Ok(slot);
+            return Ok(Some(slot));
         }
+        drop(in_flight_exp);
         let r = if self.is_peer(slot) {
             let pdev = self.peer.as_ref().expect("peer").device;
             let rc = unsafe { ffi::lk_peer_copy_fill(pdev, dst, host as *const c_void, bytes) };
@@ -1229,19 +2175,27 @@ impl ExpertTier {
         resident.insert((layer, expert), slot);
         self.set_grid(layer, expert, slot as i32);
         slot_owner[slot] = Some((layer, expert));
-        lru[slot] = (clock, MAX_HEAT);
-        let filled = self
-            .filled
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        // Periodically decay heat so old-topic experts give way to the current workload.
-        let half_every = (lru.len() / 8).clamp(256, 1024) as u64;
-        if filled.is_multiple_of(half_every) {
-            for (_, heat) in lru.iter_mut() {
-                *heat >>= 1;
+        let n_slots = lru.len().max(1);
+        let res_cnt = resident.len();
+        if !was_eviction {
+            let init_heat = (15usize.saturating_sub(((res_cnt.saturating_sub(1)) * 8) / n_slots))
+                .clamp(7, 15) as u32;
+            lru[slot] = (clock, init_heat);
+        } else {
+            lru[slot] = (clock, MAX_HEAT);
+            let filled = self
+                .filled
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            // Periodically decay heat so old-topic experts give way to the current workload.
+            let half_every = (lru.len() * 2).max(2048) as u64;
+            if filled.is_multiple_of(half_every) {
+                for (_, heat) in lru.iter_mut() {
+                    *heat >>= 1;
+                }
             }
         }
-        Ok(slot)
+        Ok(Some(slot))
     }
 
     pub(crate) fn ptr(&self, slot: usize) -> *const u8 {
@@ -1277,26 +2231,31 @@ impl ExpertTier {
     }
 
     /// Called at the start of every MoE layer: commits any finished background
-    /// fill into `resident` (~100 ns) and returns whether the background worker
-    /// is idle and ready to accept another fill this layer.
-    pub(crate) fn begin_layer(&self, _layer: usize) -> Result<bool> {
+    /// fills into `resident` and returns whether either PCIe worker queue has space.
+    pub(crate) fn begin_layer(&self, layer: usize) -> Result<bool> {
+        if layer == 0 {
+            self.step_fills
+                .store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         self.commit_completed_fill();
-        Ok(!self
-            .fill_worker
-            .busy
-            .load(std::sync::atomic::Ordering::Acquire))
+        Ok(self.fill_worker.has_capacity())
     }
 
-    pub(crate) fn record_step_fill(&self) {}
+    pub(crate) fn record_step_fill(&self) {
+        self.step_fills
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 
-    /// Wait until any in-flight background fill finishes touching `g_copy_stream`
+    #[allow(dead_code)]
+    #[inline]
+    pub(crate) fn step_fills(&self) -> usize {
+        self.step_fills.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Wait until any in-flight background fills finish touching the copy streams
     /// (called before large-M prefill borrows `g_copy_stream` for its streaming ring).
     pub(crate) fn wait_bg_fill_idle(&self) {
-        while self
-            .fill_worker
-            .busy
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        while !self.fill_worker.is_idle() {
             std::hint::spin_loop();
         }
         self.commit_completed_fill();
@@ -1415,315 +2374,79 @@ impl ExpertTier {
     }
 }
 
-pub(crate) fn gather_e4m3_rows_into(data: &[u8], hidden: usize, ids: &[u32], dst: &mut [u8]) {
-    use rayon::prelude::*;
-    if ids.len() >= 256 {
-        const CHUNK_ROWS: usize = 64;
-        dst.par_chunks_mut(CHUNK_ROWS * hidden)
-            .enumerate()
-            .for_each(|(ci, out_chunk)| {
-                let base = ci * CHUNK_ROWS;
-                let cnt = out_chunk.len() / hidden;
-                for j in 0..cnt {
-                    let start = ids[base + j] as usize * hidden;
-                    out_chunk[j * hidden..(j + 1) * hidden]
-                        .copy_from_slice(&data[start..start + hidden]);
-                }
-            });
-    } else {
-        for (i, &id) in ids.iter().enumerate() {
-            let start = id as usize * hidden;
-            dst[i * hidden..(i + 1) * hidden].copy_from_slice(&data[start..start + hidden]);
+#[cfg(test)]
+use crate::ple_io::upload_packed_rows_and_dequant;
+pub(crate) use crate::ple_io::{
+    dequant_e4m3_to_device, gather_raw_rows_direct_or_slice, EngramPrefetcher,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_core::QuantType;
+
+    #[test]
+    fn q5_k_and_q6_k_gpu_dequant_bit_exact() {
+        let mut cc_maj = 0;
+        let mut cc_min = 0;
+        let mut name = [0i8; 64];
+        if unsafe { ffi::lk_cuda_init(0, &mut cc_maj, &mut cc_min, name.as_mut_ptr(), 64) } != 0 {
+            return;
         }
-    }
-}
-
-pub(crate) fn dequant_e4m3_to_device(
-    d_raw: &DeviceBuffer,
-    total_bytes: usize,
-) -> Result<DeviceBuffer> {
-    let out = DeviceBuffer::alloc(total_bytes)?;
-    check(
-        unsafe {
-            ffi::lk_dequant_e4m3_to_f32(
-                d_raw.as_ptr() as *const u8,
-                out.as_mut_ptr(),
-                total_bytes as i32,
-            )
-        },
-        "dequant_e4m3_to_f32",
-    )?;
-    Ok(out)
-}
-
-pub(crate) fn upload_e4m3_slice_and_dequant(raw: &[u8]) -> Result<DeviceBuffer> {
-    let total_bytes = raw.len();
-    let d_raw = if total_bytes <= UPLOAD_ASYNC_DIRECT_MAX {
-        upload_async_with(total_bytes, total_bytes.div_ceil(4) + 2, |dst| {
-            dst.copy_from_slice(raw);
-        })?
-    } else {
-        DeviceBuffer::from_bytes(raw)?
-    };
-    dequant_e4m3_to_device(&d_raw, total_bytes)
-}
-
-pub(crate) struct EngramPrefetchJob {
-    pub(crate) token: u64,
-    pub(crate) data: bytes::Bytes,
-    pub(crate) hidden: usize,
-    pub(crate) batches: Vec<Vec<u32>>,
-}
-
-pub(crate) struct EngramPrefetchInner {
-    pub(crate) mu: Mutex<EngramPrefetchState>,
-    pub(crate) cv: std::sync::Condvar,
-    pub(crate) slots: Mutex<Vec<Arc<Mutex<Vec<u8>>>>>,
-    pub(crate) active_token: std::sync::atomic::AtomicU64,
-    pub(crate) active_hidden: std::sync::atomic::AtomicUsize,
-    pub(crate) cancel_token: std::sync::atomic::AtomicU64,
-    pub(crate) ready_batches: std::sync::atomic::AtomicUsize,
-}
-
-pub(crate) struct EngramPrefetchState {
-    pub(crate) shutdown: bool,
-    pub(crate) busy: bool,
-    pub(crate) job: Option<EngramPrefetchJob>,
-}
-
-/// Persistent single-worker lookahead prefetcher for E4M3 host tables (e.g.
-/// Hy4 Engram modules 0..3). Overlaps mmap page faults and host row gathers
-/// with GPU trunk layers `[0 .. 1, 1 .. 5, 5 .. 9, 9 .. 13]`.
-pub(crate) struct EngramPrefetcher {
-    pub(crate) inner: Arc<EngramPrefetchInner>,
-    pub(crate) next_token: std::sync::atomic::AtomicU64,
-    pub(crate) worker: Option<std::thread::JoinHandle<()>>,
-}
-
-impl EngramPrefetcher {
-    pub(crate) fn new() -> Self {
-        let inner = Arc::new(EngramPrefetchInner {
-            mu: Mutex::new(EngramPrefetchState {
-                shutdown: false,
-                busy: false,
-                job: None,
-            }),
-            cv: std::sync::Condvar::new(),
-            slots: Mutex::new(Vec::new()),
-            active_token: std::sync::atomic::AtomicU64::new(0),
-            active_hidden: std::sync::atomic::AtomicUsize::new(0),
-            cancel_token: std::sync::atomic::AtomicU64::new(0),
-            ready_batches: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let worker_inner = Arc::clone(&inner);
-        let worker = std::thread::Builder::new()
-            .name("engram-prefetch".into())
-            .spawn(move || Self::run(worker_inner))
-            .ok();
-        Self {
-            inner,
-            next_token: std::sync::atomic::AtomicU64::new(0),
-            worker,
-        }
-    }
-
-    pub(crate) fn run(inner: Arc<EngramPrefetchInner>) {
-        loop {
-            let job = {
-                let mut st = inner.mu.lock().expect("engram prefetch mu");
-                while !st.shutdown && st.job.is_none() {
-                    st = inner.cv.wait(st).expect("engram prefetch cv");
-                }
-                if st.shutdown {
-                    return;
-                }
-                st.job.take()
-            };
-            let Some(job) = job else { continue };
-            let n_batches = job.batches.len();
-            let slot_arcs: Vec<Arc<Mutex<Vec<u8>>>> = {
-                let mut sg = inner.slots.lock().expect("engram slots");
-                while sg.len() < n_batches {
-                    sg.push(Arc::new(Mutex::new(Vec::new())));
-                }
-                sg[..n_batches].to_vec()
-            };
-            for (bi, ids) in job.batches.iter().enumerate() {
-                if inner
-                    .cancel_token
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    >= job.token
-                {
-                    break;
-                }
-                let need_bytes = ids.len() * job.hidden;
-                {
-                    let mut buf = slot_arcs[bi].lock().expect("engram slot buf");
-                    if buf.len() != need_bytes {
-                        buf.resize(need_bytes, 0);
-                    }
-                    if need_bytes > 0 {
-                        gather_e4m3_rows_into(&job.data, job.hidden, ids, &mut buf);
-                    }
-                }
-                inner
-                    .ready_batches
-                    .store(bi + 1, std::sync::atomic::Ordering::Release);
-                inner.cv.notify_all();
-            }
-            let mut st = inner.mu.lock().expect("engram prefetch mu");
-            st.busy = false;
-            inner.cv.notify_all();
-        }
-    }
-
-    pub(crate) fn start(
-        &self,
-        data: bytes::Bytes,
-        hidden: usize,
-        batches: &[Vec<u32>],
-    ) -> Option<u64> {
-        self.worker.as_ref()?;
-        let tok = self
-            .next_token
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            + 1;
-        let mut st = self.inner.mu.lock().expect("engram prefetch mu");
-        if st.busy {
-            let prev = self
-                .inner
-                .active_token
-                .load(std::sync::atomic::Ordering::Acquire);
-            if prev > 0 {
-                self.inner
-                    .cancel_token
-                    .fetch_max(prev, std::sync::atomic::Ordering::AcqRel);
-            }
-            while st.busy {
-                st = self.inner.cv.wait(st).expect("engram prefetch cv");
-            }
-        }
-        self.inner
-            .ready_batches
-            .store(0, std::sync::atomic::Ordering::Release);
-        self.inner
-            .active_hidden
-            .store(hidden, std::sync::atomic::Ordering::Release);
-        self.inner
-            .active_token
-            .store(tok, std::sync::atomic::Ordering::Release);
-        st.busy = true;
-        st.job = Some(EngramPrefetchJob {
-            token: tok,
-            data,
-            hidden,
-            batches: batches.to_vec(),
-        });
-        self.inner.cv.notify_all();
-        Some(tok)
-    }
-
-    pub(crate) fn cancel(&self, token: u64) {
-        if self
-            .inner
-            .active_token
-            .load(std::sync::atomic::Ordering::Acquire)
-            == token
-        {
-            self.inner
-                .cancel_token
-                .fetch_max(token, std::sync::atomic::Ordering::AcqRel);
-            let _g = self.inner.mu.lock().expect("engram prefetch mu");
-            self.inner.cv.notify_all();
-        }
-    }
-
-    pub(crate) fn take_slice(
-        &self,
-        token: u64,
-        batch_idx: usize,
-        row_start: usize,
-        row_count: usize,
-    ) -> Result<Option<(DeviceBuffer, usize, usize)>> {
-        if self
-            .inner
-            .active_token
-            .load(std::sync::atomic::Ordering::Acquire)
-            != token
-            || self
-                .inner
-                .cancel_token
-                .load(std::sync::atomic::Ordering::Acquire)
-                >= token
-        {
-            return Ok(None);
-        }
-        if self
-            .inner
-            .ready_batches
-            .load(std::sync::atomic::Ordering::Acquire)
-            <= batch_idx
-        {
-            let mut st = self.inner.mu.lock().expect("engram prefetch mu");
-            while self
-                .inner
-                .ready_batches
-                .load(std::sync::atomic::Ordering::Acquire)
-                <= batch_idx
-            {
-                if self
-                    .inner
-                    .cancel_token
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    >= token
-                    || (!st.busy && st.job.is_none())
-                {
-                    return Ok(None);
-                }
-                st = self.inner.cv.wait(st).expect("engram prefetch cv");
-            }
-        }
-        let hidden = self
-            .inner
-            .active_hidden
-            .load(std::sync::atomic::Ordering::Acquire);
-        let slot_arc = {
-            let sg = self.inner.slots.lock().expect("engram slots");
-            sg.get(batch_idx).cloned()
+        // Deterministic pseudo-random blocks (avoid NaN/Inf half exponents).
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_u8 = || -> u8 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) as u8
         };
-        let Some(slot_arc) = slot_arc else {
-            return Ok(None);
-        };
-        let buf = slot_arc.lock().expect("engram slot buf");
-        let byte_start = row_start.saturating_mul(hidden);
-        let byte_end = (row_start + row_count).saturating_mul(hidden);
-        if hidden == 0 || row_count == 0 || byte_end > buf.len() {
-            return Ok(None);
-        }
-        let dev = upload_e4m3_slice_and_dequant(&buf[byte_start..byte_end])?;
-        Ok(Some((dev, row_count, hidden)))
-    }
-}
-
-impl Drop for EngramPrefetcher {
-    fn drop(&mut self) {
-        let tok = self
-            .inner
-            .active_token
-            .load(std::sync::atomic::Ordering::Acquire);
-        if tok > 0 {
-            self.inner
-                .cancel_token
-                .fetch_max(tok, std::sync::atomic::Ordering::AcqRel);
-        }
-        {
-            let mut st = self.inner.mu.lock().expect("engram prefetch mu");
-            st.shutdown = true;
-            st.job = None;
-            self.inner.cv.notify_all();
-        }
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
+        let n_rows = 4usize;
+        let cols = 512usize;
+        for (dtype, row_bytes, f16_offs) in [
+            (QuantType::Q5K, (cols / 256) * 176, vec![0usize, 2usize]),
+            (QuantType::Q6K, (cols / 256) * 210, vec![208usize]),
+        ] {
+            let mut raw = vec![0u8; n_rows * row_bytes];
+            let bpb = dtype.bytes_per_block().unwrap();
+            for b in raw.chunks_exact_mut(bpb) {
+                for byte in b.iter_mut() {
+                    *byte = next_u8();
+                }
+                for &off in &f16_offs {
+                    // Finite normal fp16 (0x2800..0x3C00)
+                    let h = 0x2800u16 | ((next_u8() as u16) << 2);
+                    b[off] = (h & 0xff) as u8;
+                    b[off + 1] = (h >> 8) as u8;
+                }
+            }
+            let mut cpu_out = vec![0f32; n_rows * cols];
+            for r in 0..n_rows {
+                gguf::dequant::dequantize_into(
+                    dtype,
+                    &raw[r * row_bytes..(r + 1) * row_bytes],
+                    &mut cpu_out[r * cols..(r + 1) * cols],
+                )
+                .unwrap();
+            }
+            let d_out =
+                upload_packed_rows_and_dequant(dtype, n_rows, cols, row_bytes, &raw).unwrap();
+            let gpu_out = d_out.to_vec(n_rows * cols).unwrap();
+            let mut max_diff = 0.0f32;
+            for (i, (&c, &g)) in cpu_out.iter().zip(gpu_out.iter()).enumerate() {
+                let d = (c - g).abs();
+                if d > max_diff {
+                    max_diff = d;
+                }
+                assert_eq!(
+                    c.to_bits(),
+                    g.to_bits(),
+                    "{dtype} mismatch at {i}: cpu={c} ({:#x}) gpu={g} ({:#x})",
+                    c.to_bits(),
+                    g.to_bits()
+                );
+            }
+            eprintln!("{dtype} GPU dequant bit-exact: max_diff={max_diff}");
         }
     }
 }

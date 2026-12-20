@@ -28,24 +28,29 @@ fn run_q(
         eprintln!("{name:22}: synthetic writer cannot produce {quant:?} for this shape");
         return;
     };
-    let oracle = match verify::Oracle::new(format!(
+    let oracle_bin = verify::Oracle::new(format!(
         "{}/../../refs/llama.cpp",
         env!("CARGO_MANIFEST_DIR")
-    ))
-    .run(&p, tokens, 1)
-    {
-        Ok(o) => o,
-        Err(e) => {
-            eprintln!("{name:22}: oracle failed: {e}");
-            return;
-        }
-    };
+    ));
+    if !oracle_bin.available() && !oracle_bin.llama_cpp.join("build/src/libllama.a").exists() {
+        eprintln!("skipping {name}: llama.cpp oracle not built");
+        return;
+    }
+    let oracle = oracle_bin
+        .run(&p, tokens, 1)
+        .unwrap_or_else(|e| panic!("{name}: oracle failed: {e}"));
     let loaded = verify::load_model(&p, verify::cpu_backend()).unwrap();
     let ours = verify::low_latency_logits(&loaded, tokens, 1, |_| {}).unwrap();
     let d = verify::compare_logits(&oracle[..1], &ours[..1]);
     eprintln!(
         "{name:22}: tokens {} max {:.3e} argmax mismatches {}",
         tokens.len(),
+        d.max_abs,
+        d.argmax_mismatches
+    );
+    assert!(
+        d.passes(1e-2),
+        "{name}: max {:.3e} argmax mismatches {}",
         d.max_abs,
         d.argmax_mismatches
     );
@@ -156,6 +161,20 @@ fn oracle_qsa_vs_dense() {
             tokens.len(),
             d02.max_abs,
             d04.max_abs
+        );
+        assert!(
+            d02.passes(1e-2),
+            "T{} dense-vs-compress2 failed: max {:.3e} argmax_mm {}",
+            tokens.len(),
+            d02.max_abs,
+            d02.argmax_mismatches
+        );
+        assert!(
+            d04.passes(1e-2),
+            "T{} dense-vs-compress4 failed: max {:.3e} argmax_mm {}",
+            tokens.len(),
+            d04.max_abs,
+            d04.argmax_mismatches
         );
     }
 }

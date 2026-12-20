@@ -532,6 +532,7 @@ dependencies = [
 name = "engines"
 version = "0.1.0"
 dependencies = [
+ "backend-cpu",
  "engine-core",
  "kv-cache",
  "models",

@@ -111,18 +111,56 @@ fn read_qwen4_config(shards: &[GgufFile], num_layers: usize) -> Result<Qwen4Conf
     let ple = if ple_layers.is_empty() {
         None
     } else {
+        let layers_usize: Vec<usize> = ple_layers.iter().map(|&l| l as usize).collect();
+        if layers_usize.iter().any(|&l| l >= num_layers) {
+            return Err(EngineError::Format(format!(
+                "qwen4exp: ple.layers {:?} exceeds num_layers {num_layers}",
+                layers_usize
+            )));
+        }
+        let ngram_size = u("ple.ngram_size")?;
+        let heads_per_ngram = u("ple.heads_per_ngram")?;
+        let conv_kernel = u("ple.conv_kernel")?;
+        if ngram_size < 2 || heads_per_ngram == 0 || conv_kernel == 0 {
+            return Err(EngineError::Format(format!(
+                "qwen4exp: invalid PLE geometry (ngram_size={ngram_size}, heads_per_ngram={heads_per_ngram}, conv_kernel={conv_kernel})"
+            )));
+        }
+        let layer_multipliers = u64s("ple.layer_multipliers");
+        let head_offsets = u64s("ple.head_offsets");
+        let head_vocab_sizes = u64s("ple.head_vocab_sizes");
+        let n_cols = (ngram_size - 1) * heads_per_ngram;
+        if layer_multipliers.len() < ngram_size
+            || head_offsets.len() < n_cols
+            || head_vocab_sizes.len() < n_cols
+            || head_vocab_sizes[..n_cols].contains(&0)
+        {
+            return Err(EngineError::Format(format!(
+                "qwen4exp: inconsistent PLE metadata (multipliers={}, offsets={}, vocab_sizes={}, need >= {ngram_size} / {n_cols} non-zero)",
+                layer_multipliers.len(),
+                head_offsets.len(),
+                head_vocab_sizes.len()
+            )));
+        }
+        let ple_head_dim = u("embedding_length_per_layer_input")?;
+        if ple_head_dim == 0 {
+            return Err(EngineError::Format(
+                "qwen4exp: embedding_length_per_layer_input must be nonzero when PLE is present"
+                    .into(),
+            ));
+        }
         Some(PleConfig {
-            layers: ple_layers.iter().map(|&l| l as usize).collect(),
-            ngram_size: u("ple.ngram_size")?,
-            heads_per_ngram: u("ple.heads_per_ngram")?,
-            conv_kernel: u("ple.conv_kernel")?,
-            layer_multipliers: u64s("ple.layer_multipliers"),
-            head_offsets: u64s("ple.head_offsets"),
-            head_vocab_sizes: u64s("ple.head_vocab_sizes"),
+            layers: layers_usize,
+            ngram_size,
+            heads_per_ngram,
+            conv_kernel,
+            layer_multipliers,
+            head_offsets,
+            head_vocab_sizes,
             eos_token_id: ak("ple.eos_token_id")
                 .and_then(GgufValue::as_u64)
                 .unwrap_or(2) as u32,
-            head_dim: u("embedding_length_per_layer_input").unwrap_or(0),
+            head_dim: ple_head_dim,
         })
     };
     let mtp_block = nextn > 0 || n_all > num_layers;
@@ -235,6 +273,21 @@ fn split_qwen4_tensor(
             // blocks are whole rows, so the split is a packed byte copy
             // (no dequantization) and the parts keep their dtype
             let dh = cfg.model.head_dim();
+            let exp_q = cfg.model.num_attention_heads * dh;
+            if dh == 0 || exp_q == 0 {
+                return Err(EngineError::Format(
+                    "attn_q split: zero head_dim or num_attention_heads".into(),
+                ));
+            }
+            if rows == exp_q {
+                return Ok(None);
+            }
+            if rows != 2 * exp_q {
+                return Err(EngineError::Format(format!(
+                    "blk.{layer}.attn_q: rows {rows} is neither {exp_q} nor {}",
+                    2 * exp_q
+                )));
+            }
             let heads = rows / (2 * dh);
             let bs = w.dtype.block_size();
             let bpb = w.dtype.bytes_per_block().unwrap_or(0);
@@ -275,6 +328,11 @@ fn split_qwen4_tensor(
         }
         "ssm_beta_alpha" => {
             let h = q4.ssm_num_v_heads;
+            if h == 0 || rows <= h {
+                return Err(EngineError::Format(format!(
+                    "blk.{layer}.ssm_beta_alpha: rows {rows} must exceed ssm_num_v_heads {h}"
+                )));
+            }
             vec![
                 (format!("{lp}.linear_attn.beta_proj"), part(&w, 0, h)?),
                 (format!("{lp}.linear_attn.alpha_proj"), part(&w, h, rows)?),
@@ -868,13 +926,20 @@ fn inspect_hy4(passed_path: &Path, shards: &[GgufFile]) -> Result<GgufModelInfo>
     let mut split = 0usize;
     for shard in shards {
         for t in &shard.tensors {
-            let qt = t.quant_type().ok_or_else(|| {
-                EngineError::Format(format!(
-                    "{}: unsupported tensor type {}",
-                    t.name,
-                    t.ggml_type.name()
-                ))
-            })?;
+            let qt = if (t.name == "per_layer_token_embd.weight"
+                || t.name == "per_layer_token_embd")
+                && t.ggml_type.to_u32() == 43
+            {
+                engine_core::QuantType::Mxfp8
+            } else {
+                t.quant_type().ok_or_else(|| {
+                    EngineError::Format(format!(
+                        "{}: unsupported tensor type {}",
+                        t.name,
+                        t.ggml_type.name()
+                    ))
+                })?
+            };
             for (name, _) in crate::hy4::weight_names(t, &config.model)? {
                 weights.insert(name, (t.name.clone(), qt));
             }
@@ -903,13 +968,20 @@ fn inspect_deepseek41(shards: &[GgufFile]) -> Result<GgufModelInfo> {
     let mut split = 0usize;
     for shard in shards {
         for t in &shard.tensors {
-            let qt = t.quant_type().ok_or_else(|| {
-                EngineError::Format(format!(
-                    "{}: unsupported tensor type {}",
-                    t.name,
-                    t.ggml_type.name()
-                ))
-            })?;
+            let qt = if (t.name == "per_layer_token_embd.weight"
+                || t.name == "per_layer_token_embd")
+                && t.ggml_type.to_u32() == 43
+            {
+                engine_core::QuantType::Mxfp8
+            } else {
+                t.quant_type().ok_or_else(|| {
+                    EngineError::Format(format!(
+                        "{}: unsupported tensor type {}",
+                        t.name,
+                        t.ggml_type.name()
+                    ))
+                })?
+            };
             for (name, _) in crate::deepseek41::weight_names(t, &config.model)? {
                 weights.insert(name, (t.name.clone(), qt));
             }
