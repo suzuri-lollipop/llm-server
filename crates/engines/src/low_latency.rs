@@ -71,6 +71,7 @@ impl LowLatencyEngine {
         model: Arc<dyn CausalLM>,
         backend: Arc<dyn ComputeBackend>,
     ) -> Result<Self> {
+        config.scheduler.validate()?;
         let kv_dtype = engine_core::KvDtype::parse(&config.kv_cache_dtype)?;
         backend.set_kv_cache_dtype(kv_dtype)?;
         Self::allocate_model_kv_caches(&config, model.as_ref(), backend.as_ref())?;
@@ -108,7 +109,12 @@ impl LowLatencyEngine {
         for l in (0..model.num_layers()).filter(|&l| model.layer_needs_kv_cache(l)) {
             let win = model.layer_kv_window(l);
             if win > 0 && pool_tokens > win * 2 {
-                let ring_cap = (win + max_chunk + 64).div_ceil(64) * 64;
+                let swa_max_chunk = if config.model.deepseek41.is_some() {
+                    max_chunk.min(1024)
+                } else {
+                    max_chunk
+                };
+                let ring_cap = (win + swa_max_chunk + 64).div_ceil(64) * 64;
                 backend.allocate_kv_cache_window(
                     &model.kv_cache_layer_prefix(l),
                     blocks,
@@ -182,6 +188,11 @@ impl LowLatencyEngine {
         req: &mut SequenceRequest,
         state: &mut SequenceState,
     ) -> Result<()> {
+        if !req.vision_embeds.is_empty() || req.has_mrope() {
+            return Err(engine_core::EngineError::InvalidArgument(
+                "LowLatencyEngine does not support multimodal vision/M-RoPE inputs; use HighThroughputEngine".into(),
+            ));
+        }
         let tokens = Self::full_tokens(req);
         state.reset(&mut self.pool, &mut self.cache, &tokens);
         let skip_prefix = models::model_is_recurrent(self.model.as_ref())
@@ -251,6 +262,10 @@ impl LowLatencyEngine {
             seq_ids,
             history,
             logit_rows: None,
+            vision_embeds: &[],
+            mrope_positions: None,
+            seq_mrope: None,
+            mrope_sections: [0, 0, 0],
         }
     }
 
@@ -279,8 +294,14 @@ impl LowLatencyEngine {
                 "step_single: empty prompt".into(),
             ));
         }
+        if !req.vision_embeds.is_empty() || req.has_mrope() {
+            return Err(engine_core::EngineError::InvalidArgument(
+                "LowLatencyEngine does not support multimodal vision/M-RoPE inputs; use HighThroughputEngine".into(),
+            ));
+        }
         let bs = self.config.scheduler.block_size;
-        let (input_ids, positions): (Vec<u32>, Vec<u32>) = if !req.is_decoding() {
+        let was_prefill = !req.is_decoding();
+        let (input_ids, positions): (Vec<u32>, Vec<u32>) = if was_prefill {
             let start = req.num_computed_tokens;
             let end =
                 (start + self.config.scheduler.max_num_batched_tokens).min(req.prompt_tokens.len());
@@ -292,6 +313,7 @@ impl LowLatencyEngine {
             (vec![req.last_token()], vec![req.num_computed_tokens as u32])
         };
         let n = input_ids.len();
+        let will_emit = !was_prefill || req.num_computed_tokens + n >= req.prompt_tokens.len();
         // tokens before this batch (PLE n-gram lookups): prompt + generated so far
         let mut history: Vec<u32> = req.prompt_tokens.clone();
         history.extend_from_slice(&req.generated_tokens);
@@ -304,7 +326,7 @@ impl LowLatencyEngine {
         let tables = state.blocks.blocks.clone();
         let cu = [0i32, n as i32];
         let seq_lens = [(req.num_computed_tokens + n) as i32];
-        let ctx = self.context(
+        let mut ctx = self.context(
             &input_ids,
             &positions,
             &slots,
@@ -316,26 +338,45 @@ impl LowLatencyEngine {
             std::slice::from_ref(&req.request_id),
             std::slice::from_ref(&history),
         );
-        self.backend.begin_step(req.request_id, &input_ids);
-        let logits = self.model.forward(&input_ids, &positions, &ctx)?;
-        self.last_logits = Some(logits.clone());
-        self.backend.end_step()?;
-        let mut sp = req.sampling.clone();
-        if !sp.is_greedy() && sp.top_k != 1 {
-            if let Some(seed) = sp.seed {
-                let emit_pos = *positions.last().unwrap_or(&0) as u64;
-                sp.seed = Some(crate::high_throughput::mix_seed(seed, emit_pos));
+        let empty_rows: [u32; 0] = [];
+        if !will_emit {
+            ctx.logit_rows = Some(&empty_rows);
+        }
+        struct StepEndGuard<'a>(&'a dyn ComputeBackend, bool);
+        impl Drop for StepEndGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    let _ = self.0.end_step();
+                }
             }
         }
-        let params = [sp];
-        let tokens = self.backend.sample_next_tokens(&logits, 1, &params)?;
-        let next = tokens[0];
+        self.backend.begin_step(req.request_id, &input_ids);
+        let mut step_guard = StepEndGuard(self.backend.as_ref(), true);
+        let logits = self.model.forward(&input_ids, &positions, &ctx)?;
+        self.last_logits = Some(logits.clone());
+        step_guard.1 = false;
+        self.backend.end_step()?;
+        let next = if will_emit {
+            let mut sp = req.sampling.clone();
+            if !sp.is_greedy() && sp.top_k != 1 {
+                if let Some(seed) = sp.seed {
+                    let emit_pos = *positions.last().unwrap_or(&0) as u64;
+                    sp.seed = Some(crate::high_throughput::mix_seed(seed, emit_pos));
+                }
+            }
+            let params = [sp];
+            let tokens = self.backend.sample_next_tokens(&logits, 1, &params)?;
+            let tok = tokens[0];
+            req.generated_tokens.push(tok);
+            tok
+        } else {
+            0
+        };
         req.num_computed_tokens += n;
-        if n > 0 && req.num_computed_tokens < req.prompt_tokens.len() {
+        if was_prefill {
             self.stats.prefill_tokens += n as u64;
         } else {
             self.stats.decode_tokens += 1;
-            req.generated_tokens.push(next);
         }
         self.stats.steps += 1;
         if req.is_decoding() {
@@ -369,9 +410,14 @@ impl LowLatencyEngine {
         state: &mut SequenceState,
         on_token: impl FnMut(u32, &SequenceRequest),
     ) -> Result<StopReason> {
-        let reason = self.generate_inner(req, state, on_token)?;
-        self.backend.reset_recurrent_state(req.request_id);
-        Ok(reason)
+        struct RecurrentResetGuard(Arc<dyn ComputeBackend>, u64);
+        impl Drop for RecurrentResetGuard {
+            fn drop(&mut self) {
+                self.0.reset_recurrent_state(self.1);
+            }
+        }
+        let _reset_guard = RecurrentResetGuard(Arc::clone(&self.backend), req.request_id);
+        self.generate_inner(req, state, on_token)
     }
 
     fn generate_inner(
@@ -393,7 +439,7 @@ impl LowLatencyEngine {
             ctx_room.min(
                 req.sampling
                     .max_tokens
-                    .saturating_sub(req.generated_tokens.len()),
+                    .saturating_sub(req.total_generated_tokens()),
             )
         };
         if max_new == 0 {
@@ -403,9 +449,10 @@ impl LowLatencyEngine {
         let pool_cap = self.pool.num_blocks() * self.config.scheduler.block_size;
         let mut generated = 0usize;
         loop {
+            let was_decoding = req.is_decoding();
             let allow_ngram = (req.sampling.is_greedy() || req.sampling.top_k == 1)
                 && self.spec_ngram > 0
-                && req.is_decoding();
+                && was_decoding;
             let token = if allow_ngram {
                 let p0 = req.num_computed_tokens;
                 let draft_cap = self
@@ -470,6 +517,10 @@ impl LowLatencyEngine {
             } else {
                 self.step_single(req, state)?
             };
+            if !was_decoding && !req.is_decoding() {
+                // Intermediate prefill chunk completed; continue prefilling before emitting tokens.
+                continue;
+            }
             on_token(token, req);
             generated += 1;
             if eos == Some(token) && !req.sampling.ignore_eos {

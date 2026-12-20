@@ -86,10 +86,20 @@ struct RecurrentLayer {
 }
 
 struct QsaCpuLayer {
+    block_size: usize,
+    num_blocks: usize,
     num_slots: usize,
     idx_dim: usize,
     raw_k: Vec<f32>,
     raw_pos: Vec<u32>,
+}
+
+struct DsparkRingCpu {
+    window: usize,
+    ring_cap: usize,
+    head_dim: usize,
+    /// Per-sequence `(data [ring_cap * head_dim], slot_pos [ring_cap] init -1)`.
+    seqs: HashMap<u64, (Vec<f32>, Vec<i32>)>,
 }
 
 #[derive(Clone, Debug)]
@@ -111,10 +121,21 @@ impl Default for CpuBackendOptions {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct CpuMemoryBreakdown {
+    pub weights_bytes: u64,
+    pub moe_bytes: u64,
+    pub engram_bytes: u64,
+    pub drafter_bytes: u64,
+    pub kv_bytes: u64,
+}
+
 pub struct CpuBackend {
     weights: RwLock<HashMap<String, Arc<Weight>>>,
     kv: RwLock<HashMap<String, Arc<RwLock<KvLayer>>>>,
     kv_dtype: RwLock<engine_core::KvDtype>,
+    dsv41_comp_dims: RwLock<HashMap<String, (usize, usize)>>,
+    dspark_rings: Mutex<HashMap<String, DsparkRingCpu>>,
     qsa_raw: Mutex<HashMap<String, QsaCpuLayer>>,
     recurrent: Mutex<HashMap<String, RecurrentLayer>>,
     spec_recording: Mutex<HashSet<u64>>,
@@ -180,6 +201,73 @@ pub(crate) fn roundtrip_f16_slice(slice: &mut [f32]) {
     for v in slice.iter_mut() {
         let clamped = v.clamp(-65504.0, 65504.0);
         *v = gguf::dequant::f16_to_f32(f32_to_f16_rn(clamped));
+    }
+}
+
+/// Convert `f32` to OCP FP8 `E4M3fn` with saturation (matching CUDA `__nv_cvt_float2_to_fp8x2(..., __NV_SATFINITE, __NV_E4M3)`).
+#[inline]
+pub fn f32_to_e4m3_sat(x: f32) -> u8 {
+    if x.is_nan() {
+        return 0x7f;
+    }
+    let bits = x.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    let abs_bits = bits & 0x7fff_ffff;
+    if abs_bits >= 0x43e0_0000 {
+        return sign | 0x7e;
+    }
+    if abs_bits < 0x3c80_0000 {
+        let scaled = f32::from_bits(abs_bits) * 512.0;
+        let q = scaled.round_ties_even() as u8;
+        return sign | q;
+    }
+    let exp_unbiased = ((abs_bits >> 23) as i32) - 127;
+    let exp_f8 = (exp_unbiased + 7) as u32;
+    let m_full = abs_bits & 0x007f_ffff;
+    let mant_3 = m_full >> 20;
+    let rem = m_full & 0x000f_ffff;
+    let half = 0x0008_0000;
+    let mut base = (exp_f8 << 3) | mant_3;
+    if rem > half || (rem == half && (base & 1) != 0) {
+        base += 1;
+    }
+    if base >= 0x7f {
+        base = 0x7e;
+    }
+    sign | (base as u8)
+}
+
+/// Decode OCP FP8 `E4M3fn` byte to `f32`.
+#[inline]
+pub fn e4m3_to_f32(b: u8) -> f32 {
+    let exp = (b >> 3) & 0x0f;
+    let mant = b & 0x07;
+    let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+    if exp == 15 && mant == 7 {
+        return f32::NAN;
+    }
+    if exp == 0 {
+        return sign * (mant as f32) * (1.0f32 / 512.0f32);
+    }
+    let scale = ((1u32 << (exp - 1)) as f32) * (1.0f32 / 64.0f32);
+    sign * (1.0f32 + (mant as f32) * 0.125f32) * scale
+}
+
+/// Round-trip a slice through OCP FP8 `E4M3fn` (matching CUDA `StdFp8` / `MlaFp8`).
+pub(crate) fn roundtrip_e4m3_slice(slice: &mut [f32]) {
+    for v in slice.iter_mut() {
+        *v = e4m3_to_f32(f32_to_e4m3_sat(*v));
+    }
+}
+
+#[inline]
+fn roundtrip_std_kv_row(row: &mut [f32], kv_dtype: engine_core::KvDtype, hd: usize) {
+    if kv_dtype == engine_core::KvDtype::Int8 && hd.is_multiple_of(64) {
+        quantize_group64_i8_f16scale_roundtrip(row);
+    } else if kv_dtype == engine_core::KvDtype::Fp8 && hd.is_multiple_of(16) {
+        roundtrip_e4m3_slice(row);
+    } else if kv_dtype == engine_core::KvDtype::F16 {
+        roundtrip_f16_slice(row);
     }
 }
 
@@ -270,6 +358,8 @@ impl CpuBackend {
             weights: RwLock::new(HashMap::new()),
             kv: RwLock::new(HashMap::new()),
             kv_dtype: RwLock::new(engine_core::KvDtype::Auto),
+            dsv41_comp_dims: RwLock::new(HashMap::new()),
+            dspark_rings: Mutex::new(HashMap::new()),
             qsa_raw: Mutex::new(HashMap::new()),
             recurrent: Mutex::new(HashMap::new()),
             spec_recording: Mutex::new(HashSet::new()),
@@ -285,6 +375,69 @@ impl CpuBackend {
             .get(prefix)
             .cloned()
             .ok_or_else(|| EngineError::MissingWeight(prefix.to_string()))
+    }
+
+    pub fn memory_breakdown(&self) -> CpuMemoryBreakdown {
+        let mut out = CpuMemoryBreakdown::default();
+        if let Ok(weights) = self.weights.read() {
+            for (name, w) in weights.iter() {
+                let bytes = w.nbytes() as u64;
+                if name == "per_layer_token_embd" || name.ends_with("ple_table") {
+                    out.engram_bytes += bytes;
+                } else if name.starts_with("dspark.")
+                    || name.starts_with("dfly.")
+                    || name.starts_with("mtp.")
+                {
+                    out.drafter_bytes += bytes;
+                } else if name.contains(".experts.") || name.contains(".mlp.experts.") {
+                    out.moe_bytes += bytes;
+                } else {
+                    out.weights_bytes += bytes;
+                }
+            }
+        }
+        if let Ok(kv) = self.kv.read() {
+            for (name, layer) in kv.iter() {
+                if let Ok(l) = layer.read() {
+                    let bytes = ((l.k.len() + l.v.len()) as u64) * 4;
+                    if name.starts_with("mtp.") {
+                        out.drafter_bytes += bytes;
+                    } else {
+                        out.kv_bytes += bytes;
+                    }
+                }
+            }
+        }
+        if let Ok(qsa) = self.qsa_raw.lock() {
+            for q in qsa.values() {
+                out.kv_bytes += ((q.raw_k.len() + q.raw_pos.len()) as u64) * 4;
+            }
+        }
+        if let Ok(rec) = self.recurrent.lock() {
+            for r in rec.values() {
+                let floats: usize = r.conv.values().map(Vec::len).sum::<usize>()
+                    + r.state.values().map(Vec::len).sum::<usize>()
+                    + r.snap_conv.values().map(Vec::len).sum::<usize>()
+                    + r.snap_state.values().map(Vec::len).sum::<usize>()
+                    + r.verify_conv
+                        .values()
+                        .map(|(x, _, _)| x.len())
+                        .sum::<usize>()
+                    + r.verify_gdn
+                        .values()
+                        .map(|g| g.k.len() + g.v.len() + g.g.len() + g.beta.len())
+                        .sum::<usize>();
+                out.kv_bytes += (floats as u64) * 4;
+            }
+        }
+        if let Ok(rings) = self.dspark_rings.lock() {
+            for ring in rings.values() {
+                for (data, slot_pos) in ring.seqs.values() {
+                    out.drafter_bytes += ((data.len() + slot_pos.len()) as u64) * 4;
+                }
+            }
+        }
+        out
     }
 
     pub(crate) fn effective_kv_dtype(&self) -> engine_core::KvDtype {
@@ -374,6 +527,18 @@ impl CpuBackend {
                             },
                             engine_core::QuantType::Q4K => unsafe {
                                 kernels_c::gemv_q4_k_avx2(src, xi)
+                            },
+                            engine_core::QuantType::Q5K => unsafe {
+                                kernels_c::gemv_q5_k_avx2(src, xi)
+                            },
+                            engine_core::QuantType::Q6K => unsafe {
+                                kernels_c::gemv_q6_k_avx2(src, xi)
+                            },
+                            engine_core::QuantType::Mxfp4 => unsafe {
+                                kernels_c::gemv_mxfp4_avx2(src, xi)
+                            },
+                            engine_core::QuantType::Iq4Nl => unsafe {
+                                kernels_c::gemv_iq4_nl_avx2(src, xi)
                             },
                             _ => unreachable!("kernel listed as available"),
                         }
@@ -782,13 +947,8 @@ impl ComputeBackend for CpuBackend {
                 let vd = &mut vbuf[r];
                 kd.copy_from_slice(&kv[t * row_len..(t + 1) * row_len]);
                 vd.copy_from_slice(&vv[t * row_len..(t + 1) * row_len]);
-                if kv_dtype == engine_core::KvDtype::Int8 && hd.is_multiple_of(64) {
-                    quantize_group64_i8_f16scale_roundtrip(kd);
-                    quantize_group64_i8_f16scale_roundtrip(vd);
-                } else if kv_dtype == engine_core::KvDtype::F16 {
-                    roundtrip_f16_slice(kd);
-                    roundtrip_f16_slice(vd);
-                }
+                roundtrip_std_kv_row(kd, kv_dtype, hd);
+                roundtrip_std_kv_row(vd, kv_dtype, hd);
             }
         }
         // 2) attend (fast path for n_tokens == 1 avoids Rayon overhead on small contexts
@@ -1025,13 +1185,8 @@ impl ComputeBackend for CpuBackend {
                     t => {
                         kd.copy_from_slice(&kv[t * row_len..(t + 1) * row_len]);
                         vd.copy_from_slice(&vv[t * row_len..(t + 1) * row_len]);
-                        if kv_dtype == engine_core::KvDtype::Int8 && hd.is_multiple_of(64) {
-                            quantize_group64_i8_f16scale_roundtrip(kd);
-                            quantize_group64_i8_f16scale_roundtrip(vd);
-                        } else if kv_dtype == engine_core::KvDtype::F16 {
-                            roundtrip_f16_slice(kd);
-                            roundtrip_f16_slice(vd);
-                        }
+                        roundtrip_std_kv_row(kd, kv_dtype, hd);
+                        roundtrip_std_kv_row(vd, kv_dtype, hd);
                     }
                 });
         }
@@ -1044,13 +1199,17 @@ impl ComputeBackend for CpuBackend {
             let ql = map
                 .entry(layer_prefix.to_string())
                 .or_insert_with(|| QsaCpuLayer {
+                    block_size: bs,
+                    num_blocks: num_slots / bs.max(1),
                     num_slots,
                     idx_dim,
                     raw_k: vec![0f32; num_slots * idx_dim],
                     raw_pos: vec![0u32; num_slots],
                 });
-            if ql.num_slots != num_slots || ql.idx_dim != idx_dim {
+            if ql.num_slots != num_slots || ql.idx_dim != idx_dim || ql.block_size != bs {
                 *ql = QsaCpuLayer {
+                    block_size: bs,
+                    num_blocks: num_slots / bs.max(1),
                     num_slots,
                     idx_dim,
                     raw_k: vec![0f32; num_slots * idx_dim],
@@ -1303,6 +1462,46 @@ impl ComputeBackend for CpuBackend {
         hy4::kv_read_rows(self, layer_prefix, slots)
     }
 
+    fn dsv41_round_indexer_q(&self, iq: &TensorHandle, d_idx: usize) -> Result<TensorHandle> {
+        if matches!(
+            self.effective_kv_dtype(),
+            engine_core::KvDtype::Fp4 | engine_core::KvDtype::Int8
+        ) && d_idx.is_multiple_of(32)
+        {
+            let mut vals = self.tensor(iq)?.to_vec();
+            gguf::dequant::roundtrip_mxfp4_slice(&mut vals);
+            return Ok(TensorHandle::new(iq.shape().to_vec(), Arc::new(vals)));
+        }
+        Ok(iq.clone())
+    }
+
+    fn dsv41_single_kv_attention(
+        &self,
+        q: &TensorHandle,
+        k_raw: &TensorHandle,
+        raw_layer_prefix: &str,
+        sinks_prefix: &str,
+        window: usize,
+        comp_prefix: Option<&str>,
+        comp_selected: Option<&[Vec<i32>]>,
+        ctx: &ForwardContext,
+    ) -> Result<TensorHandle> {
+        let sinks = self
+            .weight_f32(sinks_prefix)
+            .ok_or_else(|| EngineError::MissingWeight(sinks_prefix.to_string()))?;
+        hy4::dsv41_single_kv_attention(
+            self,
+            q,
+            k_raw,
+            raw_layer_prefix,
+            &sinks,
+            window,
+            comp_prefix,
+            comp_selected,
+            ctx,
+        )
+    }
+
     fn topk_softmax(
         &self,
         router_logits: &TensorHandle,
@@ -1449,6 +1648,35 @@ impl ComputeBackend for CpuBackend {
             tokens[r] = sampling::sample(&x[r * cols..(r + 1) * cols], &params[r], &mut rng);
         }
         Ok(tokens)
+    }
+
+    fn verify_speculative_tokens(
+        &self,
+        logits: &TensorHandle,
+        specs: &[engine_core::SpecVerifyRowSpec],
+    ) -> Result<Vec<engine_core::SpecVerifyRowOut>> {
+        let x = self.tensor(logits)?;
+        let (rows, cols) = logits.try_dims2("verify_speculative_tokens")?;
+        if rows != specs.len() {
+            return Err(EngineError::InvalidArgument(format!(
+                "verify_speculative_tokens: {rows} rows vs {} specs",
+                specs.len()
+            )));
+        }
+        let mut out = Vec::with_capacity(rows);
+        for (r, spec) in specs.iter().enumerate() {
+            let mut rng = SmallRng::new(
+                spec.params
+                    .seed
+                    .unwrap_or_else(|| self.rng.lock().expect("rng").next_u64()),
+            );
+            out.push(sampling::verify_speculative_row(
+                &x[r * cols..(r + 1) * cols],
+                spec,
+                &mut rng,
+            ));
+        }
+        Ok(out)
     }
 
     fn reshape(&self, x: &TensorHandle, rows: usize, cols: usize) -> Result<TensorHandle> {
@@ -1690,6 +1918,10 @@ impl ComputeBackend for CpuBackend {
             l.snap_state.remove(&request_id);
             l.verify_conv.remove(&request_id);
             l.verify_gdn.remove(&request_id);
+        }
+        let mut dr = self.dspark_rings.lock().expect("dspark_rings");
+        for ring in dr.values_mut() {
+            ring.seqs.remove(&request_id);
         }
     }
 
@@ -2009,6 +2241,204 @@ impl ComputeBackend for CpuBackend {
         Ok(())
     }
 
+    fn allocate_dsv41_comp_cache(
+        &self,
+        layer_prefix: &str,
+        num_blocks: usize,
+        comp_block_size: usize,
+        d_h: usize,
+        d_idx: usize,
+    ) -> Result<()> {
+        self.dsv41_comp_dims
+            .write()
+            .expect("dsv41_comp_dims")
+            .insert(layer_prefix.to_string(), (d_h, d_idx));
+        self.allocate_kv_cache(layer_prefix, num_blocks, comp_block_size, 1, d_h + d_idx)
+    }
+
+    fn allocate_dspark_kv_cache(
+        &self,
+        stage_prefix: &str,
+        _max_seqs: usize,
+        window: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        let ring_cap = (window + 64).next_power_of_two();
+        self.dspark_rings.lock().expect("dspark_rings").insert(
+            stage_prefix.to_string(),
+            DsparkRingCpu {
+                window,
+                ring_cap,
+                head_dim,
+                seqs: HashMap::new(),
+            },
+        );
+        Ok(())
+    }
+
+    fn dspark_write_kv(
+        &self,
+        stage_prefix: &str,
+        kv: &TensorHandle,
+        seq_ids: &[u64],
+        positions: &[u32],
+    ) -> Result<()> {
+        let (n_rows, head_dim) = kv.try_dims2("dspark_write_kv")?;
+        if seq_ids.len() != n_rows || positions.len() != n_rows {
+            return Err(EngineError::InvalidArgument(format!(
+                "dspark_write_kv: row count {n_rows} mismatches seq_ids ({}) / positions ({})",
+                seq_ids.len(),
+                positions.len()
+            )));
+        }
+        let kv_f = self.tensor(kv)?;
+        let mut rings = self.dspark_rings.lock().expect("dspark_rings");
+        let ring = rings.get_mut(stage_prefix).ok_or_else(|| {
+            EngineError::Backend(format!(
+                "dspark_write_kv: no DSpark KV cache allocated for {stage_prefix}"
+            ))
+        })?;
+        if ring.head_dim != head_dim {
+            return Err(EngineError::TensorShape(format!(
+                "dspark_write_kv: expected head_dim={}, got {head_dim}",
+                ring.head_dim
+            )));
+        }
+        let cap = ring.ring_cap;
+        for i in 0..n_rows {
+            let sid = seq_ids[i];
+            let pos = positions[i] as usize;
+            let entry = ring
+                .seqs
+                .entry(sid)
+                .or_insert_with(|| (vec![0.0f32; cap * head_dim], vec![-1i32; cap]));
+            let slot = pos % cap;
+            let dst = &mut entry.0[slot * head_dim..(slot + 1) * head_dim];
+            dst.copy_from_slice(&kv_f[i * head_dim..(i + 1) * head_dim]);
+            entry.1[slot] = pos as i32;
+        }
+        Ok(())
+    }
+
+    fn dspark_block_attention(
+        &self,
+        stage_prefix: &str,
+        q: &TensorHandle,
+        k_block: &TensorHandle,
+        sinks_weight: &str,
+        seq_ids: &[u64],
+        anchor_positions: &[u32],
+        block_width: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<TensorHandle> {
+        let bsz = seq_ids.len();
+        if anchor_positions.len() != bsz {
+            return Err(EngineError::InvalidArgument(
+                "dspark_block_attention: seq_ids and anchor_positions length mismatch".into(),
+            ));
+        }
+        let bw = bsz * block_width;
+        let q_f = self.tensor(q)?;
+        let kb_f = self.tensor(k_block)?;
+        if q.shape() != [bw, num_heads * head_dim] || k_block.shape() != [bw, head_dim] {
+            return Err(EngineError::TensorShape(format!(
+                "dspark_block_attention: expected q=[{bw}, {}] k_block=[{bw}, {head_dim}], got q={:?} k_block={:?}",
+                num_heads * head_dim,
+                q.shape(),
+                k_block.shape()
+            )));
+        }
+        let sinks = self
+            .weight_f32(sinks_weight)
+            .ok_or_else(|| EngineError::MissingWeight(sinks_weight.to_string()))?;
+        if sinks.len() < num_heads {
+            return Err(EngineError::Format(format!(
+                "dspark_block_attention: {sinks_weight} has {} entries, need {num_heads}",
+                sinks.len()
+            )));
+        }
+        let rings = self.dspark_rings.lock().expect("dspark_rings");
+        let ring = rings.get(stage_prefix).ok_or_else(|| {
+            EngineError::Backend(format!(
+                "dspark_block_attention: no DSpark KV cache allocated for {stage_prefix}"
+            ))
+        })?;
+        let window = ring.window;
+        let cap = ring.ring_cap;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let mut out = vec![0.0f32; bw * num_heads * head_dim];
+
+        for bi in 0..bsz {
+            let sid = seq_ids[bi];
+            let p_anchor = anchor_positions[bi] as usize;
+            let p_lo = p_anchor.saturating_sub(window);
+            let seq_ring = ring.seqs.get(&sid);
+            for r in 0..block_width {
+                let row = bi * block_width + r;
+                for h in 0..num_heads {
+                    let q_slice = &q_f[(row * num_heads + h) * head_dim..][..head_dim];
+                    let mut m = sinks[h];
+                    let mut l = 1.0f32;
+                    let mut acc = vec![0.0f32; head_dim];
+
+                    // 1. Attend over valid target-injected ring rows `[max(0, P - W) .. P)`.
+                    if let Some((rdata, rpos)) = seq_ring {
+                        for p in p_lo..p_anchor {
+                            let slot = p % cap;
+                            if rpos[slot] != p as i32 {
+                                continue;
+                            }
+                            let k = &rdata[slot * head_dim..(slot + 1) * head_dim];
+                            let mut dot = 0.0f32;
+                            for d in 0..head_dim {
+                                dot += q_slice[d] * k[d];
+                            }
+                            let s = dot * scale;
+                            let m_new = m.max(s);
+                            let alpha = (m - m_new).exp();
+                            let beta = (s - m_new).exp();
+                            l = l * alpha + beta;
+                            for d in 0..head_dim {
+                                acc[d] = acc[d] * alpha + beta * k[d];
+                            }
+                            m = m_new;
+                        }
+                    }
+
+                    // 2. Attend non-causally over all `W` block rows of sequence `bi`.
+                    for r2 in 0..block_width {
+                        let k = &kb_f[(bi * block_width + r2) * head_dim..][..head_dim];
+                        let mut dot = 0.0f32;
+                        for d in 0..head_dim {
+                            dot += q_slice[d] * k[d];
+                        }
+                        let s = dot * scale;
+                        let m_new = m.max(s);
+                        let alpha = (m - m_new).exp();
+                        let beta = (s - m_new).exp();
+                        l = l * alpha + beta;
+                        for d in 0..head_dim {
+                            acc[d] = acc[d] * alpha + beta * k[d];
+                        }
+                        m = m_new;
+                    }
+
+                    let inv_l = 1.0f32 / l;
+                    let out_slice = &mut out[(row * num_heads + h) * head_dim..][..head_dim];
+                    for d in 0..head_dim {
+                        out_slice[d] = acc[d] * inv_l;
+                    }
+                }
+            }
+        }
+        Ok(TensorHandle::matrix(
+            bw,
+            num_heads * head_dim,
+            Arc::new(out),
+        ))
+    }
+
     fn kv_num_blocks(&self, layer_prefix: &str) -> Option<usize> {
         self.kv
             .read()
@@ -2037,6 +2467,24 @@ impl ComputeBackend for CpuBackend {
                 let dst = (d as usize) * rows_per_block;
                 l.k.copy_within(src.clone(), dst);
                 l.v.copy_within(src, dst);
+            }
+        }
+        for ql in self.qsa_raw.lock().expect("qsa_raw poisoned").values_mut() {
+            let bs = ql.block_size;
+            let k_per_block = bs * ql.idx_dim;
+            for (&s, &d) in src_blocks.iter().zip(dst_blocks) {
+                if s < 0 || d < 0 || (s as usize) >= ql.num_blocks || (d as usize) >= ql.num_blocks
+                {
+                    return Err(EngineError::InvalidArgument(format!(
+                        "kv_copy_blocks qsa_raw: {s} -> {d} out of range"
+                    )));
+                }
+                let src_k = (s as usize) * k_per_block..((s as usize) + 1) * k_per_block;
+                let dst_k = (d as usize) * k_per_block;
+                ql.raw_k.copy_within(src_k, dst_k);
+                let src_p = (s as usize) * bs..((s as usize) + 1) * bs;
+                let dst_p = (d as usize) * bs;
+                ql.raw_pos.copy_within(src_p, dst_p);
             }
         }
         Ok(())
@@ -2128,6 +2576,10 @@ mod tests {
             seq_ids: &[1],
             history: &[],
             logit_rows: None,
+            vision_embeds: &[],
+            mrope_positions: None,
+            seq_mrope: None,
+            mrope_sections: [0, 0, 0],
         };
         let out = b
             .get_floats(&b.attention(&q, &k, &v, "l0", &ctx).unwrap())
@@ -2181,5 +2633,35 @@ mod tests {
         for (a, e) in out.iter().zip(&expect) {
             assert!((a - e).abs() < 1e-5, "{out:?} vs {expect:?}");
         }
+    }
+
+    #[test]
+    fn kv_copy_blocks_copies_qsa_raw_keys_and_positions() {
+        let be = CpuBackend::default();
+        be.allocate_kv_cache("l0", 4, 2, 1, 4).unwrap();
+        {
+            let mut map = be.qsa_raw.lock().unwrap();
+            let mut raw_k = vec![0f32; 4 * 2 * 3];
+            for (i, v) in raw_k.iter_mut().enumerate() {
+                *v = i as f32 + 1.0;
+            }
+            let raw_pos = vec![10, 11, 20, 21, 0, 0, 0, 0];
+            map.insert(
+                "l0".to_string(),
+                QsaCpuLayer {
+                    block_size: 2,
+                    num_blocks: 4,
+                    num_slots: 8,
+                    idx_dim: 3,
+                    raw_k,
+                    raw_pos,
+                },
+            );
+        }
+        be.kv_copy_blocks(&[1], &[3]).unwrap();
+        let map = be.qsa_raw.lock().unwrap();
+        let ql = &map["l0"];
+        assert_eq!(&ql.raw_k[3 * 6..4 * 6], &ql.raw_k[6..12]);
+        assert_eq!(&ql.raw_pos[3 * 2..4 * 2], &[20, 21]);
     }
 }

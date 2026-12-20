@@ -83,7 +83,18 @@ pub trait CausalLM: Send + Sync {
         self.config().head_dim()
     }
 
-    /// True when the model has a checkpoint-native DFly2 speculative drafter loaded.
+    /// View as [`SupportsMoE`] when this model routes through MoE experts.
+    fn as_moe(&self) -> Option<&dyn SupportsMoE> {
+        None
+    }
+
+    /// True when the model implements [`CausalLM::forward_export`] for
+    /// multi-token speculative verification (e.g. `deepseek41`, `hy4flash`, `qwen4`).
+    fn supports_export_forward(&self) -> bool {
+        false
+    }
+
+    /// True when the model has a checkpoint-native DFly2/DSpark block speculative drafter loaded.
     fn supports_dfly2(&self, _backend: &dyn ComputeBackend) -> bool {
         false
     }
@@ -189,6 +200,43 @@ pub trait CausalLM: Send + Sync {
         ))
     }
 
+    /// Block-drafter entry point carrying per-sequence `seq_ids` (used by DSpark
+    /// to address per-sequence KV rings; defaults to [`Self::draft_dfly2_device`]).
+    #[allow(clippy::too_many_arguments)]
+    fn draft_block_device(
+        &self,
+        backend: &dyn ComputeBackend,
+        _seq_ids: &[u64],
+        seeds: &[u32],
+        positions: &[u32],
+        target_hidden: &TensorHandle,
+        prefix_lens: &[i32],
+        block_tables: &[i32],
+        max_blocks_per_seq: usize,
+        block_size: usize,
+        target_selections: &[Vec<Vec<i32>>],
+        target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
+        max_k: usize,
+        conf_threshold: f32,
+        early_stop: Option<DraftEarlyStop<'_>>,
+    ) -> Result<DraftProposal> {
+        self.draft_dfly2_device(
+            backend,
+            seeds,
+            positions,
+            target_hidden,
+            prefix_lens,
+            block_tables,
+            max_blocks_per_seq,
+            block_size,
+            target_selections,
+            target_selections_device,
+            max_k,
+            conf_threshold,
+            early_stop,
+        )
+    }
+
     /// Zero-sync variant of [`Self::draft_dfly2`] accepting device-resident
     /// sparse selections per DFly2 target index layer (`[layer][b] = Some((handle, row))`).
     #[allow(clippy::too_many_arguments)]
@@ -223,6 +271,87 @@ pub trait CausalLM: Send + Sync {
             early_stop,
         )
     }
+
+    /// Block-drafter stochastic entry point carrying per-sequence `seq_ids`
+    /// (used by DSpark; defaults to [`Self::draft_dfly2_stochastic`]).
+    #[allow(clippy::too_many_arguments)]
+    fn draft_block_stochastic(
+        &self,
+        backend: &dyn ComputeBackend,
+        _seq_ids: &[u64],
+        seeds: &[u32],
+        positions: &[u32],
+        target_hidden: &TensorHandle,
+        prefix_lens: &[i32],
+        block_tables: &[i32],
+        max_blocks_per_seq: usize,
+        block_size: usize,
+        target_selections: &[Vec<Vec<i32>>],
+        target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
+        max_k: usize,
+        conf_threshold: f32,
+        early_stop: Option<DraftEarlyStop<'_>>,
+        sampling: Option<&[crate::config::SamplingParams]>,
+        step_seeds: Option<&[u64]>,
+    ) -> Result<DraftProposal> {
+        self.draft_dfly2_stochastic(
+            backend,
+            seeds,
+            positions,
+            target_hidden,
+            prefix_lens,
+            block_tables,
+            max_blocks_per_seq,
+            block_size,
+            target_selections,
+            target_selections_device,
+            max_k,
+            conf_threshold,
+            early_stop,
+            sampling,
+            step_seeds,
+        )
+    }
+
+    /// Probabilistic variant of [`Self::draft_dfly2_device`] supporting per-sequence
+    /// `SamplingParams` (`temperature`, `top_k`, `top_p`) and per-(seq, step) RNG
+    /// seeds (`step_seeds` length `seeds.len() * max_k`) for lossless Leviathan-Chen
+    /// speculative rejection sampling.
+    #[allow(clippy::too_many_arguments)]
+    fn draft_dfly2_stochastic(
+        &self,
+        backend: &dyn ComputeBackend,
+        seeds: &[u32],
+        positions: &[u32],
+        target_hidden: &TensorHandle,
+        prefix_lens: &[i32],
+        block_tables: &[i32],
+        max_blocks_per_seq: usize,
+        block_size: usize,
+        target_selections: &[Vec<Vec<i32>>],
+        target_selections_device: &[Vec<Option<(SparseSelectionDevice, usize)>>],
+        max_k: usize,
+        conf_threshold: f32,
+        early_stop: Option<DraftEarlyStop<'_>>,
+        _sampling: Option<&[crate::config::SamplingParams]>,
+        _step_seeds: Option<&[u64]>,
+    ) -> Result<DraftProposal> {
+        self.draft_dfly2_device(
+            backend,
+            seeds,
+            positions,
+            target_hidden,
+            prefix_lens,
+            block_tables,
+            max_blocks_per_seq,
+            block_size,
+            target_selections,
+            target_selections_device,
+            max_k,
+            conf_threshold,
+            early_stop,
+        )
+    }
 }
 
 /// Optional per-step early-stop predicate for single-stream DFly2 drafting:
@@ -251,6 +380,42 @@ pub struct VerifyForwardOutput {
     pub greedy_argmax_keys: Option<TensorHandle>,
 }
 
+/// Maximum support size of a compact sparse draft distribution `Q`.
+pub const MAX_DRAFT_SUPP: usize = 128;
+
+/// Normalized sparse discrete draft distribution `Q` over at most
+/// [`MAX_DRAFT_SUPP`] unique token IDs, sorted ascending by `id` for O(log S)
+/// probability lookup during Leviathan-Chen speculative rejection sampling.
+#[derive(Clone, Debug, Default)]
+pub struct DraftSparseDist {
+    /// Unique token IDs sorted strictly ascending (`ids.len() == probs.len() <= MAX_DRAFT_SUPP`).
+    pub ids: Vec<u32>,
+    /// Normalized probabilities summing to 1.0 (`probs[i] >= 0.0`).
+    pub probs: Vec<f32>,
+    /// Probability `Q(drafted_token)` of the drafted token (`1.0` for deterministic drafts).
+    pub drafted_prob: f32,
+}
+
+impl DraftSparseDist {
+    /// Point-mass distribution `Q(token) = 1.0` (used for greedy / suffix / MTP drafts).
+    pub fn deterministic(token: u32) -> Self {
+        Self {
+            ids: vec![token],
+            probs: vec![1.0],
+            drafted_prob: 1.0,
+        }
+    }
+
+    /// Look up `Q(token)` via binary search (`0.0` outside the sparse support).
+    #[inline]
+    pub fn prob_of(&self, token: u32) -> f32 {
+        match self.ids.binary_search(&token) {
+            Ok(i) => self.probs[i],
+            Err(_) => 0.0,
+        }
+    }
+}
+
 /// Draft tokens and confidence scores produced by one DFly2 block pass.
 #[derive(Clone, Debug, Default)]
 pub struct DraftProposal {
@@ -258,6 +423,9 @@ pub struct DraftProposal {
     pub tokens: Vec<Vec<u32>>,
     /// Sigmoid acceptance probability from `confidence_head` per drafted token.
     pub confidences: Vec<Vec<f32>>,
+    /// Optional sparse draft distributions `Q` aligned with `tokens` (empty for
+    /// greedy-only passes, where callers treat each draft as deterministic).
+    pub distributions: Vec<Vec<DraftSparseDist>>,
 }
 
 /// Image input for multimodal models.
@@ -292,6 +460,12 @@ pub trait SupportsMoE: CausalLM {
     /// Weight prefix of expert `expert` in layer `layer` (without the
     /// `.{gate,up,down}_proj` suffix).
     fn expert_prefix(&self, layer: usize, expert: usize) -> String;
+
+    /// First block layer index that uses MoE experts (`0` for `deepseek41`,
+    /// `1` for `hy4flash` which has one leading dense layer).
+    fn first_moe_layer(&self) -> usize {
+        0
+    }
 
     /// Expert ids used by layer `layer` for the tokens of the last forward.
     /// Offload controllers use this to decide which experts to prefetch.

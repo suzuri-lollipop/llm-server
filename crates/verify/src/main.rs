@@ -65,7 +65,7 @@ enum Cmd {
         prompt: String,
         #[arg(long, default_value = "4")]
         steps: usize,
-        #[arg(long, default_value_t = PACKED_TOLERANCE)]
+        #[arg(long, default_value_t = 0.0)]
         tolerance: f32,
     },
     /// Write synthetic dense/MoE test models with random weights.
@@ -134,8 +134,22 @@ fn make_backend(
     }
 }
 
-fn parse_tokens(s: &str) -> Vec<u32> {
-    s.split(',').filter_map(|t| t.trim().parse().ok()).collect()
+fn parse_tokens(s: &str) -> anyhow::Result<Vec<u32>> {
+    let mut out = Vec::new();
+    for t in s.split(',') {
+        let trimmed = t.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("empty token id in token list {s:?}");
+        }
+        let id = trimmed
+            .parse::<u32>()
+            .map_err(|e| anyhow::anyhow!("invalid token id {trimmed:?} in {s:?}: {e}"))?;
+        out.push(id);
+    }
+    if out.is_empty() {
+        anyhow::bail!("token list must not be empty");
+    }
+    Ok(out)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -188,16 +202,29 @@ fn main() -> anyhow::Result<()> {
                 shared.len(),
                 shared.iter().take(4).collect::<Vec<_>>()
             );
-            let f = gguf::GgufFile::open(&model)?;
-            println!(
-                "gguf tensors      : {} (first: {:?})",
-                f.tensors.len(),
-                f.tensors
-                    .iter()
-                    .take(6)
-                    .map(|t| format!("{}{:?}", t.name, t.dims))
-                    .collect::<Vec<_>>()
-            );
+            if model
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("basalt"))
+            {
+                let pack = basalt::Pack::open(&model)?;
+                println!(
+                    "basalt sections   : {} (experts layers: {})",
+                    pack.file.sections().len(),
+                    pack.experts_layout.len()
+                );
+            } else {
+                let f = gguf::GgufFile::open(&model)?;
+                println!(
+                    "gguf tensors      : {} (first: {:?})",
+                    f.tensors.len(),
+                    f.tensors
+                        .iter()
+                        .take(6)
+                        .map(|t| format!("{}{:?}", t.name, t.dims))
+                        .collect::<Vec<_>>()
+                );
+            }
             Ok(())
         }
         Cmd::Check {
@@ -223,7 +250,7 @@ fn main() -> anyhow::Result<()> {
             let backend: Arc<dyn engine_core::ComputeBackend> =
                 make_backend(&backend, opts, false)?;
             let loaded = load_model(&model, backend)?;
-            let tokens = parse_tokens(&tokens);
+            let tokens = parse_tokens(&tokens)?;
             let t0 = std::time::Instant::now();
             let ours = low_latency_logits(&loaded, &tokens, steps, |_| {})?;
             let dt = t0.elapsed();
@@ -296,7 +323,7 @@ fn main() -> anyhow::Result<()> {
             tolerance,
         } => {
             let loaded = load_model(&model, verify::cpu_backend())?;
-            let prompt = parse_tokens(&prompt);
+            let prompt = parse_tokens(&prompt)?;
             let base = low_latency_logits(&loaded, &prompt, steps, |_| {})?;
             // chunked prefill: one token per step
             let chunked = throughput_logits(&loaded, std::slice::from_ref(&prompt), steps, |c| {
@@ -390,6 +417,9 @@ fn main() -> anyhow::Result<()> {
                             "  quantize {q}: {}",
                             if st.success() { "ok" } else { "FAILED" }
                         );
+                        if !st.success() {
+                            anyhow::bail!("llama-quantize failed for {q} (status {st})");
+                        }
                     }
                 }
             }
@@ -405,18 +435,23 @@ fn main() -> anyhow::Result<()> {
             let _ = host_experts;
             #[cfg(feature = "cuda")]
             {
-                let tokens = parse_tokens(&tokens);
+                let tokens = parse_tokens(&tokens)?;
                 let cpu = load_model(&model, verify::cpu_backend())?;
                 let base = low_latency_logits(&cpu, &tokens, steps, |_| {})?;
                 // LK_TRACE_DIR=<dir>: record every op of both backends for the
                 // first step and write <dir>/{cpu,cuda}.bin (compare with
                 // models/inspect/cmp_trace.py)
                 let trace_dir = std::env::var_os("LK_TRACE_DIR").map(std::path::PathBuf::from);
+                let eff_host_experts = host_experts
+                    || model
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
                 {
                     let cuda = load_model(
                         &model,
                         Arc::new(backend_cuda::CudaBackend::new(backend_cuda::CudaOptions {
-                            host_experts,
+                            host_experts: eff_host_experts,
                             ..backend_cuda::CudaOptions::default()
                         })?),
                     )?;

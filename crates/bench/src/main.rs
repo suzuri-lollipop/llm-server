@@ -10,6 +10,49 @@ use engine_core::{ComputeBackend, SamplingParams, SequenceRequest};
 use engines::{HighThroughputEngine, LowLatencyEngine, SequenceState};
 use scheduler::StepOutput;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum PromptPreset {
+    /// Multi-turn assistant coding and systems troubleshooting dialogue.
+    Conversation,
+    /// Technical and architectural prose passage.
+    Prose,
+    /// Nested JSON schema, API payload, and typed SQL/Rust records.
+    Structured,
+}
+
+impl PromptPreset {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Conversation => {
+                "User: Our inference server has a spike in tail inter-token latency whenever a 4096-token prefill arrives concurrently with 4 active decode streams. What metrics and scheduler knobs should we inspect first?\n\
+Assistant: Check three areas in order: (1) verify that decode steps run strictly before prefill chunks in each scheduler pass, (2) measure whether mixed-step prefill piggybacking is capped via --decode-prefill-tokens and --decode-prefill-interval so heavy chunks wait between decode ticks, and (3) inspect whether host-to-device DMA on the compute stream stalls the next layer's attention kernel. Once those bounds are isolated, compare P95 ITL before and after lowering the decode-time prefill token allowance.\n\
+User: The mixed-step cap eliminated the P99 spike, but now long-context single-stream prefill TTFT is still compute-bound on non-MLA attention layers.\n\
+Assistant: Switching standard paged attention prefill from per-token scalar dot products to GQA-shared tiled Tensor Core FlashAttention reduces redundant global memory reads by the GQA ratio while saturating matrix units.\n"
+            }
+            Self::Prose => {
+                "Modern autoregressive language model serving balances two fundamentally different hardware regimes within the same continuous batching loop. During the prefill phase, processing hundreds or thousands of input tokens in parallel pushes attention projections, gated linear recurrences, and routed mixture-of-experts blocks toward compute intensity where tensor cores and wide memory tiles dominate execution time. Conversely, the decode phase advances only one token or a compact speculative verification window per sequence, transforming every step into a memory-bandwidth-bound sweep across model weights and paged key-value blocks. Bridging both regimes on workstation PCIe topologies requires careful budget separation, asynchronous copy staging, and bit-exact numerical equivalence against floating-point reference implementations across quantization formats.\n"
+            }
+            Self::Structured => {
+                "{\"schema_version\":\"2.1\",\"service\":\"llm-server\",\"scheduler\":{\"block_size\":16,\"max_num_batched_tokens\":4096,\"decode_prefill_tokens\":64,\"decode_prefill_interval\":2},\"models\":[{\"id\":\"hy4-flash\",\"quant\":\"NVFP4\",\"kv_cache\":\"int8\",\"context_len\":262144,\"speculative\":{\"drafter\":\"dfly2\",\"max_k\":4,\"lossless_stochastic\":true}},{\"id\":\"qwen4-35b-a3b\",\"quant\":\"Q8_0\",\"kv_cache\":\"f16\",\"recurrent_layers\":30,\"full_attention_interval\":4}]}\nSELECT request_id, p95_itl_ms, prefill_tok_s, accept_rate FROM bench_runs WHERE backend = 'cuda' AND max_dlogit < 1e-2 ORDER BY recorded_at DESC LIMIT 20;\n"
+            }
+        }
+    }
+}
+
+fn resolve_prompt_text(
+    prompt_text: Option<String>,
+    prompt_preset: Option<PromptPreset>,
+) -> anyhow::Result<Option<String>> {
+    match (prompt_text, prompt_preset) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("--prompt-text and --prompt-preset cannot be used together")
+        }
+        (Some(t), None) => Ok(Some(t)),
+        (None, Some(p)) => Ok(Some(p.text().to_string())),
+        (None, None) => Ok(None),
+    }
+}
+
 #[derive(Parser)]
 #[command(name = "bench", about = "Inference engine benchmarks")]
 struct Cli {
@@ -30,7 +73,7 @@ enum Cmd {
         host_experts: bool,
         #[arg(long)]
         threads: Option<usize>,
-        /// KV cache dtype (`auto`, `f32`, `f16`, `int8`).
+        /// KV cache dtype (`auto`, `fp4`, `fp8`, `int8`, `f16`, `f32`).
         #[arg(long, default_value = "auto")]
         kv: String,
         /// Context window length (also sizes the KV block pool).
@@ -45,6 +88,9 @@ enum Cmd {
         /// Real prompt text to tokenize via the GGUF tokenizer (repeated/truncated to --prompt-tokens).
         #[arg(long)]
         prompt_text: Option<String>,
+        /// Built-in prompt domain preset (`conversation`, `prose`, or `structured`).
+        #[arg(long, value_enum)]
+        prompt_preset: Option<PromptPreset>,
         #[arg(long, default_value_t = 512)]
         prompt_tokens: usize,
         #[arg(long, default_value_t = 64)]
@@ -54,6 +100,21 @@ enum Cmd {
         json: bool,
         #[arg(long)]
         seed: Option<u64>,
+        /// Sampling temperature (omit to use the model's official recommended value; `0.0` = greedy).
+        #[arg(long)]
+        temperature: Option<f32>,
+        /// Nucleus sampling threshold (omit to use the model's official recommended value).
+        #[arg(long)]
+        top_p: Option<f32>,
+        /// Min-p probability floor relative to top token (omit to use the model's official recommended value).
+        #[arg(long)]
+        min_p: Option<f32>,
+        /// Top-k sampling (omit to use the model's official recommended value; `0` = disabled).
+        #[arg(long)]
+        top_k: Option<usize>,
+        /// Minimum top candidates preserved by top_k/min_p/top_p (omit to use the model's official recommended value).
+        #[arg(long, alias = "min-tokens-to-keep")]
+        min_k: Option<usize>,
     },
     /// Interleave two configurations (A = baseline binary, B = candidate) and
     /// report the speedup with a Welch t-test on decode time per token.
@@ -67,12 +128,38 @@ enum Cmd {
         threads_a: usize,
         #[arg(long, default_value_t = 0)]
         threads_b: usize,
+        /// KV cache dtype (`auto`, `fp4`, `fp8`, `int8`, `f16`, `f32`).
+        #[arg(long, default_value = "auto")]
+        kv: String,
+        /// Real prompt text to tokenize via the GGUF tokenizer (repeated/truncated to --prompt-tokens).
+        #[arg(long)]
+        prompt_text: Option<String>,
+        /// Built-in prompt domain preset (`conversation`, `prose`, or `structured`).
+        #[arg(long, value_enum)]
+        prompt_preset: Option<PromptPreset>,
         #[arg(long, default_value_t = 512)]
         prompt_tokens: usize,
         #[arg(long, default_value_t = 32)]
         decode_tokens: usize,
         #[arg(long, default_value_t = 7)]
         runs: usize,
+        /// Sampling temperature (omit to use the model's official recommended value; `0.0` = greedy).
+        #[arg(long)]
+        temperature: Option<f32>,
+        /// Nucleus sampling threshold (omit to use the model's official recommended value).
+        #[arg(long)]
+        top_p: Option<f32>,
+        /// Min-p probability floor relative to top token (omit to use the model's official recommended value).
+        #[arg(long)]
+        min_p: Option<f32>,
+        /// Top-k sampling (omit to use the model's official recommended value; `0` = disabled).
+        #[arg(long)]
+        top_k: Option<usize>,
+        /// Minimum top candidates preserved by top_k/min_p/top_p (omit to use the model's official recommended value).
+        #[arg(long, alias = "min-tokens-to-keep")]
+        min_k: Option<usize>,
+        #[arg(long)]
+        seed: Option<u64>,
     },
 }
 
@@ -87,6 +174,8 @@ struct Sample {
     spec_accepted: u64,
     spec_committed: u64,
     spec_mismatches: Option<usize>,
+    sampling_profile: String,
+    sampling: SamplingParams,
 }
 
 /// `--host-experts` (CUDA): read by `make_backend` through the measurement helpers.
@@ -98,6 +187,11 @@ struct BenchOpts {
     spec: usize,
     verify_spec: bool,
     prompt_text: Option<String>,
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    min_p: Option<f32>,
+    top_k: Option<usize>,
+    min_k: Option<usize>,
 }
 
 impl Default for BenchOpts {
@@ -108,8 +202,42 @@ impl Default for BenchOpts {
             spec: 0,
             verify_spec: false,
             prompt_text: None,
+            temperature: None,
+            top_p: None,
+            min_p: None,
+            top_k: None,
+            min_k: None,
         }
     }
+}
+
+fn resolve_bench_sampling(
+    model: &engine_core::ModelConfig,
+    opts: &BenchOpts,
+    seed: u64,
+) -> (String, SamplingParams) {
+    let (rec_name, rec) = model.recommended_sampling();
+    let overridden = opts.temperature.is_some()
+        || opts.top_p.is_some()
+        || opts.min_p.is_some()
+        || opts.top_k.is_some()
+        || opts.min_k.is_some();
+    let label = if overridden {
+        format!("{rec_name}+override")
+    } else {
+        rec_name.to_string()
+    };
+    let params = SamplingParams {
+        temperature: opts.temperature.unwrap_or(rec.temperature),
+        top_p: opts.top_p.unwrap_or(rec.top_p),
+        top_k: opts.top_k.unwrap_or(rec.top_k),
+        min_p: opts.min_p.unwrap_or(rec.min_p),
+        min_k: opts.min_k.unwrap_or(rec.min_k),
+        seed: Some(seed),
+        ignore_eos: true,
+        ..Default::default()
+    };
+    (label, params)
 }
 
 fn make_backend(name: &str, threads: usize) -> anyhow::Result<Arc<dyn ComputeBackend>> {
@@ -200,6 +328,13 @@ fn measure_with(
                 .collect()
         }
     };
+    let (sampling_profile, base_sampling) = resolve_bench_sampling(&config.model, opts, seed);
+    if opts.verify_spec && !base_sampling.is_greedy() {
+        anyhow::bail!(
+            "--verify-spec checks greedy token-by-token equivalence and requires --temperature 0.0 (resolved profile={sampling_profile}, temperature={})",
+            base_sampling.temperature
+        );
+    }
     let (
         ttft,
         decode,
@@ -219,12 +354,9 @@ fn measure_with(
                        max_toks: usize|
          -> anyhow::Result<(Duration, Duration, Vec<u32>)> {
             let mut req = SequenceRequest::new(req_id, prompt);
-            req.sampling = SamplingParams {
-                temperature: 0.0,
-                max_tokens: max_toks,
-                ignore_eos: true,
-                ..Default::default()
-            };
+            let mut sp = base_sampling.clone();
+            sp.max_tokens = max_toks;
+            req.sampling = sp;
             eng.enqueue(req)?;
             backend.synchronize();
             let t0 = Instant::now();
@@ -307,7 +439,8 @@ fn measure_with(
     } else {
         let mut engine = LowLatencyEngine::new(config, loaded.model.clone(), backend.clone())?;
         if warmup {
-            let mut wreq = SequenceRequest::new(1000, make_prompt(n_prompt.min(64), seed));
+            let mut wreq = SequenceRequest::new(1000, make_prompt(n_prompt.min(64), seed))
+                .with_sampling(base_sampling.clone());
             let mut wstate = SequenceState::default();
             engine.start_sequence(&mut wreq, &mut wstate)?;
             while !wreq.is_decoding() {
@@ -321,7 +454,7 @@ fn measure_with(
             backend.synchronize();
         }
         let prompt = make_prompt(n_prompt, seed);
-        let mut req = SequenceRequest::new(1, prompt);
+        let mut req = SequenceRequest::new(1, prompt).with_sampling(base_sampling.clone());
         let mut state = SequenceState::default();
         engine.start_sequence(&mut req, &mut state)?;
         backend.synchronize();
@@ -367,27 +500,9 @@ fn measure_with(
         spec_accepted,
         spec_committed,
         spec_mismatches,
+        sampling_profile,
+        sampling: base_sampling,
     })
-}
-
-fn measure(
-    model: &str,
-    backend: &str,
-    threads: usize,
-    n_prompt: usize,
-    n_decode: usize,
-    seed: u64,
-) -> anyhow::Result<Sample> {
-    measure_with(
-        model,
-        backend,
-        threads,
-        n_prompt,
-        n_decode,
-        seed,
-        &BenchOpts::default(),
-        false,
-    )
 }
 
 fn weight_elems(loaded: &verify::LoadedModel, name: &str) -> usize {
@@ -404,13 +519,32 @@ fn print_sample(s: &Sample, label: &str, json: bool) -> serde_json::Value {
     let gbps =
         s.bytes_per_step as f64 / (s.decode.as_secs_f64() / s.decode_tokens.max(1) as f64) / 1e9;
     let v = serde_json::json!({
-        "label": label, "ttft_ms": s.ttft.as_secs_f64() * 1e3, "prefill_tok_s": prefill_tps,
-        "decode_tok_s": decode_tps, "decode_ms_per_token": s.decode.as_secs_f64() * 1e3 / s.decode_tokens.max(1) as f64,
-        "weights_mib_per_step": s.bytes_per_step as f64 / (1u64 << 20) as f64, "decode_bandwidth_gib_s": gbps,
+        "label": label,
+        "ttft_ms": s.ttft.as_secs_f64() * 1e3,
+        "prefill_tok_s": prefill_tps,
+        "decode_tok_s": decode_tps,
+        "decode_ms_per_token": s.decode.as_secs_f64() * 1e3 / s.decode_tokens.max(1) as f64,
+        "weights_mib_per_step": s.bytes_per_step as f64 / (1u64 << 20) as f64,
+        "decode_bandwidth_gib_s": gbps,
+        "sampling_profile": s.sampling_profile,
+        "temperature": s.sampling.temperature,
+        "top_p": s.sampling.top_p,
+        "min_p": s.sampling.min_p,
+        "top_k": s.sampling.top_k,
+        "min_k": s.sampling.min_k,
     });
     if json {
         println!("{v}");
     } else {
+        println!(
+            "[{label}] sampling ({}): temp={} top_p={} min_p={} top_k={} min_k={}",
+            s.sampling_profile,
+            s.sampling.temperature,
+            s.sampling.top_p,
+            s.sampling.min_p,
+            s.sampling.top_k,
+            s.sampling.min_k
+        );
         println!(
             "[{label}] prompt {} tokens: TTFT {:.1} ms, prefill {:.0} tok/s",
             s.prefill_tokens,
@@ -437,19 +571,22 @@ fn print_sample(s: &Sample, label: &str, json: bool) -> serde_json::Value {
 }
 
 fn welch(a: &[f64], b: &[f64]) -> (f64, f64) {
+    if a.len() < 2 || b.len() < 2 {
+        return (0.0, 1.0);
+    }
     let (ma, mb) = (
         a.iter().sum::<f64>() / a.len() as f64,
         b.iter().sum::<f64>() / b.len() as f64,
     );
     let va = a.iter().map(|x| (x - ma).powi(2)).sum::<f64>() / (a.len() - 1) as f64;
     let vb = b.iter().map(|x| (x - mb).powi(2)).sum::<f64>() / (b.len() - 1) as f64;
-    let t = (ma - mb) / ((va / a.len() as f64 + vb / b.len() as f64).sqrt());
-    // Welch-Satterthwaite degrees of freedom, then a normal approximation for p
-    let df = (va / a.len() as f64 + vb / b.len() as f64).powi(2)
-        / ((va / a.len() as f64).powi(2) / (a.len() - 1) as f64
-            + (vb / b.len() as f64).powi(2) / (b.len() - 1) as f64);
-    let _ = df;
-    let p = 0.5 * (1.0 + erf(-t.abs() / 2f64.sqrt()));
+    let se2 = va / a.len() as f64 + vb / b.len() as f64;
+    if se2 <= 0.0 || !se2.is_finite() {
+        return (0.0, 1.0);
+    }
+    let t = (ma - mb) / se2.sqrt();
+    // Two-sided normal approximation: 2 * 0.5 * (1 + erf(-|t|/sqrt(2))) = 1 + erf(-|t|/sqrt(2)).
+    let p = (1.0 + erf(-t.abs() / std::f64::consts::SQRT_2)).clamp(0.0, 1.0);
     (t, p)
 }
 
@@ -481,10 +618,16 @@ fn main() -> anyhow::Result<()> {
             spec,
             verify_spec,
             prompt_text,
+            prompt_preset,
             prompt_tokens,
             decode_tokens,
             json,
             seed,
+            temperature,
+            top_p,
+            min_p,
+            top_k,
+            min_k,
         } => {
             let threads = threads.unwrap_or(0);
             HOST_EXPERTS.store(host_experts, std::sync::atomic::Ordering::Relaxed);
@@ -493,7 +636,12 @@ fn main() -> anyhow::Result<()> {
                 context_len,
                 spec,
                 verify_spec,
-                prompt_text,
+                prompt_text: resolve_prompt_text(prompt_text, prompt_preset)?,
+                temperature,
+                top_p,
+                min_p,
+                top_k,
+                min_k,
             };
             let s = measure_with(
                 &model,
@@ -501,13 +649,18 @@ fn main() -> anyhow::Result<()> {
                 threads,
                 prompt_tokens,
                 decode_tokens,
-                seed.unwrap_or(1),
+                seed.unwrap_or(42),
                 &opts,
                 true,
             )?;
             let v = print_sample(&s, &format!("{backend}/{threads}"), json);
             if !json {
                 let _ = v;
+            }
+            if let Some(mm) = s.spec_mismatches {
+                if mm > 0 {
+                    anyhow::bail!("speculative verification failed: {mm} mismatch(es)");
+                }
             }
             Ok(())
         }
@@ -516,23 +669,99 @@ fn main() -> anyhow::Result<()> {
             backend,
             threads_a,
             threads_b,
+            kv,
+            prompt_text,
+            prompt_preset,
             prompt_tokens,
             decode_tokens,
             runs,
+            temperature,
+            top_p,
+            min_p,
+            top_k,
+            min_k,
+            seed,
         } => {
-            measure(&model, &backend, threads_a, prompt_tokens.min(64), 4, 1)?;
-            measure(&model, &backend, threads_b, prompt_tokens.min(64), 4, 1)?;
+            let opts = BenchOpts {
+                kv,
+                prompt_text: resolve_prompt_text(prompt_text, prompt_preset)?,
+                temperature,
+                top_p,
+                min_p,
+                top_k,
+                min_k,
+                ..BenchOpts::default()
+            };
+            let s_val = seed.unwrap_or(42);
+            measure_with(
+                &model,
+                &backend,
+                threads_a,
+                prompt_tokens.min(64),
+                4,
+                s_val,
+                &opts,
+                false,
+            )?;
+            measure_with(
+                &model,
+                &backend,
+                threads_b,
+                prompt_tokens.min(64),
+                4,
+                s_val,
+                &opts,
+                false,
+            )?;
             let (mut a, mut b) = (Vec::new(), Vec::new());
             for i in 0..runs {
-                let sa = measure(&model, &backend, threads_a, prompt_tokens, decode_tokens, 1)?;
-                let sb = measure(&model, &backend, threads_b, prompt_tokens, decode_tokens, 1)?;
-                if i % 2 == 0 {
-                    a.push(sa.decode.as_secs_f64() / decode_tokens as f64);
-                    b.push(sb.decode.as_secs_f64() / decode_tokens as f64);
+                let (sa, sb) = if i % 2 == 0 {
+                    let sa = measure_with(
+                        &model,
+                        &backend,
+                        threads_a,
+                        prompt_tokens,
+                        decode_tokens,
+                        s_val,
+                        &opts,
+                        false,
+                    )?;
+                    let sb = measure_with(
+                        &model,
+                        &backend,
+                        threads_b,
+                        prompt_tokens,
+                        decode_tokens,
+                        s_val,
+                        &opts,
+                        false,
+                    )?;
+                    (sa, sb)
                 } else {
-                    a.push(sb.decode.as_secs_f64() / decode_tokens as f64);
-                    b.push(sa.decode.as_secs_f64() / decode_tokens as f64);
-                }
+                    let sb = measure_with(
+                        &model,
+                        &backend,
+                        threads_b,
+                        prompt_tokens,
+                        decode_tokens,
+                        s_val,
+                        &opts,
+                        false,
+                    )?;
+                    let sa = measure_with(
+                        &model,
+                        &backend,
+                        threads_a,
+                        prompt_tokens,
+                        decode_tokens,
+                        s_val,
+                        &opts,
+                        false,
+                    )?;
+                    (sa, sb)
+                };
+                a.push(sa.decode.as_secs_f64() / decode_tokens.max(1) as f64);
+                b.push(sb.decode.as_secs_f64() / decode_tokens.max(1) as f64);
             }
             let (t, p) = welch(&a, &b);
             let ma = a.iter().sum::<f64>() / a.len() as f64;
@@ -547,5 +776,96 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_prompt_text_presets_and_mutual_exclusion() {
+        assert_eq!(resolve_prompt_text(None, None).unwrap(), None);
+        assert_eq!(
+            resolve_prompt_text(Some("custom prompt".into()), None).unwrap(),
+            Some("custom prompt".into())
+        );
+
+        let conv = resolve_prompt_text(None, Some(PromptPreset::Conversation))
+            .unwrap()
+            .expect("conversation preset");
+        let prose = resolve_prompt_text(None, Some(PromptPreset::Prose))
+            .unwrap()
+            .expect("prose preset");
+        let structured = resolve_prompt_text(None, Some(PromptPreset::Structured))
+            .unwrap()
+            .expect("structured preset");
+
+        assert!(!conv.is_empty() && !prose.is_empty() && !structured.is_empty());
+        assert_ne!(conv, prose);
+        assert_ne!(conv, structured);
+        assert_ne!(prose, structured);
+
+        assert!(
+            resolve_prompt_text(Some("custom".into()), Some(PromptPreset::Prose)).is_err(),
+            "--prompt-text and --prompt-preset must be mutually exclusive"
+        );
+    }
+
+    #[test]
+    fn welch_edge_cases_and_two_sided_p() {
+        assert_eq!(welch(&[1.0], &[2.0]), (0.0, 1.0));
+        assert_eq!(welch(&[1.0, 1.0], &[1.0, 1.0]), (0.0, 1.0));
+        let (t, p) = welch(&[10.0, 11.0, 10.5, 10.2], &[5.0, 5.5, 5.2, 5.1]);
+        assert!(t.is_finite() && t > 0.0);
+        assert!(p.is_finite() && (0.0..0.01).contains(&p));
+    }
+
+    #[test]
+    fn bench_defaults_to_official_recommended_sampling_per_architecture() {
+        let mut cfg = engine_core::ModelConfig {
+            architecture: "qwen4exp".into(),
+            num_layers: 1,
+            hidden_size: 64,
+            num_attention_heads: 4,
+            num_key_value_heads: 2,
+            intermediate_size: 128,
+            vocab_size: 100,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            rope_type: engine_core::RopeType::NeoX,
+            rope_dimension_count: None,
+            max_position_embeddings: 256,
+            head_dim: 16,
+            num_experts: 0,
+            num_experts_per_tok: 0,
+            shared_expert_intermediate_size: 0,
+            normalize_expert_weights: false,
+            tie_word_embeddings: false,
+            qwen4: None,
+            hy4: None,
+            deepseek41: None,
+        };
+        let (name, sp) = resolve_bench_sampling(&cfg, &BenchOpts::default(), 42);
+        assert_eq!(name, "qwen4-official-thinking");
+        assert_eq!(sp.temperature, 1.0);
+        assert_eq!(sp.top_p, 0.95);
+        assert_eq!(sp.top_k, 20);
+        assert_eq!(sp.min_p, 0.0);
+        assert_eq!(sp.min_k, 1);
+
+        cfg.architecture = "hy4flash".into();
+        let (name_h, sp_h) = resolve_bench_sampling(&cfg, &BenchOpts::default(), 42);
+        assert_eq!(name_h, "hy4-flash-official");
+        assert_eq!(sp_h.temperature, 0.9);
+        assert_eq!(sp_h.top_p, 1.0);
+        assert_eq!(sp_h.top_k, 0);
+
+        cfg.architecture = "deepseek41".into();
+        let (name_d, sp_d) = resolve_bench_sampling(&cfg, &BenchOpts::default(), 42);
+        assert_eq!(name_d, "deepseek41-official");
+        assert_eq!(sp_d.temperature, 1.0);
+        assert_eq!(sp_d.top_p, 0.95);
+        assert_eq!(sp_d.top_k, 0);
     }
 }

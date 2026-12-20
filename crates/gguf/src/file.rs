@@ -6,7 +6,6 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use bytes::Bytes;
 use engine_core::{EngineError, QuantType, WeightData};
@@ -102,12 +101,21 @@ pub enum GgmlType {
     Q5K,
     Q6K,
     Q8K,
+    Iq2Xxs,
+    Iq2Xs,
+    Iq3Xxs,
+    Iq1S,
+    Iq4Nl,
+    Iq3S,
+    Iq2S,
     I8,
     I16,
     I32,
     I64,
     F64,
+    Iq1M,
     Bf16,
+    Mxfp4,
     Nvfp4,
     E4M3,
     Other(u32),
@@ -130,12 +138,21 @@ impl GgmlType {
             13 => GgmlType::Q5K,
             14 => GgmlType::Q6K,
             15 => GgmlType::Q8K,
+            16 => GgmlType::Iq2Xxs,
+            17 => GgmlType::Iq2Xs,
+            18 => GgmlType::Iq3Xxs,
+            19 => GgmlType::Iq1S,
+            20 => GgmlType::Iq4Nl,
+            21 => GgmlType::Iq3S,
+            22 => GgmlType::Iq2S,
             24 => GgmlType::I8,
             25 => GgmlType::I16,
             26 => GgmlType::I32,
             27 => GgmlType::I64,
             28 => GgmlType::F64,
+            29 => GgmlType::Iq1M,
             30 => GgmlType::Bf16,
+            39 => GgmlType::Mxfp4,
             40 => GgmlType::Nvfp4,
             43 => GgmlType::E4M3,
             other => GgmlType::Other(other),
@@ -158,12 +175,21 @@ impl GgmlType {
             GgmlType::Q5K => 13,
             GgmlType::Q6K => 14,
             GgmlType::Q8K => 15,
+            GgmlType::Iq2Xxs => 16,
+            GgmlType::Iq2Xs => 17,
+            GgmlType::Iq3Xxs => 18,
+            GgmlType::Iq1S => 19,
+            GgmlType::Iq4Nl => 20,
+            GgmlType::Iq3S => 21,
+            GgmlType::Iq2S => 22,
             GgmlType::I8 => 24,
             GgmlType::I16 => 25,
             GgmlType::I32 => 26,
             GgmlType::I64 => 27,
             GgmlType::F64 => 28,
+            GgmlType::Iq1M => 29,
             GgmlType::Bf16 => 30,
+            GgmlType::Mxfp4 => 39,
             GgmlType::Nvfp4 => 40,
             GgmlType::E4M3 => 43,
             GgmlType::Other(v) => v,
@@ -185,6 +211,15 @@ impl GgmlType {
             GgmlType::Q4K => QuantType::Q4K,
             GgmlType::Q5K => QuantType::Q5K,
             GgmlType::Q6K => QuantType::Q6K,
+            GgmlType::Iq2Xxs => QuantType::Iq2Xxs,
+            GgmlType::Iq2Xs => QuantType::Iq2Xs,
+            GgmlType::Iq3Xxs => QuantType::Iq3Xxs,
+            GgmlType::Iq1S => QuantType::Iq1S,
+            GgmlType::Iq4Nl => QuantType::Iq4Nl,
+            GgmlType::Iq3S => QuantType::Iq3S,
+            GgmlType::Iq2S => QuantType::Iq2S,
+            GgmlType::Iq1M => QuantType::Iq1M,
+            GgmlType::Mxfp4 => QuantType::Mxfp4,
             GgmlType::Nvfp4 => QuantType::Nvfp4,
             GgmlType::E4M3 => QuantType::E4M3,
             _ => return None,
@@ -238,8 +273,6 @@ impl TensorInfo {
         self.ggml_type.quant_type()
     }
 }
-
-struct MmapOwner(Arc<Mmap>);
 
 /// `stem-NNNNN-of-NNNNN.gguf` -> `(stem, number)`. The file number is
 /// 1-based; the `split.no` key of that shard is `number - 1`.
@@ -303,17 +336,12 @@ pub fn open_shards(path: impl AsRef<Path>) -> Result<Vec<GgufFile>, EngineError>
     Ok(shards)
 }
 
-impl AsRef<[u8]> for MmapOwner {
-    fn as_ref(&self) -> &[u8] {
-        &self.0[..]
-    }
-}
-
-/// A memory-mapped GGUF file.
+/// A memory-mapped or in-memory zero-copy (`Bytes`) GGUF container.
 ///
 /// # Safety
-/// Like every mmap-based loader, the file must not be truncated while the
-/// file (or any `WeightData` derived from it) is alive.
+/// Like every mmap-based loader, when opened from a file via [`GgufFile::open`],
+/// the file must not be truncated while the file (or any `WeightData` derived
+/// from it) is alive.
 #[derive(Debug)]
 pub struct GgufFile {
     pub path: PathBuf,
@@ -324,7 +352,7 @@ pub struct GgufFile {
     pub tensors: Vec<TensorInfo>,
     pub alignment: u64,
     pub data_offset: u64,
-    map: Arc<Mmap>,
+    map: Bytes,
 }
 
 impl GgufFile {
@@ -339,7 +367,22 @@ impl GgufFile {
             )));
         }
         // SAFETY: we never mutate the file while mapped; the caller owns it.
-        let map = unsafe { Mmap::map(&file)? };
+        let mmap = unsafe { Mmap::map(&file)? };
+        Self::from_bytes(path, Bytes::from_owner(mmap))
+    }
+
+    /// Parse a GGUF v2/v3 container from an existing zero-copy shared [`Bytes`]
+    /// buffer (e.g. an embedded `dspark/gguf` or `vision/mmproj` section inside
+    /// a `.basalt` pack).
+    pub fn from_bytes(label: impl Into<PathBuf>, map: Bytes) -> Result<Self, EngineError> {
+        let path = label.into();
+        let len = map.len() as u64;
+        if len < 24 {
+            return Err(EngineError::Format(format!(
+                "{}: too small for a GGUF header",
+                path.display()
+            )));
+        }
         let bytes: &[u8] = &map;
         let mut r = Reader { b: bytes, pos: 0 };
         if &bytes[0..4] != GGUF_MAGIC {
@@ -431,7 +474,7 @@ impl GgufFile {
             tensors,
             alignment,
             data_offset,
-            map: Arc::new(map),
+            map,
         })
     }
 
@@ -502,8 +545,29 @@ impl GgufFile {
     /// Zero-copy `WeightData` for a tensor (logical shape, GGUF dtype).
     pub fn weight(&self, info: &TensorInfo) -> Result<WeightData, EngineError> {
         let (dtype, start, end) = self.tensor_span(info)?;
-        let data = Bytes::from_owner(MmapOwner(Arc::clone(&self.map))).slice(start..end);
+        let data = self.map.slice(start..end);
         WeightData::new(info.logical_shape(), dtype, data)
+    }
+
+    /// Zero-copy raw byte slice from the tensor data section starting at `rel_offset`.
+    pub fn raw_slice(&self, rel_offset: u64, byte_len: usize) -> Result<Bytes, EngineError> {
+        let start_u64 = self
+            .data_offset
+            .checked_add(rel_offset)
+            .ok_or_else(|| EngineError::Format("raw_slice offset overflow".into()))?;
+        let start = usize::try_from(start_u64).map_err(|_| {
+            EngineError::Format("raw_slice offset exceeds addressable memory".into())
+        })?;
+        let end = start
+            .checked_add(byte_len)
+            .ok_or_else(|| EngineError::Format("raw_slice end overflow".into()))?;
+        if end > self.map.len() {
+            return Err(EngineError::Format(format!(
+                "raw_slice [{start}, {end}) exceeds file size ({})",
+                self.map.len()
+            )));
+        }
+        Ok(self.map.slice(start..end))
     }
 
     /// Iterate over all tensors as `(name, WeightData)`.
@@ -545,13 +609,13 @@ impl GgufValue {
     pub fn as_u64(&self) -> Option<u64> {
         Some(match self {
             GgufValue::U8(v) => *v as u64,
-            GgufValue::I8(v) => *v as u64,
+            GgufValue::I8(v) => u64::try_from(*v).ok()?,
             GgufValue::U16(v) => *v as u64,
-            GgufValue::I16(v) => *v as u64,
+            GgufValue::I16(v) => u64::try_from(*v).ok()?,
             GgufValue::U32(v) => *v as u64,
-            GgufValue::I32(v) => *v as u64,
+            GgufValue::I32(v) => u64::try_from(*v).ok()?,
             GgufValue::U64(v) => *v,
-            GgufValue::I64(v) => *v as u64,
+            GgufValue::I64(v) => u64::try_from(*v).ok()?,
             GgufValue::Bool(v) => *v as u64,
             _ => return None,
         })
@@ -661,6 +725,11 @@ impl<'a> Reader<'a> {
     }
 
     fn value(&mut self, vt: GgufValueType) -> Result<GgufValue, EngineError> {
+        self.value_depth(vt, 0)
+    }
+
+    fn value_depth(&mut self, vt: GgufValueType, depth: usize) -> Result<GgufValue, EngineError> {
+        const MAX_ARRAY_DEPTH: usize = 4;
         Ok(match vt {
             GgufValueType::U8 => GgufValue::U8(self.take(1)?[0]),
             GgufValueType::I8 => GgufValue::I8(self.take(1)?[0] as i8),
@@ -678,6 +747,11 @@ impl<'a> Reader<'a> {
             GgufValueType::Bool => GgufValue::Bool(self.take(1)?[0] != 0),
             GgufValueType::String => GgufValue::String(self.string()?),
             GgufValueType::Array => {
+                if depth >= MAX_ARRAY_DEPTH {
+                    return Err(EngineError::Format(
+                        "nested GGUF array exceeds maximum depth".into(),
+                    ));
+                }
                 let et = GgufValueType::from_u32(self.u32()?)
                     .ok_or_else(|| EngineError::Format("bad array element type".into()))?;
                 let n_u64 = self.u64()?;
@@ -685,10 +759,11 @@ impl<'a> Reader<'a> {
                 if n_u64 > rem {
                     return Err(EngineError::Format("array length exceeds file".into()));
                 }
-                let n = n_u64 as usize;
+                let n = usize::try_from(n_u64)
+                    .map_err(|_| EngineError::Format("array length overflow".into()))?;
                 let mut v = Vec::with_capacity(n);
                 for _ in 0..n {
-                    v.push(self.value(et)?);
+                    v.push(self.value_depth(et, depth + 1)?);
                 }
                 GgufValue::Array(v)
             }

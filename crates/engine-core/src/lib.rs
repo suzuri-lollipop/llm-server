@@ -15,26 +15,29 @@ pub mod backend;
 pub mod config;
 pub mod error;
 pub mod model;
+pub mod profile;
 pub mod registry;
 pub mod sequence;
 pub mod tensor;
 pub mod weights;
 
 pub use backend::{
-    dfly_mla_block_generic, mla_block_generic, AttentionMetadata, ComputeBackend, ForwardContext,
-    KernelDispatchProfile, MatmulKernel, SparseSelectionDevice,
+    dfly_mla_block_generic, mla_block_generic, mrope_axis, AttentionMetadata, BatchVisionSlice,
+    ComputeBackend, Dsv41CandBlocks, Dsv41Selection, ForwardContext, KernelDispatchProfile,
+    MatmulKernel, SeqMropeEntry, SparseSelectionDevice, SpecVerifyRowOut, SpecVerifyRowSpec,
 };
 pub use config::{
-    Dfly2Config, EngineConfig, EngramConfig, Hy4Config, KvDtype, ModelConfig, PleConfig,
-    PreemptionMode, QuantType, Qwen4Config, RopeType, SamplingParams, SchedulerConfig,
+    DeepSeek41Config, Dfly2Config, DsparkConfig, EngineConfig, EngramConfig, Hy4Config, KvDtype,
+    ModelConfig, PleConfig, PreemptionMode, QuantType, Qwen4Config, RopeType, SamplingParams,
+    SchedulerConfig,
 };
 pub use error::EngineError;
 pub use model::{
-    CausalLM, DraftEarlyStop, DraftProposal, SupportsMTP, SupportsMoE, SupportsRecurrentState,
-    SupportsVision, VerifyForwardOutput,
+    CausalLM, DraftEarlyStop, DraftProposal, DraftSparseDist, SupportsMTP, SupportsMoE,
+    SupportsRecurrentState, SupportsVision, VerifyForwardOutput, MAX_DRAFT_SUPP,
 };
 pub use registry::{ModelFactory, ModelRegistry};
-pub use sequence::{SequenceRequest, SequenceStatus, StopReason};
+pub use sequence::{ImageEmbeddingSpan, SequenceRequest, SequenceStatus, StopReason};
 pub use tensor::{TensorHandle, TensorId};
 pub use weights::WeightData;
 

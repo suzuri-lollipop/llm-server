@@ -89,6 +89,38 @@ impl ComputeBackend for Timed {
         }
         timed!(self, "embedding", ids, p => self.inner.embedding(ids, p))
     }
+    fn overwrite_rows_host(
+        &self,
+        x: &TensorHandle,
+        slices: &[BatchVisionSlice],
+    ) -> Result<TensorHandle> {
+        timed!(self, "overwrite_rows", x => self.inner.overwrite_rows_host(x, slices))
+    }
+    fn rope_tail_mrope(
+        &self,
+        x: &TensorHandle,
+        mrope_pos: &[[u32; 3]],
+        sections: [usize; 3],
+        heads: usize,
+        head_dim: usize,
+        rot_dim: usize,
+        theta: f32,
+    ) -> Result<TensorHandle> {
+        timed!(self, "rope_tail_mrope", x => self.inner.rope_tail_mrope(x, mrope_pos, sections, heads, head_dim, rot_dim, theta))
+    }
+    fn hy4_kv_norm_mrope(
+        &self,
+        kv_pe: &TensorHandle,
+        norm_prefix: &str,
+        mrope_pos: &[[u32; 3]],
+        sections: [usize; 3],
+        kv_lora: usize,
+        rope_dim: usize,
+        theta: f32,
+        eps: f32,
+    ) -> Result<TensorHandle> {
+        timed!(self, "hy4_kv_norm_mrope", kv_pe => self.inner.hy4_kv_norm_mrope(kv_pe, norm_prefix, mrope_pos, sections, kv_lora, rope_dim, theta, eps))
+    }
     fn linear(
         &self,
         x: &TensorHandle,
@@ -256,6 +288,60 @@ impl ComputeBackend for Timed {
     ) -> Result<Vec<u32>> {
         timed!(self, "sample", l => self.inner.sample_next_tokens(l, n, p))
     }
+    fn verify_speculative_tokens(
+        &self,
+        l: &TensorHandle,
+        specs: &[SpecVerifyRowSpec],
+    ) -> Result<Vec<SpecVerifyRowOut>> {
+        timed!(self, "verify_spec", l => self.inner.verify_speculative_tokens(l, specs))
+    }
+    fn sample_linear_screened(
+        &self,
+        x: &TensorHandle,
+        p: &str,
+        params: &[SamplingParams],
+        seeds: &[u64],
+        prof: KernelDispatchProfile,
+    ) -> Result<(Vec<u32>, Vec<DraftSparseDist>)> {
+        timed!(self, "sample_lin_scr", x => self.inner.sample_linear_screened(x, p, params, seeds, prof))
+    }
+    fn dfly_conf_and_sample(
+        &self,
+        c: &TensorHandle,
+        cp: &str,
+        cb: &str,
+        hp: &str,
+        params: &[SamplingParams],
+        seeds: &[u64],
+        prof: KernelDispatchProfile,
+    ) -> Result<Option<(Vec<f32>, Vec<u32>, Vec<DraftSparseDist>)>> {
+        timed!(self, "dfly_conf_samp", c => self.inner.dfly_conf_and_sample(c, cp, cb, hp, params, seeds, prof))
+    }
+    fn dfly_head_two_steps_sampled(
+        &self,
+        st: &TensorHandle,
+        se: &TensorHandle,
+        bsz: usize,
+        w: usize,
+        eps: f32,
+        ep: &str,
+        hp: &str,
+        params: &[SamplingParams],
+        s0: &[u64],
+        s1: &[u64],
+        prof: KernelDispatchProfile,
+    ) -> Result<
+        Option<(
+            Vec<f32>,
+            Vec<u32>,
+            Vec<DraftSparseDist>,
+            Vec<f32>,
+            Vec<u32>,
+            Vec<DraftSparseDist>,
+        )>,
+    > {
+        timed!(self, "dfly_2step_samp", st => self.inner.dfly_head_two_steps_sampled(st, se, bsz, w, eps, ep, hp, params, s0, s1, prof))
+    }
     fn reshape(&self, x: &TensorHandle, r: usize, c: usize) -> Result<TensorHandle> {
         self.inner.reshape(x, r, c)
     }
@@ -335,6 +421,9 @@ impl ComputeBackend for Timed {
     ) -> Result<TensorHandle> {
         timed!(self, "gated_delta_net", q, k, v => self.inner.gated_delta_net(lp, q, k, v, g, b, ctx))
     }
+    fn set_kv_cache_dtype(&self, dtype: engine_core::KvDtype) -> Result<()> {
+        self.inner.set_kv_cache_dtype(dtype)
+    }
     fn allocate_kv_cache(
         &self,
         p: &str,
@@ -344,6 +433,124 @@ impl ComputeBackend for Timed {
         hd: usize,
     ) -> Result<()> {
         self.inner.allocate_kv_cache(p, nb, bs, kvh, hd)
+    }
+    fn allocate_kv_cache_window(
+        &self,
+        p: &str,
+        nb: usize,
+        bs: usize,
+        kvh: usize,
+        hd: usize,
+        w: usize,
+        rc: usize,
+    ) -> Result<()> {
+        self.inner
+            .allocate_kv_cache_window(p, nb, bs, kvh, hd, w, rc)
+    }
+    fn allocate_dsv41_comp_cache(
+        &self,
+        p: &str,
+        nb: usize,
+        comp_bs: usize,
+        d_h: usize,
+        d_idx: usize,
+    ) -> Result<()> {
+        self.inner
+            .allocate_dsv41_comp_cache(p, nb, comp_bs, d_h, d_idx)
+    }
+    fn allocate_dsv41_pending_cache(
+        &self,
+        p: &str,
+        nb: usize,
+        bs: usize,
+        d_h: usize,
+    ) -> Result<()> {
+        self.inner.allocate_dsv41_pending_cache(p, nb, bs, d_h)
+    }
+    fn dsv41_attn_output_a_prefixed(
+        &self,
+        attn: &TensorHandle,
+        weight_prefix: &str,
+        g_cnt: usize,
+        d_g: usize,
+        profile: KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        self.inner
+            .dsv41_attn_output_a_prefixed(attn, weight_prefix, g_cnt, d_g, profile)
+    }
+    fn allocate_dspark_kv_cache(
+        &self,
+        stage_prefix: &str,
+        max_seqs: usize,
+        window: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        self.inner
+            .allocate_dspark_kv_cache(stage_prefix, max_seqs, window, head_dim)
+    }
+    fn dspark_write_kv(
+        &self,
+        stage_prefix: &str,
+        kv: &TensorHandle,
+        seq_ids: &[u64],
+        positions: &[u32],
+    ) -> Result<()> {
+        self.inner
+            .dspark_write_kv(stage_prefix, kv, seq_ids, positions)
+    }
+    fn dspark_block_attention(
+        &self,
+        stage_prefix: &str,
+        q: &TensorHandle,
+        k_block: &TensorHandle,
+        sinks_weight: &str,
+        seq_ids: &[u64],
+        anchor_positions: &[u32],
+        block_width: usize,
+        num_heads: usize,
+        head_dim: usize,
+    ) -> Result<TensorHandle> {
+        self.inner.dspark_block_attention(
+            stage_prefix,
+            q,
+            k_block,
+            sinks_weight,
+            seq_ids,
+            anchor_positions,
+            block_width,
+            num_heads,
+            head_dim,
+        )
+    }
+    fn has_swa_ring(&self) -> bool {
+        self.inner.has_swa_ring()
+    }
+    fn save_swa_snapshot(&self, id: u64, key: u128, pt: usize) -> Result<()> {
+        self.inner.save_swa_snapshot(id, key, pt)
+    }
+    fn restore_swa_snapshot(&self, id: u64, key: u128, pt: usize) -> Result<bool> {
+        self.inner.restore_swa_snapshot(id, key, pt)
+    }
+    fn dsv41_pool_and_stage_ratio2(
+        &self,
+        pend_prefix: &str,
+        state_kv: &TensorHandle,
+        state_score: &TensorHandle,
+        tok_seq_pos: &[(usize, usize)],
+        ctx: &ForwardContext,
+        head_dim: usize,
+    ) -> Result<Option<TensorHandle>> {
+        self.inner.dsv41_pool_and_stage_ratio2(
+            pend_prefix,
+            state_kv,
+            state_score,
+            tok_seq_pos,
+            ctx,
+            head_dim,
+        )
+    }
+    fn dsv41_round_indexer_q(&self, iq: &TensorHandle, d_idx: usize) -> Result<TensorHandle> {
+        self.inner.dsv41_round_indexer_q(iq, d_idx)
     }
     fn kv_num_blocks(&self, p: &str) -> Option<usize> {
         self.inner.kv_num_blocks(p)

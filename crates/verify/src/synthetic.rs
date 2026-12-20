@@ -128,6 +128,7 @@ impl Spec {
             tie_word_embeddings: false,
             qwen4: None,
             hy4: None,
+            deepseek41: None,
         }
     }
 

@@ -34,7 +34,7 @@
 
 * **3 層ハイブリッド構成** — オーケストレーション (Rust) / 計算カーネル (C・CUDA) / ホットスポット (AVX2 intrinsics・インライン PTX)。エンジン全体をアセンブリで書くと新モデル追従で破綻するため、下層はプロファイラで判明した最内ループに限定する。
 * **共通 Base 統一 / 実行 Engine 分離** — 単体推論 (メモリ帯域・カーネル起動律速) と並列サービング (演算器・スケジューリング律速) ではボトルネックが真逆。重み・モデル・KV・デバイス抽象は 1 系統に統合し、スケジューリング方針だけを 2 系統 (Engine A Low-Latency / Engine B High-Throughput) に分ける。
-* **重点 3 課題** — ① 推論中の新規プロンプトによる Tail ITL 悪化 → デコード優先のトークン予算 + `max_prefill_tokens` / `per_request_chunk_cap` の予算二重分離 + Overlap Scheduler + PD 分離用 `KVConnector` の拡張口。② Prefill の遅さ → トークン数で decode 用 GEMV からタイル GEMM (テンソルコア) へ自動切替、Ragged tensor でパディング FLOPs ゼロ、Radix 木で接頭辞の計算自体を捨てる (attention の Prefill 特化 FlashAttention タイルは未実装)。③ 並列スループット → プロセス分離、Paged KV + RECOMPUTE プリエンプション、CUDA Graph。
+* **重点 3 課題** — ① 推論中の新規プロンプトによる Tail ITL 悪化 → デコード優先のトークン予算 + `max_prefill_tokens` / `per_request_chunk_cap` の予算二重分離 + Overlap Scheduler + PD 分離用 `KVConnector` の拡張口。② Prefill の遅さ → トークン数で decode 用 GEMV からタイル GEMM (テンソルコア) へ自動切替、FlashMLA-TC / GQA TC FlashAttention タイル、Ragged tensor でパディング FLOPs ゼロ、Radix 木で接頭辞の計算自体を捨てる (Unabsorbed SWA FlashAttention 等は継続開発中)。③ 並列スループット → プロセス分離、Paged KV + RECOMPUTE プリエンプション、CUDA Graph。
 * **モデル後付け 4 原則** — 統一コンストラクタ `(config, prefix)` / モデルは実行形態を知らない / capability トレイト分離 / プラグイン型 `ModelRegistry`。
 * **設計制約として固定した不変条件** — KV キャッシュおよびリカレント状態のデータ操作・スナップショットはすべて GPU の Forward ストリーム上に直列化する (Mamba / DeltaNet 系でのデータ競合を防ぐため、overlap してよいのは enqueue まで)。
 

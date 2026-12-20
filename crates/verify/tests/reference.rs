@@ -22,8 +22,17 @@ fn silu(x: f64) -> f64 {
 
 #[test]
 fn single_token_matches_f64_reference() {
-    let path =
-        std::env::var("VERIFY_MODEL").unwrap_or_else(|_| "/tmp/stories260K.gguf".to_string());
+    let default_model =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models/stories260K-f32.gguf");
+    let path = std::env::var("VERIFY_MODEL")
+        .ok()
+        .filter(|p| std::path::Path::new(p).exists())
+        .or_else(|| {
+            default_model
+                .exists()
+                .then(|| default_model.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "/tmp/stories260K.gguf".to_string());
     if !std::path::Path::new(&path).exists() {
         eprintln!("skipping: {path} not found");
         return;

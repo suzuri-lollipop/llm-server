@@ -58,6 +58,7 @@ enum State {
     Reasoning,
     Content,
     Hy4ToolBlock,
+    DsmlToolBlock,
     StdToolCall,
 }
 
@@ -92,6 +93,7 @@ const STD_THINK_OPEN_TAGS: &[&str] = &[
     "<think>",
     "<thought>",
     "<|thought|>",
+    "<|channel>thought",
     "<|begin_of_thought|>",
     "<|content_thinking|>",
 ];
@@ -102,10 +104,18 @@ const STD_THINK_CLOSE_TAGS: &[&str] = &[
     "<|/thought|>",
     "</|thought|>",
     "<thought|>",
+    "<channel|>",
     "<|end_of_thought|>",
     "</content_thinking>",
     "<|content_end|>",
 ];
+
+const DSML_CALLS_OPEN: &str = "<｜DSML｜function_calls>";
+const DSML_CALLS_CLOSE: &str = "</｜DSML｜function_calls>";
+const DSML_INVOKE_OPEN_PREFIX: &str = "<｜DSML｜invoke";
+const DSML_INVOKE_CLOSE: &str = "</｜DSML｜invoke>";
+const DSML_PARAM_OPEN_PREFIX: &str = "<｜DSML｜parameter";
+const DSML_PARAM_CLOSE: &str = "</｜DSML｜parameter>";
 
 fn find_earliest<'a>(buf: &str, tags: &[&'a str]) -> Option<(usize, &'a str)> {
     let mut best: Option<(usize, &'a str)> = None;
@@ -188,6 +198,7 @@ impl OutputParser {
                 State::Reasoning => self.step_reasoning(&mut out),
                 State::Content => self.step_content(&mut out),
                 State::Hy4ToolBlock => self.step_hy4_tool_block(&mut out),
+                State::DsmlToolBlock => self.step_dsml_tool_block(&mut out),
                 State::StdToolCall => self.step_std_tool_call(&mut out),
             };
             if !progressed {
@@ -253,6 +264,26 @@ impl OutputParser {
                     }
                 }
             }
+            State::DsmlToolBlock => {
+                while self.state == State::DsmlToolBlock && self.step_dsml_tool_block(&mut out) {}
+                if self.state == State::Content {
+                    let mut s = std::mem::take(&mut self.buf);
+                    if self.trim_leading_newlines {
+                        let trimmed = s.trim_start_matches(['\r', '\n']);
+                        s = trimmed.to_string();
+                        self.trim_leading_newlines = false;
+                    }
+                    if !s.is_empty() {
+                        out.push(OutputEvent::Content(s));
+                    }
+                } else {
+                    let tail = std::mem::take(&mut self.buf);
+                    let trimmed = tail.trim();
+                    if !trimmed.is_empty() && !DSML_CALLS_CLOSE.starts_with(trimmed) {
+                        out.push(OutputEvent::Content(tail));
+                    }
+                }
+            }
             State::StdToolCall => {
                 // Incomplete `<tool_call>` without closing tag: emit as content rather than silently losing it.
                 let tail = std::mem::take(&mut self.buf);
@@ -272,7 +303,18 @@ impl OutputParser {
             None => STD_THINK_CLOSE_TAGS.to_vec(),
         };
         let close_hit = find_earliest(&self.buf, &close_tags);
-        let tool_pos = self.buf.find(&tool_open);
+        let dsml_pos = self
+            .hy4
+            .is_none()
+            .then(|| self.buf.find(DSML_CALLS_OPEN))
+            .flatten();
+        let std_tool_pos = self.buf.find(&tool_open);
+        let (tool_pos, is_dsml) = match (std_tool_pos, dsml_pos) {
+            (Some(a), Some(b)) if b < a => (Some(b), true),
+            (Some(a), _) => (Some(a), false),
+            (None, Some(b)) => (Some(b), true),
+            (None, None) => (None, false),
+        };
 
         match (close_hit, tool_pos) {
             (Some((c, tag)), None) => {
@@ -299,18 +341,26 @@ impl OutputParser {
                 if tp > 0 {
                     out.push(OutputEvent::Reasoning(self.buf[..tp].to_string()));
                 }
-                self.buf.drain(..tp + tool_open.len());
-                self.state = if matches!(self.dialect, ChatDialect::Hy4Flash { .. }) {
-                    self.emitted_any_hy4_call_in_block = false;
-                    State::Hy4ToolBlock
+                if is_dsml {
+                    self.buf.drain(..tp + DSML_CALLS_OPEN.len());
+                    self.state = State::DsmlToolBlock;
                 } else {
-                    State::StdToolCall
-                };
+                    self.buf.drain(..tp + tool_open.len());
+                    self.state = if matches!(self.dialect, ChatDialect::Hy4Flash { .. }) {
+                        self.emitted_any_hy4_call_in_block = false;
+                        State::Hy4ToolBlock
+                    } else {
+                        State::StdToolCall
+                    };
+                }
                 true
             }
             (None, None) => {
                 let mut candidates = close_tags;
                 candidates.push(tool_open.as_str());
+                if self.hy4.is_none() {
+                    candidates.push(DSML_CALLS_OPEN);
+                }
                 let keep = hold_back(&self.buf, &candidates);
                 let safe = self.buf.len() - keep;
                 if safe > 0 {
@@ -342,7 +392,18 @@ impl OutputParser {
             None => STD_THINK_OPEN_TAGS.to_vec(),
         };
         let think_hit = find_earliest(&self.buf, &open_tags);
-        let tool_pos = self.buf.find(&tool_open);
+        let dsml_pos = self
+            .hy4
+            .is_none()
+            .then(|| self.buf.find(DSML_CALLS_OPEN))
+            .flatten();
+        let std_tool_pos = self.buf.find(&tool_open);
+        let (tool_pos, is_dsml) = match (std_tool_pos, dsml_pos) {
+            (Some(a), Some(b)) if b < a => (Some(b), true),
+            (Some(a), _) => (Some(a), false),
+            (None, Some(b)) => (Some(b), true),
+            (None, None) => (None, false),
+        };
 
         match (think_hit, tool_pos) {
             (Some((th, tag)), None) => {
@@ -367,18 +428,26 @@ impl OutputParser {
                 if tp > 0 {
                     out.push(OutputEvent::Content(self.buf[..tp].to_string()));
                 }
-                self.buf.drain(..tp + tool_open.len());
-                self.state = if matches!(self.dialect, ChatDialect::Hy4Flash { .. }) {
-                    self.emitted_any_hy4_call_in_block = false;
-                    State::Hy4ToolBlock
+                if is_dsml {
+                    self.buf.drain(..tp + DSML_CALLS_OPEN.len());
+                    self.state = State::DsmlToolBlock;
                 } else {
-                    State::StdToolCall
-                };
+                    self.buf.drain(..tp + tool_open.len());
+                    self.state = if matches!(self.dialect, ChatDialect::Hy4Flash { .. }) {
+                        self.emitted_any_hy4_call_in_block = false;
+                        State::Hy4ToolBlock
+                    } else {
+                        State::StdToolCall
+                    };
+                }
                 true
             }
             (None, None) => {
                 let mut candidates = open_tags;
                 candidates.push(tool_open.as_str());
+                if self.hy4.is_none() {
+                    candidates.push(DSML_CALLS_OPEN);
+                }
                 let keep = hold_back(&self.buf, &candidates);
                 let safe = self.buf.len() - keep;
                 if safe > 0 {
@@ -477,6 +546,108 @@ impl OutputParser {
             }
             (None, None) => false,
         }
+    }
+
+    fn step_dsml_tool_block(&mut self, out: &mut Vec<OutputEvent>) -> bool {
+        let trimmed_start = self.buf.len() - self.buf.trim_start().len();
+        if trimmed_start > 0 {
+            self.buf.drain(..trimmed_start);
+        }
+        if self.buf.is_empty() {
+            return false;
+        }
+        if self.buf.starts_with(DSML_CALLS_CLOSE) {
+            self.buf.drain(..DSML_CALLS_CLOSE.len());
+            self.state = State::Content;
+            self.trim_leading_newlines = true;
+            return true;
+        }
+        if self.buf.starts_with(DSML_INVOKE_OPEN_PREFIX) {
+            let Some(rel_end) = self.buf[DSML_INVOKE_OPEN_PREFIX.len()..].find(DSML_INVOKE_CLOSE)
+            else {
+                return false;
+            };
+            let call_end = DSML_INVOKE_OPEN_PREFIX.len() + rel_end;
+            let raw_call = self.buf[..call_end].to_string();
+            self.buf.drain(..call_end + DSML_INVOKE_CLOSE.len());
+            if let Some((name, arguments)) = self.parse_dsml_single_invoke(&raw_call) {
+                let id = self.next_call_id();
+                out.push(OutputEvent::ToolCall(ParsedToolCall {
+                    id,
+                    name,
+                    arguments,
+                }));
+            } else {
+                out.push(OutputEvent::Content(format!(
+                    "{raw_call}{DSML_INVOKE_CLOSE}"
+                )));
+            }
+            return true;
+        }
+        if DSML_INVOKE_OPEN_PREFIX.starts_with(self.buf.as_str())
+            || DSML_CALLS_CLOSE.starts_with(self.buf.as_str())
+        {
+            return false;
+        }
+        let next_invoke = self.buf.find(DSML_INVOKE_OPEN_PREFIX);
+        let next_close = self.buf.find(DSML_CALLS_CLOSE);
+        match (next_invoke, next_close) {
+            (Some(c), None) => {
+                self.buf.drain(..c);
+                true
+            }
+            (Some(c), Some(ep)) if c <= ep => {
+                self.buf.drain(..c);
+                true
+            }
+            (_, Some(e)) => {
+                self.buf.drain(..e + DSML_CALLS_CLOSE.len());
+                self.state = State::Content;
+                self.trim_leading_newlines = true;
+                true
+            }
+            (None, None) => false,
+        }
+    }
+
+    fn parse_dsml_single_invoke(&self, raw_call: &str) -> Option<(String, serde_json::Value)> {
+        let gt = raw_call.find('>')?;
+        let header = &raw_call[..gt];
+        let name = extract_xml_attr(header, "name")?.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let mut args = serde_json::Map::new();
+        let mut rest = &raw_call[gt + 1..];
+        while let Some(ppos) = rest.find(DSML_PARAM_OPEN_PREFIX) {
+            let after_pref = &rest[ppos + DSML_PARAM_OPEN_PREFIX.len()..];
+            let Some(pgt) = after_pref.find('>') else {
+                break;
+            };
+            let pheader = &after_pref[..pgt];
+            let body_start = &after_pref[pgt + 1..];
+            let Some(pend) = body_start.find(DSML_PARAM_CLOSE) else {
+                break;
+            };
+            let raw_val = body_start[..pend]
+                .strip_prefix('\n')
+                .unwrap_or(&body_start[..pend]);
+            let raw_val = raw_val.strip_suffix('\n').unwrap_or(raw_val);
+            if let Some(key) = extract_xml_attr(pheader, "name").map(str::trim) {
+                if !key.is_empty() {
+                    let is_string_attr = extract_xml_attr(pheader, "string");
+                    let val = match is_string_attr {
+                        Some("true") => serde_json::Value::String(raw_val.to_string()),
+                        Some("false") => serde_json::from_str::<serde_json::Value>(raw_val.trim())
+                            .unwrap_or_else(|_| serde_json::Value::String(raw_val.to_string())),
+                        _ => self.decode_param(&name, key, raw_val),
+                    };
+                    args.insert(key.to_string(), val);
+                }
+            }
+            rest = &body_start[pend + DSML_PARAM_CLOSE.len()..];
+        }
+        Some((name, serde_json::Value::Object(args)))
     }
 
     fn parse_hy4_single_call(
@@ -584,9 +755,15 @@ impl OutputParser {
                 return None;
             }
             let arguments = match v.get("arguments") {
-                Some(serde_json::Value::String(s)) => serde_json::from_str(s)
-                    .unwrap_or_else(|_| serde_json::Value::Object(serde_json::Map::new())),
-                Some(other) => other.clone(),
+                Some(serde_json::Value::String(s)) => {
+                    let parsed: serde_json::Value = serde_json::from_str(s).ok()?;
+                    if !parsed.is_object() {
+                        return None;
+                    }
+                    parsed
+                }
+                Some(other) if other.is_object() => other.clone(),
+                Some(_) => return None,
                 None => serde_json::Value::Object(serde_json::Map::new()),
             };
             return Some((name, arguments));
@@ -611,6 +788,16 @@ impl OutputParser {
         }
         serde_json::Value::String(raw.to_string())
     }
+}
+
+fn extract_xml_attr<'a>(header: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("{key}=");
+    let pos = header.find(&needle)?;
+    let rest = header[pos + needle.len()..].trim_start();
+    let quote = rest.chars().next().filter(|&c| c == '"' || c == '\'')?;
+    let inner = &rest[1..];
+    let end = inner.find(quote)?;
+    Some(&inner[..end])
 }
 
 /// Length in bytes of the longest trailing suffix of `buf` that is a proper
@@ -865,5 +1052,71 @@ mod tests {
         assert_eq!(whole.0, "tail");
         assert_eq!(whole.1.len(), 1);
         assert_eq!(whole.1[0].0, "ping");
+    }
+
+    #[test]
+    fn channel_thought_dsml_tools_and_malformed_json_rejection() {
+        // 1. <|channel>thought ... <channel|> closes properly across 1-char streaming chunks.
+        let mut ch_parser =
+            OutputParser::new(ChatDialect::Standard, true, ToolSchemas::new(), "c".into());
+        let mut r = String::new();
+        let mut c = String::new();
+        for ch in "\ninternal reason<channel|>hello!".chars() {
+            let mut buf = [0u8; 4];
+            for ev in ch_parser.feed(ch.encode_utf8(&mut buf)) {
+                match ev {
+                    OutputEvent::Reasoning(s) => r.push_str(&s),
+                    OutputEvent::Content(s) => c.push_str(&s),
+                    OutputEvent::ToolCall(_) => panic!("unexpected tool call"),
+                }
+            }
+        }
+        for ev in ch_parser.finish() {
+            if let OutputEvent::Content(s) = ev {
+                c.push_str(&s);
+            }
+        }
+        assert_eq!(r, "\ninternal reason");
+        assert_eq!(c, "hello!");
+
+        // 2. DeepSeek-V4.1 DSML tool call streaming (1-byte splits).
+        let dsml = "<｜DSML｜function_calls><｜DSML｜invoke name=\"lookup\">\
+<｜DSML｜parameter name=\"id\" string=\"true\">007</｜DSML｜parameter>\
+<｜DSML｜parameter name=\"count\" string=\"false\">3</｜DSML｜parameter>\
+</｜DSML｜invoke></｜DSML｜function_calls>done";
+        let mut ds_parser =
+            OutputParser::new(ChatDialect::Standard, false, ToolSchemas::new(), "d".into());
+        let mut ds_calls = Vec::new();
+        let mut ds_text = String::new();
+        for ch in dsml.chars() {
+            let mut buf = [0u8; 4];
+            for ev in ds_parser.feed(ch.encode_utf8(&mut buf)) {
+                match ev {
+                    OutputEvent::ToolCall(tc) => ds_calls.push(tc),
+                    OutputEvent::Content(s) => ds_text.push_str(&s),
+                    OutputEvent::Reasoning(_) => {}
+                }
+            }
+        }
+        for ev in ds_parser.finish() {
+            if let OutputEvent::Content(s) = ev {
+                ds_text.push_str(&s);
+            }
+        }
+        assert_eq!(ds_calls.len(), 1);
+        assert_eq!(ds_calls[0].name, "lookup");
+        assert_eq!(
+            ds_calls[0].arguments,
+            serde_json::json!({"id": "007", "count": 3})
+        );
+        assert_eq!(ds_text, "done");
+
+        // 3. Malformed JSON arguments in `<tool_call>` must NOT coerce silently into `{}`.
+        let mut bad_parser =
+            OutputParser::new(ChatDialect::Standard, false, ToolSchemas::new(), "b".into());
+        let mut evs =
+            bad_parser.feed("<tool_call>{\"name\":\"f\",\"arguments\":\"{bad json\"}</tool_call>");
+        evs.extend(bad_parser.finish());
+        assert!(evs.iter().all(|e| !matches!(e, OutputEvent::ToolCall(_))));
     }
 }

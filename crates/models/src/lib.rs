@@ -11,10 +11,13 @@
 
 use std::sync::Arc;
 
+pub mod deepseek41;
 pub mod dfly2;
+pub mod dspark;
 pub mod hy4;
 pub mod qwen4;
 
+pub use deepseek41::DeepSeek41ForCausalLM;
 pub use hy4::Hy4ForCausalLM;
 pub use qwen4::Qwen4ForCausalLM;
 
@@ -37,6 +40,11 @@ pub fn model_has_swa_layers(model: &dyn CausalLM) -> bool {
 /// Factory for Hy4-flash (`hy4flash`).
 pub fn hy4_factory(config: &EngineConfig, prefix: &str) -> Arc<dyn CausalLM> {
     Arc::new(Hy4ForCausalLM::new(config, prefix))
+}
+
+/// Factory for DeepSeek-V4.1-Flash (`deepseek41`).
+pub fn deepseek41_factory(config: &EngineConfig, prefix: &str) -> Arc<dyn CausalLM> {
+    Arc::new(DeepSeek41ForCausalLM::new(config, prefix))
 }
 
 use engine_core::{
@@ -279,6 +287,10 @@ impl CausalLM for MoeForCausalLM {
             .trim_start_matches('.')
             .to_string()
     }
+
+    fn as_moe(&self) -> Option<&dyn SupportsMoE> {
+        Some(self)
+    }
 }
 
 fn check_shapes(input_ids: &[u32], positions: &[u32], ctx: &ForwardContext) -> Result<()> {
@@ -431,6 +443,7 @@ pub fn register_all(registry: &mut ModelRegistry) {
     registry.register_model("qwen4", qwen4_factory);
     registry.register_model("hy4flash", hy4_factory);
     registry.register_model("hy_v4_flash", hy4_factory);
+    registry.register_model("deepseek41", deepseek41_factory);
 }
 
 /// Convenience for binaries: register into the global registry once.

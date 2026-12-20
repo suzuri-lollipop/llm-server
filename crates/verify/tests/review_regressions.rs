@@ -33,6 +33,10 @@ fn gated_delta_net_decay_order() {
         seq_ids: &[42],
         history: &[],
         logit_rows: None,
+        vision_embeds: &[],
+        mrope_positions: None,
+        seq_mrope: None,
+        mrope_sections: [0, 0, 0],
     };
     let out = be
         .get_floats(

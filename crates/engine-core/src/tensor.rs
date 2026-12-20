@@ -75,6 +75,12 @@ impl TensorHandle {
         Arc::clone(&self.payload)
     }
 
+    /// True when this handle is the sole owner of its backend payload (`strong == 1, weak == 0`).
+    #[inline]
+    pub fn is_unique_payload(&self) -> bool {
+        Arc::strong_count(&self.payload) == 1 && Arc::weak_count(&self.payload) == 0
+    }
+
     /// Borrow the backend-private payload if it has type `T`.
     pub fn payload<T: 'static>(&self) -> Option<&T> {
         self.payload.downcast_ref::<T>()

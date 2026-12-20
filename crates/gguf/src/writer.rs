@@ -186,6 +186,7 @@ pub fn quantize_matrix(data: &[f32], ty: QuantType) -> Result<Vec<u8>, engine_co
         QuantType::Q8_0 => crate::dequant::quantize_row_q8_0(data, &mut out),
         QuantType::Q4_0 => crate::dequant::quantize_row_q4_0(data, &mut out),
         QuantType::Q4_1 => crate::dequant::quantize_row_q4_1(data, &mut out),
+        QuantType::Mxfp4 => crate::dequant::quantize_row_mxfp4(data, &mut out),
         other => {
             return Err(engine_core::EngineError::Format(format!(
                 "{other}: quantization not implemented (use llama-quantize for K-quants)"
