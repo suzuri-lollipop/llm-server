@@ -14,6 +14,8 @@ use engine_core::{
 };
 use kv_cache::{BlockPool, KvBlockTable, RadixCache};
 
+use crate::SuffixDrafter;
+
 #[derive(Debug, Clone, Default)]
 pub struct LowLatencyStats {
     pub steps: u64,
@@ -30,6 +32,7 @@ pub struct SequenceState {
     pub blocks: KvBlockTable,
     cached_blocks: Vec<i32>,
     num_cached_tokens: usize,
+    suffix_drafter: SuffixDrafter,
 }
 
 impl SequenceState {
@@ -45,6 +48,7 @@ impl SequenceState {
         self.blocks.free(pool);
         self.cached_blocks.clear();
         self.num_cached_tokens = 0;
+        self.suffix_drafter.clear();
     }
 }
 
@@ -100,41 +104,11 @@ impl LowLatencyEngine {
         model: &dyn CausalLM,
         backend: &dyn ComputeBackend,
     ) -> Result<()> {
-        let (blocks, bs) = (config.scheduler.num_kv_blocks, config.scheduler.block_size);
-        let pool_tokens = blocks * bs;
         let max_chunk = config
             .scheduler
             .max_num_batched_tokens
             .min(config.scheduler.context_len.max(1));
-        for l in (0..model.num_layers()).filter(|&l| model.layer_needs_kv_cache(l)) {
-            let win = model.layer_kv_window(l);
-            if win > 0 && pool_tokens > win * 2 {
-                let swa_max_chunk = if config.model.deepseek41.is_some() {
-                    max_chunk.min(1024)
-                } else {
-                    max_chunk
-                };
-                let ring_cap = (win + swa_max_chunk + 64).div_ceil(64) * 64;
-                backend.allocate_kv_cache_window(
-                    &model.kv_cache_layer_prefix(l),
-                    blocks,
-                    bs,
-                    model.num_kv_heads(),
-                    model.head_dim(),
-                    win,
-                    ring_cap,
-                )?;
-            } else {
-                backend.allocate_kv_cache(
-                    &model.kv_cache_layer_prefix(l),
-                    blocks,
-                    bs,
-                    model.num_kv_heads(),
-                    model.head_dim(),
-                )?;
-            }
-        }
-        model.allocate_aux_kv_caches(backend, blocks, bs)?;
+        let _ = crate::allocate_model_kv_caches(config, model, backend, max_chunk)?;
         Ok(())
     }
 
@@ -461,7 +435,18 @@ impl LowLatencyEngine {
                     .min(pool_cap.saturating_sub(p0 + 1))
                     .min(max_new.saturating_sub(generated + 1));
                 let drafts = if draft_cap > 0 {
-                    self.propose_drafts(req, draft_cap)
+                    if self.spec_ngram >= 3 {
+                        state
+                            .suffix_drafter
+                            .sync_tokens(&req.prompt_tokens, &req.generated_tokens);
+                        state
+                            .suffix_drafter
+                            .draft(&[], 3, draft_cap)
+                            .map(|(toks, _)| toks)
+                            .unwrap_or_else(|| self.propose_short_ngram(req, draft_cap, 2))
+                    } else {
+                        self.propose_drafts(req, draft_cap)
+                    }
                 } else {
                     Vec::new()
                 };
@@ -537,25 +522,58 @@ impl LowLatencyEngine {
     /// N-gram "prompt lookup" drafting: the longest suffix of the context
     /// that occurred earlier proposes the tokens that followed it.
     pub fn propose_drafts(&self, req: &SequenceRequest, max_drafts: usize) -> Vec<u32> {
-        let mut ctx: Vec<u32> = req.prompt_tokens.clone();
-        ctx.extend_from_slice(&req.generated_tokens);
-        let n_max = self.spec_ngram.min(ctx.len().saturating_sub(1));
-        for n in (1..=n_max).rev() {
-            let suffix = &ctx[ctx.len() - n..];
-            let mut best: Option<usize> = None;
-            for i in 0..=(ctx.len() - n - 1) {
-                if &ctx[i..i + n] == suffix {
-                    best = Some(i); // last occurrence wins
-                }
+        self.propose_ngram_window(req, max_drafts, self.spec_ngram, usize::MAX)
+    }
+
+    fn propose_short_ngram(
+        &self,
+        req: &SequenceRequest,
+        max_drafts: usize,
+        max_n: usize,
+    ) -> Vec<u32> {
+        // Bounded recent window keeps 1-/2-gram fallback O(1) even on 262K contexts.
+        const SHORT_NGRAM_WINDOW: usize = 4096;
+        self.propose_ngram_window(req, max_drafts, max_n, SHORT_NGRAM_WINDOW)
+    }
+
+    fn propose_ngram_window(
+        &self,
+        req: &SequenceRequest,
+        max_drafts: usize,
+        max_n: usize,
+        max_lookback: usize,
+    ) -> Vec<u32> {
+        let plen = req.prompt_tokens.len();
+        let total = plen + req.generated_tokens.len();
+        let n_max = max_n.min(total.saturating_sub(1));
+        if n_max == 0 || max_drafts == 0 {
+            return Vec::new();
+        }
+        let tok_at = |i: usize| -> u32 {
+            if i < plen {
+                req.prompt_tokens[i]
+            } else {
+                req.generated_tokens[i - plen]
             }
-            if let Some(i) = best {
-                let mut drafts = Vec::new();
-                let mut j = i + n;
-                while drafts.len() < max_drafts && j < ctx.len() {
-                    drafts.push(ctx[j]);
-                    j += 1;
+        };
+        let min_i = total.saturating_sub(max_lookback);
+        for n in (1..=n_max).rev() {
+            let suf_start = total - n;
+            let hi = total - n - 1;
+            if min_i > hi {
+                continue;
+            }
+            // Scan backwards so the first match is automatically the most recent occurrence.
+            for i in (min_i..=hi).rev() {
+                if (0..n).all(|k| tok_at(i + k) == tok_at(suf_start + k)) {
+                    let mut drafts = Vec::with_capacity(max_drafts.min(total - (i + n)));
+                    let mut j = i + n;
+                    while drafts.len() < max_drafts && j < total {
+                        drafts.push(tok_at(j));
+                        j += 1;
+                    }
+                    return drafts;
                 }
-                return drafts;
             }
         }
         Vec::new()

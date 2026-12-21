@@ -23,6 +23,34 @@ pub(crate) fn ptr_bytes(v: &[*const u8]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
 }
 
+/// Capture a thread-local `lk_cuda_last_error()` message on the worker thread
+/// that ran a peer CUDA call, before returning to the main thread.
+#[inline]
+fn capture_worker_rc(rc: i32) -> (i32, String) {
+    if rc == 0 {
+        (0, String::new())
+    } else {
+        let msg = unsafe {
+            std::ffi::CStr::from_ptr(ffi::lk_cuda_last_error())
+                .to_string_lossy()
+                .into_owned()
+        };
+        (rc, msg)
+    }
+}
+
+#[inline]
+fn check_worker((code, msg): (i32, String), what: &str) -> Result<()> {
+    crate::memory::ops_tick(what);
+    if code == 0 {
+        return Ok(());
+    }
+    Err(EngineError::BackendOp {
+        backend: "cuda".into(),
+        msg: format!("{what}: {msg}"),
+    })
+}
+
 /// The shared expert of a MoE layer (folded into the fused MoE kernels).
 pub(crate) struct SharedExpert {
     pub(crate) prefix: String,
@@ -637,12 +665,18 @@ impl CudaBackend {
         let mut stream_rr = 0usize;
         // Never thrash the hot decode tier during prefill (m > 8), and cap to at most
         // 1 fill per layer through the background fill worker.
-        let max_fills_this_layer = if m <= 8 && can_step_fill {
+        let is_decode_promote = m <= 8;
+        if is_decode_promote {
+            tier.tick_decode_looks_decay();
+        } else if layer <= 1 && m >= 32 {
+            tier.maybe_decay_on_new_prompt();
+        }
+        let max_fills_this_layer = if is_decode_promote && can_step_fill {
             1usize
         } else {
             0usize
         };
-        let mut deferred_fills: Vec<(usize, *const u8, usize)> = Vec::new();
+        let mut best_fill: Option<(usize, u32, usize, *const u8, usize)> = None;
         let _tier_pin_guard = PinnedTierGuard(tier.as_ref());
         let mut _hc_pin_guard = crate::host_cache::HostCachePinGuard::new(host_cache.as_deref());
         for (e, members) in by_expert.iter().enumerate() {
@@ -680,6 +714,9 @@ impl CudaBackend {
             match resident {
                 Some(slot) if tier.is_peer(slot) => {
                     tier.pin(slot);
+                    if is_decode_promote {
+                        tier.note_decode_look(layer, e, m, members);
+                    }
                     if use_tc_prefill && members.len() >= 16 {
                         ptc_blobs.push(tier.ptr(slot) as usize);
                         ptc_is_host.push(0);
@@ -703,6 +740,9 @@ impl CudaBackend {
                 }
                 Some(slot) => {
                     tier.pin(slot);
+                    if is_decode_promote {
+                        tier.note_decode_look(layer, e, m, members);
+                    }
                     if use_tc_prefill && members.len() >= 16 {
                         tc_blobs.push(tier.ptr(slot) as usize);
                         tc_is_host.push(0);
@@ -756,18 +796,24 @@ impl CudaBackend {
                         }
                         cpu_jobs.push((resolved_ptr as usize, sc, members.as_slice()));
                         cpu_pairs += members.len();
-                        if deferred_fills.len() < max_fills_this_layer {
-                            // Prefer permanent immutable Tier-2 static RAM arena (avoids SSD page faults),
-                            // falling back to permanent file mmap `meta.blob_ptr` (never a dynamic LRU slot).
-                            let (f_ptr, f_len) = host_cache
-                                .as_ref()
-                                .and_then(|hc| hc.static_get(layer, e))
-                                .unwrap_or((meta.blob_ptr, meta.blob_len));
-                            deferred_fills.push((e, f_ptr, f_len));
-                        } else {
-                            // Still count the miss for stats/recent tracking without filling
-                            let _ =
-                                tier.miss(layer, e, meta.blob_ptr, meta.blob_len, false, false)?;
+                        tier.misses
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if is_decode_promote {
+                            let cl = tier.note_decode_look(layer, e, m, members);
+                            if max_fills_this_layer > 0
+                                && cl >= 3
+                                && best_fill.is_none_or(|(bm, bcl, _, _, _)| {
+                                    (members.len(), cl) > (bm, bcl)
+                                })
+                            {
+                                // Prefer permanent immutable Tier-2 static RAM arena (avoids SSD page faults),
+                                // falling back to permanent file mmap `meta.blob_ptr` (never a dynamic LRU slot).
+                                let (f_ptr, f_len) = host_cache
+                                    .as_ref()
+                                    .and_then(|hc| hc.static_get(layer, e))
+                                    .unwrap_or((meta.blob_ptr, meta.blob_len));
+                                best_fill = Some((members.len(), cl, e, f_ptr, f_len));
+                            }
                         }
                     }
                 }
@@ -936,25 +982,27 @@ impl CudaBackend {
                     let l_ref = &ptc_len;
                     let t_ref = &ptc_tokens;
                     let w_ref = &ptc_weights;
-                    Some(s.spawn(move || unsafe {
-                        ffi::lk_peer_moe_tc_prefill_exec(
-                            main_dev,
-                            pdev,
-                            m as i32,
-                            hidden as i32,
-                            ffn_n as i32,
-                            limit,
-                            hp_flag,
-                            b_ref.as_ptr() as *const *const c_void,
-                            h_ref.as_ptr(),
-                            s_ref.as_ptr(),
-                            f_ref.as_ptr(),
-                            l_ref.as_ptr(),
-                            b_ref.len() as i32,
-                            t_ref.as_ptr(),
-                            w_ref.as_ptr(),
-                            t_ref.len() as i32,
-                        )
+                    Some(s.spawn(move || {
+                        capture_worker_rc(unsafe {
+                            ffi::lk_peer_moe_tc_prefill_exec(
+                                main_dev,
+                                pdev,
+                                m as i32,
+                                hidden as i32,
+                                ffn_n as i32,
+                                limit,
+                                hp_flag,
+                                b_ref.as_ptr() as *const *const c_void,
+                                h_ref.as_ptr(),
+                                s_ref.as_ptr(),
+                                f_ref.as_ptr(),
+                                l_ref.as_ptr(),
+                                b_ref.len() as i32,
+                                t_ref.as_ptr(),
+                                w_ref.as_ptr(),
+                                t_ref.len() as i32,
+                            )
+                        })
                     }))
                 } else {
                     None
@@ -982,11 +1030,16 @@ impl CudaBackend {
                 } else {
                     0
                 };
-                let r1 = h1.map(|h| h.join().unwrap_or(1)).unwrap_or(0);
+                let r1 = h1
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| (1, "peer thread panicked".into()))
+                    })
+                    .unwrap_or_else(|| (0, String::new()));
                 (r0, r1)
             });
             check(rc0, "moe tc prefill gpu0")?;
-            check(rc1, "moe tc prefill gpu1")?;
+            check_worker(rc1, "moe tc prefill gpu1")?;
         }
         let t_after_gpu_launch = std::time::Instant::now();
 
@@ -1051,10 +1104,10 @@ impl CudaBackend {
         //    slots are still pinned (so eviction can never overwrite an in-flight slot!).
         //    The GPU-side wait runs once at the start of the NEXT step (zero critical-path stall!).
         let t_fill0 = std::time::Instant::now();
-        for (e, ptr, len) in deferred_fills {
-            if tier.miss(layer, e, ptr, len, false, true)?.is_some() {
-                tier.record_step_fill();
-            }
+        if let Some((_, cl, e, ptr, len)) = best_fill {
+            let src_pinned = self.is_host_range_pinned(ptr as usize, len);
+            let _ =
+                tier.try_async_promote_decode_with_looks(layer, e, ptr, len, src_pinned, cl, 2)?;
         }
         tier.unpin_all();
         drop(_hc_pin_guard);
@@ -1257,13 +1310,13 @@ impl CudaBackend {
         host_pinned: bool,
         stats: &TcPrefillStats,
     ) -> Result<()> {
-        let tc_blobs = &scratch.tc_blobs;
-        let ptc_blobs = &scratch.ptc_blobs;
+        let tc = &scratch.tc;
+        let ptc = &scratch.ptc;
         tier.wait_bg_fill_idle();
         let t_tc0 = std::time::Instant::now();
         let hp_flag = i32::from(host_pinned);
         let direct_tc_ok = !self.no_direct_nvfp4_tc && (hidden & 63) == 0 && (ffn_n & 63) == 0;
-        if !ptc_blobs.is_empty() {
+        if !ptc.is_empty() {
             let pdev = peer_dev_opt.expect("peer device");
             let zero_out = i32::from(peer_launched.is_none());
             if let Some(dx16) = d_x_fp16 {
@@ -1305,73 +1358,68 @@ impl CudaBackend {
         let main_dev = self.options.device;
         let use_f16_peer_tc = d_x_fp16.is_some();
         let (rc0, rc1) = std::thread::scope(|s| {
-            let h1 = if !ptc_blobs.is_empty() {
+            let h1 = if !ptc.is_empty() {
                 let pdev = peer_dev_opt.expect("peer device");
-                let b_ref = &scratch.ptc_blobs;
-                let h_ref = &scratch.ptc_is_host;
-                let s_ref = &scratch.ptc_scales;
-                let f_ref = &scratch.ptc_first;
-                let l_ref = &scratch.ptc_len;
-                let t_ref = &scratch.ptc_tokens;
-                let w_ref = &scratch.ptc_weights;
-                Some(s.spawn(move || unsafe {
-                    if use_f16_peer_tc {
-                        ffi::lk_peer_moe_tc_prefill_exec_f16(
-                            main_dev,
-                            pdev,
-                            m as i32,
-                            hidden as i32,
-                            ffn_n as i32,
-                            limit,
-                            hp_flag,
-                            b_ref.as_ptr() as *const *const c_void,
-                            h_ref.as_ptr(),
-                            s_ref.as_ptr(),
-                            f_ref.as_ptr(),
-                            l_ref.as_ptr(),
-                            b_ref.len() as i32,
-                            t_ref.as_ptr(),
-                            w_ref.as_ptr(),
-                            t_ref.len() as i32,
-                        )
-                    } else {
-                        ffi::lk_peer_moe_tc_prefill_exec(
-                            main_dev,
-                            pdev,
-                            m as i32,
-                            hidden as i32,
-                            ffn_n as i32,
-                            limit,
-                            hp_flag,
-                            b_ref.as_ptr() as *const *const c_void,
-                            h_ref.as_ptr(),
-                            s_ref.as_ptr(),
-                            f_ref.as_ptr(),
-                            l_ref.as_ptr(),
-                            b_ref.len() as i32,
-                            t_ref.as_ptr(),
-                            w_ref.as_ptr(),
-                            t_ref.len() as i32,
-                        )
-                    }
+                Some(s.spawn(move || {
+                    capture_worker_rc(unsafe {
+                        if use_f16_peer_tc {
+                            ffi::lk_peer_moe_tc_prefill_exec_f16(
+                                main_dev,
+                                pdev,
+                                m as i32,
+                                hidden as i32,
+                                ffn_n as i32,
+                                limit,
+                                hp_flag,
+                                ptc.blobs.as_ptr() as *const *const c_void,
+                                ptc.is_host.as_ptr(),
+                                ptc.scales.as_ptr(),
+                                ptc.first.as_ptr(),
+                                ptc.len.as_ptr(),
+                                ptc.blobs.len() as i32,
+                                ptc.tokens.as_ptr(),
+                                ptc.weights.as_ptr(),
+                                ptc.tokens.len() as i32,
+                            )
+                        } else {
+                            ffi::lk_peer_moe_tc_prefill_exec(
+                                main_dev,
+                                pdev,
+                                m as i32,
+                                hidden as i32,
+                                ffn_n as i32,
+                                limit,
+                                hp_flag,
+                                ptc.blobs.as_ptr() as *const *const c_void,
+                                ptc.is_host.as_ptr(),
+                                ptc.scales.as_ptr(),
+                                ptc.first.as_ptr(),
+                                ptc.len.as_ptr(),
+                                ptc.blobs.len() as i32,
+                                ptc.tokens.as_ptr(),
+                                ptc.weights.as_ptr(),
+                                ptc.tokens.len() as i32,
+                            )
+                        }
+                    })
                 }))
             } else {
                 None
             };
-            let r0 = if !tc_blobs.is_empty() {
+            let r0 = if !tc.is_empty() {
                 if let (true, Some(dx16)) = (direct_tc_ok, d_x_fp16) {
                     unsafe {
                         ffi::lk_moe_nvfp4_tc_prefill_f16(
                             dx16.as_ptr() as *const c_void,
-                            tc_blobs.as_ptr() as *const *const c_void,
-                            scratch.tc_is_host.as_ptr(),
-                            scratch.tc_scales.as_ptr(),
-                            scratch.tc_first.as_ptr(),
-                            scratch.tc_len.as_ptr(),
-                            tc_blobs.len() as i32,
-                            scratch.tc_tokens.as_ptr(),
-                            scratch.tc_weights.as_ptr(),
-                            scratch.tc_tokens.len() as i32,
+                            tc.blobs.as_ptr() as *const *const c_void,
+                            tc.is_host.as_ptr(),
+                            tc.scales.as_ptr(),
+                            tc.first.as_ptr(),
+                            tc.len.as_ptr(),
+                            tc.blobs.len() as i32,
+                            tc.tokens.as_ptr(),
+                            tc.weights.as_ptr(),
+                            tc.tokens.len() as i32,
                             hidden as i32,
                             ffn_n as i32,
                             limit,
@@ -1383,15 +1431,15 @@ impl CudaBackend {
                     unsafe {
                         ffi::lk_moe_nvfp4_tc_prefill(
                             x.as_ptr(),
-                            tc_blobs.as_ptr() as *const *const c_void,
-                            scratch.tc_is_host.as_ptr(),
-                            scratch.tc_scales.as_ptr(),
-                            scratch.tc_first.as_ptr(),
-                            scratch.tc_len.as_ptr(),
-                            tc_blobs.len() as i32,
-                            scratch.tc_tokens.as_ptr(),
-                            scratch.tc_weights.as_ptr(),
-                            scratch.tc_tokens.len() as i32,
+                            tc.blobs.as_ptr() as *const *const c_void,
+                            tc.is_host.as_ptr(),
+                            tc.scales.as_ptr(),
+                            tc.first.as_ptr(),
+                            tc.len.as_ptr(),
+                            tc.blobs.len() as i32,
+                            tc.tokens.as_ptr(),
+                            tc.weights.as_ptr(),
+                            tc.tokens.len() as i32,
                             hidden as i32,
                             ffn_n as i32,
                             limit,
@@ -1403,11 +1451,16 @@ impl CudaBackend {
             } else {
                 0
             };
-            let r1 = h1.map(|h| h.join().unwrap_or(1)).unwrap_or(0);
+            let r1 = h1
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| (1, "peer thread panicked".into()))
+                })
+                .unwrap_or_else(|| (0, String::new()));
             (r0, r1)
         });
         check(rc0, "moe tc prefill gpu0")?;
-        check(rc1, "moe tc prefill gpu1")?;
+        check_worker(rc1, "moe tc prefill gpu1")?;
         if stats.host_g0 + stats.host_g1 >= 2 {
             let tc_us = t_tc0.elapsed().as_micros() as u64;
             self.decode_split
@@ -1519,6 +1572,1204 @@ impl CudaBackend {
         Ok(cpu_pure_us)
     }
 
+    fn hy4_shared_expert_subchunked(
+        &self,
+        cur: &TensorHandle,
+        shared_gate_prefix: &str,
+        shared_up_prefix: &str,
+        shared_down_prefix: &str,
+        profile: engine_core::KernelDispatchProfile,
+    ) -> Result<TensorHandle> {
+        let (m, cur_cols) = cur.try_dims2("hy4_shared_expert_subchunked cur")?;
+        const SHEXP_SUB_CHUNK: usize = 2048;
+        if m <= SHEXP_SUB_CHUNK || self.graph.mode() != graph::Mode::Idle {
+            let sh_gu = self.linears(cur, &[shared_gate_prefix, shared_up_prefix], profile)?;
+            let act_sh = self.silu_mul(&sh_gu[0], &sh_gu[1])?;
+            drop(sh_gu);
+            let s_out = self.linear(&act_sh, shared_down_prefix, profile)?;
+            drop(act_sh);
+            return Ok(s_out);
+        }
+        let mut out = self.alloc_uninit_matrix(m, cur_cols)?;
+        for s0 in (0..m).step_by(SHEXP_SUB_CHUNK) {
+            let sub_m = (m - s0).min(SHEXP_SUB_CHUNK);
+            let cur_sub = self.slice_rows(cur, s0, sub_m)?;
+            let sh_gu = self.linears(&cur_sub, &[shared_gate_prefix, shared_up_prefix], profile)?;
+            drop(cur_sub);
+            let act_sh = self.silu_mul(&sh_gu[0], &sh_gu[1])?;
+            drop(sh_gu);
+            let part = self.linear(&act_sh, shared_down_prefix, profile)?;
+            drop(act_sh);
+            out = self.copy_rows_into(out, s0, &part)?;
+            drop(part);
+        }
+        Ok(out)
+    }
+
+    /// Fast path when all experts of `layer` fit locally in GPU0 VRAM: runs
+    /// device-side top-k + GPU-local MoE (`lk_gpu_local_moe_nvfp4[_tc]`) with
+    /// zero host route D2H sync.
+    #[allow(clippy::too_many_arguments)]
+    fn try_hy4_ffn_device_resident(
+        &self,
+        tier: &Arc<ExpertTier>,
+        layer: usize,
+        cur: &TensorHandle,
+        logits: &TensorHandle,
+        latent: &TensorHandle,
+        x: &Arc<DeviceBuffer>,
+        bias_ptr: *const f32,
+        held_ptr: *const i32,
+        prior: f32,
+        routed_up_prefix: &str,
+        shared_gate_prefix: &str,
+        shared_up_prefix: &str,
+        shared_down_prefix: &str,
+        experts_prefix: &str,
+        t: usize,
+        m: usize,
+        hidden: usize,
+        e: usize,
+        k: usize,
+        router_sigmoid: bool,
+        normalize: bool,
+        scale: f32,
+        limit: f32,
+        profile: engine_core::KernelDispatchProfile,
+    ) -> Result<Option<(TensorHandle, TensorHandle)>> {
+        let n_out = t * k;
+        let can_gpu_moe_small = self.gpu_moe_dispatch
+            && m <= 512
+            && n_out <= 512
+            && self.route_tail_skip == 0
+            && !self.hy4_profile
+            && tier.is_layer_fully_local(layer, e);
+        let ffn_n = self
+            .weight(&format!("{experts_prefix}.0.gate"))
+            .map(|w| w.rows())
+            .unwrap_or(1536);
+        let can_gpu_moe_tc = self.gpu_moe_dispatch
+            && !can_gpu_moe_small
+            && m <= 4096
+            && e <= TIER_GRID_EXPERTS
+            && !self.no_direct_nvfp4_tc
+            && (hidden & 63) == 0
+            && (ffn_n & 63) == 0
+            && self.graph.mode() == graph::Mode::Idle
+            && !self.hy4_profile
+            && tier.is_layer_fully_local(layer, e);
+        if !can_gpu_moe_small && !can_gpu_moe_tc {
+            return Ok(None);
+        }
+        let Some((d_layer_blobs, d_layer_scales)) =
+            self.ensure_layer_gpu_moe_table(tier, layer, experts_prefix, e)?
+        else {
+            return Ok(None);
+        };
+        if self.graph.mode() == graph::Mode::Replaying {
+            let _ = (logits, latent, x);
+            let sh_gu = self.linears(cur, &[shared_gate_prefix, shared_up_prefix], profile)?;
+            let act_sh = self.silu_mul(&sh_gu[0], &sh_gu[1])?;
+            drop(sh_gu);
+            let shared_out = self.linear(&act_sh, shared_down_prefix, profile)?;
+            drop(act_sh);
+            let moe = self
+                .replaying()
+                .ok_or_else(|| EngineError::Backend("hy4_ffn_fused replay".into()))?;
+            tier.hits
+                .fetch_add(n_out as u64, std::sync::atomic::Ordering::Relaxed);
+            let moe = self.linear(&moe, routed_up_prefix, profile)?;
+            return Ok(Some((moe, shared_out)));
+        }
+        let lb = self.buf(logits)?;
+        let d_both = DeviceBuffer::alloc(2 * n_out)?;
+        check(
+            unsafe {
+                ffi::lk_hy4_route_topk(
+                    lb.as_ptr(),
+                    bias_ptr,
+                    t as i32,
+                    e as i32,
+                    k as i32,
+                    i32::from(router_sigmoid),
+                    i32::from(normalize),
+                    scale,
+                    d_both.as_mut_ptr() as *mut u32,
+                    d_both.as_mut_ptr().add(n_out),
+                    held_ptr,
+                    prior,
+                )
+            },
+            "hy4_ffn_fused route",
+        )?;
+        if self.graph.mode() != graph::Mode::Capturing {
+            flush_pending_cpu_moe();
+        }
+        let sh_gu = self.linears(cur, &[shared_gate_prefix, shared_up_prefix], profile)?;
+        let act_sh = self.silu_mul(&sh_gu[0], &sh_gu[1])?;
+        drop(sh_gu);
+        let shared_out = self.linear(&act_sh, shared_down_prefix, profile)?;
+        drop(act_sh);
+
+        let out = DeviceBuffer::zeroed(m * hidden)?;
+        if can_gpu_moe_small {
+            check(
+                unsafe {
+                    ffi::lk_gpu_local_moe_nvfp4(
+                        x.as_ptr(),
+                        out.as_mut_ptr(),
+                        m as i32,
+                        hidden as i32,
+                        ffn_n as i32,
+                        limit,
+                        k as i32,
+                        e as i32,
+                        d_layer_blobs.as_ptr() as *const *const c_void,
+                        d_layer_scales.as_ptr(),
+                        d_both.as_ptr() as *const u32,
+                        d_both.as_ptr().add(n_out),
+                    )
+                },
+                "gpu local moe nvfp4",
+            )?;
+        } else {
+            check(
+                unsafe {
+                    ffi::lk_gpu_local_moe_nvfp4_tc(
+                        x.as_ptr(),
+                        out.as_mut_ptr(),
+                        m as i32,
+                        hidden as i32,
+                        ffn_n as i32,
+                        limit,
+                        k as i32,
+                        e as i32,
+                        d_layer_blobs.as_ptr() as *const *const c_void,
+                        d_layer_scales.as_ptr(),
+                        d_both.as_ptr() as *const u32,
+                        d_both.as_ptr().add(n_out),
+                    )
+                },
+                "gpu local moe nvfp4 tc",
+            )?;
+        }
+        drop(d_both);
+        tier.hits
+            .fetch_add(n_out as u64, std::sync::atomic::Ordering::Relaxed);
+        let moe = self.tensor(vec![m, hidden], out);
+        let moe = self.linear(&moe, routed_up_prefix, profile)?;
+        Ok(Some((moe, shared_out)))
+    }
+
+    /// Populate zero-allocation CSR expert groups (`scratch.grouped_members`,
+    /// `scratch.expert_ranges`) from pinned host route output `rh`, applying
+    /// optional decode `tail_skip` pruning. Returns `max_ex`.
+    #[allow(clippy::too_many_arguments)]
+    fn build_hy4_host_routing(
+        &self,
+        tier: &ExpertTier,
+        scratch: &mut MoeScratch,
+        rh: &[u32],
+        layer: usize,
+        m: usize,
+        e: usize,
+        k: usize,
+    ) -> usize {
+        let n_out = m * k;
+        scratch.ids.clear();
+        scratch.ids.extend_from_slice(&rh[..n_out]);
+        scratch.wts.clear();
+        scratch.wts.reserve(n_out);
+        for &bits in &rh[n_out..2 * n_out] {
+            scratch.wts.push(f32::from_bits(bits));
+        }
+
+        let mut max_ex = 0usize;
+        for &id in &scratch.ids {
+            if (id as usize) < e && (id as usize + 1) > max_ex {
+                max_ex = id as usize + 1;
+            }
+        }
+        // Lossy decode tail-skip stays strictly restricted to decode/verify (`m * k <= 512`,
+        // i.e. `m <= 32`, matching `route_prior`); prefill batches always run exact routing.
+        let tail_skip = self.route_tail_skip;
+        if tail_skip >= 1 && tail_skip < k && n_out <= 512 {
+            let MoeScratch {
+                ids,
+                wts,
+                tail,
+                non_tail_gen,
+                tail_gen,
+                ..
+            } = scratch;
+            tail.clear();
+            tail.resize(n_out, false);
+            for tok in 0..m {
+                let row = &wts[tok * k..(tok + 1) * k];
+                for (j, &wi) in row.iter().enumerate() {
+                    let mut rank = 0usize;
+                    for (jj, &wj) in row.iter().enumerate() {
+                        if wj > wi || (wj == wi && jj < j) {
+                            rank += 1;
+                        }
+                    }
+                    tail[tok * k + j] = rank >= tail_skip;
+                }
+            }
+            *tail_gen = tail_gen.wrapping_add(1);
+            if *tail_gen == 0 {
+                non_tail_gen.fill(0);
+                *tail_gen = 1;
+            }
+            let gen = *tail_gen;
+            for i in 0..n_out {
+                if !tail[i] {
+                    let ex = ids[i] as usize;
+                    if ex < max_ex {
+                        non_tail_gen[ex] = gen;
+                    }
+                }
+            }
+            for i in 0..n_out {
+                let ex = ids[i] as usize;
+                if ex >= max_ex || tier.is_resident_fast(layer, ex) {
+                    continue;
+                }
+                if non_tail_gen[ex] != gen {
+                    ids[i] = u32::MAX;
+                    wts[i] = 0.0;
+                }
+            }
+        }
+
+        // Group active (expert -> [(tok, wt)]) with ZERO heap allocations!
+        let MoeScratch {
+            ids,
+            wts,
+            exp_head,
+            pair_next,
+            pair_tok,
+            pair_wt,
+            active_experts,
+            grouped_members,
+            expert_ranges,
+            ..
+        } = scratch;
+        pair_next.clear();
+        pair_tok.clear();
+        pair_wt.clear();
+        active_experts.clear();
+        for tok in 0..m {
+            for j in 0..k {
+                let i = tok * k + j;
+                let ex = ids[i] as usize;
+                if ex < max_ex {
+                    let p_idx = pair_tok.len() as i32;
+                    let prev = exp_head[ex];
+                    if prev < 0 {
+                        active_experts.push(ex);
+                    }
+                    exp_head[ex] = p_idx;
+                    pair_next.push(prev);
+                    pair_tok.push(tok);
+                    pair_wt.push(wts[i]);
+                }
+            }
+        }
+        active_experts.sort_unstable();
+        grouped_members.clear();
+        expert_ranges.clear();
+        for &ex in active_experts.iter() {
+            let start = grouped_members.len();
+            let mut cur_p = exp_head[ex];
+            exp_head[ex] = -1;
+            while cur_p >= 0 {
+                let idx = cur_p as usize;
+                grouped_members.push((pair_tok[idx], pair_wt[idx]));
+                cur_p = pair_next[idx];
+            }
+            // Preserve ascending token order inside each expert group.
+            let end = grouped_members.len();
+            grouped_members[start..end].reverse();
+            expert_ranges.push((ex, start, end));
+        }
+        max_ex
+    }
+
+    /// Host-tiered hybrid MoE execution (GPU0 resident + GPU1 peer + dual-GPU
+    /// TC/decode PCIe streaming + 40-core NUMA CPU pool with zero-copy doorbell).
+    #[allow(clippy::too_many_arguments)]
+    fn run_hy4_ffn_host_tiered(
+        &self,
+        tier: &Arc<ExpertTier>,
+        layer: usize,
+        cur: &TensorHandle,
+        x: Arc<DeviceBuffer>,
+        d_x_fp16: Option<DeviceBuffer>,
+        mut d2h_buf: std::sync::MutexGuard<'_, crate::memory::PinnedHostBuf>,
+        mut scratch: std::sync::MutexGuard<'_, MoeScratch>,
+        mut shared_out_opt: Option<TensorHandle>,
+        routed_up_prefix: &str,
+        shared_gate_prefix: &str,
+        shared_up_prefix: &str,
+        shared_down_prefix: &str,
+        experts_prefix: &str,
+        m: usize,
+        hidden: usize,
+        max_ex: usize,
+        limit: f32,
+        need_host_x: bool,
+        use_pcie_fp16: bool,
+        prev_pure_cpu_us: u64,
+        t_flush0: Option<std::time::Instant>,
+        t_rsync0: Option<std::time::Instant>,
+        t_after_rsync: Option<std::time::Instant>,
+        profile: engine_core::KernelDispatchProfile,
+    ) -> Result<(TensorHandle, TensorHandle)> {
+        let prof = self.hy4_profile;
+        let can_step_fill = tier.begin_layer(layer)?;
+        let _tier_pin_guard = PinnedTierGuard(tier.as_ref());
+        let host_cache = self.host_expert_cache();
+        let mut _hc_pin_guard = crate::host_cache::HostCachePinGuard::new(host_cache.as_deref());
+        let mut hc_dynamic_miss = false;
+        let meta_table = self.get_expert_meta(experts_prefix, max_ex)?;
+        let use_tc_prefill = m >= 16 && !self.no_tc_prefill;
+        let peer_dev_opt = tier.peer_device();
+
+        let (
+            ffn_n,
+            host_pinned,
+            res_tc_gpu0,
+            res_pairs_gpu0,
+            res_tc_gpu1,
+            res_pairs_gpu1,
+            tc_host_g0,
+            tc_host_g1,
+            tc_host_count,
+            cpu_pairs,
+            unrecorded_misses,
+            is_decode_promote,
+            best_fill,
+        ) = {
+            let MoeScratch {
+                grouped_members,
+                expert_ranges,
+                gpu,
+                peer,
+                tc,
+                ptc,
+                dec_pcie0,
+                dec_pcie1,
+                miss_lens,
+                tc_to_peer,
+                cpu_jobs,
+                hit_slots,
+                ..
+            } = &mut *scratch;
+            gpu.clear();
+            peer.clear();
+            tc.clear();
+            ptc.clear();
+            dec_pcie0.clear();
+            dec_pcie1.clear();
+            cpu_jobs.clear();
+            hit_slots.clear();
+            // Restrict async FillWorker promotion & session look tracking strictly to
+            // decode / speculative verify (`m <= 8`) so prefill chunks never churn `.prof`
+            // or hot decode residency; pick the single hottest missed expert (`looks >= 3`).
+            let is_decode_promote = m <= 8;
+            if is_decode_promote {
+                tier.tick_decode_looks_decay();
+            } else if layer <= 1 && m >= 32 {
+                tier.maybe_decay_on_new_prompt();
+            }
+            let max_fills_this_layer = usize::from(is_decode_promote && can_step_fill);
+            let mut best_fill: Option<(usize, u32, usize, *const u8, usize)> = None;
+            let mut cpu_pairs = 0usize;
+            let mut unrecorded_misses = 0u64;
+
+            for &(ex, start, end) in expert_ranges.iter() {
+                let members = &grouped_members[start..end];
+                let meta = meta_table.experts[ex].as_ref().ok_or_else(|| {
+                    EngineError::Backend(format!(
+                        "moe_blob: missing host blob for {experts_prefix}.{ex}"
+                    ))
+                })?;
+                let sc = meta.scales;
+                let mut resident = tier.lookup_fast(layer, ex);
+                let mut resolved_ptr = meta.blob_ptr;
+                let mut resolved_len = meta.blob_len;
+                let mut perm_ptr = meta.blob_ptr;
+                let mut perm_len = meta.blob_len;
+                let mut is_dynamic_hc = false;
+                if resident.is_none() {
+                    if let Some((hp, hl)) =
+                        host_cache.as_ref().and_then(|hc| hc.static_get(layer, ex))
+                    {
+                        let l = hl.min(meta.blob_len);
+                        resolved_ptr = hp;
+                        resolved_len = l;
+                        perm_ptr = hp;
+                        perm_len = l;
+                    } else if let Some(hc) = &host_cache {
+                        let (hp, hl) = hc.get_or_load_pinned(layer, ex)?;
+                        resolved_ptr = hp;
+                        resolved_len = hl.min(meta.blob_len);
+                        is_dynamic_hc = true;
+                    }
+                    if !self.options.cpu_experts {
+                        if is_dynamic_hc {
+                            _hc_pin_guard.mark_gpu_dma();
+                        }
+                        resident = tier.miss(layer, ex, resolved_ptr, resolved_len, true, false)?;
+                    }
+                }
+                match resident {
+                    Some(slot) if tier.is_peer(slot) => {
+                        if !self.options.cpu_experts {
+                            tier.pin(slot);
+                        }
+                        hit_slots.push(slot);
+                        if is_decode_promote {
+                            tier.note_decode_look(layer, ex, m, members);
+                        }
+                        if use_tc_prefill && members.len() >= 16 {
+                            ptc.push_expert(tier.ptr(slot) as usize, 0, &sc, members);
+                        } else {
+                            peer.push_expert(tier.ptr(slot) as usize, 0, &sc, members);
+                        }
+                    }
+                    Some(slot) => {
+                        if !self.options.cpu_experts {
+                            tier.pin(slot);
+                        }
+                        hit_slots.push(slot);
+                        if is_decode_promote {
+                            tier.note_decode_look(layer, ex, m, members);
+                        }
+                        if use_tc_prefill && members.len() >= 16 {
+                            tc.push_expert(tier.ptr(slot) as usize, 0, &sc, members);
+                        } else {
+                            let p = tier.ptr(slot) as usize;
+                            for &(tok, w) in members {
+                                gpu.push(tok, w, p, &sc);
+                            }
+                        }
+                    }
+                    None => {
+                        if is_dynamic_hc {
+                            hc_dynamic_miss = true;
+                        }
+                        cpu_jobs.push((resolved_ptr as usize, sc, start, end));
+                        cpu_pairs += members.len();
+                        unrecorded_misses += 1;
+                        if is_decode_promote {
+                            let cl = tier.note_decode_look(layer, ex, m, members);
+                            if max_fills_this_layer > 0
+                                && cl >= 3
+                                && best_fill.is_none_or(|(bm, bcl, _, _, _)| {
+                                    (members.len(), cl) > (bm, bcl)
+                                })
+                            {
+                                best_fill = Some((members.len(), cl, ex, perm_ptr, perm_len));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let ffn_n = if meta_table.ffn_n > 0 {
+                meta_table.ffn_n
+            } else {
+                1536
+            };
+            let blob_len_est = meta_table
+                .experts
+                .iter()
+                .flatten()
+                .next()
+                .map(|e| e.blob_len)
+                .unwrap_or(0);
+            let host_pinned = self.is_host_range_pinned(0, 0)
+                || (!cpu_jobs.is_empty()
+                    && cpu_jobs
+                        .iter()
+                        .all(|&(p, _, _, _)| self.is_host_range_pinned(p, blob_len_est)));
+            let n_links = if peer_dev_opt.is_some() { 2 } else { 1 };
+            let res_tc_gpu0 = tc.blobs.len();
+            let res_pairs_gpu0 = tc.tokens.len();
+            let res_tc_gpu1 = ptc.blobs.len();
+            let res_pairs_gpu1 = ptc.tokens.len();
+            let mut tc_host_g0 = 0usize;
+            let mut tc_host_g1 = 0usize;
+
+            // Dynamic minmax balancing of host-missed experts between 40-core NUMA CPU
+            // and Dual-GPU PCIe TC prefill (`m >= 16`)
+            if use_tc_prefill && cpu_jobs.len() >= 2 {
+                cpu_jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.3 - j.2));
+                miss_lens.clear();
+                miss_lens.extend(cpu_jobs.iter().map(|j| j.3 - j.2));
+                let k_tc = self
+                    .decode_split
+                    .lock()
+                    .expect("decode_split")
+                    .choose_tc_prefill_split(
+                        m,
+                        miss_lens,
+                        res_tc_gpu0,
+                        res_pairs_gpu0,
+                        res_tc_gpu1,
+                        res_pairs_gpu1,
+                        n_links,
+                        host_pinned,
+                        tc_to_peer,
+                    )
+                    .min(cpu_jobs.len());
+                if k_tc > 0 {
+                    let mut tc_pairs = 0usize;
+                    for (idx, &(blob_ptr, sc, start, end)) in cpu_jobs[..k_tc].iter().enumerate() {
+                        let members = &grouped_members[start..end];
+                        tc_pairs += members.len();
+                        let to_peer =
+                            peer_dev_opt.is_some() && tc_to_peer.get(idx).copied().unwrap_or(false);
+                        if to_peer {
+                            tc_host_g1 += 1;
+                            ptc.push_expert(blob_ptr, 1, &sc, members);
+                        } else {
+                            tc_host_g0 += 1;
+                            tc.push_expert(blob_ptr, 1, &sc, members);
+                        }
+                    }
+                    cpu_jobs.drain(..k_tc);
+                    cpu_pairs = cpu_pairs.saturating_sub(tc_pairs);
+                }
+            }
+            let tc_host_count = tc_host_g0 + tc_host_g1;
+
+            // Optional decode / mixed-prefill CPU + dual-GPU PCIe hybrid miss splitting
+            if !self.no_decode_pcie_split
+                && m <= 64
+                && cpu_jobs.len() >= 2
+                && tc_host_count == 0
+                && self.graph.mode() == graph::Mode::Idle
+            {
+                let unpinned_peer_only = !host_pinned
+                    && self.decode_pcie_share_override.is_none()
+                    && peer_dev_opt.is_some()
+                    && self.enable_unpinned_peer_split
+                    && cpu_jobs.len() >= 4;
+                if host_pinned || self.decode_pcie_share_override.is_some() || unpinned_peer_only {
+                    cpu_jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.3 - j.2));
+                    let k_pcie = if let Some(share) = self.decode_pcie_share_override {
+                        ((cpu_jobs.len() as f32) * share).round() as usize
+                    } else if unpinned_peer_only {
+                        miss_lens.clear();
+                        miss_lens.extend(cpu_jobs.iter().map(|j| j.3 - j.2));
+                        self.decode_split
+                            .lock()
+                            .expect("decode_split")
+                            .choose_k_peer_unpinned(m, miss_lens, peer.blobs.len())
+                    } else {
+                        miss_lens.clear();
+                        miss_lens.extend(cpu_jobs.iter().map(|j| j.3 - j.2));
+                        self.decode_split
+                            .lock()
+                            .expect("decode_split")
+                            .choose_k_pcie(m, miss_lens, n_links, host_pinned)
+                    }
+                    .min(cpu_jobs.len());
+                    if k_pcie > 0 {
+                        let mut dec_pcie_pairs = 0usize;
+                        for (idx, &(blob_ptr, sc, start, end)) in
+                            cpu_jobs[..k_pcie].iter().enumerate()
+                        {
+                            let members = &grouped_members[start..end];
+                            dec_pcie_pairs += members.len();
+                            let to_peer =
+                                unpinned_peer_only || (peer_dev_opt.is_some() && (idx & 1) == 1);
+                            if to_peer {
+                                dec_pcie1.push_expert(blob_ptr, 1, &sc, members);
+                            } else {
+                                dec_pcie0.push_expert(blob_ptr, 1, &sc, members);
+                            }
+                        }
+                        cpu_jobs.drain(..k_pcie);
+                        cpu_pairs = cpu_pairs.saturating_sub(dec_pcie_pairs);
+                        self.pcie_decode_experts
+                            .fetch_add(k_pcie as u64, std::sync::atomic::Ordering::Relaxed);
+                        self.pcie_decode_pairs
+                            .fetch_add(dec_pcie_pairs as u64, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+
+            if hc_dynamic_miss {
+                if !cpu_jobs.is_empty() {
+                    _hc_pin_guard.mark_cpu_pin();
+                }
+                if tc_host_count > 0 || !dec_pcie0.is_empty() || !dec_pcie1.is_empty() {
+                    _hc_pin_guard.mark_gpu_dma();
+                }
+            }
+
+            (
+                ffn_n,
+                host_pinned,
+                res_tc_gpu0,
+                res_pairs_gpu0,
+                res_tc_gpu1,
+                res_pairs_gpu1,
+                tc_host_g0,
+                tc_host_g1,
+                tc_host_count,
+                cpu_pairs,
+                unrecorded_misses,
+                is_decode_promote,
+                best_fill,
+            )
+        };
+
+        let need_xh_now = !scratch.cpu_jobs.is_empty()
+            || !scratch.peer.tokens.is_empty()
+            || !scratch.ptc.is_empty()
+            || !scratch.dec_pcie1.is_empty();
+        if !need_host_x && need_xh_now {
+            let need_bytes = if use_pcie_fp16 {
+                m * hidden * 2
+            } else {
+                m * hidden * 4
+            };
+            if d2h_buf.cap() < need_bytes {
+                flush_pending_cpu_moe();
+            }
+            if let Some(ref dx16) = d_x_fp16 {
+                let xh_fill = d2h_buf.as_u16_slice_mut(m * hidden)?;
+                check(
+                    unsafe {
+                        ffi::lk_cuda_memcpy_d2h_stream(
+                            xh_fill.as_mut_ptr() as *mut c_void,
+                            dx16.as_ptr() as *const c_void,
+                            m * hidden * 2,
+                        )
+                    },
+                    "hy4_ffn_fused latent f16 d2h fallback",
+                )?;
+            } else {
+                let xh_fill = d2h_buf.as_f32_slice_mut(m * hidden)?;
+                check(
+                    unsafe {
+                        ffi::lk_cuda_memcpy_d2h_stream(
+                            xh_fill.as_mut_ptr() as *mut c_void,
+                            x.as_ptr() as *const c_void,
+                            m * hidden * 4,
+                        )
+                    },
+                    "hy4_ffn_fused latent d2h fallback",
+                )?;
+            }
+        }
+        let (xh, xh_f16): (&[f32], &[u16]) = if use_pcie_fp16 {
+            let s: &[u16] = if need_host_x || need_xh_now {
+                d2h_buf.as_u16_slice_mut(m * hidden)?
+            } else {
+                &[]
+            };
+            (&[], s)
+        } else {
+            let s: &[f32] = if need_host_x || need_xh_now {
+                d2h_buf.as_f32_slice_mut(m * hidden)?
+            } else {
+                &[]
+            };
+            (s, &[])
+        };
+
+        // Immediately dispatch 40-core NUMA CPU pool NON-BLOCKING (<4us after route sync)!
+        let t_after_part = prof.then(std::time::Instant::now);
+        // Declare `h2d_f16_guard` BEFORE `sync_cpu` so Rust's reverse drop order always joins
+        // worker threads in `CpuJobHandle::drop` before unlocking `cpu_h2d_pinned`.
+        let mut h2d_f16_guard = if use_pcie_fp16 && !scratch.cpu_jobs.is_empty() {
+            let mut g = self.cpu_h2d_pinned.lock().expect("h2d pinned");
+            let _ = g.as_u16_slice_mut(m * hidden)?;
+            Some(g)
+        } else {
+            None
+        };
+        let mut pipelined_cpu: Option<(cpu_pool::CpuJobHandle<'static>, i32, u32)> = None;
+        let mut sync_cpu: Option<(cpu_pool::CpuJobHandle<'static>, bool)> = None;
+        if !scratch.cpu_jobs.is_empty() {
+            let jobs_iter = scratch
+                .cpu_jobs
+                .iter()
+                .map(|&(ptr, sc, s, e)| (ptr, sc, &scratch.grouped_members[s..e]));
+            if use_pcie_fp16 {
+                let dst_f16_ptr = h2d_f16_guard
+                    .as_mut()
+                    .expect("h2d_f16_guard")
+                    .as_u16_slice_mut(m * hidden)?
+                    .as_mut_ptr();
+                let handle = unsafe {
+                    cpu_pool::NumaExpertPool::global().dispatch_flat_f16_io(
+                        xh_f16,
+                        jobs_iter,
+                        m,
+                        hidden,
+                        ffn_n,
+                        limit,
+                        dst_f16_ptr,
+                    )
+                };
+                sync_cpu = Some((handle, true));
+            } else {
+                let want_pipe =
+                    !self.no_cpu_pipeline && self.graph.mode() == graph::Mode::Idle && m <= 64;
+                let mut ring_slot = 0i32;
+                let mut h_out: *mut f32 = std::ptr::null_mut();
+                let mut h_flag: *mut u32 = std::ptr::null_mut();
+                let mut ring_seq = 0u32;
+                let pipe_ok = want_pipe
+                    && unsafe {
+                        ffi::lk_cpu_moe_ring_acquire(
+                            (m * hidden) as i32,
+                            &mut ring_slot,
+                            &mut h_out,
+                            &mut h_flag,
+                            &mut ring_seq,
+                        ) == 0
+                    };
+                if pipe_ok {
+                    let handle = unsafe {
+                        cpu_pool::NumaExpertPool::global().dispatch_flat_into(
+                            xh,
+                            jobs_iter,
+                            m,
+                            hidden,
+                            ffn_n,
+                            limit,
+                            Some(h_out),
+                            Some((h_flag, ring_seq)),
+                        )
+                    };
+                    pipelined_cpu = Some((handle, ring_slot, ring_seq));
+                } else {
+                    let handle = unsafe {
+                        cpu_pool::NumaExpertPool::global()
+                            .dispatch_flat_into(xh, jobs_iter, m, hidden, ffn_n, limit, None, None)
+                    };
+                    sync_cpu = Some((handle, false));
+                }
+            }
+        }
+        let t_after_cpu_disp = prof.then(std::time::Instant::now);
+
+        let mut out = DeviceBuffer::zeroed(m * hidden)?;
+
+        // Launch GPU1 Compute Peer NON-BLOCKING (overlaps with CPU + GPU0!)
+        let xh_f16_ptr = if xh_f16.is_empty() {
+            std::ptr::null()
+        } else {
+            xh_f16.as_ptr() as *const c_void
+        };
+        let mut peer_launched = if !scratch.peer.tokens.is_empty() {
+            let pdev = tier.peer_device().expect("peer device");
+            let peer = &scratch.peer;
+            if let Some(ref dx16) = d_x_fp16 {
+                check(
+                    unsafe {
+                        ffi::lk_peer_moe_tc_prefill_prep_f16(
+                            self.options.device,
+                            pdev,
+                            dx16.as_ptr() as *const c_void,
+                            xh_f16_ptr,
+                            m as i32,
+                            hidden as i32,
+                            1,
+                            1,
+                        )
+                    },
+                    "peer moe tc prep f16 (with peer_tokens)",
+                )?;
+                check(
+                    unsafe {
+                        ffi::lk_peer_moe_launch_prepared_f16(
+                            self.options.device,
+                            pdev,
+                            m as i32,
+                            hidden as i32,
+                            ffn_n as i32,
+                            limit,
+                            i32::from(scratch.ptc.is_empty()),
+                            peer.blobs.as_ptr() as *const *const c_void,
+                            peer.scales.as_ptr(),
+                            peer.first.as_ptr(),
+                            peer.len.as_ptr(),
+                            peer.blobs.len() as i32,
+                            peer.tokens.as_ptr(),
+                            peer.weights.as_ptr(),
+                            peer.tokens.len() as i32,
+                        )
+                    },
+                    "peer moe launch f16",
+                )?;
+            } else {
+                check(
+                    unsafe {
+                        ffi::lk_peer_moe_launch_host_x(
+                            self.options.device,
+                            pdev,
+                            xh.as_ptr(),
+                            m as i32,
+                            hidden as i32,
+                            ffn_n as i32,
+                            limit,
+                            peer.blobs.as_ptr() as *const *const c_void,
+                            peer.scales.as_ptr(),
+                            peer.first.as_ptr(),
+                            peer.len.as_ptr(),
+                            peer.blobs.len() as i32,
+                            peer.tokens.as_ptr(),
+                            peer.weights.as_ptr(),
+                            peer.tokens.len() as i32,
+                        )
+                    },
+                    "peer moe launch",
+                )?;
+            }
+            Some(pdev)
+        } else {
+            None
+        };
+        let t_after_peer = prof.then(std::time::Instant::now);
+
+        // Launch GPU0 Local Experts NON-BLOCKING (overlaps with CPU + GPU1!)
+        if !scratch.gpu.tokens.is_empty() {
+            self.launch_moe_kernels_with_ffn(&x, &scratch.gpu, &mut out, m, hidden, ffn_n, limit)?;
+        }
+
+        // Dual-GPU Concurrent Large-M Prefill Tensor Core Pipeline (reuses pinned `xh`/`xh_f16`!)
+        if !scratch.tc.is_empty() || !scratch.ptc.is_empty() {
+            let tc_stats = TcPrefillStats {
+                host_g0: tc_host_g0,
+                host_g1: tc_host_g1,
+                res_tc_gpu0,
+                res_pairs_gpu0,
+                res_tc_gpu1,
+                res_pairs_gpu1,
+            };
+            self.launch_hy4_tc_prefill_dual_gpu(
+                tier,
+                &scratch,
+                &x,
+                d_x_fp16.as_ref(),
+                xh,
+                xh_f16_ptr,
+                &mut out,
+                &mut peer_launched,
+                peer_dev_opt,
+                m,
+                hidden,
+                ffn_n,
+                limit,
+                host_pinned,
+                &tc_stats,
+            )?;
+        }
+
+        // Dual-GPU concurrent decode / mixed-prefill PCIe hybrid streaming
+        if !scratch.dec_pcie0.is_empty() || !scratch.dec_pcie1.is_empty() {
+            let hp_flag = i32::from(host_pinned);
+            let dec_pcie0 = &scratch.dec_pcie0;
+            let dec_pcie1 = &scratch.dec_pcie1;
+            if !dec_pcie1.is_empty() {
+                let pdev = peer_dev_opt.expect("peer device");
+                let zero_out = i32::from(peer_launched.is_none());
+                check(
+                    unsafe {
+                        ffi::lk_peer_moe_decode_prep(
+                            self.options.device,
+                            pdev,
+                            x.as_ptr(),
+                            xh.as_ptr(),
+                            m as i32,
+                            hidden as i32,
+                            zero_out,
+                        )
+                    },
+                    "peer moe decode prep",
+                )?;
+                peer_launched = Some(pdev);
+            }
+            let main_dev = self.options.device;
+            let (rc0, rc1) = std::thread::scope(|s| {
+                let h1 = if !dec_pcie1.is_empty() {
+                    let pdev = peer_dev_opt.expect("peer device");
+                    Some(s.spawn(move || {
+                        capture_worker_rc(unsafe {
+                            ffi::lk_peer_moe_nvfp4_stream(
+                                main_dev,
+                                pdev,
+                                m as i32,
+                                hidden as i32,
+                                ffn_n as i32,
+                                limit,
+                                hp_flag,
+                                dec_pcie1.blobs.as_ptr() as *const *const c_void,
+                                dec_pcie1.scales.as_ptr(),
+                                dec_pcie1.first.as_ptr(),
+                                dec_pcie1.len.as_ptr(),
+                                dec_pcie1.blobs.len() as i32,
+                                dec_pcie1.tokens.as_ptr(),
+                                dec_pcie1.weights.as_ptr(),
+                                dec_pcie1.tokens.len() as i32,
+                            )
+                        })
+                    }))
+                } else {
+                    None
+                };
+                let r0 = if !dec_pcie0.is_empty() {
+                    unsafe {
+                        ffi::lk_local_moe_nvfp4_stream(
+                            x.as_ptr(),
+                            out.as_mut_ptr(),
+                            m as i32,
+                            hidden as i32,
+                            ffn_n as i32,
+                            limit,
+                            hp_flag,
+                            dec_pcie0.blobs.as_ptr() as *const *const c_void,
+                            dec_pcie0.scales.as_ptr(),
+                            dec_pcie0.first.as_ptr(),
+                            dec_pcie0.len.as_ptr(),
+                            dec_pcie0.blobs.len() as i32,
+                            dec_pcie0.tokens.as_ptr(),
+                            dec_pcie0.weights.as_ptr(),
+                            dec_pcie0.tokens.len() as i32,
+                        )
+                    }
+                } else {
+                    0
+                };
+                let r1 = h1
+                    .map(|h| {
+                        h.join()
+                            .unwrap_or_else(|_| (1, "peer thread panicked".into()))
+                    })
+                    .unwrap_or_else(|| (0, String::new()));
+                (r0, r1)
+            });
+            check(rc0, "local moe decode pcie stream")?;
+            check_worker(rc1, "peer moe decode pcie stream")?;
+        }
+
+        // Deferred Shared Expert for `m > 64` (`P-1b`): enqueued on GPU0 AFTER CPU MoE
+        // dispatch & GPU0/GPU1 TC pipelines so Shared Expert overlaps 100% with CPU wait!
+        let shared_out = match shared_out_opt.take() {
+            Some(s) => s,
+            None => self.hy4_shared_expert_subchunked(
+                cur,
+                shared_gate_prefix,
+                shared_up_prefix,
+                shared_down_prefix,
+                profile,
+            )?,
+        };
+
+        // GPU0 L2 Cache Read-Ahead during GPU0's idle wait behind CPU MoE
+        let mut l2_prefetch = L2PrefetchGuard::new();
+        if (pipelined_cpu.is_some() || sync_cpu.is_some())
+            && scratch.tc.is_empty()
+            && scratch.ptc.is_empty()
+            && m <= 64
+        {
+            self.begin_l2_prefetch_next_layer(layer, &mut l2_prefetch);
+        }
+
+        // Join GPU1 Compute Peer BEFORE waiting on CPU doorbell!
+        if let Some(pdev) = peer_launched {
+            if use_pcie_fp16 {
+                check(
+                    unsafe {
+                        ffi::lk_peer_moe_join_f16(
+                            self.options.device,
+                            pdev,
+                            out.as_mut_ptr(),
+                            (m * hidden) as i32,
+                        )
+                    },
+                    "peer moe join f16",
+                )?;
+            } else {
+                check(
+                    unsafe {
+                        ffi::lk_peer_moe_join(
+                            self.options.device,
+                            pdev,
+                            out.as_mut_ptr(),
+                            (m * hidden) as i32,
+                        )
+                    },
+                    "peer moe join",
+                )?;
+            }
+        }
+
+        // Queue zero-copy GPU doorbell wait + add (NON-BLOCKING to host!) or sync fallback
+        let mut sync_pure_cpu_us = 0u64;
+        if let Some((handle, ring_slot, ring_seq)) = pipelined_cpu {
+            check(
+                unsafe {
+                    ffi::lk_cpu_moe_ring_wait_and_add(
+                        ring_slot,
+                        ring_seq,
+                        out.as_mut_ptr(),
+                        (m * hidden) as i32,
+                    )
+                },
+                "cpu moe ring wait_and_add",
+            )?;
+            *PENDING_CPU_MOE.lock().expect("pending cpu moe") = Some(PendingCpuMoe {
+                handle,
+                is_decode: m <= 8,
+                cpu_experts: scratch.cpu_jobs.len(),
+                cpu_pairs,
+                cpu_expert_us: Arc::clone(&self.cpu_expert_us),
+                cpu_expert_pairs: Arc::clone(&self.cpu_expert_pairs),
+                cpu_expert_layers: Arc::clone(&self.cpu_expert_layers),
+                decode_split: Some(Arc::clone(&self.decode_split)),
+                stq_decode_calib: None,
+            });
+            HAS_PENDING_CPU_MOE.store(true, std::sync::atomic::Ordering::Release);
+        } else if let Some((handle, is_f16)) = sync_cpu {
+            sync_pure_cpu_us = self.join_hy4_cpu_moe_sync(
+                handle,
+                is_f16,
+                &mut h2d_f16_guard,
+                &mut l2_prefetch,
+                &mut out,
+                m,
+                hidden,
+                scratch.cpu_jobs.len(),
+                cpu_pairs,
+            )?;
+        }
+        let t_after_gpu_q = prof.then(std::time::Instant::now);
+
+        // Batch-update LRU heat (decode only) + pin slots, then queue at most 1
+        // non-blocking background promotion for the hottest missed expert (`looks >= 3`).
+        let n_gpu0 = scratch.gpu.exp_ptrs.len() + scratch.tc.blobs.len();
+        let n_gpu1 = scratch.peer.blobs.len() + scratch.ptc.blobs.len();
+        let n_cpu = scratch.cpu_jobs.len();
+        if is_decode_promote {
+            tier.record_hits_and_pin_batch(&scratch.hit_slots);
+        } else {
+            tier.pin_only_and_count_hits(&scratch.hit_slots, &[]);
+        }
+        if unrecorded_misses > 0 {
+            tier.misses
+                .fetch_add(unrecorded_misses, std::sync::atomic::Ordering::Relaxed);
+        }
+        if tc_host_count == 0 {
+            if let Some((_, cl, ex, ptr, len)) = best_fill {
+                let src_pinned = self.is_host_range_pinned(ptr as usize, len);
+                let _ = tier
+                    .try_async_promote_decode_with_looks(layer, ex, ptr, len, src_pinned, cl, 2)?;
+            }
+        }
+        tier.unpin_all();
+        drop(_hc_pin_guard);
+        drop(meta_table);
+        drop(scratch);
+        drop(d2h_buf);
+        drop(x);
+
+        if prof {
+            #[derive(Default)]
+            struct DecProf {
+                layers: usize,
+                miss_layers: usize,
+                gpu0_exp: usize,
+                gpu1_exp: usize,
+                tc_host_exp: usize,
+                cpu_exp: usize,
+                cpu_pairs: usize,
+                flush_us: u64,
+                pure_cpu_us: u64,
+                rsync_us: u64,
+                rsync_miss_us: u64,
+                rsync_hit_us: u64,
+                prev_missed: bool,
+                part_us: u64,
+                cpu_disp_us: u64,
+                peer_us: u64,
+                gpu_q_us: u64,
+                fill_us: u64,
+            }
+            static DEC_PROF: Mutex<Option<DecProf>> = Mutex::new(None);
+            let mut g = DEC_PROF.lock().unwrap();
+            let st = g.get_or_insert_with(DecProf::default);
+            if layer == 1 {
+                *st = DecProf::default();
+            }
+            let flush_u = (t_rsync0.unwrap() - t_flush0.unwrap()).as_micros() as u64;
+            let rsync_u = (t_after_rsync.unwrap() - t_rsync0.unwrap()).as_micros() as u64;
+            let part_u = (t_after_part.unwrap() - t_after_rsync.unwrap()).as_micros() as u64;
+            let disp_u = (t_after_cpu_disp.unwrap() - t_after_part.unwrap()).as_micros() as u64;
+            let peer_u = (t_after_peer.unwrap() - t_after_cpu_disp.unwrap()).as_micros() as u64;
+            let gq_u = (t_after_gpu_q.unwrap() - t_after_peer.unwrap()).as_micros() as u64;
+            let fill_u = t_after_gpu_q.unwrap().elapsed().as_micros() as u64;
+            st.layers += 1;
+            if n_cpu > 0 {
+                st.miss_layers += 1;
+            }
+            st.gpu0_exp += n_gpu0;
+            st.gpu1_exp += n_gpu1;
+            st.tc_host_exp += tc_host_count;
+            st.cpu_exp += n_cpu;
+            st.cpu_pairs += cpu_pairs;
+            st.flush_us += flush_u;
+            st.pure_cpu_us += prev_pure_cpu_us + sync_pure_cpu_us;
+            st.rsync_us += rsync_u;
+            if st.prev_missed {
+                st.rsync_miss_us += rsync_u;
+            } else {
+                st.rsync_hit_us += rsync_u;
+            }
+            st.prev_missed = n_cpu > 0;
+            st.part_us += part_u;
+            st.cpu_disp_us += disp_u;
+            st.peer_us += peer_u;
+            st.gpu_q_us += gq_u;
+            st.fill_us += fill_u;
+            if layer == 41 {
+                eprintln!(
+                    "[hy4 moe-dec T={m}] L={} missL={} exp(g0={} g1={} tch={} cpu={} {}p) | flush={:.2}ms (pure_cpu={:.2}ms) rsync={:.2}ms (hit={:.2} miss={:.2}) part={:.2}ms disp={:.2}ms peer={:.2}ms gq={:.2}ms fill={:.2}ms",
+                    st.layers,
+                    st.miss_layers,
+                    st.gpu0_exp,
+                    st.gpu1_exp,
+                    st.tc_host_exp,
+                    st.cpu_exp,
+                    st.cpu_pairs,
+                    st.flush_us as f64 / 1000.0,
+                    st.pure_cpu_us as f64 / 1000.0,
+                    st.rsync_us as f64 / 1000.0,
+                    st.rsync_hit_us as f64 / 1000.0,
+                    st.rsync_miss_us as f64 / 1000.0,
+                    st.part_us as f64 / 1000.0,
+                    st.cpu_disp_us as f64 / 1000.0,
+                    st.peer_us as f64 / 1000.0,
+                    st.gpu_q_us as f64 / 1000.0,
+                    st.fill_us as f64 / 1000.0,
+                );
+            }
+        }
+
+        let moe = self.tensor(vec![m, hidden], out);
+        let moe = self.linear(&moe, routed_up_prefix, profile)?;
+        Ok((moe, shared_out))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn hy4_ffn_fused_impl(
         &self,
@@ -1548,13 +2799,12 @@ impl CudaBackend {
         //    so routing + latent D2H complete BEFORE the heavier shared expert!
         let logits = self.linear(cur, gate_inp_prefix, profile)?;
         let (t, e) = logits.try_dims2("hy4_ffn_fused logits")?;
-        if e > 1024 || k == 0 || k > 32 || k > e {
+        if e > TIER_GRID_EXPERTS || k == 0 || k > 32 || k > e {
             return Ok(None);
         }
         let latent = self.linear(cur, routed_down_prefix, profile)?;
         let (m, hidden) = latent.try_dims2("hy4_ffn_fused latent")?;
-        let lb = self.buf(&logits)?;
-        let x = Arc::new(self.buf(&latent)?);
+        let x = Arc::clone(self.buf(&latent)?);
 
         let bias_w = self.weight(bias_prefix).ok();
         let bias_ptr = match bias_w.as_deref() {
@@ -1578,137 +2828,39 @@ impl CudaBackend {
             std::ptr::null()
         };
 
-        let n_out = t * k;
-        let can_gpu_moe_small = self.gpu_moe_dispatch
-            && m <= 512
-            && n_out <= 512
-            && self.route_tail_skip == 0
-            && !self.hy4_profile
-            && tier.is_layer_fully_local(layer, e);
-        let ffn_n_probe = self
-            .weight(&format!("{experts_prefix}.0.gate"))
-            .map(|w| w.rows())
-            .unwrap_or(1536);
-        // Zero-sync GPU-resident MoE TC prefill (`P-3`) for arbitrary `m > 32` when
-        // all experts of `layer` fit locally in GPU0 VRAM (no host route D2H sync!).
-        let can_gpu_moe_tc = self.gpu_moe_dispatch
-            && !can_gpu_moe_small
-            && m <= 4096
-            && e <= 1024
-            && !self.no_direct_nvfp4_tc
-            && (hidden & 63) == 0
-            && (ffn_n_probe & 63) == 0
-            && self.graph.mode() == graph::Mode::Idle
-            && !self.hy4_profile
-            && tier.is_layer_fully_local(layer, e);
-        if can_gpu_moe_small || can_gpu_moe_tc {
-            if let Some((d_layer_blobs, d_layer_scales)) =
-                self.ensure_layer_gpu_moe_table(&tier, layer, experts_prefix, e)?
-            {
-                if self.graph.mode() == graph::Mode::Replaying {
-                    drop(logits);
-                    drop(x);
-                    drop(latent);
-                    let sh_gu =
-                        self.linears(cur, &[shared_gate_prefix, shared_up_prefix], profile)?;
-                    let act_sh = self.silu_mul(&sh_gu[0], &sh_gu[1])?;
-                    drop(sh_gu);
-                    let shared_out = self.linear(&act_sh, shared_down_prefix, profile)?;
-                    drop(act_sh);
-                    let moe = self
-                        .replaying()
-                        .ok_or_else(|| EngineError::Backend("hy4_ffn_fused replay".into()))?;
-                    tier.hits
-                        .fetch_add(n_out as u64, std::sync::atomic::Ordering::Relaxed);
-                    let moe = self.linear(&moe, routed_up_prefix, profile)?;
-                    return Ok(Some((moe, shared_out)));
-                }
-                let d_both = DeviceBuffer::alloc(2 * n_out)?;
-                check(
-                    unsafe {
-                        ffi::lk_hy4_route_topk(
-                            lb.as_ptr(),
-                            bias_ptr,
-                            t as i32,
-                            e as i32,
-                            k as i32,
-                            i32::from(router_sigmoid),
-                            i32::from(normalize),
-                            scale,
-                            d_both.as_mut_ptr() as *mut u32,
-                            d_both.as_mut_ptr().add(n_out),
-                            held_ptr,
-                            prior,
-                        )
-                    },
-                    "hy4_ffn_fused route",
-                )?;
-                drop(logits);
-                if self.graph.mode() != graph::Mode::Capturing {
-                    flush_pending_cpu_moe();
-                }
-                let sh_gu = self.linears(cur, &[shared_gate_prefix, shared_up_prefix], profile)?;
-                let act_sh = self.silu_mul(&sh_gu[0], &sh_gu[1])?;
-                drop(sh_gu);
-                let shared_out = self.linear(&act_sh, shared_down_prefix, profile)?;
-                drop(act_sh);
-
-                let ffn_n = ffn_n_probe;
-                let out = DeviceBuffer::zeroed(m * hidden)?;
-                if can_gpu_moe_small {
-                    check(
-                        unsafe {
-                            ffi::lk_gpu_local_moe_nvfp4(
-                                x.as_ptr(),
-                                out.as_mut_ptr(),
-                                m as i32,
-                                hidden as i32,
-                                ffn_n as i32,
-                                limit,
-                                k as i32,
-                                e as i32,
-                                d_layer_blobs.as_ptr() as *const *const c_void,
-                                d_layer_scales.as_ptr(),
-                                d_both.as_ptr() as *const u32,
-                                d_both.as_ptr().add(n_out),
-                            )
-                        },
-                        "gpu local moe nvfp4",
-                    )?;
-                } else {
-                    check(
-                        unsafe {
-                            ffi::lk_gpu_local_moe_nvfp4_tc(
-                                x.as_ptr(),
-                                out.as_mut_ptr(),
-                                m as i32,
-                                hidden as i32,
-                                ffn_n as i32,
-                                limit,
-                                k as i32,
-                                e as i32,
-                                d_layer_blobs.as_ptr() as *const *const c_void,
-                                d_layer_scales.as_ptr(),
-                                d_both.as_ptr() as *const u32,
-                                d_both.as_ptr().add(n_out),
-                            )
-                        },
-                        "gpu local moe nvfp4 tc",
-                    )?;
-                }
-                drop(d_both);
-                drop(x);
-                drop(latent);
-                tier.hits
-                    .fetch_add(n_out as u64, std::sync::atomic::Ordering::Relaxed);
-                let moe = self.tensor(vec![m, hidden], out);
-                let moe = self.linear(&moe, routed_up_prefix, profile)?;
-                return Ok(Some((moe, shared_out)));
-            }
+        if let Some(res) = self.try_hy4_ffn_device_resident(
+            &tier,
+            layer,
+            cur,
+            &logits,
+            &latent,
+            &x,
+            bias_ptr,
+            held_ptr,
+            prior,
+            routed_up_prefix,
+            shared_gate_prefix,
+            shared_up_prefix,
+            shared_down_prefix,
+            experts_prefix,
+            t,
+            m,
+            hidden,
+            e,
+            k,
+            router_sigmoid,
+            normalize,
+            scale,
+            limit,
+            profile,
+        )? {
+            return Ok(Some(res));
         }
 
         // 2. Launch device-side top-k + queue BOTH async pinned D2H copies
         //    (route ids/weights + latent x) + record ONE event — NON-BLOCKING!
+        let n_out = t * k;
+        let lb = self.buf(&logits)?;
         let d_both = DeviceBuffer::alloc(2 * n_out)?;
         check(
             unsafe {
@@ -1815,14 +2967,14 @@ impl CudaBackend {
         //    prefill (`m > 64`, `P-1b`), defer the shared expert until AFTER `NumaExpertPool`
         //    async dispatch + GPU0/GPU1 TC pipeline launch so 40-core CPU MoE starts immediately
         //    after `x` D2H and overlaps 100% with GPU0 Shared Expert + TC prefill!
-        let defer_shared = m > 64 && e <= TIER_GRID_EXPERTS;
-        let mut shared_out_opt = if !defer_shared {
-            let sh_gu = self.linears(cur, &[shared_gate_prefix, shared_up_prefix], profile)?;
-            let act_sh = self.silu_mul(&sh_gu[0], &sh_gu[1])?;
-            drop(sh_gu);
-            let s_out = self.linear(&act_sh, shared_down_prefix, profile)?;
-            drop(act_sh);
-            Some(s_out)
+        let shared_out_opt = if m <= 64 {
+            Some(self.hy4_shared_expert_subchunked(
+                cur,
+                shared_gate_prefix,
+                shared_up_prefix,
+                shared_down_prefix,
+                profile,
+            )?)
         } else {
             None
         };
@@ -1848,1049 +3000,38 @@ impl CudaBackend {
         let t_after_rsync = prof.then(std::time::Instant::now);
         drop(d_both);
 
-        // Unified zero-allocation + lock-free tier + pipelined zero-copy CPU doorbell +
-        // dual-GPU PCIe / TC prefill fast path for ALL `e <= TIER_GRID_EXPERTS`
-        // (eliminates the `m = 17` cliff on decode-coexisting prefill steps!).
-        if e <= TIER_GRID_EXPERTS {
-            let mut scratch = self.moe_scratch.lock().expect("moe_scratch");
-            scratch.ids.clear();
-            scratch.ids.extend_from_slice(&rh[..n_out]);
-            scratch.wts.clear();
-            scratch.wts.reserve(n_out);
-            for i in 0..n_out {
-                scratch.wts.push(f32::from_bits(rh[n_out + i]));
-            }
-            drop(route_buf);
+        // 5. Build zero-alloc CSR routing groups and execute the host-tiered MoE path.
+        let mut scratch = self.moe_scratch.lock().expect("moe_scratch");
+        let max_ex = self.build_hy4_host_routing(&tier, &mut scratch, rh, layer, m, e, k);
+        drop(route_buf);
+        drop(latent);
 
-            let mut max_ex = 0usize;
-            for &id in &scratch.ids {
-                if (id as usize) < e && (id as usize + 1) > max_ex {
-                    max_ex = id as usize + 1;
-                }
-            }
-            // Lossy decode tail-skip stays strictly restricted to decode/verify (`m * k <= 512`,
-            // i.e. `m <= 32`, matching `route_prior`); prefill batches always run exact routing.
-            let tail_skip = self.route_tail_skip;
-            if tail_skip >= 1 && tail_skip < k && n_out <= 512 {
-                let MoeScratch {
-                    ids,
-                    wts,
-                    tail,
-                    non_tail_gen,
-                    tail_gen,
-                    ..
-                } = &mut *scratch;
-                tail.clear();
-                tail.resize(n_out, false);
-                for tok in 0..m {
-                    let row = &wts[tok * k..(tok + 1) * k];
-                    for (j, &wi) in row.iter().enumerate() {
-                        let mut rank = 0usize;
-                        for (jj, &wj) in row.iter().enumerate() {
-                            if wj > wi || (wj == wi && jj < j) {
-                                rank += 1;
-                            }
-                        }
-                        tail[tok * k + j] = rank >= tail_skip;
-                    }
-                }
-                *tail_gen = tail_gen.wrapping_add(1);
-                if *tail_gen == 0 {
-                    non_tail_gen.fill(0);
-                    *tail_gen = 1;
-                }
-                let gen = *tail_gen;
-                for i in 0..n_out {
-                    if !tail[i] {
-                        let ex = ids[i] as usize;
-                        if ex < max_ex {
-                            non_tail_gen[ex] = gen;
-                        }
-                    }
-                }
-                for i in 0..n_out {
-                    let ex = ids[i] as usize;
-                    if ex >= max_ex || tier.is_resident_fast(layer, ex) {
-                        continue;
-                    }
-                    if non_tail_gen[ex] != gen {
-                        ids[i] = u32::MAX;
-                        wts[i] = 0.0;
-                    }
-                }
-            }
-
-            // Group active (expert -> [(tok, wt)]) with ZERO heap allocations!
-            let MoeScratch {
-                ids,
-                wts,
-                exp_head,
-                pair_next,
-                pair_tok,
-                pair_wt,
-                active_experts,
-                grouped_members,
-                expert_ranges,
-                gpu,
-                peer_ptrs,
-                peer_scales,
-                peer_first,
-                peer_len,
-                peer_tokens,
-                peer_weights,
-                tc_blobs,
-                tc_is_host,
-                tc_scales,
-                tc_first,
-                tc_len,
-                tc_tokens,
-                tc_weights,
-                ptc_blobs,
-                ptc_is_host,
-                ptc_scales,
-                ptc_first,
-                ptc_len,
-                ptc_tokens,
-                ptc_weights,
-                dec_pcie0_blobs,
-                dec_pcie0_scales,
-                dec_pcie0_first,
-                dec_pcie0_len,
-                dec_pcie0_tokens,
-                dec_pcie0_weights,
-                dec_pcie1_blobs,
-                dec_pcie1_scales,
-                dec_pcie1_first,
-                dec_pcie1_len,
-                dec_pcie1_tokens,
-                dec_pcie1_weights,
-                miss_lens,
-                tc_to_peer,
-                cpu_jobs,
-                hit_slots,
-                deferred_fills,
-                ..
-            } = &mut *scratch;
-            pair_next.clear();
-            pair_tok.clear();
-            pair_wt.clear();
-            active_experts.clear();
-            for tok in 0..m {
-                for j in 0..k {
-                    let i = tok * k + j;
-                    let ex = ids[i] as usize;
-                    if ex < max_ex {
-                        let p_idx = pair_tok.len() as i32;
-                        let prev = exp_head[ex];
-                        if prev < 0 {
-                            active_experts.push(ex);
-                        }
-                        exp_head[ex] = p_idx;
-                        pair_next.push(prev);
-                        pair_tok.push(tok);
-                        pair_wt.push(wts[i]);
-                    }
-                }
-            }
-            active_experts.sort_unstable();
-            grouped_members.clear();
-            expert_ranges.clear();
-            for &ex in active_experts.iter() {
-                let start = grouped_members.len();
-                let mut cur_p = exp_head[ex];
-                exp_head[ex] = -1;
-                while cur_p >= 0 {
-                    let idx = cur_p as usize;
-                    grouped_members.push((pair_tok[idx], pair_wt[idx]));
-                    cur_p = pair_next[idx];
-                }
-                // Preserve ascending token order inside each expert group.
-                let end = grouped_members.len();
-                grouped_members[start..end].reverse();
-                expert_ranges.push((ex, start, end));
-            }
-
-            let can_step_fill = tier.begin_layer(layer)?;
-            let _tier_pin_guard = PinnedTierGuard(tier.as_ref());
-            let host_cache = self.host_expert_cache();
-            let mut _hc_pin_guard =
-                crate::host_cache::HostCachePinGuard::new(host_cache.as_deref());
-            let mut hc_dynamic_miss = false;
-            let meta_table = self.get_expert_meta(experts_prefix, max_ex)?;
-            let use_tc_prefill = m > 16 && !self.no_tc_prefill;
-            let peer_dev_opt = tier.peer_device();
-            gpu.clear();
-            peer_ptrs.clear();
-            peer_scales.clear();
-            peer_first.clear();
-            peer_len.clear();
-            peer_tokens.clear();
-            peer_weights.clear();
-            tc_blobs.clear();
-            tc_is_host.clear();
-            tc_scales.clear();
-            tc_first.clear();
-            tc_len.clear();
-            tc_tokens.clear();
-            tc_weights.clear();
-            ptc_blobs.clear();
-            ptc_is_host.clear();
-            ptc_scales.clear();
-            ptc_first.clear();
-            ptc_len.clear();
-            ptc_tokens.clear();
-            ptc_weights.clear();
-            dec_pcie0_blobs.clear();
-            dec_pcie0_scales.clear();
-            dec_pcie0_first.clear();
-            dec_pcie0_len.clear();
-            dec_pcie0_tokens.clear();
-            dec_pcie0_weights.clear();
-            dec_pcie1_blobs.clear();
-            dec_pcie1_scales.clear();
-            dec_pcie1_first.clear();
-            dec_pcie1_len.clear();
-            dec_pcie1_tokens.clear();
-            dec_pcie1_weights.clear();
-            cpu_jobs.clear();
-            hit_slots.clear();
-            deferred_fills.clear();
-            // Allow async background FillWorker promotion across decode, parallel
-            // speculative verify, and mixed steps (`m <= 64`), skipping submission
-            // whenever TC prefill uses host PCIe DMA (`tc_host_count > 0`).
-            let max_fills_this_layer = if m <= 64 && can_step_fill {
-                1usize
-            } else {
-                0usize
-            };
-            let mut cpu_pairs = 0usize;
-            let mut unrecorded_misses = 0u64;
-
-            for &(ex, start, end) in expert_ranges.iter() {
-                let members = &grouped_members[start..end];
-                let meta = meta_table.experts[ex].as_ref().ok_or_else(|| {
-                    EngineError::Backend(format!(
-                        "moe_blob: missing host blob for {experts_prefix}.{ex}"
-                    ))
-                })?;
-                let sc = meta.scales;
-                let mut resident = tier.lookup_fast(layer, ex);
-                let mut resolved_ptr = meta.blob_ptr;
-                let mut resolved_len = meta.blob_len;
-                let mut perm_ptr = meta.blob_ptr;
-                let mut perm_len = meta.blob_len;
-                let mut is_dynamic_hc = false;
-                if resident.is_none() {
-                    if let Some((hp, hl)) =
-                        host_cache.as_ref().and_then(|hc| hc.static_get(layer, ex))
-                    {
-                        let l = hl.min(meta.blob_len);
-                        resolved_ptr = hp;
-                        resolved_len = l;
-                        perm_ptr = hp;
-                        perm_len = l;
-                    } else if let Some(hc) = &host_cache {
-                        let (hp, hl) = hc.get_or_load_pinned(layer, ex)?;
-                        resolved_ptr = hp;
-                        resolved_len = hl.min(meta.blob_len);
-                        is_dynamic_hc = true;
-                    }
-                    if !self.options.cpu_experts {
-                        if is_dynamic_hc {
-                            _hc_pin_guard.mark_gpu_dma();
-                        }
-                        resident = tier.miss(layer, ex, resolved_ptr, resolved_len, true, false)?;
-                    }
-                }
-                match resident {
-                    Some(slot) if tier.is_peer(slot) => {
-                        if !self.options.cpu_experts {
-                            tier.pin(slot);
-                        }
-                        hit_slots.push(slot);
-                        if use_tc_prefill && members.len() >= 16 {
-                            ptc_blobs.push(tier.ptr(slot) as usize);
-                            ptc_is_host.push(0);
-                            ptc_scales.extend_from_slice(&sc);
-                            ptc_first.push(ptc_tokens.len() as i32);
-                            ptc_len.push(members.len() as i32);
-                            for &(tok, w) in members {
-                                ptc_tokens.push(tok as i32);
-                                ptc_weights.push(w);
-                            }
-                        } else {
-                            peer_ptrs.push(tier.ptr(slot) as *const c_void);
-                            peer_scales.extend_from_slice(&sc);
-                            peer_first.push(peer_tokens.len() as i32);
-                            peer_len.push(members.len() as i32);
-                            for &(tok, w) in members {
-                                peer_tokens.push(tok as i32);
-                                peer_weights.push(w);
-                            }
-                        }
-                    }
-                    Some(slot) => {
-                        if !self.options.cpu_experts {
-                            tier.pin(slot);
-                        }
-                        hit_slots.push(slot);
-                        if use_tc_prefill && members.len() >= 16 {
-                            tc_blobs.push(tier.ptr(slot) as usize);
-                            tc_is_host.push(0);
-                            tc_scales.extend_from_slice(&sc);
-                            tc_first.push(tc_tokens.len() as i32);
-                            tc_len.push(members.len() as i32);
-                            for &(tok, w) in members {
-                                tc_tokens.push(tok as i32);
-                                tc_weights.push(w);
-                            }
-                        } else {
-                            let p = tier.ptr(slot) as usize;
-                            for &(tok, w) in members {
-                                gpu.push(tok, w, p, &sc);
-                            }
-                        }
-                    }
-                    None => {
-                        if is_dynamic_hc {
-                            hc_dynamic_miss = true;
-                        }
-                        cpu_jobs.push((resolved_ptr as usize, sc, start, end));
-                        cpu_pairs += members.len();
-                        if deferred_fills.len() < max_fills_this_layer {
-                            deferred_fills.push((ex, perm_ptr, perm_len));
-                        } else {
-                            unrecorded_misses += 1;
-                        }
-                    }
-                }
-            }
-
-            let ffn_n = if meta_table.ffn_n > 0 {
-                meta_table.ffn_n
-            } else {
-                1536
-            };
-
-            let blob_len_est = meta_table
-                .experts
-                .iter()
-                .flatten()
-                .next()
-                .map(|e| e.blob_len)
-                .unwrap_or(0);
-            let host_pinned = self.is_host_range_pinned(0, 0)
-                || (!cpu_jobs.is_empty()
-                    && cpu_jobs
-                        .iter()
-                        .all(|&(p, _, _, _)| self.is_host_range_pinned(p, blob_len_est)));
-            let n_links = if peer_dev_opt.is_some() { 2 } else { 1 };
-            let res_tc_gpu0 = tc_blobs.len();
-            let res_pairs_gpu0 = tc_tokens.len();
-            let res_tc_gpu1 = ptc_blobs.len();
-            let res_pairs_gpu1 = ptc_tokens.len();
-            let mut tc_host_g0 = 0usize;
-            let mut tc_host_g1 = 0usize;
-
-            // Dynamic minmax balancing of host-missed experts between 40-core NUMA CPU
-            // and Dual-GPU PCIe TC prefill (`m > 16`)
-            if use_tc_prefill && cpu_jobs.len() >= 2 {
-                cpu_jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.3 - j.2));
-                miss_lens.clear();
-                miss_lens.extend(cpu_jobs.iter().map(|j| j.3 - j.2));
-                let k_tc = self
-                    .decode_split
-                    .lock()
-                    .expect("decode_split")
-                    .choose_tc_prefill_split(
-                        m,
-                        miss_lens,
-                        res_tc_gpu0,
-                        res_pairs_gpu0,
-                        res_tc_gpu1,
-                        res_pairs_gpu1,
-                        n_links,
-                        host_pinned,
-                        tc_to_peer,
-                    )
-                    .min(cpu_jobs.len());
-                if k_tc > 0 {
-                    let mut tc_pairs = 0usize;
-                    for (idx, &(blob_ptr, sc, start, end)) in cpu_jobs[..k_tc].iter().enumerate() {
-                        let members = &grouped_members[start..end];
-                        tc_pairs += members.len();
-                        let to_peer =
-                            peer_dev_opt.is_some() && tc_to_peer.get(idx).copied().unwrap_or(false);
-                        if to_peer {
-                            tc_host_g1 += 1;
-                            ptc_blobs.push(blob_ptr);
-                            ptc_is_host.push(1);
-                            ptc_scales.extend_from_slice(&sc);
-                            ptc_first.push(ptc_tokens.len() as i32);
-                            ptc_len.push(members.len() as i32);
-                            for &(tok, w) in members {
-                                ptc_tokens.push(tok as i32);
-                                ptc_weights.push(w);
-                            }
-                        } else {
-                            tc_host_g0 += 1;
-                            tc_blobs.push(blob_ptr);
-                            tc_is_host.push(1);
-                            tc_scales.extend_from_slice(&sc);
-                            tc_first.push(tc_tokens.len() as i32);
-                            tc_len.push(members.len() as i32);
-                            for &(tok, w) in members {
-                                tc_tokens.push(tok as i32);
-                                tc_weights.push(w);
-                            }
-                        }
-                    }
-                    cpu_jobs.drain(..k_tc);
-                    cpu_pairs = cpu_pairs.saturating_sub(tc_pairs);
-                }
-            }
-            let tc_host_count = tc_host_g0 + tc_host_g1;
-
-            // Optional decode / mixed-prefill CPU + dual-GPU PCIe hybrid miss splitting
-            if !self.no_decode_pcie_split
-                && m <= 64
-                && cpu_jobs.len() >= 2
-                && tc_host_count == 0
-                && self.graph.mode() == graph::Mode::Idle
-            {
-                let unpinned_peer_only = !host_pinned
-                    && self.decode_pcie_share_override.is_none()
-                    && peer_dev_opt.is_some()
-                    && self.enable_unpinned_peer_split
-                    && cpu_jobs.len() >= 4;
-                if host_pinned || self.decode_pcie_share_override.is_some() || unpinned_peer_only {
-                    cpu_jobs.sort_unstable_by_key(|j| std::cmp::Reverse(j.3 - j.2));
-                    let k_pcie = if let Some(share) = self.decode_pcie_share_override {
-                        ((cpu_jobs.len() as f32) * share).round() as usize
-                    } else if unpinned_peer_only {
-                        miss_lens.clear();
-                        miss_lens.extend(cpu_jobs.iter().map(|j| j.3 - j.2));
-                        self.decode_split
-                            .lock()
-                            .expect("decode_split")
-                            .choose_k_peer_unpinned(m, miss_lens, peer_ptrs.len())
-                    } else {
-                        miss_lens.clear();
-                        miss_lens.extend(cpu_jobs.iter().map(|j| j.3 - j.2));
-                        self.decode_split
-                            .lock()
-                            .expect("decode_split")
-                            .choose_k_pcie(m, miss_lens, n_links, host_pinned)
-                    }
-                    .min(cpu_jobs.len());
-                    if k_pcie > 0 {
-                        let mut dec_pcie_pairs = 0usize;
-                        for (idx, &(blob_ptr, sc, start, end)) in
-                            cpu_jobs[..k_pcie].iter().enumerate()
-                        {
-                            let members = &grouped_members[start..end];
-                            dec_pcie_pairs += members.len();
-                            let to_peer =
-                                unpinned_peer_only || (peer_dev_opt.is_some() && (idx & 1) == 1);
-                            if to_peer {
-                                dec_pcie1_blobs.push(blob_ptr);
-                                dec_pcie1_scales.extend_from_slice(&sc);
-                                dec_pcie1_first.push(dec_pcie1_tokens.len() as i32);
-                                dec_pcie1_len.push(members.len() as i32);
-                                for &(tok, w) in members {
-                                    dec_pcie1_tokens.push(tok as i32);
-                                    dec_pcie1_weights.push(w);
-                                }
-                            } else {
-                                dec_pcie0_blobs.push(blob_ptr);
-                                dec_pcie0_scales.extend_from_slice(&sc);
-                                dec_pcie0_first.push(dec_pcie0_tokens.len() as i32);
-                                dec_pcie0_len.push(members.len() as i32);
-                                for &(tok, w) in members {
-                                    dec_pcie0_tokens.push(tok as i32);
-                                    dec_pcie0_weights.push(w);
-                                }
-                            }
-                        }
-                        cpu_jobs.drain(..k_pcie);
-                        cpu_pairs = cpu_pairs.saturating_sub(dec_pcie_pairs);
-                        self.pcie_decode_experts
-                            .fetch_add(k_pcie as u64, std::sync::atomic::Ordering::Relaxed);
-                        self.pcie_decode_pairs
-                            .fetch_add(dec_pcie_pairs as u64, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            }
-
-            if hc_dynamic_miss {
-                if !cpu_jobs.is_empty() {
-                    _hc_pin_guard.mark_cpu_pin();
-                }
-                if tc_host_count > 0 || !dec_pcie0_blobs.is_empty() || !dec_pcie1_blobs.is_empty() {
-                    _hc_pin_guard.mark_gpu_dma();
-                }
-            }
-
-            let need_xh_now = !cpu_jobs.is_empty()
-                || !peer_tokens.is_empty()
-                || !ptc_blobs.is_empty()
-                || !dec_pcie1_blobs.is_empty();
-            if !need_host_x && need_xh_now {
-                let need_bytes = if use_pcie_fp16 {
-                    m * hidden * 2
-                } else {
-                    m * hidden * 4
-                };
-                if d2h_buf.cap() < need_bytes {
-                    flush_pending_cpu_moe();
-                }
-                if let Some(ref dx16) = d_x_fp16 {
-                    let xh_fill = d2h_buf.as_u16_slice_mut(m * hidden)?;
-                    check(
-                        unsafe {
-                            ffi::lk_cuda_memcpy_d2h_stream(
-                                xh_fill.as_mut_ptr() as *mut c_void,
-                                dx16.as_ptr() as *const c_void,
-                                m * hidden * 2,
-                            )
-                        },
-                        "hy4_ffn_fused latent f16 d2h fallback",
-                    )?;
-                } else {
-                    let xh_fill = d2h_buf.as_f32_slice_mut(m * hidden)?;
-                    check(
-                        unsafe {
-                            ffi::lk_cuda_memcpy_d2h_stream(
-                                xh_fill.as_mut_ptr() as *mut c_void,
-                                x.as_ptr() as *const c_void,
-                                m * hidden * 4,
-                            )
-                        },
-                        "hy4_ffn_fused latent d2h fallback",
-                    )?;
-                }
-            }
-            let (xh, xh_f16): (&[f32], &[u16]) = if use_pcie_fp16 {
-                let s: &[u16] = if need_host_x || need_xh_now {
-                    d2h_buf.as_u16_slice_mut(m * hidden)?
-                } else {
-                    &[]
-                };
-                (&[], s)
-            } else {
-                let s: &[f32] = if need_host_x || need_xh_now {
-                    d2h_buf.as_f32_slice_mut(m * hidden)?
-                } else {
-                    &[]
-                };
-                (s, &[])
-            };
-
-            // Immediately dispatch 40-core NUMA CPU pool NON-BLOCKING (<4us after route sync)!
-            let t_after_part = prof.then(std::time::Instant::now);
-            // Declare `h2d_f16_guard` BEFORE `sync_cpu` so Rust's reverse drop order always joins
-            // worker threads in `CpuJobHandle::drop` before unlocking `cpu_h2d_pinned`.
-            let mut h2d_f16_guard = if use_pcie_fp16 && !cpu_jobs.is_empty() {
-                let mut g = self.cpu_h2d_pinned.lock().expect("h2d pinned");
-                let _ = g.as_u16_slice_mut(m * hidden)?;
-                Some(g)
-            } else {
-                None
-            };
-            let mut pipelined_cpu: Option<(cpu_pool::CpuJobHandle<'static>, i32, u32)> = None;
-            let mut sync_cpu: Option<(cpu_pool::CpuJobHandle<'static>, bool)> = None;
-            if !cpu_jobs.is_empty() {
-                let jobs_iter = cpu_jobs
-                    .iter()
-                    .map(|&(ptr, sc, s, e)| (ptr, sc, &grouped_members[s..e]));
-                if use_pcie_fp16 {
-                    let dst_f16_ptr = h2d_f16_guard
-                        .as_mut()
-                        .expect("h2d_f16_guard")
-                        .as_u16_slice_mut(m * hidden)?
-                        .as_mut_ptr();
-                    let handle = unsafe {
-                        cpu_pool::NumaExpertPool::global().dispatch_flat_f16_io(
-                            xh_f16,
-                            jobs_iter,
-                            m,
-                            hidden,
-                            ffn_n,
-                            limit,
-                            dst_f16_ptr,
-                        )
-                    };
-                    sync_cpu = Some((handle, true));
-                } else {
-                    let want_pipe =
-                        !self.no_cpu_pipeline && self.graph.mode() == graph::Mode::Idle && m <= 64;
-                    let mut ring_slot = 0i32;
-                    let mut h_out: *mut f32 = std::ptr::null_mut();
-                    let mut h_flag: *mut u32 = std::ptr::null_mut();
-                    let mut ring_seq = 0u32;
-                    let pipe_ok = want_pipe
-                        && unsafe {
-                            ffi::lk_cpu_moe_ring_acquire(
-                                (m * hidden) as i32,
-                                &mut ring_slot,
-                                &mut h_out,
-                                &mut h_flag,
-                                &mut ring_seq,
-                            ) == 0
-                        };
-                    if pipe_ok {
-                        let handle = unsafe {
-                            cpu_pool::NumaExpertPool::global().dispatch_flat_into(
-                                xh,
-                                jobs_iter,
-                                m,
-                                hidden,
-                                ffn_n,
-                                limit,
-                                Some(h_out),
-                                Some((h_flag, ring_seq)),
-                            )
-                        };
-                        pipelined_cpu = Some((handle, ring_slot, ring_seq));
-                    } else {
-                        let handle = unsafe {
-                            cpu_pool::NumaExpertPool::global().dispatch_flat_into(
-                                xh, jobs_iter, m, hidden, ffn_n, limit, None, None,
-                            )
-                        };
-                        sync_cpu = Some((handle, false));
-                    }
-                }
-            }
-            let t_after_cpu_disp = prof.then(std::time::Instant::now);
-
-            let mut out = DeviceBuffer::zeroed(m * hidden)?;
-
-            // Launch GPU1 Compute Peer NON-BLOCKING (overlaps with CPU + GPU0!)
-            let xh_f16_ptr = if xh_f16.is_empty() {
-                std::ptr::null()
-            } else {
-                xh_f16.as_ptr() as *const c_void
-            };
-            let mut peer_launched = if !peer_tokens.is_empty() {
-                let pdev = tier.peer_device().expect("peer device");
-                if let Some(ref dx16) = d_x_fp16 {
-                    check(
-                        unsafe {
-                            ffi::lk_peer_moe_tc_prefill_prep_f16(
-                                self.options.device,
-                                pdev,
-                                dx16.as_ptr() as *const c_void,
-                                xh_f16_ptr,
-                                m as i32,
-                                hidden as i32,
-                                1,
-                                1,
-                            )
-                        },
-                        "peer moe tc prep f16 (with peer_tokens)",
-                    )?;
-                    check(
-                        unsafe {
-                            ffi::lk_peer_moe_launch_prepared_f16(
-                                self.options.device,
-                                pdev,
-                                m as i32,
-                                hidden as i32,
-                                ffn_n as i32,
-                                limit,
-                                i32::from(ptc_blobs.is_empty()),
-                                peer_ptrs.as_ptr(),
-                                peer_scales.as_ptr(),
-                                peer_first.as_ptr(),
-                                peer_len.as_ptr(),
-                                peer_ptrs.len() as i32,
-                                peer_tokens.as_ptr(),
-                                peer_weights.as_ptr(),
-                                peer_tokens.len() as i32,
-                            )
-                        },
-                        "peer moe launch f16",
-                    )?;
-                } else {
-                    check(
-                        unsafe {
-                            ffi::lk_peer_moe_launch_host_x(
-                                self.options.device,
-                                pdev,
-                                xh.as_ptr(),
-                                m as i32,
-                                hidden as i32,
-                                ffn_n as i32,
-                                limit,
-                                peer_ptrs.as_ptr(),
-                                peer_scales.as_ptr(),
-                                peer_first.as_ptr(),
-                                peer_len.as_ptr(),
-                                peer_ptrs.len() as i32,
-                                peer_tokens.as_ptr(),
-                                peer_weights.as_ptr(),
-                                peer_tokens.len() as i32,
-                            )
-                        },
-                        "peer moe launch",
-                    )?;
-                }
-                Some(pdev)
-            } else {
-                None
-            };
-            let t_after_peer = prof.then(std::time::Instant::now);
-
-            // Launch GPU0 Local Experts NON-BLOCKING (overlaps with CPU + GPU1!)
-            if !gpu.tokens.is_empty() {
-                self.launch_moe_kernels_with_ffn(&x, gpu, &mut out, m, hidden, ffn_n, limit)?;
-            }
-
-            // Dual-GPU Concurrent Large-M Prefill Tensor Core Pipeline (reuses pinned `xh`/`xh_f16`!)
-            if !tc_blobs.is_empty() || !ptc_blobs.is_empty() {
-                let tc_stats = TcPrefillStats {
-                    host_g0: tc_host_g0,
-                    host_g1: tc_host_g1,
-                    res_tc_gpu0,
-                    res_pairs_gpu0,
-                    res_tc_gpu1,
-                    res_pairs_gpu1,
-                };
-                self.launch_hy4_tc_prefill_dual_gpu(
-                    &tier,
-                    &scratch,
-                    &x,
-                    d_x_fp16.as_ref(),
-                    xh,
-                    xh_f16_ptr,
-                    &mut out,
-                    &mut peer_launched,
-                    peer_dev_opt,
-                    m,
-                    hidden,
-                    ffn_n,
-                    limit,
-                    host_pinned,
-                    &tc_stats,
-                )?;
-            }
-
-            // Re-borrow scratch slices after `launch_hy4_tc_prefill_dual_gpu` returns.
-            let MoeScratch {
-                gpu,
-                peer_ptrs,
-                tc_blobs,
-                ptc_blobs,
-                dec_pcie0_blobs,
-                dec_pcie0_scales,
-                dec_pcie0_first,
-                dec_pcie0_len,
-                dec_pcie0_tokens,
-                dec_pcie0_weights,
-                dec_pcie1_blobs,
-                dec_pcie1_scales,
-                dec_pcie1_first,
-                dec_pcie1_len,
-                dec_pcie1_tokens,
-                dec_pcie1_weights,
-                cpu_jobs,
-                hit_slots,
-                deferred_fills,
-                ..
-            } = &mut *scratch;
-
-            // Dual-GPU concurrent decode / mixed-prefill PCIe hybrid streaming
-            if !dec_pcie0_blobs.is_empty() || !dec_pcie1_blobs.is_empty() {
-                let hp_flag = i32::from(host_pinned);
-                if !dec_pcie1_blobs.is_empty() {
-                    let pdev = peer_dev_opt.expect("peer device");
-                    let zero_out = i32::from(peer_launched.is_none());
-                    check(
-                        unsafe {
-                            ffi::lk_peer_moe_decode_prep(
-                                self.options.device,
-                                pdev,
-                                x.as_ptr(),
-                                xh.as_ptr(),
-                                m as i32,
-                                hidden as i32,
-                                zero_out,
-                            )
-                        },
-                        "peer moe decode prep",
-                    )?;
-                    peer_launched = Some(pdev);
-                }
-                let main_dev = self.options.device;
-                let (rc0, rc1) = std::thread::scope(|s| {
-                    let h1 = if !dec_pcie1_blobs.is_empty() {
-                        let pdev = peer_dev_opt.expect("peer device");
-                        let b_ref = &*dec_pcie1_blobs;
-                        let s_ref = &*dec_pcie1_scales;
-                        let f_ref = &*dec_pcie1_first;
-                        let l_ref = &*dec_pcie1_len;
-                        let t_ref = &*dec_pcie1_tokens;
-                        let w_ref = &*dec_pcie1_weights;
-                        Some(s.spawn(move || unsafe {
-                            ffi::lk_peer_moe_nvfp4_stream(
-                                main_dev,
-                                pdev,
-                                m as i32,
-                                hidden as i32,
-                                ffn_n as i32,
-                                limit,
-                                hp_flag,
-                                b_ref.as_ptr() as *const *const c_void,
-                                s_ref.as_ptr(),
-                                f_ref.as_ptr(),
-                                l_ref.as_ptr(),
-                                b_ref.len() as i32,
-                                t_ref.as_ptr(),
-                                w_ref.as_ptr(),
-                                t_ref.len() as i32,
-                            )
-                        }))
-                    } else {
-                        None
-                    };
-                    let r0 = if !dec_pcie0_blobs.is_empty() {
-                        unsafe {
-                            ffi::lk_local_moe_nvfp4_stream(
-                                x.as_ptr(),
-                                out.as_mut_ptr(),
-                                m as i32,
-                                hidden as i32,
-                                ffn_n as i32,
-                                limit,
-                                hp_flag,
-                                dec_pcie0_blobs.as_ptr() as *const *const c_void,
-                                dec_pcie0_scales.as_ptr(),
-                                dec_pcie0_first.as_ptr(),
-                                dec_pcie0_len.as_ptr(),
-                                dec_pcie0_blobs.len() as i32,
-                                dec_pcie0_tokens.as_ptr(),
-                                dec_pcie0_weights.as_ptr(),
-                                dec_pcie0_tokens.len() as i32,
-                            )
-                        }
-                    } else {
-                        0
-                    };
-                    let r1 = h1.map(|h| h.join().unwrap_or(1)).unwrap_or(0);
-                    (r0, r1)
-                });
-                check(rc0, "local moe decode pcie stream")?;
-                check(rc1, "peer moe decode pcie stream")?;
-            }
-
-            // Deferred Shared Expert for `m > 64` (`P-1b`): enqueued on GPU0 AFTER CPU MoE
-            // dispatch & GPU0/GPU1 TC pipelines so Shared Expert overlaps 100% with CPU wait!
-            let shared_out = match shared_out_opt.take() {
-                Some(s) => s,
-                None => {
-                    let sh_gu =
-                        self.linears(cur, &[shared_gate_prefix, shared_up_prefix], profile)?;
-                    let act_sh = self.silu_mul(&sh_gu[0], &sh_gu[1])?;
-                    drop(sh_gu);
-                    let s_out = self.linear(&act_sh, shared_down_prefix, profile)?;
-                    drop(act_sh);
-                    s_out
-                }
-            };
-
-            // GPU0 L2 Cache Read-Ahead during GPU0's idle wait behind CPU MoE
-            let mut l2_prefetch = L2PrefetchGuard::new();
-            if (pipelined_cpu.is_some() || sync_cpu.is_some())
-                && tc_blobs.is_empty()
-                && ptc_blobs.is_empty()
-                && m <= 64
-            {
-                self.begin_l2_prefetch_next_layer(layer, &mut l2_prefetch);
-            }
-
-            // Join GPU1 Compute Peer BEFORE waiting on CPU doorbell!
-            if let Some(pdev) = peer_launched {
-                if use_pcie_fp16 {
-                    check(
-                        unsafe {
-                            ffi::lk_peer_moe_join_f16(
-                                self.options.device,
-                                pdev,
-                                out.as_mut_ptr(),
-                                (m * hidden) as i32,
-                            )
-                        },
-                        "peer moe join f16",
-                    )?;
-                } else {
-                    check(
-                        unsafe {
-                            ffi::lk_peer_moe_join(
-                                self.options.device,
-                                pdev,
-                                out.as_mut_ptr(),
-                                (m * hidden) as i32,
-                            )
-                        },
-                        "peer moe join",
-                    )?;
-                }
-            }
-
-            // Queue zero-copy GPU doorbell wait + add (NON-BLOCKING to host!) or sync fallback
-            let mut sync_pure_cpu_us = 0u64;
-            if let Some((handle, ring_slot, ring_seq)) = pipelined_cpu {
-                check(
-                    unsafe {
-                        ffi::lk_cpu_moe_ring_wait_and_add(
-                            ring_slot,
-                            ring_seq,
-                            out.as_mut_ptr(),
-                            (m * hidden) as i32,
-                        )
-                    },
-                    "cpu moe ring wait_and_add",
-                )?;
-                *PENDING_CPU_MOE.lock().expect("pending cpu moe") = Some(PendingCpuMoe {
-                    handle,
-                    is_decode: m <= 8,
-                    cpu_experts: cpu_jobs.len(),
-                    cpu_pairs,
-                    cpu_expert_us: Arc::clone(&self.cpu_expert_us),
-                    cpu_expert_pairs: Arc::clone(&self.cpu_expert_pairs),
-                    cpu_expert_layers: Arc::clone(&self.cpu_expert_layers),
-                    decode_split: Some(Arc::clone(&self.decode_split)),
-                    stq_decode_calib: None,
-                });
-                HAS_PENDING_CPU_MOE.store(true, std::sync::atomic::Ordering::Release);
-            } else if let Some((handle, is_f16)) = sync_cpu {
-                sync_pure_cpu_us = self.join_hy4_cpu_moe_sync(
-                    handle,
-                    is_f16,
-                    &mut h2d_f16_guard,
-                    &mut l2_prefetch,
-                    &mut out,
-                    m,
-                    hidden,
-                    cpu_jobs.len(),
-                    cpu_pairs,
-                )?;
-            }
-            let t_after_gpu_q = prof.then(std::time::Instant::now);
-
-            // Batch-update LRU heat + pin slots (2 locks total instead of ~100-512/layer!),
-            // then queue at most 1 non-blocking background fill while slots are pinned.
-            let n_gpu0 = gpu.exp_ptrs.len() + tc_blobs.len();
-            let n_gpu1 = peer_ptrs.len() + ptc_blobs.len();
-            let n_cpu = cpu_jobs.len();
-            tier.record_hits_and_pin_batch(hit_slots);
-            if unrecorded_misses > 0 {
-                tier.misses
-                    .fetch_add(unrecorded_misses, std::sync::atomic::Ordering::Relaxed);
-            }
-            if tc_host_count == 0 {
-                for &(ex, ptr, len) in deferred_fills.iter() {
-                    if tier.miss(layer, ex, ptr, len, false, true)?.is_some() {
-                        tier.record_step_fill();
-                    }
-                }
-            }
-            tier.unpin_all();
-            drop(_hc_pin_guard);
-            drop(meta_table);
-            drop(scratch);
-            drop(d2h_buf);
-            drop(x);
-            drop(latent);
-
-            if prof {
-                #[derive(Default)]
-                struct DecProf {
-                    layers: usize,
-                    miss_layers: usize,
-                    gpu0_exp: usize,
-                    gpu1_exp: usize,
-                    tc_host_exp: usize,
-                    cpu_exp: usize,
-                    cpu_pairs: usize,
-                    flush_us: u64,
-                    pure_cpu_us: u64,
-                    rsync_us: u64,
-                    rsync_miss_us: u64,
-                    rsync_hit_us: u64,
-                    prev_missed: bool,
-                    part_us: u64,
-                    cpu_disp_us: u64,
-                    peer_us: u64,
-                    gpu_q_us: u64,
-                    fill_us: u64,
-                }
-                static DEC_PROF: Mutex<Option<DecProf>> = Mutex::new(None);
-                let mut g = DEC_PROF.lock().unwrap();
-                let st = g.get_or_insert_with(DecProf::default);
-                if layer == 1 {
-                    *st = DecProf::default();
-                }
-                let flush_u = (t_rsync0.unwrap() - t_flush0.unwrap()).as_micros() as u64;
-                let rsync_u = (t_after_rsync.unwrap() - t_rsync0.unwrap()).as_micros() as u64;
-                let part_u = (t_after_part.unwrap() - t_after_rsync.unwrap()).as_micros() as u64;
-                let disp_u = (t_after_cpu_disp.unwrap() - t_after_part.unwrap()).as_micros() as u64;
-                let peer_u = (t_after_peer.unwrap() - t_after_cpu_disp.unwrap()).as_micros() as u64;
-                let gq_u = (t_after_gpu_q.unwrap() - t_after_peer.unwrap()).as_micros() as u64;
-                let fill_u = t_after_gpu_q.unwrap().elapsed().as_micros() as u64;
-                st.layers += 1;
-                if n_cpu > 0 {
-                    st.miss_layers += 1;
-                }
-                st.gpu0_exp += n_gpu0;
-                st.gpu1_exp += n_gpu1;
-                st.tc_host_exp += tc_host_count;
-                st.cpu_exp += n_cpu;
-                st.cpu_pairs += cpu_pairs;
-                st.flush_us += flush_u;
-                st.pure_cpu_us += prev_pure_cpu_us + sync_pure_cpu_us;
-                st.rsync_us += rsync_u;
-                if st.prev_missed {
-                    st.rsync_miss_us += rsync_u;
-                } else {
-                    st.rsync_hit_us += rsync_u;
-                }
-                st.prev_missed = n_cpu > 0;
-                st.part_us += part_u;
-                st.cpu_disp_us += disp_u;
-                st.peer_us += peer_u;
-                st.gpu_q_us += gq_u;
-                st.fill_us += fill_u;
-                if layer == 41 {
-                    eprintln!(
-                        "[hy4 moe-dec T={m}] L={} missL={} exp(g0={} g1={} tch={} cpu={} {}p) | flush={:.2}ms (pure_cpu={:.2}ms) rsync={:.2}ms (hit={:.2} miss={:.2}) part={:.2}ms disp={:.2}ms peer={:.2}ms gq={:.2}ms fill={:.2}ms",
-                        st.layers,
-                        st.miss_layers,
-                        st.gpu0_exp,
-                        st.gpu1_exp,
-                        st.tc_host_exp,
-                        st.cpu_exp,
-                        st.cpu_pairs,
-                        st.flush_us as f64 / 1000.0,
-                        st.pure_cpu_us as f64 / 1000.0,
-                        st.rsync_us as f64 / 1000.0,
-                        st.rsync_hit_us as f64 / 1000.0,
-                        st.rsync_miss_us as f64 / 1000.0,
-                        st.part_us as f64 / 1000.0,
-                        st.cpu_disp_us as f64 / 1000.0,
-                        st.peer_us as f64 / 1000.0,
-                        st.gpu_q_us as f64 / 1000.0,
-                        st.fill_us as f64 / 1000.0,
-                    );
-                }
-            }
-
-            let moe = self.tensor(vec![m, hidden], out);
-            let moe = self.linear(&moe, routed_up_prefix, profile)?;
-            return Ok(Some((moe, shared_out)));
-        }
-
-        Ok(None)
+        let res = self.run_hy4_ffn_host_tiered(
+            &tier,
+            layer,
+            cur,
+            x,
+            d_x_fp16,
+            d2h_buf,
+            scratch,
+            shared_out_opt,
+            routed_up_prefix,
+            shared_gate_prefix,
+            shared_up_prefix,
+            shared_down_prefix,
+            experts_prefix,
+            m,
+            hidden,
+            max_ex,
+            limit,
+            need_host_x,
+            use_pcie_fp16,
+            prev_pure_cpu_us,
+            t_flush0,
+            t_rsync0,
+            t_after_rsync,
+            profile,
+        )?;
+        Ok(Some(res))
     }
 }

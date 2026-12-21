@@ -15,12 +15,6 @@ pub(crate) struct PinFast {
 }
 
 pub(crate) struct BgPinState {
-    #[allow(dead_code)]
-    base: usize,
-    #[allow(dead_code)]
-    pinned_end: Arc<std::sync::atomic::AtomicUsize>,
-    #[allow(dead_code)]
-    chunk_len: Arc<Vec<std::sync::atomic::AtomicUsize>>,
     stop: Arc<std::sync::atomic::AtomicBool>,
     registered_chunks: Arc<Mutex<Vec<usize>>>,
     handle: Option<std::thread::JoinHandle<()>>,
@@ -41,6 +35,8 @@ impl Drop for BgPinState {
 
 impl CudaBackend {
     pub(crate) fn retire_pin_fast(&self) {
+        self.host_locked
+            .store(false, std::sync::atomic::Ordering::Release);
         let old = self
             .pin_fast
             .swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
@@ -81,7 +77,6 @@ impl CudaBackend {
         *guard = None;
         let base = ptr as usize;
         let n_chunks = len.div_ceil(host_cache::PIN_CHUNK);
-        let pinned_end = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let chunk_len: Arc<Vec<std::sync::atomic::AtomicUsize>> = Arc::new(
             (0..n_chunks)
                 .map(|_| std::sync::atomic::AtomicUsize::new(0))
@@ -89,7 +84,6 @@ impl CudaBackend {
         );
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let registered_chunks = Arc::new(Mutex::new(Vec::<usize>::new()));
-        let pe_bg = Arc::clone(&pinned_end);
         let cl_bg = Arc::clone(&chunk_len);
         let stop_bg = Arc::clone(&stop);
         let chunks_bg = Arc::clone(&registered_chunks);
@@ -97,7 +91,7 @@ impl CudaBackend {
         let raw_pf = Box::into_raw(Box::new(PinFast {
             base,
             len,
-            chunk_len: Arc::clone(&chunk_len),
+            chunk_len,
         }));
         self.pin_fast
             .store(raw_pf, std::sync::atomic::Ordering::Release);
@@ -127,14 +121,10 @@ impl CudaBackend {
                     }
                     off += max_sz;
                     ci += 1;
-                    pe_bg.store(off, std::sync::atomic::Ordering::Release);
                 }
             })
             .ok();
         *guard = Some(BgPinState {
-            base,
-            pinned_end,
-            chunk_len,
             stop,
             registered_chunks,
             handle,
@@ -143,7 +133,7 @@ impl CudaBackend {
     }
 
     /// Synchronously page-lock populated prefixes of `[ptr .. ptr + len)` in 256 MiB
-    /// chunks across up to 8 worker threads so host experts DMA directly (`is_host == 2`)
+    /// chunks across up to 16 worker threads so host experts DMA directly (`is_host == 2`)
     /// from both GPUs before serving begins without faulting untouched alignment gaps.
     /// Stops early if `MemAvailable` drops below `16 GiB` (zero-swap safety fuse).
     pub fn register_host_memory_sync(
@@ -167,19 +157,22 @@ impl CudaBackend {
         );
         let registered_chunks = Arc::new(Mutex::new(Vec::<usize>::with_capacity(n_chunks)));
         let dev = self.options.device;
-        let nthr = 8usize.min(n_chunks);
+        let nthr = 16usize.min(n_chunks);
         let first_err: Mutex<Option<i32>> = Mutex::new(None);
+        let all_full = std::sync::atomic::AtomicBool::new(chunk_used.is_none());
         std::thread::scope(|s| {
             for t in 0..nthr {
                 let clen = Arc::clone(&chunk_len);
                 let rc_list = Arc::clone(&registered_chunks);
                 let err_ref = &first_err;
+                let all_full_ref = &all_full;
                 s.spawn(move || {
                     let _ = unsafe { ffi::lk_cuda_set_device(dev) };
                     let mut done_by_thr = 0usize;
                     for ci in (t..n_chunks).step_by(nthr) {
                         if (done_by_thr & 3) == 0 && host_cache::mem_available_bytes() < (16 << 30)
                         {
+                            all_full_ref.store(false, std::sync::atomic::Ordering::Release);
                             return;
                         }
                         let off = ci * host_cache::PIN_CHUNK;
@@ -198,6 +191,7 @@ impl CudaBackend {
                             clen[ci].store(sz, std::sync::atomic::Ordering::Release);
                             done_by_thr += 1;
                         } else {
+                            all_full_ref.store(false, std::sync::atomic::Ordering::Release);
                             let mut g = err_ref.lock().expect("pin err");
                             if g.is_none() {
                                 *g = Some(code);
@@ -208,20 +202,16 @@ impl CudaBackend {
                 });
             }
         });
-        let pinned_end = Arc::new(std::sync::atomic::AtomicUsize::new(len));
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let err_code = first_err.into_inner().expect("pin err");
         let raw_pf = Box::into_raw(Box::new(PinFast {
             base,
             len,
-            chunk_len: Arc::clone(&chunk_len),
+            chunk_len,
         }));
         self.pin_fast
             .store(raw_pf, std::sync::atomic::Ordering::Release);
         *guard = Some(BgPinState {
-            base,
-            pinned_end,
-            chunk_len,
             stop,
             registered_chunks,
             handle: None,
@@ -230,6 +220,10 @@ impl CudaBackend {
             return Err(EngineError::Backend(format!(
                 "register_host_memory_sync: lk_cuda_host_register failed with code {code}"
             )));
+        }
+        if all_full.load(std::sync::atomic::Ordering::Acquire) {
+            self.host_locked
+                .store(true, std::sync::atomic::Ordering::Release);
         }
         Ok(())
     }
@@ -270,6 +264,8 @@ impl CudaBackend {
     }
 
     pub(crate) fn teardown_bg_pin(&self) {
+        self.host_locked
+            .store(false, std::sync::atomic::Ordering::Release);
         let cur_pf = self
             .pin_fast
             .swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);

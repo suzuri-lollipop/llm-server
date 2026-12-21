@@ -16,7 +16,9 @@ pub(crate) enum KvStorage {
     F16,
     /// Grouped-64 symmetric INT8 MLA rows: `[kv_lora i8 | (kv_lora/64) f32 | rope f16]`.
     MlaInt8 { kv_lora: usize, rope: usize },
-    /// Native FP8 E4M3 MLA rows: `[kv_lora e4m3 | rope f16]` (640 B for 512+64).
+    /// Block-128 power-of-two scaled FP8 E4M3 MLA rows:
+    /// `[kv_lora e4m3 | (kv_lora/128) f32 scales | rope f16]` (656 B for 512+64),
+    /// or unscaled `[kv_lora e4m3 | rope f16]` when `kv_lora` is not a multiple of 128.
     MlaFp8 { kv_lora: usize, rope: usize },
     /// Grouped-64 symmetric INT8 standard K/V rows: `[row_len i8 | (row_len/64) f32]`, 16B aligned.
     StdInt8,
@@ -34,7 +36,14 @@ impl KvStorage {
             KvStorage::F32 => row_len * 4,
             KvStorage::F16 => row_len * 2,
             KvStorage::MlaInt8 { kv_lora, rope } => kv_lora + (kv_lora / 64) * 4 + rope * 2,
-            KvStorage::MlaFp8 { kv_lora, rope } => kv_lora + rope * 2,
+            KvStorage::MlaFp8 { kv_lora, rope } => {
+                let n_groups = if kv_lora.is_multiple_of(128) {
+                    kv_lora / 128
+                } else {
+                    0
+                };
+                kv_lora + n_groups * 4 + rope * 2
+            }
             KvStorage::StdInt8 => (row_len + (row_len / 64) * 2).div_ceil(16) * 16,
             KvStorage::StdFp8 => row_len.div_ceil(16) * 16,
             KvStorage::Dsv41Mxfp8 => ((row_len / 32) * 33).div_ceil(16) * 16,

@@ -134,9 +134,21 @@ const PLE_MAX_SPAN_PAGES: usize = 9;
 fn ple_io_pool() -> &'static rayon::ThreadPool {
     static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
+        let hk_cpus = crate::cpu_pool::reserved_housekeeping_cpus();
+        let n_threads = if hk_cpus.is_empty() {
+            4
+        } else {
+            hk_cpus.len().clamp(2, 4)
+        };
+        let hk_arc = Arc::new(hk_cpus);
         rayon::ThreadPoolBuilder::new()
-            .num_threads(16)
+            .num_threads(n_threads)
             .thread_name(|i| format!("lk-ple-io-{i}"))
+            .start_handler(move |i| {
+                if !hk_arc.is_empty() {
+                    crate::cpu_pool::pin_current_thread_to_cpu(hk_arc[i % hk_arc.len()]);
+                }
+            })
             .build()
             .expect("build lk-ple-io thread pool")
     })
@@ -357,7 +369,8 @@ pub(crate) fn gather_raw_rows_direct_or_slice(
             }
         }
         let mut fetched = vec![0u8; n_uniq * row_bytes];
-        let exec_span = |sp: &PleSpan, out_chunk: &mut [u8]| {
+        let mut fetched_ok = vec![false; n_uniq];
+        let exec_span = |sp: &PleSpan, out_chunk: &mut [u8], ok_chunk: &mut [bool]| {
             if sp.n_pages > 0 {
                 if let Some(odf) = odirect.as_deref() {
                     let read_off = sp.page_start * PLE_PAGE as u64;
@@ -392,6 +405,7 @@ pub(crate) fn gather_raw_rows_direct_or_slice(
                         true
                     });
                     if ok {
+                        ok_chunk.fill(true);
                         return;
                     }
                 }
@@ -400,36 +414,46 @@ pub(crate) fn gather_raw_rows_direct_or_slice(
                 let id = unique_ids[ui];
                 let off = base_off_val.saturating_add(id as u64 * row_bytes as u64);
                 let row_buf = &mut out_chunk[local_i * row_bytes..(local_i + 1) * row_bytes];
-                if file.read_exact_at(row_buf, off).is_err() {
+                if file.read_exact_at(row_buf, off).is_ok() {
+                    ok_chunk[local_i] = true;
+                } else {
                     let start = id as usize * row_bytes;
                     if start + row_bytes <= data.len() {
                         row_buf.copy_from_slice(&data[start..start + row_bytes]);
+                        ok_chunk[local_i] = true;
                     }
                 }
             }
         };
-        let mut span_jobs: Vec<(&PleSpan, &mut [u8])> = Vec::with_capacity(spans.len());
+        let mut span_jobs: Vec<(&PleSpan, &mut [u8], &mut [bool])> =
+            Vec::with_capacity(spans.len());
         let mut rem = &mut fetched[..];
+        let mut rem_ok = &mut fetched_ok[..];
         for sp in &spans {
-            let bytes = (sp.ui_end - sp.ui_start) * row_bytes;
+            let n_sp = sp.ui_end - sp.ui_start;
+            let bytes = n_sp * row_bytes;
             let (head, tail) = rem.split_at_mut(bytes);
-            span_jobs.push((sp, head));
+            let (ok_head, ok_tail) = rem_ok.split_at_mut(n_sp);
+            span_jobs.push((sp, head, ok_head));
             rem = tail;
+            rem_ok = ok_tail;
         }
         if span_jobs.len() == 1 {
-            let (sp, chunk) = span_jobs.into_iter().next().unwrap();
-            exec_span(sp, chunk);
+            let (sp, chunk, ok_chunk) = span_jobs.into_iter().next().unwrap();
+            exec_span(sp, chunk, ok_chunk);
         } else {
             ple_io_pool().install(|| {
                 span_jobs
                     .into_par_iter()
-                    .for_each(|(sp, chunk)| exec_span(sp, chunk));
+                    .for_each(|(sp, chunk, ok_chunk)| exec_span(sp, chunk, ok_chunk));
             });
         }
         for (ui, &id) in unique_ids.iter().enumerate() {
             let row_buf = &fetched[ui * row_bytes..(ui + 1) * row_bytes];
-            if let Some(c) = cache {
-                c.insert(base_off_val, row_bytes, id, row_buf);
+            if fetched_ok[ui] {
+                if let Some(c) = cache {
+                    c.insert(base_off_val, row_bytes, id, row_buf);
+                }
             }
             let (rs, re) = run_ranges[ui];
             for &(_, dst_i) in &misses[rs..re] {
@@ -439,27 +463,50 @@ pub(crate) fn gather_raw_rows_direct_or_slice(
         return;
     }
     let _ = direct;
-    use rayon::prelude::*;
-    if ids.len() >= 256 {
-        const CHUNK_ROWS: usize = 64;
-        dst.par_chunks_mut(CHUNK_ROWS * row_bytes)
-            .enumerate()
-            .for_each(|(ci, out_chunk)| {
-                let base = ci * CHUNK_ROWS;
-                let cnt = out_chunk.len() / row_bytes;
-                for j in 0..cnt {
-                    let start = ids[base + j] as usize * row_bytes;
-                    out_chunk[j * row_bytes..(j + 1) * row_bytes]
-                        .copy_from_slice(&data[start..start + row_bytes]);
+    let copy_slice_prefetched = |ids_sub: &[u32], out_sub: &mut [u8]| {
+        let n = ids_sub.len();
+        for i in 0..n {
+            #[cfg(target_arch = "x86_64")]
+            if i + 8 < n {
+                let pf_off = ids_sub[i + 8] as usize * row_bytes;
+                if pf_off < data.len() {
+                    unsafe {
+                        std::arch::x86_64::_mm_prefetch(
+                            data.as_ptr().add(pf_off) as *const i8,
+                            std::arch::x86_64::_MM_HINT_T0,
+                        );
+                        if row_bytes > 64 && pf_off + 64 < data.len() {
+                            std::arch::x86_64::_mm_prefetch(
+                                data.as_ptr().add(pf_off + 64) as *const i8,
+                                std::arch::x86_64::_MM_HINT_T0,
+                            );
+                        }
+                    }
                 }
-            });
-    } else {
-        for (i, &id) in ids.iter().enumerate() {
-            let start = id as usize * row_bytes;
-            dst[i * row_bytes..(i + 1) * row_bytes]
+            }
+            let start = ids_sub[i] as usize * row_bytes;
+            out_sub[i * row_bytes..(i + 1) * row_bytes]
                 .copy_from_slice(&data[start..start + row_bytes]);
         }
+    };
+    #[cfg(unix)]
+    if ids.len() >= 2048 {
+        use rayon::prelude::*;
+        // Run large mmap gathers on the housekeeping `ple_io_pool` instead of the
+        // global Rayon pool so NumaExpertPool spin workers are never preempted.
+        const CHUNK_ROWS: usize = 256;
+        ple_io_pool().install(|| {
+            dst.par_chunks_mut(CHUNK_ROWS * row_bytes)
+                .enumerate()
+                .for_each(|(ci, out_chunk)| {
+                    let base = ci * CHUNK_ROWS;
+                    let cnt = out_chunk.len() / row_bytes;
+                    copy_slice_prefetched(&ids[base..base + cnt], out_chunk);
+                });
+        });
+        return;
     }
+    copy_slice_prefetched(ids, dst);
 }
 
 pub(crate) fn dequant_e4m3_to_device(
@@ -493,23 +540,15 @@ pub(crate) fn upload_e4m3_slice_and_dequant(raw: &[u8]) -> Result<DeviceBuffer> 
     dequant_e4m3_to_device(&d_raw, total_bytes)
 }
 
-pub(crate) fn upload_packed_rows_and_dequant(
+pub(crate) fn dequant_packed_rows_on_device(
     dtype: QuantType,
+    d_raw: &DeviceBuffer,
     n_rows: usize,
     cols: usize,
-    row_bytes: usize,
-    raw: &[u8],
+    total_bytes: usize,
 ) -> Result<DeviceBuffer> {
-    let total_bytes = n_rows * row_bytes;
-    let d_raw = if total_bytes <= UPLOAD_ASYNC_DIRECT_MAX {
-        upload_async_with(total_bytes, total_bytes.div_ceil(4) + 2, |dst| {
-            dst.copy_from_slice(raw);
-        })?
-    } else {
-        DeviceBuffer::from_bytes(raw)?
-    };
     match dtype {
-        QuantType::E4M3 => dequant_e4m3_to_device(&d_raw, total_bytes),
+        QuantType::E4M3 => dequant_e4m3_to_device(d_raw, total_bytes),
         QuantType::Mxfp8 => {
             let out = DeviceBuffer::alloc(n_rows * cols)?;
             check(
@@ -567,9 +606,27 @@ pub(crate) fn upload_packed_rows_and_dequant(
             Ok(out)
         }
         other => Err(engine_core::EngineError::Backend(format!(
-            "upload_packed_rows_and_dequant: unsupported dtype {other}"
+            "dequant_packed_rows_on_device: unsupported dtype {other}"
         ))),
     }
+}
+
+pub(crate) fn upload_packed_rows_and_dequant(
+    dtype: QuantType,
+    n_rows: usize,
+    cols: usize,
+    row_bytes: usize,
+    raw: &[u8],
+) -> Result<DeviceBuffer> {
+    let total_bytes = n_rows * row_bytes;
+    let d_raw = if total_bytes <= UPLOAD_ASYNC_DIRECT_MAX {
+        upload_async_with(total_bytes, total_bytes.div_ceil(4) + 2, |dst| {
+            dst.copy_from_slice(raw);
+        })?
+    } else {
+        DeviceBuffer::from_bytes(raw)?
+    };
+    dequant_packed_rows_on_device(dtype, &d_raw, n_rows, cols, total_bytes)
 }
 
 pub(crate) struct EngramPrefetchJob {
@@ -632,15 +689,22 @@ impl EngramPrefetcher {
             workers_done: std::sync::atomic::AtomicUsize::new(0),
             n_lanes: std::sync::atomic::AtomicUsize::new(0),
         });
+        let hk_cpus = crate::cpu_pool::reserved_housekeeping_cpus();
         let mut workers = Vec::with_capacity(2);
         for (i, name) in ["engram-prefetch-0", "engram-prefetch-1"]
             .into_iter()
             .enumerate()
         {
             let worker_inner = Arc::clone(&inner);
+            let pin_cpu = (!hk_cpus.is_empty()).then(|| hk_cpus[i % hk_cpus.len()]);
             if let Ok(h) = std::thread::Builder::new()
                 .name(name.into())
-                .spawn(move || Self::run(worker_inner, i))
+                .spawn(move || {
+                    if let Some(cpu) = pin_cpu {
+                        crate::cpu_pool::pin_current_thread_to_cpu(cpu);
+                    }
+                    Self::run(worker_inner, i);
+                })
             {
                 workers.push(h);
             }

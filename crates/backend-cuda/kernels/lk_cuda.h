@@ -75,6 +75,11 @@ int lk_cuda_d2h_async(void * dst_pinned, const void * src_dev, size_t bytes);
 int lk_cuda_h2d_async(void * dst_dev, const void * src_pinned, size_t bytes);
 int lk_cuda_route_event_record(void);
 int lk_cuda_route_event_sync(void);
+int lk_cuda_event_create_notiming(void ** out_ev);
+void lk_cuda_event_destroy(void * ev);
+int lk_cuda_event_record_main(void * ev);
+int lk_cuda_event_query(void * ev);
+int lk_cuda_event_sync(void * ev);
 int lk_local_moe_nvfp4(const float * d_x, float * d_out, int m, int hidden, int ffn, float limit,
                        const void * const * host_blob_ptrs, const float * host_scales,
                        const int * host_exp_first, const int * host_exp_len, int n_experts,

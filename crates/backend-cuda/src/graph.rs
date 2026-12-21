@@ -108,26 +108,55 @@ struct Site {
     device: std::sync::Arc<DeviceBuffer>,
 }
 
-/// Idle-mode staging: one pinned arena shared by every small upload, copied
-/// asynchronously on the work stream. A synchronous pageable `cudaMemcpy`
-/// would drain the whole pipeline on every call (the work stream is blocking
-/// w.r.t. the legacy stream), which serialized decode into ~200 stalls per
-/// token. The arena is recycled only after a stream sync, so a staged slice
-/// stays valid until its copy ran. Identical bytes (the attention metadata is
-/// the same for every layer of a step) upload once and are served from a
-/// verified content cache.
-const ARENA_BYTES: usize = 16 << 20;
-const CACHE_ENTRY_MAX_BYTES: usize = 4 << 10;
-const CACHE_MAX_BYTES: usize = 256 << 10;
+/// Idle-mode staging: a 4-segment event-fenced pinned ring (`4 x 4 MiB = 16 MiB`)
+/// shared by every small upload and copied asynchronously on the work stream.
+/// Retiring segments record a non-timing CUDA event on `g_stream`; wrapping only
+/// waits on the single target segment's event if still in-flight (zero full-stream
+/// drains in steady state!). Identical bytes (attention metadata, including 262K
+/// `block_tables` up to 64 KiB) upload once and are served from a verified content cache.
+const ARENA_NUM_SEGS: usize = 4;
+const ARENA_SEG_BYTES: usize = 4 << 20;
+const ARENA_BYTES: usize = ARENA_NUM_SEGS * ARENA_SEG_BYTES;
+const CACHE_ENTRY_MAX_BYTES: usize = 128 << 10;
+const CACHE_MAX_BYTES: usize = 2 << 20;
 const CACHE_MAX_ENTRIES: usize = 512;
 
-#[derive(Default)]
 struct Arena {
     pinned: Option<PinnedBuffer>,
-    used: usize,
+    seg: usize,
+    seg_used: usize,
+    seg_events: [*mut c_void; ARENA_NUM_SEGS],
+    seg_pending: [bool; ARENA_NUM_SEGS],
     /// Verified content cache: hash -> (bytes, device buffer).
     cache: HashMap<u64, (Vec<u8>, std::sync::Arc<DeviceBuffer>)>,
     cache_bytes: usize,
+}
+
+unsafe impl Send for Arena {}
+
+impl Default for Arena {
+    fn default() -> Self {
+        Self {
+            pinned: None,
+            seg: 0,
+            seg_used: 0,
+            seg_events: [std::ptr::null_mut(); ARENA_NUM_SEGS],
+            seg_pending: [false; ARENA_NUM_SEGS],
+            cache: HashMap::new(),
+            cache_bytes: 0,
+        }
+    }
+}
+
+impl Drop for Arena {
+    fn drop(&mut self) {
+        for ev in &mut self.seg_events {
+            if !ev.is_null() {
+                unsafe { ffi::lk_cuda_event_destroy(*ev) };
+                *ev = std::ptr::null_mut();
+            }
+        }
+    }
 }
 
 fn hash_bytes(src: &[u8]) -> u64 {
@@ -523,9 +552,9 @@ impl GraphState {
         }
     }
 
-    /// Idle-mode upload through the pinned arena (asynchronous, stream-ordered).
+    /// Idle-mode upload through the 4-segment event-fenced pinned ring.
     fn arena_input(&self, src: &[u8], len: usize) -> Result<DeviceBuffer> {
-        if src.len() > ARENA_BYTES {
+        if src.len() > ARENA_SEG_BYTES {
             let device = DeviceBuffer::alloc(len)?;
             check(
                 unsafe {
@@ -555,15 +584,40 @@ impl GraphState {
         if arena.pinned.is_none() {
             arena.pinned = Some(PinnedBuffer::alloc(ARENA_BYTES)?);
         }
-        let cap = arena.pinned.as_ref().unwrap().bytes;
-        if arena.used + src.len() > cap {
-            // Every queued copy ran before the staging memory is recycled.
-            crate::flush_pending_cpu_moe();
-            check(unsafe { ffi::lk_cuda_stream_synchronize() }, "arena sync")?;
-            arena.used = 0;
-            arena.cache.clear();
-            arena.cache_bytes = 0;
-        } else if cacheable
+        if arena.seg_used + src.len() > ARENA_SEG_BYTES {
+            let cur = arena.seg;
+            if arena.seg_events[cur].is_null() {
+                let mut ev: *mut c_void = std::ptr::null_mut();
+                check(
+                    unsafe { ffi::lk_cuda_event_create_notiming(&mut ev) },
+                    "arena event create",
+                )?;
+                arena.seg_events[cur] = ev;
+            }
+            check(
+                unsafe { ffi::lk_cuda_event_record_main(arena.seg_events[cur]) },
+                "arena event record",
+            )?;
+            arena.seg_pending[cur] = true;
+
+            let next = (cur + 1) & (ARENA_NUM_SEGS - 1);
+            arena.seg = next;
+            arena.seg_used = 0;
+            if arena.seg_pending[next] {
+                let ev = arena.seg_events[next];
+                let q = unsafe { ffi::lk_cuda_event_query(ev) };
+                if q == 0 {
+                    // Only flush CPU MoE doorbell & wait when this oldest segment's
+                    // async H2D copies have not yet retired on `g_stream`.
+                    crate::flush_pending_cpu_moe();
+                    check(unsafe { ffi::lk_cuda_event_sync(ev) }, "arena seg sync")?;
+                } else if q < 0 {
+                    check(q, "arena seg query")?;
+                }
+                arena.seg_pending[next] = false;
+            }
+        }
+        if cacheable
             && (arena.cache.len() >= CACHE_MAX_ENTRIES
                 || arena.cache_bytes + src.len() > CACHE_MAX_BYTES)
         {
@@ -572,9 +626,9 @@ impl GraphState {
             arena.cache.clear();
             arena.cache_bytes = 0;
         }
-        let at = arena.used;
+        let at = arena.seg * ARENA_SEG_BYTES + arena.seg_used;
         arena.pinned.as_ref().unwrap().write_at(src, at);
-        arena.used = (at + src.len() + 15) & !15;
+        arena.seg_used = (arena.seg_used + src.len() + 15) & !15;
         if cacheable {
             let device = std::sync::Arc::new(DeviceBuffer::alloc(len)?);
             check(

@@ -32,6 +32,66 @@ fn env_bool(name: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+fn dfly_graph_env() -> bool {
+    static DFLY_GRAPH_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DFLY_GRAPH_ENV.get_or_init(|| env_bool("LK_DFLY_GRAPH", false))
+}
+
+fn dfly_head_steps_env() -> Option<usize> {
+    static DFLY_HEAD_STEPS_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *DFLY_HEAD_STEPS_ENV.get_or_init(|| {
+        std::env::var("LK_DFLY_HEAD_STEPS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.clamp(2, 5))
+    })
+}
+
+/// Filter GPU-chained draft step outputs `(probs_all, ids_all, optional dists_all)`
+/// using the per-step and cumulative confidence floors, updating `tokens`,
+/// `confidences`, `distributions`, `cum_prob`, and returning the surviving batch indices.
+#[allow(clippy::too_many_arguments)]
+fn filter_chained_head_steps(
+    bsz: usize,
+    n_chained: usize,
+    eff_conf_threshold: f32,
+    cum_floor: f32,
+    probs_all: &[Vec<f32>],
+    ids_all: &[Vec<u32>],
+    mut dists_all: Option<&mut [Vec<DraftSparseDist>]>,
+    cum_prob: &mut [f32],
+    tokens: &mut [Vec<u32>],
+    confidences: &mut [Vec<f32>],
+    distributions: &mut [Vec<DraftSparseDist>],
+) -> Vec<usize> {
+    let mut cur_active: Vec<usize> = (0..bsz).collect();
+    for s in 0..n_chained {
+        let mut next_active = Vec::with_capacity(cur_active.len());
+        let min_p = if s == 0 {
+            eff_conf_threshold * 0.5
+        } else {
+            eff_conf_threshold
+        };
+        for &b in &cur_active {
+            let prob = probs_all[s][b];
+            cum_prob[b] *= prob;
+            if !(eff_conf_threshold > 0.0 && (prob < min_p || (s > 0 && cum_prob[b] < cum_floor))) {
+                tokens[b].push(ids_all[s][b]);
+                confidences[b].push(prob);
+                if let Some(dists) = dists_all.as_deref_mut() {
+                    distributions[b].push(std::mem::take(&mut dists[s][b]));
+                }
+                next_active.push(b);
+            }
+        }
+        cur_active = next_active;
+        if cur_active.is_empty() {
+            break;
+        }
+    }
+    cur_active
+}
+
 static ALL_EXPERTS_GPU_RESIDENT_HINT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -328,8 +388,7 @@ pub fn propose_dfly2_stochastic_with_mask(
             }
         }
     }
-    static DFLY_GRAPH_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let dfly_graph_on = *DFLY_GRAPH_ENV.get_or_init(|| env_bool("LK_DFLY_GRAPH", false));
+    let dfly_graph_on = dfly_graph_env();
     let graph_ok = dfly_graph_on
         && !has_any_sparse_host
         && uniform_sparse_dev
@@ -512,77 +571,27 @@ pub fn propose_dfly2_stochastic_with_mask(
 
     // Fast batched 2-step GPU head (steps 0 and 1 back-to-back with device-side
     // Q8_0 embedding lookup from step-0 keys, 1 single stream sync total!).
-    // Both step 0 and step 1 GPU work is already paid by the time this returns, so
-    // only apply the confidence floor here and let post-draft `DraftPolicy::choose_k`
-    // decide the final verify length without double-counting draft cost.
+    // Chained GPU draft head (`dfly_head_n_steps[_sampled]`): chains `n_chained` steps
+    // in a single stream synchronization. Post-draft `DraftPolicy::choose_k` selects the
+    // final verify prefix length (so single-stream decode with `early_stop = Some(...)`
+    // still benefits from chaining `max_k.min(4)` in 1 sync instead of clamping to 2).
     if max_k >= 2 && has_conf {
+        let n_chained = dfly_head_steps_env()
+            .unwrap_or_else(|| {
+                if eff_conf_threshold <= 0.30 {
+                    max_k.min(4)
+                } else {
+                    2
+                }
+            })
+            .min(max_k)
+            .min(5);
         if is_stochastic {
             let sp = sampling.unwrap();
-            let s0: Vec<u64> = (0..bsz).map(|b| seed_for(b, 0)).collect();
-            let s1: Vec<u64> = (0..bsz).map(|b| seed_for(b, 1)).collect();
-            if let Some((probs0, ids0, mut dists0, probs1, ids1, mut dists1)) = be
-                .dfly_head_two_steps_sampled(
-                    &state,
-                    &prev_emb,
-                    bsz,
-                    width,
-                    eps,
-                    "token_embd",
-                    "output",
-                    sp,
-                    &s0,
-                    &s1,
-                    p,
-                )?
-            {
-                let mut next_active_0 = Vec::with_capacity(bsz);
-                for b in 0..bsz {
-                    let prob = probs0[b];
-                    cum_prob[b] *= prob;
-                    let min_p = eff_conf_threshold * 0.5;
-                    if !(eff_conf_threshold > 0.0 && prob < min_p) {
-                        tokens[b].push(ids0[b]);
-                        confidences[b].push(prob);
-                        distributions[b].push(std::mem::take(&mut dists0[b]));
-                        next_active_0.push(b);
-                    }
-                }
-                let mut next_active_1 = Vec::with_capacity(next_active_0.len());
-                let mut step1_ids = Vec::with_capacity(next_active_0.len());
-                for &b in &next_active_0 {
-                    let prob = probs1[b];
-                    cum_prob[b] *= prob;
-                    if !(eff_conf_threshold > 0.0
-                        && (prob < eff_conf_threshold || cum_prob[b] < cum_floor))
-                    {
-                        tokens[b].push(ids1[b]);
-                        confidences[b].push(prob);
-                        distributions[b].push(std::mem::take(&mut dists1[b]));
-                        next_active_1.push(b);
-                        step1_ids.push(ids1[b]);
-                    }
-                }
-                active_idx = next_active_1;
-                start_step = 2;
-                if start_step < max_k && !active_idx.is_empty() {
-                    prev_emb = be.embedding(&step1_ids, "token_embd")?;
-                }
-            }
-        } else {
-            let n_chained = std::env::var("LK_DFLY_HEAD_STEPS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .map(|n| n.clamp(2, 5))
-                .unwrap_or_else(|| {
-                    if early_stop.is_none() && eff_conf_threshold <= 0.30 {
-                        max_k.min(4)
-                    } else {
-                        2
-                    }
-                })
-                .min(max_k)
-                .min(5);
-            if let Some((probs_all, ids_all)) = be.dfly_head_n_steps(
+            let step_seeds: Vec<Vec<u64>> = (0..n_chained)
+                .map(|s| (0..bsz).map(|b| seed_for(b, s)).collect())
+                .collect();
+            if let Some((probs_all, ids_all, mut dists_all)) = be.dfly_head_n_steps_sampled(
                 &state,
                 &prev_emb,
                 bsz,
@@ -591,33 +600,23 @@ pub fn propose_dfly2_stochastic_with_mask(
                 eps,
                 "token_embd",
                 "output",
+                sp,
+                &step_seeds,
                 p,
             )? {
-                let mut cur_active: Vec<usize> = (0..bsz).collect();
-                for s in 0..n_chained {
-                    let mut next_active = Vec::with_capacity(cur_active.len());
-                    let min_p = if s == 0 {
-                        eff_conf_threshold * 0.5
-                    } else {
-                        eff_conf_threshold
-                    };
-                    for &b in &cur_active {
-                        let prob = probs_all[s][b];
-                        cum_prob[b] *= prob;
-                        if !(eff_conf_threshold > 0.0
-                            && (prob < min_p || (s > 0 && cum_prob[b] < cum_floor)))
-                        {
-                            tokens[b].push(ids_all[s][b]);
-                            confidences[b].push(prob);
-                            next_active.push(b);
-                        }
-                    }
-                    cur_active = next_active;
-                    if cur_active.is_empty() {
-                        break;
-                    }
-                }
-                active_idx = cur_active;
+                active_idx = filter_chained_head_steps(
+                    bsz,
+                    n_chained,
+                    eff_conf_threshold,
+                    cum_floor,
+                    &probs_all,
+                    &ids_all,
+                    Some(&mut dists_all),
+                    &mut cum_prob,
+                    &mut tokens,
+                    &mut confidences,
+                    &mut distributions,
+                );
                 start_step = n_chained;
                 if start_step < max_k && !active_idx.is_empty() {
                     let last_ids: Vec<u32> = active_idx
@@ -626,46 +625,38 @@ pub fn propose_dfly2_stochastic_with_mask(
                         .collect();
                     prev_emb = be.embedding(&last_ids, "token_embd")?;
                 }
-            } else if let Some((probs0, ids0, probs1, ids1)) = be.dfly_head_two_steps(
-                &state,
-                &prev_emb,
+            }
+        } else if let Some((probs_all, ids_all)) = be.dfly_head_n_steps(
+            &state,
+            &prev_emb,
+            bsz,
+            width,
+            n_chained,
+            eps,
+            "token_embd",
+            "output",
+            p,
+        )? {
+            active_idx = filter_chained_head_steps(
                 bsz,
-                width,
-                eps,
-                "token_embd",
-                "output",
-                p,
-            )? {
-                let mut next_active_0 = Vec::with_capacity(bsz);
-                for b in 0..bsz {
-                    let prob = probs0[b];
-                    cum_prob[b] *= prob;
-                    let min_p = eff_conf_threshold * 0.5;
-                    if !(eff_conf_threshold > 0.0 && prob < min_p) {
-                        tokens[b].push(ids0[b]);
-                        confidences[b].push(prob);
-                        next_active_0.push(b);
-                    }
-                }
-                let mut next_active_1 = Vec::with_capacity(next_active_0.len());
-                let mut step1_ids = Vec::with_capacity(next_active_0.len());
-                for &b in &next_active_0 {
-                    let prob = probs1[b];
-                    cum_prob[b] *= prob;
-                    if !(eff_conf_threshold > 0.0
-                        && (prob < eff_conf_threshold || cum_prob[b] < cum_floor))
-                    {
-                        tokens[b].push(ids1[b]);
-                        confidences[b].push(prob);
-                        next_active_1.push(b);
-                        step1_ids.push(ids1[b]);
-                    }
-                }
-                active_idx = next_active_1;
-                start_step = 2;
-                if start_step < max_k && !active_idx.is_empty() {
-                    prev_emb = be.embedding(&step1_ids, "token_embd")?;
-                }
+                n_chained,
+                eff_conf_threshold,
+                cum_floor,
+                &probs_all,
+                &ids_all,
+                None,
+                &mut cum_prob,
+                &mut tokens,
+                &mut confidences,
+                &mut distributions,
+            );
+            start_step = n_chained;
+            if start_step < max_k && !active_idx.is_empty() {
+                let last_ids: Vec<u32> = active_idx
+                    .iter()
+                    .map(|&b| ids_all[n_chained - 1][b])
+                    .collect();
+                prev_emb = be.embedding(&last_ids, "token_embd")?;
             }
         }
     }
@@ -696,7 +687,7 @@ pub fn propose_dfly2_stochastic_with_mask(
             let active_params: Vec<SamplingParams> =
                 active_idx.iter().map(|&b| sp[b].clone()).collect();
             let active_seeds: Vec<u64> = active_idx.iter().map(|&b| seed_for(b, step)).collect();
-            let fused_head = if has_conf && (step <= 1 || n_act >= 2) {
+            let fused_head = if has_conf {
                 be.dfly_conf_and_sample(
                     &corrected,
                     "dfly.conf.proj",
@@ -927,7 +918,7 @@ impl DraftPolicy {
     const BIN_CENTERS: [f64; 9] = [0.15, 0.40, 0.60, 0.75, 0.84, 0.91, 0.958, 0.984, 0.995];
     /// Calibrated prior round-cost multiplier shape for dual-GPU + NUMA-CPU Hy4-flash
     /// (includes DFly2 draft + target verify for window `w = 1..=8`).
-    const PRIOR_SHAPE: [f64; 9] = [1.0, 1.0, 1.14, 1.24, 1.36, 1.46, 1.56, 1.68, 1.80];
+    const PRIOR_SHAPE: [f64; 9] = [1.00, 1.00, 1.20, 1.36, 1.54, 1.74, 1.94, 2.14, 2.34];
     /// Calibrated prior round-cost multiplier shape when 100% of routed MoE experts
     /// reside in local/peer GPU VRAM (zero CPU MoE / PCIe expert misses).
     const PRIOR_SHAPE_GPU_RESIDENT: [f64; 9] = [1.0, 1.0, 1.04, 1.08, 1.12, 1.16, 1.20, 1.25, 1.30];
@@ -1119,13 +1110,14 @@ impl DraftPolicy {
     /// even under high-confidence acceptance.
     pub fn effective_max_k(&self, hard_cap: usize) -> usize {
         let cap = hard_cap.clamp(1, 7);
-        // Keep full width early on and periodically every 16 rounds to probe.
+        // Keep full width early on and periodically every 16 rounds to probe
+        // (skip periodic probe when `LK_DFLY_GRAPH=1` to avoid cold graph recaptures).
         let warmup_rounds = if self.block_drafter && !self.is_gpu_resident() {
             3
         } else {
             12
         };
-        if self.rounds < warmup_rounds || self.rounds.is_multiple_of(16) {
+        if self.rounds < warmup_rounds || (!dfly_graph_env() && self.rounds.is_multiple_of(16)) {
             return cap;
         }
         // Use high-but-realistic confidence (0.95) rather than 0.999 so stochastic
@@ -1193,27 +1185,7 @@ impl DraftPolicy {
     /// Choose the prefix length `k in 0..=confs.len()` maximizing
     /// `E[committed tokens(1 + k)] / cost_ms[1 + k]`.
     pub fn choose_k(&self, confs: &[f32]) -> usize {
-        let max_k = confs.len().min(7);
-        let mut best_k = 0usize;
-        let k0_cost = if self.block_drafter {
-            (self.effective_cost_ms(2) * 0.92).max(self.effective_cost_ms(1))
-        } else {
-            self.effective_cost_ms(1)
-        };
-        let mut best_tps = 1.0 / k0_cost.max(1.0);
-        let mut exp_tok = 1.0;
-        let mut prod = 1.0;
-        for (i, &c) in confs.iter().enumerate().take(max_k) {
-            prod *= self.empirical_rate(c);
-            exp_tok += prod;
-            let w = i + 2; // window = 1 + (i + 1)
-            let tps = exp_tok / self.effective_cost_ms(w).max(1.0);
-            if tps > best_tps {
-                best_tps = tps;
-                best_k = i + 1;
-            }
-        }
-        best_k
+        self.choose_k_with_lookup(confs, 0, 0)
     }
 
     /// Estimate the baseline `T=1` cost anchored to our most recently observed windows.
@@ -1254,6 +1226,20 @@ impl DraftPolicy {
 
     /// Update empirical acceptance rates and round cost EMA after verification.
     pub fn observe(&mut self, confs: &[f32], accepted: usize, round_ms: f64) {
+        self.observe_with_window(confs, accepted, 1 + confs.len(), round_ms);
+    }
+
+    /// Update empirical acceptance rates (for `confs`) and round cost EMA against
+    /// the actual verified window `total_verify_window` (e.g., `1 + n_dfly + lookup_count`
+    /// on hybrid DFly2 + SuffixDrafter rounds so larger hybrid verify costs never
+    /// misattribute latency to smaller DFly2-only windows).
+    pub fn observe_with_window(
+        &mut self,
+        confs: &[f32],
+        accepted: usize,
+        total_verify_window: usize,
+        round_ms: f64,
+    ) {
         self.rounds = self.rounds.saturating_add(1);
         let tested = (accepted + 1).min(confs.len());
         for (i, &c) in confs.iter().enumerate().take(tested) {
@@ -1261,7 +1247,7 @@ impl DraftPolicy {
             self.bin_ok[b] = self.bin_ok[b] * 0.985 + if i < accepted { 1.0 } else { 0.0 };
             self.bin_n[b] = self.bin_n[b] * 0.985 + 1.0;
         }
-        let w = (1 + confs.len()).min(8);
+        let w = total_verify_window.clamp(1, 8);
         if round_ms > 0.5 && round_ms < 5000.0 {
             let shape = *self.prior_shape();
             let any_seen = self.cost_seen.iter().any(|&c| c > 0);
@@ -1368,7 +1354,7 @@ impl DraftPolicy {
             } else {
                 1.16
             };
-            let live_slack = if self.is_gpu_resident() { 1.22 } else { 1.28 };
+            let live_slack = if self.is_gpu_resident() { 1.22 } else { 1.45 };
             let cur_norm = self.cost_ms[w] / shape[w];
             for j in 2..=8 {
                 if j > w && self.last_seen_round[j] < self.last_seen_round[w] {

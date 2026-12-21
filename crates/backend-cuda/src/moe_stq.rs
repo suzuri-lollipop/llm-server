@@ -2025,24 +2025,16 @@ impl CudaBackend {
                 best_deferred_fills.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
                 for (cl, e, perm_ptr, perm_len) in best_deferred_fills.into_iter().take(2) {
                     let pinned = self.is_host_range_pinned(perm_ptr as usize, perm_len);
-                    if tier
-                        .try_async_promote_with_looks(layer, e, perm_ptr, perm_len, pinned, cl)?
-                        .is_some()
-                    {
-                        tier.record_step_fill();
-                    }
+                    let _ = tier
+                        .try_async_promote_with_looks(layer, e, perm_ptr, perm_len, pinned, cl)?;
                 }
             } else if !used_decode_pcie && tier.fill_worker.is_idle() {
                 // Warm untouched `vo_looks == 0` slots on idle PCIe during cold starts;
                 // `tier.rs` strictly prevents `cl == 1` from evicting any `vo_looks >= 1` slot.
                 if let Some((_, e, perm_ptr, perm_len)) = best_first_touch {
                     let pinned = self.is_host_range_pinned(perm_ptr as usize, perm_len);
-                    if tier
-                        .try_async_promote_with_looks(layer, e, perm_ptr, perm_len, pinned, 1)?
-                        .is_some()
-                    {
-                        tier.record_step_fill();
-                    }
+                    let _ =
+                        tier.try_async_promote_with_looks(layer, e, perm_ptr, perm_len, pinned, 1)?;
                 }
             }
         }

@@ -1288,6 +1288,11 @@ mod inner {
         ) -> i32;
         pub fn lk_cuda_route_event_record() -> i32;
         pub fn lk_cuda_route_event_sync() -> i32;
+        pub fn lk_cuda_event_create_notiming(out_ev: *mut *mut c_void) -> i32;
+        pub fn lk_cuda_event_destroy(ev: *mut c_void);
+        pub fn lk_cuda_event_record_main(ev: *mut c_void) -> i32;
+        pub fn lk_cuda_event_query(ev: *mut c_void) -> i32;
+        pub fn lk_cuda_event_sync(ev: *mut c_void) -> i32;
         pub fn lk_cpu_moe_ring_acquire(
             n_floats: i32,
             out_slot: *mut i32,
@@ -4090,6 +4095,19 @@ mod inner {
         -1
     }
     pub unsafe fn lk_cuda_route_event_sync() -> i32 {
+        -1
+    }
+    pub unsafe fn lk_cuda_event_create_notiming(_: *mut *mut c_void) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_cuda_event_destroy(_: *mut c_void) {}
+    pub unsafe fn lk_cuda_event_record_main(_: *mut c_void) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_cuda_event_query(_: *mut c_void) -> i32 {
+        -1
+    }
+    pub unsafe fn lk_cuda_event_sync(_: *mut c_void) -> i32 {
         -1
     }
     pub unsafe fn lk_cpu_moe_ring_acquire(

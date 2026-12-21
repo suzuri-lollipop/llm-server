@@ -459,6 +459,34 @@ pub trait ComputeBackend: Send + Sync {
         self.gather_rows(input, &rows)
     }
 
+    /// Allocate a 2-D `[rows, cols]` destination buffer to be filled via [`Self::copy_rows_into`].
+    /// Contents are unspecified until overwritten.
+    fn alloc_uninit_matrix(&self, rows: usize, cols: usize) -> Result<TensorHandle> {
+        self.host_tensor(rows, cols, vec![0.0; rows * cols])
+    }
+
+    /// Copy `src` (`[src_rows, cols]`) into `dst` (`[dst_rows, cols]`) starting at
+    /// `dst_row_offset`, mutating `dst` in-place when uniquely owned and outside graph capture.
+    fn copy_rows_into(
+        &self,
+        dst: TensorHandle,
+        dst_row_offset: usize,
+        src: &TensorHandle,
+    ) -> Result<TensorHandle> {
+        let (dst_rows, dst_cols) = dst.try_dims2("copy_rows_into dst")?;
+        let (src_rows, src_cols) = src.try_dims2("copy_rows_into src")?;
+        if dst_cols != src_cols || dst_row_offset + src_rows > dst_rows {
+            return Err(crate::EngineError::TensorShape(format!(
+                "copy_rows_into: dst=[{dst_rows}, {dst_cols}] offset={dst_row_offset} src=[{src_rows}, {src_cols}]"
+            )));
+        }
+        let mut out = self.get_floats(&dst)?;
+        let s = self.get_floats(src)?;
+        let start = dst_row_offset * dst_cols;
+        out[start..start + src_rows * dst_cols].copy_from_slice(&s);
+        self.host_tensor(dst_rows, dst_cols, out)
+    }
+
     /// Concatenate 2-D tensors along the row axis -> `[sum(rows), cols]`.
     fn concat_rows(&self, parts: &[&TensorHandle]) -> Result<TensorHandle> {
         if parts.is_empty() {
@@ -1776,6 +1804,27 @@ pub trait ComputeBackend: Send + Sync {
         Ok(None)
     }
 
+    /// Owned-value slice in-place counterpart of [`Self::hy4_engram_kv_apply`]:
+    /// updates rows `row_offset..row_offset + kv.shape()[0]` of `x` in-place when
+    /// uniquely owned and outside graph capture. Returns `(x_out, true)` if applied
+    /// or `(x, false)` when unsupported (preserving ownership for unfused fallback).
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_engram_kv_apply_slice_inplace(
+        &self,
+        x: TensorHandle,
+        _row_offset: usize,
+        _kv: &TensorHandle,
+        _kv_b_prefix: &str,
+        _engram_gate_prefix: &str,
+        _pre_gamma_prefix: &str,
+        _hc_scale_prefix: &str,
+        _valid: Option<&TensorHandle>,
+        _hc: usize,
+        _eps: f32,
+    ) -> Result<(TensorHandle, bool)> {
+        Ok((x, false))
+    }
+
     /// Fused Hy4-flash post-block op:
     /// `out[t, g, :] = x[t, g, :] + rmsnorm(a + b_opt, norm_weight, eps) * post[t, g]`.
     #[allow(clippy::too_many_arguments)]
@@ -1795,6 +1844,22 @@ pub trait ComputeBackend: Send + Sync {
         };
         let normed = self.rmsnorm(&sum, norm_weight, eps)?;
         self.add_grouped_scale(x, &normed, post, hc)
+    }
+
+    /// Owned-value counterpart of [`Self::hy4_add_rmsnorm_hc_post`]: consumes `x`
+    /// and may update it in-place when uniquely owned and outside graph capture.
+    #[allow(clippy::too_many_arguments)]
+    fn hy4_add_rmsnorm_hc_post_inplace(
+        &self,
+        a: &TensorHandle,
+        b: Option<&TensorHandle>,
+        norm_weight: &str,
+        eps: f32,
+        x: TensorHandle,
+        post: &TensorHandle,
+        hc: usize,
+    ) -> Result<TensorHandle> {
+        self.hy4_add_rmsnorm_hc_post(a, b, norm_weight, eps, &x, post, hc)
     }
 
     /// Hy4-flash router top-k on the device: sigmoid/softmax probabilities,
@@ -2363,16 +2428,34 @@ pub trait ComputeBackend: Send + Sync {
     #[allow(clippy::type_complexity)]
     fn dfly_head_two_steps(
         &self,
-        _state: &TensorHandle,
-        _seed_emb: &TensorHandle,
-        _bsz: usize,
-        _width: usize,
-        _eps: f32,
-        _embd_prefix: &str,
-        _head_prefix: &str,
-        _profile: KernelDispatchProfile,
+        state: &TensorHandle,
+        seed_emb: &TensorHandle,
+        bsz: usize,
+        width: usize,
+        eps: f32,
+        embd_prefix: &str,
+        head_prefix: &str,
+        profile: KernelDispatchProfile,
     ) -> Result<Option<(Vec<f32>, Vec<u32>, Vec<f32>, Vec<u32>)>> {
-        Ok(None)
+        let Some((mut probs, mut ids)) = self.dfly_head_n_steps(
+            state,
+            seed_emb,
+            bsz,
+            width,
+            2,
+            eps,
+            embd_prefix,
+            head_prefix,
+            profile,
+        )?
+        else {
+            return Ok(None);
+        };
+        let ids1 = ids.pop().unwrap();
+        let ids0 = ids.pop().unwrap();
+        let probs1 = probs.pop().unwrap();
+        let probs0 = probs.pop().unwrap();
+        Ok(Some((probs0, ids0, probs1, ids1)))
     }
 
     /// Generalized `n_steps` (`2..=5`) GPU-chained greedy DFly2 draft head (`HY-3`):
@@ -2404,17 +2487,17 @@ pub trait ComputeBackend: Send + Sync {
     #[allow(clippy::type_complexity)]
     fn dfly_head_two_steps_sampled(
         &self,
-        _state: &TensorHandle,
-        _seed_emb: &TensorHandle,
-        _bsz: usize,
-        _width: usize,
-        _eps: f32,
-        _embd_prefix: &str,
-        _head_prefix: &str,
-        _params: &[SamplingParams],
-        _seeds_step0: &[u64],
-        _seeds_step1: &[u64],
-        _profile: KernelDispatchProfile,
+        state: &TensorHandle,
+        seed_emb: &TensorHandle,
+        bsz: usize,
+        width: usize,
+        eps: f32,
+        embd_prefix: &str,
+        head_prefix: &str,
+        params: &[SamplingParams],
+        seeds_step0: &[u64],
+        seeds_step1: &[u64],
+        profile: KernelDispatchProfile,
     ) -> Result<
         Option<(
             Vec<f32>,
@@ -2423,6 +2506,58 @@ pub trait ComputeBackend: Send + Sync {
             Vec<f32>,
             Vec<u32>,
             Vec<crate::model::DraftSparseDist>,
+        )>,
+    > {
+        let step_seeds = [seeds_step0.to_vec(), seeds_step1.to_vec()];
+        let Some((mut probs, mut ids, mut dists)) = self.dfly_head_n_steps_sampled(
+            state,
+            seed_emb,
+            bsz,
+            width,
+            2,
+            eps,
+            embd_prefix,
+            head_prefix,
+            params,
+            &step_seeds,
+            profile,
+        )?
+        else {
+            return Ok(None);
+        };
+        let dists1 = dists.pop().unwrap();
+        let dists0 = dists.pop().unwrap();
+        let ids1 = ids.pop().unwrap();
+        let ids0 = ids.pop().unwrap();
+        let probs1 = probs.pop().unwrap();
+        let probs0 = probs.pop().unwrap();
+        Ok(Some((probs0, ids0, dists0, probs1, ids1, dists1)))
+    }
+
+    /// Probabilistic multi-step counterpart of [`Self::dfly_head_n_steps`]:
+    /// executes `n_steps` (`2..=5`) stochastic screened draft steps back-to-back
+    /// on device (`d_s ~ Q_s` -> GPU Q8_0 embed lookup -> next step) with a
+    /// single stream synchronization.
+    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
+    fn dfly_head_n_steps_sampled(
+        &self,
+        _state: &TensorHandle,
+        _seed_emb: &TensorHandle,
+        _bsz: usize,
+        _width: usize,
+        _n_steps: usize,
+        _eps: f32,
+        _embd_prefix: &str,
+        _head_prefix: &str,
+        _params: &[SamplingParams],
+        _step_seeds: &[Vec<u64>],
+        _profile: KernelDispatchProfile,
+    ) -> Result<
+        Option<(
+            Vec<Vec<f32>>,
+            Vec<Vec<u32>>,
+            Vec<Vec<crate::model::DraftSparseDist>>,
         )>,
     > {
         Ok(None)

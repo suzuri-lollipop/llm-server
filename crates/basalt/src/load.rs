@@ -127,11 +127,38 @@ fn parse_node_cpus(node: usize) -> Vec<usize> {
 
 #[cfg(target_os = "linux")]
 fn pin_thread_to_cpu(cpu: usize) {
+    if cpu >= libc::CPU_SETSIZE as usize {
+        return;
+    }
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut set);
         libc::CPU_SET(cpu, &mut set);
         libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn evict_section_page_cache(
+    addr: usize,
+    len: usize,
+    path: &std::path::Path,
+    file_off: u64,
+    file_bytes: u64,
+) {
+    if len > 0 {
+        release_mapped_interior_pages(addr, len);
+    }
+    if let Ok(f) = std::fs::File::open(path) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            libc::posix_fadvise(
+                f.as_raw_fd(),
+                file_off as libc::off_t,
+                file_bytes as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            );
+        }
     }
 }
 
@@ -191,20 +218,12 @@ impl Pack {
         if let Some(sec) = self.file.section("experts") {
             // Unmap clean file-backed mmap PTEs first so `posix_fadvise(DONTNEED)` can
             // actually evict the page-cache folios instead of skipping mapped pages.
-            if let Ok(slice) = self.file.section_bytes("experts") {
-                release_mapped_interior_pages(slice.as_ptr() as usize, slice.len());
-            }
-            if let Ok(f) = std::fs::File::open(self.file.path()) {
-                use std::os::unix::io::AsRawFd;
-                unsafe {
-                    libc::posix_fadvise(
-                        f.as_raw_fd(),
-                        sec.offset as libc::off_t,
-                        sec.bytes as libc::off_t,
-                        libc::POSIX_FADV_DONTNEED,
-                    );
-                }
-            }
+            let (addr, len) = self
+                .file
+                .section_bytes("experts")
+                .map(|s| (s.as_ptr() as usize, s.len()))
+                .unwrap_or((0, 0));
+            evict_section_page_cache(addr, len, self.file.path(), sec.offset, sec.bytes);
         }
     }
 
@@ -244,10 +263,21 @@ impl Pack {
                             layer.layer
                         )));
                     }
+                    // Never let an expert blob straddle a 256 MiB (`PIN_CHUNK`) boundary so
+                    // chunked parallel `cudaHostRegister` (`register_host_memory_sync`) always
+                    // keeps every blob inside a single registered DMA segment.
+                    const PIN_CHUNK: usize = 256 << 20;
+                    let aligned_bb = align_up_4k(bb);
+                    if aligned_bb > 0
+                        && aligned_bb <= PIN_CHUNK
+                        && (cur_dst >> 28) != ((cur_dst + aligned_bb - 1) >> 28)
+                    {
+                        cur_dst = ((cur_dst >> 28) + 1) << 28;
+                    }
                     let dst_at = cur_dst;
                     layer_offs.push(dst_at);
                     blobs.push((src_at, dst_at, bb));
-                    cur_dst += align_up_4k(bb);
+                    cur_dst += aligned_bb;
                 }
                 staged_offsets.push(layer_offs);
             }
@@ -297,19 +327,24 @@ impl Pack {
                     .and_then(serde_json::Value::as_u64)
                     .unwrap_or(1536) as usize;
                 let dtype = crate::ggml_type_to_quant(gu_type);
+                let split_dims = dtype.and_then(|dt| {
+                    let bpb = dt.bytes_per_block()?;
+                    let row = |n: usize| n / dt.block_size() * bpb;
+                    let gu_rows = n_ff * row(n_in);
+                    let gu_half = (n_ff / 2) * row(n_in);
+                    let d_rows = n_in * row(n_ff);
+                    let d_half = (n_in / 2) * row(n_ff);
+                    (gu_half.is_multiple_of(4096) && d_half.is_multiple_of(4096))
+                        .then_some((gu_rows, gu_half, d_rows, d_half))
+                });
                 let split_ok = is_uniform_non_stq
                     && gu_type == 40
                     && !node0.is_empty()
                     && !node1.is_empty()
                     && !self.experts_layout.is_empty()
-                    && dtype.is_some();
+                    && split_dims.is_some();
                 if split_ok {
-                    let dt = dtype.unwrap();
-                    let row = |n: usize| n / dt.block_size() * dt.bytes_per_block().unwrap();
-                    let gu_rows = n_ff * row(n_in);
-                    let gu_half = (n_ff / 2) * row(n_in);
-                    let d_rows = n_in * row(n_ff);
-                    let d_half = (n_in / 2) * row(n_ff);
+                    let (gu_rows, gu_half, d_rows, d_half) = split_dims.unwrap();
                     let blobs = Arc::new(blobs);
                     let workers_per_node = node0.len().min(node1.len()).clamp(1, 16);
                     std::thread::scope(|s| {
@@ -669,18 +704,7 @@ impl Pack {
                     len,
                 }));
                 self.engram_ram_offset = rel_off;
-                release_mapped_interior_pages(src_addr, len);
-                if let Ok(f) = std::fs::File::open(self.file.path()) {
-                    use std::os::unix::io::AsRawFd;
-                    unsafe {
-                        libc::posix_fadvise(
-                            f.as_raw_fd(),
-                            file_off as libc::off_t,
-                            len as libc::off_t,
-                            libc::POSIX_FADV_DONTNEED,
-                        );
-                    }
-                }
+                evict_section_page_cache(src_addr, len, self.file.path(), file_off, len as u64);
                 return Ok(len);
             }
         }
@@ -696,7 +720,7 @@ impl Pack {
     /// per-NUMA-node free RAM headroom, avoiding startup delay and preventing
     /// `kswapd` from swapping anonymous Tier-2 expert RAM on dual-socket hosts.
     pub fn spawn_engram_warmer(&self) {
-        if self.engram_ram.is_some() {
+        if self.engram_ram.is_some() || self.ple_io == crate::PleIoMode::Direct {
             return;
         }
         let Some((sec_offset, _, sec_bytes)) = self.engram_or_ple_range() else {
@@ -761,10 +785,29 @@ impl Pack {
             let warm_cpus: Vec<usize> = {
                 let n0 = parse_node_cpus(0);
                 let n1 = parse_node_cpus(1);
+                let gpu_node = detect_gpu_numa_node();
                 if !n0.is_empty() && !n1.is_empty() {
-                    let c0 = if n0.len() > 4 { n0[1] } else { n0[0] };
-                    let c1 = if n1.len() > 4 { n1[1] } else { n1[0] };
-                    vec![c0, c1]
+                    let mut v = Vec::with_capacity(4);
+                    // Avoid `host_cpu` (`n0[0]` when GPU0 is on node 0, else `n1[0]`) and
+                    // spin-pool workers (`n0[2..]` / `n1[2..]`) so background warming never
+                    // contends with CUDA dispatch or NUMA expert workers.
+                    if n0.len() > 4 && n1.len() > 4 {
+                        v.push(n0[1]);
+                        v.push(n1[1]);
+                        let other_zero = if gpu_node == 1 { n0[0] } else { n1[0] };
+                        v.push(other_zero);
+                    } else {
+                        for &c in n0.iter().skip(1).rev() {
+                            v.push(c);
+                        }
+                        for &c in n1.iter().skip(1).rev() {
+                            v.push(c);
+                        }
+                        if v.is_empty() {
+                            v.push(if gpu_node == 1 { n0[0] } else { n1[0] });
+                        }
+                    }
+                    v
                 } else {
                     Vec::new()
                 }
@@ -780,42 +823,84 @@ impl Pack {
                 min_node_gib,
                 "spawning NUMA-balanced background engram page-cache warmer"
             );
-            let _ = std::thread::Builder::new()
-                .name("engram-warmer".into())
-                .spawn(move || {
-                    use std::os::unix::io::AsRawFd;
-                    let fd = file.as_raw_fd();
-                    let chunk = 64usize << 20;
-                    let mut off = 0usize;
-                    let mut chunks_done = 0usize;
-                    while off < warm_len {
-                        if chunks_done > 0 && chunks_done.is_multiple_of(4) {
-                            // Re-check live global & per-NUMA MemFree every 256 MiB
-                            // so background readahead halts before kswapd swaps out
-                            // anonymous Tier-2 expert RAM.
-                            let (mn, gf) = min_numa_and_global_mem_free();
-                            if gf <= global_headroom || mn <= per_node_headroom {
+            let n_warm_threads = 4usize.min(warm_len.div_ceil(64usize << 20).max(1));
+            let file_arc = std::sync::Arc::new(file);
+            let warm_cpus_arc = std::sync::Arc::new(warm_cpus);
+            let stop_warm = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            for tid in 0..n_warm_threads {
+                let file_t = std::sync::Arc::clone(&file_arc);
+                let cpus_t = std::sync::Arc::clone(&warm_cpus_arc);
+                let stop_t = std::sync::Arc::clone(&stop_warm);
+                let _ = std::thread::Builder::new()
+                    .name(format!("engram-warmer-{tid}"))
+                    .spawn(move || {
+                        use std::os::unix::io::AsRawFd;
+                        let fd = file_t.as_raw_fd();
+                        let chunk = 64usize << 20;
+                        let n_chunks = warm_len.div_ceil(chunk);
+                        if !cpus_t.is_empty() {
+                            pin_thread_to_cpu(cpus_t[tid % cpus_t.len()]);
+                        }
+                        for (done_t, ci) in (tid..n_chunks).step_by(n_warm_threads).enumerate() {
+                            if stop_t.load(std::sync::atomic::Ordering::Relaxed) {
                                 break;
                             }
+                            if done_t > 0 && done_t.is_multiple_of(4) {
+                                // Re-check live global & per-NUMA MemFree every 256 MiB
+                                // so background readahead halts before kswapd swaps out
+                                // anonymous Tier-2 expert RAM.
+                                let (mn, gf) = min_numa_and_global_mem_free();
+                                if gf <= global_headroom || mn <= per_node_headroom {
+                                    stop_t.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                            let off = ci * chunk;
+                            let end = (off + chunk).min(warm_len);
+                            unsafe {
+                                libc::posix_fadvise(
+                                    fd,
+                                    (sec_offset + off as u64) as libc::off_t,
+                                    (end - off) as libc::off_t,
+                                    libc::POSIX_FADV_WILLNEED,
+                                );
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(2));
                         }
-                        if !warm_cpus.is_empty() {
-                            pin_thread_to_cpu(warm_cpus[chunks_done % warm_cpus.len()]);
-                        }
-                        let end = (off + chunk).min(warm_len);
-                        unsafe {
-                            libc::posix_fadvise(
-                                fd,
-                                (sec_offset + off as u64) as libc::off_t,
-                                (end - off) as libc::off_t,
-                                libc::POSIX_FADV_WILLNEED,
-                            );
-                        }
-                        off = end;
-                        chunks_done += 1;
-                        std::thread::sleep(std::time::Duration::from_millis(4));
+                        drop(file_t);
+                    });
+            }
+        }
+    }
+
+    /// Advise the OS to use `MADV_RANDOM` on the mapped `"engram"` (or PLE) range so
+    /// cold random 96-byte 3-gram lookups fault a single 4 KiB page instead of triggering
+    /// Linux's 128 KiB (`32x`) readahead amplification storm.
+    pub fn advise_engram_random(&self) {
+        if self.engram_ram.is_some() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((file_off, _, len)) = self.engram_or_ple_range() {
+            let mapped = self.file.mapped();
+            let start_off = file_off as usize;
+            let end_off = start_off.saturating_add(len).min(mapped.len());
+            if end_off > start_off {
+                let slice = &mapped[start_off..end_off];
+                const PAGE: usize = 4096;
+                let base_addr = slice.as_ptr() as usize;
+                let page_start = base_addr & !(PAGE - 1);
+                let page_end = (base_addr + slice.len()) & !(PAGE - 1);
+                if page_end > page_start {
+                    unsafe {
+                        libc::madvise(
+                            page_start as *mut libc::c_void,
+                            page_end - page_start,
+                            libc::MADV_RANDOM,
+                        );
                     }
-                    drop(file);
-                });
+                }
+            }
         }
     }
 
@@ -830,20 +915,13 @@ impl Pack {
         if let Some((file_off, _, len)) = self.engram_or_ple_range() {
             let mapped = self.file.mapped();
             let slice = &mapped[file_off as usize..file_off as usize + len];
-            if !slice.is_empty() {
-                release_mapped_interior_pages(slice.as_ptr() as usize, slice.len());
-            }
-            if let Ok(f) = std::fs::File::open(self.file.path()) {
-                use std::os::unix::io::AsRawFd;
-                unsafe {
-                    libc::posix_fadvise(
-                        f.as_raw_fd(),
-                        file_off as libc::off_t,
-                        len as libc::off_t,
-                        libc::POSIX_FADV_DONTNEED,
-                    );
-                }
-            }
+            evict_section_page_cache(
+                slice.as_ptr() as usize,
+                slice.len(),
+                self.file.path(),
+                file_off,
+                len as u64,
+            );
         }
     }
 
@@ -1727,8 +1805,7 @@ impl Pack {
                         )?,
                     )?;
                     let scales_bytes = if has_nvfp4_tail {
-                        let tail = &all[at + body_len..at + body_len + 16];
-                        Bytes::copy_from_slice(tail)
+                        all.slice(at + body_len..at + body_len + 16)
                     } else {
                         ones_scales.clone()
                     };

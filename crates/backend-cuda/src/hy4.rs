@@ -16,6 +16,12 @@ use crate::memory::{bump_pool_drain_epoch, check, DeviceBuffer};
 use crate::tier::flush_pending_cpu_moe;
 use crate::{ffi, graph, CudaBackend, CudaWeight};
 
+#[derive(Clone, Copy)]
+enum IndexerKeySrc<'a> {
+    Combined(&'a DeviceBuffer),
+    Split(&'a DeviceBuffer, &'a DeviceBuffer),
+}
+
 impl CudaBackend {
     /// Inner MLA attention implementation shared by `mla_attention` (FP32 `q`)
     /// and `mla_block` (zero-copy preloaded FP16 `g_mla_q_fp16` when `q_opt` is `None`).
@@ -319,49 +325,102 @@ impl CudaBackend {
         }
         let d_cu = self.host_input_i32(ctx.cu_seqlens_q)?;
         let d_lens = self.host_input_i32(ctx.seq_lens)?;
-        let d_tables = self.graph.host_input_padded_i32(ctx.block_tables, 16384)?;
+        let idle_mode = self.graph.mode() == graph::Mode::Idle;
+        // SWA ring layers never dereference `tables` (`ring_cap > 0`); in Idle mode
+        // skip uploading up to 64 KiB of 262K block tables across all 30 SWA layers.
+        let d_tables_opt = if layer.ring.is_some() && idle_mode {
+            None
+        } else {
+            Some(self.graph.host_input_padded_i32(ctx.block_tables, 16384)?)
+        };
+        let d_tables_ptr = d_tables_opt
+            .as_ref()
+            .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32);
 
         // SWA ring layers write/read a compact per-sequence ring instead of the full page pool.
         let mut ring_guard = layer.ring.as_ref().map(|m| m.lock().expect("swa ring"));
-        let (kc_ptr_mut, ring_bases_dev, ring_cap_i32, write_slots_dev) = if let Some(
-            ref mut ring,
-        ) = ring_guard
-        {
-            let n_seqs = ctx.seq_lens.len();
-            let mut ring_bases = Vec::with_capacity(n_seqs);
-            let mut write_slots = vec![-1i32; n_tokens];
-            let rcap = ring.ring_cap;
-            for seq in 0..n_seqs {
-                let qs = ctx.cu_seqlens_q[seq] as usize;
-                let qe = ctx.cu_seqlens_q[seq + 1] as usize;
-                let n_new = qe - qs;
-                if ring.window + n_new > rcap {
-                    return Err(EngineError::Backend(format!(
-                            "swa ring overflow on {layer_prefix}: window {} + chunk {n_new} > ring_cap {rcap}",
-                            ring.window
-                        )));
+        let mut _keep_ring_meta: Option<DeviceBuffer> = None;
+        let (kc_ptr_mut, ring_bases_ptr, ring_cap_i32, write_slots_ptr, _keep_write_slots) =
+            if let Some(ref mut ring) = ring_guard {
+                let n_seqs = ctx.seq_lens.len();
+                let rcap = ring.ring_cap;
+                if idle_mode {
+                    // Pack `[ring_bases (n_seqs) | write_slots (n_tokens)]` into 1 arena upload.
+                    let mut packed = vec![-1i32; n_seqs + n_tokens];
+                    for seq in 0..n_seqs {
+                        let qs = ctx.cu_seqlens_q[seq] as usize;
+                        let qe = ctx.cu_seqlens_q[seq + 1] as usize;
+                        let n_new = qe - qs;
+                        if ring.window + n_new > rcap {
+                            return Err(EngineError::Backend(format!(
+                                "swa ring overflow on {layer_prefix}: window {} + chunk {n_new} > ring_cap {rcap}",
+                                ring.window
+                            )));
+                        }
+                        let seq_id = ctx.seq_ids.get(seq).copied().unwrap_or(seq as u64);
+                        let rslot = ring.slot_for(seq_id)?;
+                        let base = (rslot * rcap) as i32;
+                        packed[seq] = base;
+                        let kv_len = ctx.seq_lens[seq] as usize;
+                        let start_pos = kv_len - n_new;
+                        for j in 0..n_new {
+                            let pos = start_pos + j;
+                            packed[n_seqs + qs + j] = base + (pos % rcap) as i32;
+                        }
+                    }
+                    let d_packed = self.host_input_i32(&packed)?;
+                    let rb_ptr = d_packed.as_ptr() as *const i32;
+                    let ws_ptr = unsafe { rb_ptr.add(n_seqs) };
+                    _keep_ring_meta = Some(d_packed);
+                    (ring.buf.as_mut_ptr(), rb_ptr, rcap as i32, ws_ptr, None)
+                } else {
+                    let mut ring_bases = Vec::with_capacity(n_seqs);
+                    let mut write_slots = vec![-1i32; n_tokens];
+                    for seq in 0..n_seqs {
+                        let qs = ctx.cu_seqlens_q[seq] as usize;
+                        let qe = ctx.cu_seqlens_q[seq + 1] as usize;
+                        let n_new = qe - qs;
+                        if ring.window + n_new > rcap {
+                            return Err(EngineError::Backend(format!(
+                                "swa ring overflow on {layer_prefix}: window {} + chunk {n_new} > ring_cap {rcap}",
+                                ring.window
+                            )));
+                        }
+                        let seq_id = ctx.seq_ids.get(seq).copied().unwrap_or(seq as u64);
+                        let rslot = ring.slot_for(seq_id)?;
+                        let base = (rslot * rcap) as i32;
+                        ring_bases.push(base);
+                        let kv_len = ctx.seq_lens[seq] as usize;
+                        let start_pos = kv_len - n_new;
+                        for j in 0..n_new {
+                            let pos = start_pos + j;
+                            write_slots[qs + j] = base + (pos % rcap) as i32;
+                        }
+                    }
+                    let d_rb = self.host_input_i32(&ring_bases)?;
+                    let d_ws = self.host_input_i32(&write_slots)?;
+                    let rb_ptr = d_rb.as_ptr() as *const i32;
+                    let ws_ptr = d_ws.as_ptr() as *const i32;
+                    _keep_ring_meta = Some(d_rb);
+                    (
+                        ring.buf.as_mut_ptr(),
+                        rb_ptr,
+                        rcap as i32,
+                        ws_ptr,
+                        Some(d_ws),
+                    )
                 }
-                let seq_id = ctx.seq_ids.get(seq).copied().unwrap_or(seq as u64);
-                let rslot = ring.slot_for(seq_id)?;
-                let base = (rslot * rcap) as i32;
-                ring_bases.push(base);
-                let kv_len = ctx.seq_lens[seq] as usize;
-                let start_pos = kv_len - n_new;
-                for j in 0..n_new {
-                    let pos = start_pos + j;
-                    write_slots[qs + j] = base + (pos % rcap) as i32;
-                }
-            }
-            let d_rb = self.host_input_i32(&ring_bases)?;
-            let d_ws = self.host_input_i32(&write_slots)?;
-            (ring.buf.as_mut_ptr(), Some(d_rb), rcap as i32, d_ws)
-        } else {
-            let d_ws = self.host_input_i32(ctx.slot_mapping)?;
-            (layer.k.as_mut_ptr(), None, 0i32, d_ws)
-        };
-        let ring_bases_ptr = ring_bases_dev
-            .as_ref()
-            .map_or(std::ptr::null(), |b| b.as_ptr() as *const i32);
+            } else {
+                let d_ws = self.host_input_i32(ctx.slot_mapping)?;
+                let ws_ptr = d_ws.as_ptr() as *const i32;
+                (
+                    layer.k.as_mut_ptr(),
+                    std::ptr::null(),
+                    0i32,
+                    ws_ptr,
+                    Some(d_ws),
+                )
+            };
 
         // sparse selection: prefer explicit host list if provided, otherwise consume
         // GPU-resident cell list staged by `hy4_indexer_paged_select_device` (zero D2H/H2D!).
@@ -424,7 +483,7 @@ impl CudaBackend {
                         ffi::lk_kv_write_single_i8_mla(
                             kb.as_ptr(),
                             kc_ptr_mut as *mut c_void,
-                            write_slots_dev.as_ptr() as *const i32,
+                            write_slots_ptr,
                             n_tokens as i32,
                             kv_lora as i32,
                             (row_len - kv_lora) as i32,
@@ -439,7 +498,7 @@ impl CudaBackend {
                         ffi::lk_kv_write_single_fp8_mla(
                             kb.as_ptr(),
                             kc_ptr_mut as *mut c_void,
-                            write_slots_dev.as_ptr() as *const i32,
+                            write_slots_ptr,
                             n_tokens as i32,
                             kv_lora as i32,
                             (row_len - kv_lora) as i32,
@@ -454,7 +513,7 @@ impl CudaBackend {
                         ffi::lk_kv_write_single_f16(
                             kb.as_ptr(),
                             kc_ptr_mut as *mut c_void,
-                            write_slots_dev.as_ptr() as *const i32,
+                            write_slots_ptr,
                             n_tokens as i32,
                             row_len as i32,
                         )
@@ -478,7 +537,7 @@ impl CudaBackend {
                         ffi::lk_kv_write_single(
                             kb.as_ptr(),
                             kc_ptr_mut,
-                            write_slots_dev.as_ptr() as *const i32,
+                            write_slots_ptr,
                             n_tokens as i32,
                             row_len as i32,
                         )
@@ -525,7 +584,7 @@ impl CudaBackend {
                     sinks.as_ptr(),
                     d_cu.as_ptr() as *const i32,
                     d_lens.as_ptr() as *const i32,
-                    d_tables.as_ptr() as *const i32,
+                    d_tables_ptr,
                     ctx.max_blocks_per_seq as i32,
                     layer.block_size as i32,
                     n_heads as i32,
@@ -550,7 +609,7 @@ impl CudaBackend {
                     sinks.as_ptr(),
                     d_cu.as_ptr() as *const i32,
                     d_lens.as_ptr() as *const i32,
-                    d_tables.as_ptr() as *const i32,
+                    d_tables_ptr,
                     ctx.max_blocks_per_seq as i32,
                     layer.block_size as i32,
                     n_heads as i32,
@@ -575,7 +634,7 @@ impl CudaBackend {
                     sinks.as_ptr(),
                     d_cu.as_ptr() as *const i32,
                     d_lens.as_ptr() as *const i32,
-                    d_tables.as_ptr() as *const i32,
+                    d_tables_ptr,
                     ctx.max_blocks_per_seq as i32,
                     layer.block_size as i32,
                     n_heads as i32,
@@ -616,7 +675,7 @@ impl CudaBackend {
                         sinks.as_ptr(),
                         d_cu.as_ptr() as *const i32,
                         d_lens.as_ptr() as *const i32,
-                        d_tables.as_ptr() as *const i32,
+                        d_tables_ptr,
                         ctx.max_blocks_per_seq as i32,
                         layer.block_size as i32,
                         n_heads as i32,
@@ -788,6 +847,107 @@ impl CudaBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn hy4_hc_pre_norm_opt_impl(
+        &self,
+        x: &TensorHandle,
+        fn_prefix: &str,
+        base_pre: &str,
+        base_post: &str,
+        norm_weight: Option<&str>,
+        s_pre: f32,
+        s_post: f32,
+        hc: usize,
+        magnitude: f32,
+        hc_eps: f32,
+        rms_eps: f32,
+    ) -> Result<Option<(TensorHandle, TensorHandle)>> {
+        let label = if norm_weight.is_some() {
+            "hy4_hc_pre_norm"
+        } else {
+            "hy4_hc_pre"
+        };
+        let (t, cols) = x.try_dims2(label)?;
+        if hc == 0 || hc > 8 || !cols.is_multiple_of(hc) {
+            return Ok(None);
+        }
+        let n = cols / hc;
+        if norm_weight.is_some() && n > 8192 {
+            return Ok(None);
+        }
+        let [w_fn, bp, bq] = self.weights_batch([fn_prefix, base_pre, base_post])?;
+        let nw_opt = match norm_weight {
+            Some(nw_name) => Some(self.weight(nw_name)?),
+            None => None,
+        };
+        let (
+            CudaWeight::F32 { data: wf, .. },
+            CudaWeight::F32 { data: bpd, .. },
+            CudaWeight::F32 { data: bqd, .. },
+        ) = (&*w_fn, &*bp, &*bq)
+        else {
+            return Ok(None);
+        };
+        let norm_ptr = match nw_opt.as_deref() {
+            Some(CudaWeight::F32 { data: nwd, .. }) => nwd.as_ptr(),
+            Some(_) => return Ok(None),
+            None => std::ptr::null(),
+        };
+        if w_fn.rows() != 2 * hc || w_fn.cols() != cols {
+            return Ok(None);
+        }
+        if let Some(cur) = self.replaying() {
+            let post = self
+                .replaying()
+                .ok_or_else(|| EngineError::Backend(format!("{label} replay")))?;
+            return Ok(Some((cur, post)));
+        }
+        let xb = self.buf(x)?;
+        let single_cta =
+            norm_weight.is_some() && hc == 4 && n.is_multiple_of(4) && n <= 3072 && t >= 32;
+        let scratch = if single_cta {
+            None
+        } else {
+            Some(DeviceBuffer::alloc(t * 16 * (2 * hc + 1))?)
+        };
+        let scratch_ptr = scratch
+            .as_ref()
+            .map_or(std::ptr::null_mut(), |b| b.as_mut_ptr());
+        let cur = DeviceBuffer::alloc(t * n)?;
+        let post = DeviceBuffer::alloc(t * hc)?;
+        check(
+            unsafe {
+                ffi::lk_hy4_hc_pre_f32(
+                    xb.as_ptr(),
+                    wf.as_ptr(),
+                    bpd.as_ptr(),
+                    bqd.as_ptr(),
+                    norm_ptr,
+                    s_pre,
+                    s_post,
+                    magnitude,
+                    hc_eps,
+                    rms_eps,
+                    t as i32,
+                    hc as i32,
+                    n as i32,
+                    scratch_ptr,
+                    cur.as_mut_ptr(),
+                    post.as_mut_ptr(),
+                )
+            },
+            if norm_weight.is_some() {
+                "hy4_hc_pre_norm_f32"
+            } else {
+                "hy4_hc_pre_f32"
+            },
+        )?;
+        Ok(Some((
+            self.tensor(vec![t, n], cur),
+            self.tensor(vec![t, hc], post),
+        )))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn hy4_hc_pre_impl(
         &self,
         x: &TensorHandle,
@@ -802,61 +962,9 @@ impl CudaBackend {
         rms_eps: f32,
         _profile: engine_core::KernelDispatchProfile,
     ) -> Result<Option<(TensorHandle, TensorHandle)>> {
-        let (t, cols) = x.try_dims2("hy4_hc_pre")?;
-        if hc == 0 || hc > 8 || cols % hc != 0 {
-            return Ok(None);
-        }
-        let n = cols / hc;
-        let [w_fn, bp, bq] = self.weights_batch([fn_prefix, base_pre, base_post])?;
-        let (
-            CudaWeight::F32 { data: wf, .. },
-            CudaWeight::F32 { data: bpd, .. },
-            CudaWeight::F32 { data: bqd, .. },
-        ) = (&*w_fn, &*bp, &*bq)
-        else {
-            return Ok(None);
-        };
-        if w_fn.rows() != 2 * hc || w_fn.cols() != cols {
-            return Ok(None);
-        }
-        if let Some(cur) = self.replaying() {
-            let post = self
-                .replaying()
-                .ok_or_else(|| EngineError::Backend("hy4_hc_pre replay".into()))?;
-            return Ok(Some((cur, post)));
-        }
-        let xb = self.buf(x)?;
-        // Single-pass HC_SPLIT=16 partials buffer: [T, 16, 2*hc + 1]
-        let scratch = DeviceBuffer::alloc(t * 16 * (2 * hc + 1))?;
-        let cur = DeviceBuffer::alloc(t * n)?;
-        let post = DeviceBuffer::alloc(t * hc)?;
-        check(
-            unsafe {
-                ffi::lk_hy4_hc_pre_f32(
-                    xb.as_ptr(),
-                    wf.as_ptr(),
-                    bpd.as_ptr(),
-                    bqd.as_ptr(),
-                    std::ptr::null(),
-                    s_pre,
-                    s_post,
-                    magnitude,
-                    hc_eps,
-                    rms_eps,
-                    t as i32,
-                    hc as i32,
-                    n as i32,
-                    scratch.as_mut_ptr(),
-                    cur.as_mut_ptr(),
-                    post.as_mut_ptr(),
-                )
-            },
-            "hy4_hc_pre_f32",
-        )?;
-        Ok(Some((
-            self.tensor(vec![t, n], cur),
-            self.tensor(vec![t, hc], post),
-        )))
+        self.hy4_hc_pre_norm_opt_impl(
+            x, fn_prefix, base_pre, base_post, None, s_pre, s_post, hc, magnitude, hc_eps, rms_eps,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -875,73 +983,19 @@ impl CudaBackend {
         rms_eps: f32,
         _profile: engine_core::KernelDispatchProfile,
     ) -> Result<Option<(TensorHandle, TensorHandle)>> {
-        let (t, cols) = x.try_dims2("hy4_hc_pre_norm")?;
-        if hc == 0 || hc > 8 || !cols.is_multiple_of(hc) {
-            return Ok(None);
-        }
-        let n = cols / hc;
-        if n > 8192 {
-            return Ok(None);
-        }
-        let [w_fn, bp, bq, nw] =
-            self.weights_batch([fn_prefix, base_pre, base_post, norm_weight])?;
-        let (
-            CudaWeight::F32 { data: wf, .. },
-            CudaWeight::F32 { data: bpd, .. },
-            CudaWeight::F32 { data: bqd, .. },
-            CudaWeight::F32 { data: nwd, .. },
-        ) = (&*w_fn, &*bp, &*bq, &*nw)
-        else {
-            return Ok(None);
-        };
-        if w_fn.rows() != 2 * hc || w_fn.cols() != cols {
-            return Ok(None);
-        }
-        if let Some(cur) = self.replaying() {
-            let post = self
-                .replaying()
-                .ok_or_else(|| EngineError::Backend("hy4_hc_pre_norm replay".into()))?;
-            return Ok(Some((cur, post)));
-        }
-        let xb = self.buf(x)?;
-        let single_cta = hc == 4 && n.is_multiple_of(4) && n <= 3072 && t >= 32;
-        let scratch = if single_cta {
-            None
-        } else {
-            Some(DeviceBuffer::alloc(t * 16 * (2 * hc + 1))?)
-        };
-        let scratch_ptr = scratch
-            .as_ref()
-            .map_or(std::ptr::null_mut(), |b| b.as_mut_ptr());
-        let cur = DeviceBuffer::alloc(t * n)?;
-        let post = DeviceBuffer::alloc(t * hc)?;
-        check(
-            unsafe {
-                ffi::lk_hy4_hc_pre_f32(
-                    xb.as_ptr(),
-                    wf.as_ptr(),
-                    bpd.as_ptr(),
-                    bqd.as_ptr(),
-                    nwd.as_ptr(),
-                    s_pre,
-                    s_post,
-                    magnitude,
-                    hc_eps,
-                    rms_eps,
-                    t as i32,
-                    hc as i32,
-                    n as i32,
-                    scratch_ptr,
-                    cur.as_mut_ptr(),
-                    post.as_mut_ptr(),
-                )
-            },
-            "hy4_hc_pre_norm_f32",
-        )?;
-        Ok(Some((
-            self.tensor(vec![t, n], cur),
-            self.tensor(vec![t, hc], post),
-        )))
+        self.hy4_hc_pre_norm_opt_impl(
+            x,
+            fn_prefix,
+            base_pre,
+            base_post,
+            Some(norm_weight),
+            s_pre,
+            s_post,
+            hc,
+            magnitude,
+            hc_eps,
+            rms_eps,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1093,18 +1147,18 @@ impl CudaBackend {
         if n == 0 || n > 8192 || kvc != (hc + 1) * n {
             return Ok(None);
         }
-        let (w_kvb, w_eg, w_pg, w_hs) = (
-            self.weight(kv_b_prefix)?,
-            self.weight(engram_gate_prefix)?,
-            self.weight(pre_gamma_prefix)?,
-            self.weight(hc_scale_prefix)?,
-        );
+        let ws = self.weights_batch([
+            kv_b_prefix,
+            engram_gate_prefix,
+            pre_gamma_prefix,
+            hc_scale_prefix,
+        ])?;
         let (
             CudaWeight::F32 { data: d_kvb, .. },
             CudaWeight::F32 { data: d_eg, .. },
             CudaWeight::F32 { data: d_pg, .. },
             CudaWeight::F32 { data: d_hs, .. },
-        ) = (&*w_kvb, &*w_eg, &*w_pg, &*w_hs)
+        ) = (&*ws[0], &*ws[1], &*ws[2], &*ws[3])
         else {
             return Ok(None);
         };
@@ -1150,6 +1204,127 @@ impl CudaBackend {
             "hy4_engram_kv_apply",
         )?;
         Ok(Some(self.tensor(vec![t, cols], out)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hy4_engram_kv_apply_slice_inplace_impl(
+        &self,
+        x: TensorHandle,
+        row_offset: usize,
+        kv: &TensorHandle,
+        kv_b_prefix: &str,
+        engram_gate_prefix: &str,
+        pre_gamma_prefix: &str,
+        hc_scale_prefix: &str,
+        valid: Option<&TensorHandle>,
+        hc: usize,
+        eps: f32,
+    ) -> Result<(TensorHandle, bool)> {
+        let (total_t, cols) = x.try_dims2("hy4_engram_kv_apply_slice_inplace x")?;
+        let (t, kvc) = kv.try_dims2("hy4_engram_kv_apply_slice_inplace kv")?;
+        if t == 0 || hc == 0 || !cols.is_multiple_of(hc) || row_offset.saturating_add(t) > total_t {
+            return Ok((x, false));
+        }
+        let n = cols / hc;
+        if n == 0 || n > 8192 || kvc != (hc + 1) * n {
+            return Ok((x, false));
+        }
+        let ws = self.weights_batch([
+            kv_b_prefix,
+            engram_gate_prefix,
+            pre_gamma_prefix,
+            hc_scale_prefix,
+        ])?;
+        let (
+            CudaWeight::F32 { data: d_kvb, .. },
+            CudaWeight::F32 { data: d_eg, .. },
+            CudaWeight::F32 { data: d_pg, .. },
+            CudaWeight::F32 { data: d_hs, .. },
+        ) = (&*ws[0], &*ws[1], &*ws[2], &*ws[3])
+        else {
+            return Ok((x, false));
+        };
+        if d_kvb.len != kvc || d_eg.len != cols || d_pg.len != n || d_hs.len != cols {
+            return Ok((x, false));
+        }
+        let is_full = row_offset == 0 && t == total_t;
+        if self.graph.mode() == graph::Mode::Idle && x.is_unique_payload() {
+            let xb = self.buf(&x)?;
+            let kvb = self.buf(kv)?;
+            let v_ptr = match valid {
+                Some(vt) => {
+                    let vb = self.buf(vt)?;
+                    if vb.len != t {
+                        return Err(EngineError::TensorShape(format!(
+                            "hy4_engram_kv_apply_slice_inplace: valid len {} != {t}",
+                            vb.len
+                        )));
+                    }
+                    vb.as_ptr()
+                }
+                None => std::ptr::null(),
+            };
+            if Arc::strong_count(xb) == 1
+                && xb.as_ptr() != kvb.as_ptr()
+                && (v_ptr.is_null() || xb.as_ptr() != v_ptr)
+            {
+                let off_elems = row_offset * cols;
+                check(
+                    unsafe {
+                        ffi::lk_hy4_engram_kv_apply(
+                            xb.as_ptr().add(off_elems),
+                            kvb.as_ptr(),
+                            d_kvb.as_ptr(),
+                            d_eg.as_ptr(),
+                            d_pg.as_ptr(),
+                            d_hs.as_ptr(),
+                            v_ptr,
+                            xb.as_mut_ptr().add(off_elems),
+                            t as i32,
+                            hc as i32,
+                            n as i32,
+                            eps,
+                        )
+                    },
+                    "hy4_engram_kv_apply_slice_inplace",
+                )?;
+                return Ok((x, true));
+            }
+        }
+        // Graph-capture or shared-handle COW fallback.
+        if is_full {
+            if let Some(out) = self.hy4_engram_kv_apply_impl(
+                &x,
+                kv,
+                kv_b_prefix,
+                engram_gate_prefix,
+                pre_gamma_prefix,
+                hc_scale_prefix,
+                valid,
+                hc,
+                eps,
+            )? {
+                return Ok((out, true));
+            }
+            return Ok((x, false));
+        }
+        let x_sub = self.slice_rows(&x, row_offset, t)?;
+        if let Some(part) = self.hy4_engram_kv_apply_impl(
+            &x_sub,
+            kv,
+            kv_b_prefix,
+            engram_gate_prefix,
+            pre_gamma_prefix,
+            hc_scale_prefix,
+            valid,
+            hc,
+            eps,
+        )? {
+            drop(x_sub);
+            let updated = self.copy_rows_into(x, row_offset, &part)?;
+            return Ok((updated, true));
+        }
+        Ok((x, false))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1204,6 +1379,62 @@ impl CudaBackend {
         };
         let normed = self.rmsnorm(&sum, norm_weight, eps)?;
         self.add_grouped_scale(x, &normed, post, hc)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hy4_add_rmsnorm_hc_post_inplace_impl(
+        &self,
+        a: &TensorHandle,
+        b: Option<&TensorHandle>,
+        norm_weight: &str,
+        eps: f32,
+        x: TensorHandle,
+        post: &TensorHandle,
+        hc: usize,
+    ) -> Result<TensorHandle> {
+        let (t, n) = a.try_dims2("hy4_add_rmsnorm_hc_post_inplace")?;
+        if self.graph.mode() == graph::Mode::Idle
+            && x.is_unique_payload()
+            && hc > 0
+            && hc <= 8
+            && n <= 8192
+        {
+            let nw = self.weight(norm_weight)?;
+            if let CudaWeight::F32 { data: nwd, .. } = &*nw {
+                let ab = self.buf(a)?;
+                let b_ptr = match b {
+                    Some(bt) => self.buf(bt)?.as_ptr(),
+                    None => std::ptr::null(),
+                };
+                let xb = self.buf(&x)?;
+                let pb = self.buf(post)?;
+                if Arc::strong_count(xb) == 1
+                    && xb.as_ptr() != ab.as_ptr()
+                    && (b_ptr.is_null() || xb.as_ptr() != b_ptr)
+                    && xb.as_ptr() != pb.as_ptr()
+                {
+                    check(
+                        unsafe {
+                            ffi::lk_hy4_add_rmsnorm_hc_post(
+                                ab.as_ptr(),
+                                b_ptr,
+                                nwd.as_ptr(),
+                                xb.as_ptr(),
+                                pb.as_ptr(),
+                                xb.as_mut_ptr(),
+                                eps,
+                                t as i32,
+                                hc as i32,
+                                n as i32,
+                            )
+                        },
+                        "hy4_add_rmsnorm_hc_post_inplace",
+                    )?;
+                    return Ok(x);
+                }
+            }
+        }
+        self.hy4_add_rmsnorm_hc_post_impl(a, b, norm_weight, eps, &x, post, hc)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1561,9 +1792,9 @@ impl CudaBackend {
                     }
                 }
                 // Direct FP16 absorb into `g_mla_q_fp16` and direct FP16 attn output
-                // into `g_mla_attn_fp16` when TC FlashMLA-Prefill will run:
-                // skips both 144-288 MiB FP32 scratch allocations AND `k_f32_to_fp16`!
-                let can_direct_fp16 = t >= 9
+                // into `g_mla_attn_fp16` when TC FlashMLA-Prefill or sparse TC verify (`T >= 4`)
+                // will run: skips FP32 scratch allocations AND `k_f32_to_fp16`!
+                let can_direct_fp16 = t >= 4
                     && kv_lora == 512
                     && rope == 64
                     && heads.is_multiple_of(16)
@@ -1581,24 +1812,26 @@ impl CudaBackend {
                             )
                         })
                     && {
-                        let max_kv_est = if let Some(lists) = selected.filter(|l| !l.is_empty()) {
-                            lists.iter().map(Vec::len).max().unwrap_or(0) as i32
-                        } else if let Some(p) = self
-                            .pending_mla_sel
-                            .lock()
-                            .expect("pending_mla_sel")
-                            .get(layer_prefix)
-                            .filter(|p| p.sel.n_rows == t && p.sel.max_sel > 0)
-                        {
-                            p.sel.max_sel as i32
-                        } else {
-                            let mut m = ctx.seq_lens.iter().copied().max().unwrap_or(0);
-                            if window > 0 && m > window as i32 {
-                                m = window as i32;
-                            }
-                            m
-                        };
-                        max_kv_est >= 32
+                        let (has_sparse_sel, max_kv_est) =
+                            if let Some(lists) = selected.filter(|l| !l.is_empty()) {
+                                (true, lists.iter().map(Vec::len).max().unwrap_or(0) as i32)
+                            } else if let Some(p) = self
+                                .pending_mla_sel
+                                .lock()
+                                .expect("pending_mla_sel")
+                                .get(layer_prefix)
+                                .filter(|p| p.sel.n_rows == t && p.sel.max_sel > 0)
+                            {
+                                (true, p.sel.max_sel as i32)
+                            } else {
+                                let mut m = ctx.seq_lens.iter().copied().max().unwrap_or(0);
+                                if window > 0 && m > window as i32 {
+                                    m = window as i32;
+                                }
+                                (false, m)
+                            };
+                        (t >= 9 && max_kv_est >= 32)
+                            || (has_sparse_sel && t >= 4 && max_kv_est >= 256)
                     };
                 let used_direct_fp16 = can_direct_fp16
                     && unsafe {
@@ -2101,11 +2334,10 @@ impl CudaBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn hy4_indexer_update_pools_impl(
+    fn hy4_indexer_update_pools_common(
         &self,
         layer_prefix: &str,
-        vg: &TensorHandle,
-        _positions: &[u32],
+        src: IndexerKeySrc<'_>,
         ctx: &ForwardContext,
         ape_prefix: &str,
         norm_prefix: &str,
@@ -2118,6 +2350,10 @@ impl CudaBackend {
         if kpool == 0 || kpool > 8 || idx_dim == 0 || idx_dim > 512 || !idx_dim.is_multiple_of(2) {
             return Ok(false);
         }
+        let op_name = match src {
+            IndexerKeySrc::Combined(_) => "hy4_indexer_update_pools",
+            IndexerKeySrc::Split(_, _) => "hy4_indexer_update_pools_split",
+        };
         let main_kv = self
             .kv
             .read()
@@ -2125,9 +2361,7 @@ impl CudaBackend {
             .get(layer_prefix)
             .cloned()
             .ok_or_else(|| {
-                EngineError::Backend(format!(
-                    "hy4_indexer_update_pools: no KV cache for {layer_prefix}"
-                ))
+                EngineError::Backend(format!("{op_name}: no KV cache for {layer_prefix}"))
             })?;
         let bs = main_kv.block_size;
         let num_blocks = main_kv.num_blocks;
@@ -2185,7 +2419,6 @@ impl CudaBackend {
             }
         };
 
-        let vg_buf = self.buf(vg)?;
         let mut stage = idx_layer.stage.lock().expect("idx stage");
         let mut mem_srcs: Vec<i32> = Vec::new();
         let mut dst_pool_slots: Vec<i32> = Vec::new();
@@ -2211,8 +2444,8 @@ impl CudaBackend {
             // Any completed group g whose final member (g*kpool + kpool - 1) landed in this batch
             let g_first = batch_start / kpool;
             let g_end = kv_len / kpool;
-            for g in g_first..g_end {
-                let g_base = g * kpool;
+            for gr in g_first..g_end {
+                let g_base = gr * kpool;
                 let g_last = g_base + kpool - 1;
                 if g_last < batch_start || g_last >= kv_len {
                     continue;
@@ -2226,8 +2459,8 @@ impl CudaBackend {
                         mem_srcs.push(-(1 + st_row as i32));
                     }
                 }
-                let blk = table[g / pools_per_block];
-                dst_pool_slots.push(blk * pools_per_block as i32 + (g % pools_per_block) as i32);
+                let blk = table[gr / pools_per_block];
+                dst_pool_slots.push(blk * pools_per_block as i32 + (gr % pools_per_block) as i32);
                 if use_mrope {
                     let p3 = ctx.mrope_for_seq_cell(seq, g_base);
                     pool_pos3.push(p3[0] as i32);
@@ -2270,75 +2503,176 @@ impl CudaBackend {
             };
             let d_mems = self.host_input_i32(&mem_srcs)?;
             let d_dsts = self.host_input_i32(&dst_pool_slots)?;
-            if use_mrope {
-                let d_ppos3 = self.host_input_i32(&pool_pos3)?;
-                check(
-                    unsafe {
-                        ffi::lk_hy4_idx_pool_fuse_mrope_f16(
-                            vg_buf.as_ptr(),
-                            stage.buf.as_ptr(),
-                            d_mems.as_ptr() as *const i32,
-                            d_dsts.as_ptr() as *const i32,
-                            d_ppos3.as_ptr() as *const i32,
-                            ape_ptr,
-                            norm_b.as_ptr(),
-                            dst_pool_slots.len() as i32,
-                            kpool as i32,
-                            idx_dim as i32,
-                            rope_dim as i32,
-                            ctx.mrope_sections[1] as i32,
-                            ctx.mrope_sections[2] as i32,
-                            rope_theta,
-                            eps,
-                            idx_layer.pool_f16.as_mut_ptr() as *mut c_void,
-                        )
-                    },
-                    "hy4_idx_pool_fuse_mrope_f16",
-                )?;
-            } else {
-                let d_ppos = self.host_input_i32(&pool_pos)?;
-                check(
-                    unsafe {
-                        ffi::lk_hy4_idx_pool_fuse_f16(
-                            vg_buf.as_ptr(),
-                            stage.buf.as_ptr(),
-                            d_mems.as_ptr() as *const i32,
-                            d_dsts.as_ptr() as *const i32,
-                            d_ppos.as_ptr() as *const i32,
-                            ape_ptr,
-                            norm_b.as_ptr(),
-                            dst_pool_slots.len() as i32,
-                            kpool as i32,
-                            idx_dim as i32,
-                            rope_dim as i32,
-                            rope_theta,
-                            eps,
-                            idx_layer.pool_f16.as_mut_ptr() as *mut c_void,
-                        )
-                    },
-                    "hy4_idx_pool_fuse_f16",
-                )?;
+            match (src, use_mrope) {
+                (IndexerKeySrc::Combined(vg_buf), true) => {
+                    let d_ppos3 = self.host_input_i32(&pool_pos3)?;
+                    check(
+                        unsafe {
+                            ffi::lk_hy4_idx_pool_fuse_mrope_f16(
+                                vg_buf.as_ptr(),
+                                stage.buf.as_ptr(),
+                                d_mems.as_ptr() as *const i32,
+                                d_dsts.as_ptr() as *const i32,
+                                d_ppos3.as_ptr() as *const i32,
+                                ape_ptr,
+                                norm_b.as_ptr(),
+                                dst_pool_slots.len() as i32,
+                                kpool as i32,
+                                idx_dim as i32,
+                                rope_dim as i32,
+                                ctx.mrope_sections[1] as i32,
+                                ctx.mrope_sections[2] as i32,
+                                rope_theta,
+                                eps,
+                                idx_layer.pool_f16.as_mut_ptr() as *mut c_void,
+                            )
+                        },
+                        "hy4_idx_pool_fuse_mrope_f16",
+                    )?;
+                }
+                (IndexerKeySrc::Combined(vg_buf), false) => {
+                    let d_ppos = self.host_input_i32(&pool_pos)?;
+                    check(
+                        unsafe {
+                            ffi::lk_hy4_idx_pool_fuse_f16(
+                                vg_buf.as_ptr(),
+                                stage.buf.as_ptr(),
+                                d_mems.as_ptr() as *const i32,
+                                d_dsts.as_ptr() as *const i32,
+                                d_ppos.as_ptr() as *const i32,
+                                ape_ptr,
+                                norm_b.as_ptr(),
+                                dst_pool_slots.len() as i32,
+                                kpool as i32,
+                                idx_dim as i32,
+                                rope_dim as i32,
+                                rope_theta,
+                                eps,
+                                idx_layer.pool_f16.as_mut_ptr() as *mut c_void,
+                            )
+                        },
+                        "hy4_idx_pool_fuse_f16",
+                    )?;
+                }
+                (IndexerKeySrc::Split(v_buf, g_buf), true) => {
+                    let d_ppos3 = self.host_input_i32(&pool_pos3)?;
+                    check(
+                        unsafe {
+                            ffi::lk_hy4_idx_pool_fuse_split_mrope_f16(
+                                v_buf.as_ptr(),
+                                g_buf.as_ptr(),
+                                stage.buf.as_ptr(),
+                                d_mems.as_ptr() as *const i32,
+                                d_dsts.as_ptr() as *const i32,
+                                d_ppos3.as_ptr() as *const i32,
+                                ape_ptr,
+                                norm_b.as_ptr(),
+                                dst_pool_slots.len() as i32,
+                                kpool as i32,
+                                idx_dim as i32,
+                                rope_dim as i32,
+                                ctx.mrope_sections[1] as i32,
+                                ctx.mrope_sections[2] as i32,
+                                rope_theta,
+                                eps,
+                                idx_layer.pool_f16.as_mut_ptr() as *mut c_void,
+                            )
+                        },
+                        "hy4_idx_pool_fuse_split_mrope_f16",
+                    )?;
+                }
+                (IndexerKeySrc::Split(v_buf, g_buf), false) => {
+                    let d_ppos = self.host_input_i32(&pool_pos)?;
+                    check(
+                        unsafe {
+                            ffi::lk_hy4_idx_pool_fuse_split_f16(
+                                v_buf.as_ptr(),
+                                g_buf.as_ptr(),
+                                stage.buf.as_ptr(),
+                                d_mems.as_ptr() as *const i32,
+                                d_dsts.as_ptr() as *const i32,
+                                d_ppos.as_ptr() as *const i32,
+                                ape_ptr,
+                                norm_b.as_ptr(),
+                                dst_pool_slots.len() as i32,
+                                kpool as i32,
+                                idx_dim as i32,
+                                rope_dim as i32,
+                                rope_theta,
+                                eps,
+                                idx_layer.pool_f16.as_mut_ptr() as *mut c_void,
+                            )
+                        },
+                        "hy4_idx_pool_fuse_split_f16",
+                    )?;
+                }
             }
         }
 
         if !copy_src_rows.is_empty() {
             let d_src = self.host_input_i32(&copy_src_rows)?;
             let d_dst = self.host_input_i32(&copy_dst_rows)?;
-            check(
-                unsafe {
-                    ffi::lk_hy4_idx_stage_copy(
-                        vg_buf.as_ptr(),
-                        stage.buf.as_mut_ptr(),
-                        d_src.as_ptr() as *const i32,
-                        d_dst.as_ptr() as *const i32,
-                        copy_src_rows.len() as i32,
-                        (2 * idx_dim) as i32,
-                    )
-                },
-                "hy4_idx_stage_copy",
-            )?;
+            match src {
+                IndexerKeySrc::Combined(vg_buf) => check(
+                    unsafe {
+                        ffi::lk_hy4_idx_stage_copy(
+                            vg_buf.as_ptr(),
+                            stage.buf.as_mut_ptr(),
+                            d_src.as_ptr() as *const i32,
+                            d_dst.as_ptr() as *const i32,
+                            copy_src_rows.len() as i32,
+                            (2 * idx_dim) as i32,
+                        )
+                    },
+                    "hy4_idx_stage_copy",
+                )?,
+                IndexerKeySrc::Split(v_buf, g_buf) => check(
+                    unsafe {
+                        ffi::lk_hy4_idx_stage_copy_split(
+                            v_buf.as_ptr(),
+                            g_buf.as_ptr(),
+                            stage.buf.as_mut_ptr(),
+                            d_src.as_ptr() as *const i32,
+                            d_dst.as_ptr() as *const i32,
+                            copy_src_rows.len() as i32,
+                            idx_dim as i32,
+                        )
+                    },
+                    "hy4_idx_stage_copy_split",
+                )?,
+            }
         }
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hy4_indexer_update_pools_impl(
+        &self,
+        layer_prefix: &str,
+        vg: &TensorHandle,
+        _positions: &[u32],
+        ctx: &ForwardContext,
+        ape_prefix: &str,
+        norm_prefix: &str,
+        kpool: usize,
+        idx_dim: usize,
+        rope_dim: usize,
+        rope_theta: f32,
+        eps: f32,
+    ) -> Result<bool> {
+        let vg_buf = self.buf(vg)?;
+        self.hy4_indexer_update_pools_common(
+            layer_prefix,
+            IndexerKeySrc::Combined(vg_buf),
+            ctx,
+            ape_prefix,
+            norm_prefix,
+            kpool,
+            idx_dim,
+            rope_dim,
+            rope_theta,
+            eps,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2357,231 +2691,20 @@ impl CudaBackend {
         rope_theta: f32,
         eps: f32,
     ) -> Result<bool> {
-        if kpool == 0 || kpool > 8 || idx_dim == 0 || idx_dim > 512 || !idx_dim.is_multiple_of(2) {
-            return Ok(false);
-        }
-        let main_kv = self
-            .kv
-            .read()
-            .expect("kv")
-            .get(layer_prefix)
-            .cloned()
-            .ok_or_else(|| {
-                EngineError::Backend(format!(
-                    "hy4_indexer_update_pools_split: no KV cache for {layer_prefix}"
-                ))
-            })?;
-        let bs = main_kv.block_size;
-        let num_blocks = main_kv.num_blocks;
-        if !bs.is_multiple_of(kpool) {
-            return Ok(false);
-        }
-        let pools_per_block = bs / kpool;
-        let idx_layer = {
-            let existing = self
-                .hy4_idx_pools
-                .read()
-                .expect("hy4 idx")
-                .get(layer_prefix)
-                .cloned();
-            if let Some(l) = existing.filter(|l| {
-                l.num_blocks == num_blocks
-                    && l.block_size == bs
-                    && l.kpool == kpool
-                    && l.idx_dim == idx_dim
-            }) {
-                l
-            } else {
-                let mut map = self.hy4_idx_pools.write().expect("hy4 idx");
-                let entry = map
-                    .get(layer_prefix)
-                    .filter(|l| {
-                        l.num_blocks == num_blocks
-                            && l.block_size == bs
-                            && l.kpool == kpool
-                            && l.idx_dim == idx_dim
-                    })
-                    .cloned();
-                if let Some(l) = entry {
-                    l
-                } else {
-                    let pool_floats = (num_blocks * pools_per_block * idx_dim).div_ceil(2);
-                    let pool_f16 = DeviceBuffer::zeroed(pool_floats)?;
-                    let l = Arc::new(Hy4IdxPoolLayer {
-                        num_blocks,
-                        block_size: bs,
-                        kpool,
-                        pools_per_block,
-                        idx_dim,
-                        pool_f16,
-                        stage: Mutex::new(IdxStageState::new(2 * idx_dim)?),
-                    });
-                    let replaced = map
-                        .insert(layer_prefix.to_string(), Arc::clone(&l))
-                        .is_some();
-                    if replaced {
-                        bump_pool_drain_epoch();
-                    }
-                    l
-                }
-            }
-        };
-
         let v_buf = self.buf(v)?;
         let g_buf = self.buf(g)?;
-        let mut stage = idx_layer.stage.lock().expect("idx stage");
-        let mut mem_srcs: Vec<i32> = Vec::new();
-        let mut dst_pool_slots: Vec<i32> = Vec::new();
-        let mut pool_pos: Vec<i32> = Vec::new();
-        let mut pool_pos3: Vec<i32> = Vec::new();
-        let use_mrope = ctx.seq_mrope.is_some() && ctx.mrope_sections[0] > 0;
-        let mut copy_src_rows: Vec<i32> = Vec::new();
-        let mut copy_dst_rows: Vec<i32> = Vec::new();
-
-        for seq in 0..ctx.seq_lens.len() {
-            let qs = ctx.cu_seqlens_q[seq] as usize;
-            let qe = ctx.cu_seqlens_q[seq + 1] as usize;
-            let n_new = qe - qs;
-            if n_new == 0 {
-                continue;
-            }
-            let kv_len = ctx.seq_lens[seq] as usize;
-            let batch_start = kv_len - n_new;
-            let seq_id = ctx.seq_ids.get(seq).copied().unwrap_or(seq as u64);
-            let sslot = stage.slot_for(seq_id)?;
-            let table = &ctx.block_tables[seq * ctx.max_blocks_per_seq..];
-
-            let g_first = batch_start / kpool;
-            let g_end = kv_len / kpool;
-            for gr in g_first..g_end {
-                let g_base = gr * kpool;
-                let g_last = g_base + kpool - 1;
-                if g_last < batch_start || g_last >= kv_len {
-                    continue;
-                }
-                for m in 0..kpool {
-                    let p = g_base + m;
-                    if p >= batch_start {
-                        mem_srcs.push((qs + (p - batch_start)) as i32);
-                    } else {
-                        let st_row = sslot * IDX_STAGE_ROWS + (p % IDX_STAGE_ROWS);
-                        mem_srcs.push(-(1 + st_row as i32));
-                    }
-                }
-                let blk = table[gr / pools_per_block];
-                dst_pool_slots.push(blk * pools_per_block as i32 + (gr % pools_per_block) as i32);
-                if use_mrope {
-                    let p3 = ctx.mrope_for_seq_cell(seq, g_base);
-                    pool_pos3.push(p3[0] as i32);
-                    pool_pos3.push(p3[1] as i32);
-                    pool_pos3.push(p3[2] as i32);
-                } else {
-                    pool_pos.push(g_base as i32);
-                }
-            }
-
-            let keep_tail = n_new.min(IDX_STAGE_ROWS);
-            let tail_start = n_new - keep_tail;
-            for j in tail_start..n_new {
-                let p = batch_start + j;
-                copy_src_rows.push((qs + j) as i32);
-                copy_dst_rows.push((sslot * IDX_STAGE_ROWS + (p % IDX_STAGE_ROWS)) as i32);
-            }
-        }
-
-        if !dst_pool_slots.is_empty() {
-            let ape_w = self.weight(ape_prefix)?;
-            let _ape_fallback_handle: Option<TensorHandle>;
-            let ape_ptr: *const f32 = match &*ape_w {
-                CudaWeight::F32 {
-                    data, rows, cols, ..
-                } if *rows >= kpool && *cols == idx_dim => data.as_ptr(),
-                _ => {
-                    let ape_ids: Vec<u32> = (0..kpool as u32).collect();
-                    let ape = self.embedding(&ape_ids, ape_prefix)?;
-                    let ptr = self.buf(&ape)?.as_ptr();
-                    _ape_fallback_handle = Some(ape);
-                    ptr
-                }
-            };
-            let norm_w = self.weight(norm_prefix)?;
-            let CudaWeight::F32 { data: norm_b, .. } = &*norm_w else {
-                return Err(EngineError::MissingWeight(format!("{norm_prefix} (f32)")));
-            };
-            let d_mems = self.host_input_i32(&mem_srcs)?;
-            let d_dsts = self.host_input_i32(&dst_pool_slots)?;
-            if use_mrope {
-                let d_ppos3 = self.host_input_i32(&pool_pos3)?;
-                check(
-                    unsafe {
-                        ffi::lk_hy4_idx_pool_fuse_split_mrope_f16(
-                            v_buf.as_ptr(),
-                            g_buf.as_ptr(),
-                            stage.buf.as_ptr(),
-                            d_mems.as_ptr() as *const i32,
-                            d_dsts.as_ptr() as *const i32,
-                            d_ppos3.as_ptr() as *const i32,
-                            ape_ptr,
-                            norm_b.as_ptr(),
-                            dst_pool_slots.len() as i32,
-                            kpool as i32,
-                            idx_dim as i32,
-                            rope_dim as i32,
-                            ctx.mrope_sections[1] as i32,
-                            ctx.mrope_sections[2] as i32,
-                            rope_theta,
-                            eps,
-                            idx_layer.pool_f16.as_mut_ptr() as *mut c_void,
-                        )
-                    },
-                    "hy4_idx_pool_fuse_split_mrope_f16",
-                )?;
-            } else {
-                let d_ppos = self.host_input_i32(&pool_pos)?;
-                check(
-                    unsafe {
-                        ffi::lk_hy4_idx_pool_fuse_split_f16(
-                            v_buf.as_ptr(),
-                            g_buf.as_ptr(),
-                            stage.buf.as_ptr(),
-                            d_mems.as_ptr() as *const i32,
-                            d_dsts.as_ptr() as *const i32,
-                            d_ppos.as_ptr() as *const i32,
-                            ape_ptr,
-                            norm_b.as_ptr(),
-                            dst_pool_slots.len() as i32,
-                            kpool as i32,
-                            idx_dim as i32,
-                            rope_dim as i32,
-                            rope_theta,
-                            eps,
-                            idx_layer.pool_f16.as_mut_ptr() as *mut c_void,
-                        )
-                    },
-                    "hy4_idx_pool_fuse_split_f16",
-                )?;
-            }
-        }
-
-        if !copy_src_rows.is_empty() {
-            let d_src = self.host_input_i32(&copy_src_rows)?;
-            let d_dst = self.host_input_i32(&copy_dst_rows)?;
-            check(
-                unsafe {
-                    ffi::lk_hy4_idx_stage_copy_split(
-                        v_buf.as_ptr(),
-                        g_buf.as_ptr(),
-                        stage.buf.as_mut_ptr(),
-                        d_src.as_ptr() as *const i32,
-                        d_dst.as_ptr() as *const i32,
-                        copy_src_rows.len() as i32,
-                        idx_dim as i32,
-                    )
-                },
-                "hy4_idx_stage_copy_split",
-            )?;
-        }
-        Ok(true)
+        self.hy4_indexer_update_pools_common(
+            layer_prefix,
+            IndexerKeySrc::Split(v_buf, g_buf),
+            ctx,
+            ape_prefix,
+            norm_prefix,
+            kpool,
+            idx_dim,
+            rope_dim,
+            rope_theta,
+            eps,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

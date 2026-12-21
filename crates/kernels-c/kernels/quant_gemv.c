@@ -28,7 +28,14 @@ static inline float f16_to_f32(uint16_t h) {
     uint32_t sign = (uint32_t)(h >> 15) << 31;
     uint32_t exp  = (h >> 10) & 0x1f;
     uint32_t frac = h & 0x3ff;
-    if (exp == 0) return (sign ? -1.0f : 1.0f) * (float)frac * 5.9604644775390625e-8f; /* 2^-24 */
+    if (exp == 0) {
+        if (frac == 0) {
+            float z;
+            __builtin_memcpy(&z, &sign, 4);
+            return z;
+        }
+        return (sign ? -1.0f : 1.0f) * (float)frac * 5.9604644775390625e-8f; /* 2^-24 */
+    }
     uint32_t bits = (exp == 0x1f) ? (sign | 0x7f800000u | (frac << 13)) : (sign | ((exp + 112) << 23) | (frac << 13));
     float out;
     __builtin_memcpy(&out, &bits, 4);
@@ -39,20 +46,23 @@ static int cached_has_avx2 = -1;
 static int cached_has_f16c = -1;
 
 int lk_cpu_has_avx2(void) {
-    if (cached_has_avx2 < 0) {
+    int v = __atomic_load_n(&cached_has_avx2, __ATOMIC_RELAXED);
+    if (v < 0) {
         __builtin_cpu_init();
         int has_avx2 = __builtin_cpu_supports("avx2");
         int has_fma  = __builtin_cpu_supports("fma");
         int has_f16c = __builtin_cpu_supports("f16c");
-        cached_has_f16c = (has_avx2 && has_fma && has_f16c) ? 1 : 0;
-        cached_has_avx2 = cached_has_f16c;
+        v = (has_avx2 && has_fma && has_f16c) ? 1 : 0;
+        __atomic_store_n(&cached_has_f16c, v, __ATOMIC_RELAXED);
+        __atomic_store_n(&cached_has_avx2, v, __ATOMIC_RELAXED);
     }
-    return cached_has_avx2;
+    return v;
 }
 
 static inline int has_f16c_fast(void) {
-    if (cached_has_f16c < 0) (void) lk_cpu_has_avx2();
-    return cached_has_f16c;
+    int v = __atomic_load_n(&cached_has_f16c, __ATOMIC_RELAXED);
+    if (v < 0) return lk_cpu_has_avx2();
+    return v;
 }
 
 static inline uint16_t f32_to_f16_scalar(float f) {
@@ -411,17 +421,24 @@ float lk_dot_f32_avx2(const float * a, const float * b, int n) {
     return sum;
 }
 
-// Single-threaded OCP E4M3 -> FP32 row gather with 4-row lookahead software
-// prefetching. Keeps large Engram gathers off Rayon so NumaExpertPool spin
-// cores are never preempted during mixed decode+prefill steps.
+// Single-threaded OCP E4M3 -> FP32 row gather with 10-row lookahead software
+// prefetching and 8-wide bit-identical AVX2 decode (zero L1D gather LUT ports).
+// Keeps large Engram gathers off Rayon so NumaExpertPool spin cores are never
+// preempted during mixed decode+prefill steps.
 __attribute__((target("avx2,fma")))
 void lk_gather_e4m3_rows(const uint8_t * __restrict__ src,
                          const uint32_t * __restrict__ ids,
                          int n_rows, int cols, float * __restrict__ dst) {
     const size_t stride = (size_t)cols;
+    const __m256i v_sbit = _mm256_set1_epi32(0x80);
+    const __m256i v_amask = _mm256_set1_epi32(0x7f);
+    const __m256i v_bias = _mm256_set1_epi32(120 << 3);
+    const __m256i v_8 = _mm256_set1_epi32(8);
+    const __m256i v_nan = _mm256_set1_epi32(0x7fc00000);
+    const __m256 v_sub_scale = _mm256_set1_ps(1.0f / 512.0f);
     for (int r = 0; r < n_rows; ++r) {
-        if (r + 4 < n_rows) {
-            const uint8_t * pf = src + (size_t)ids[r + 4] * stride;
+        if (r + 10 < n_rows) {
+            const uint8_t * pf = src + (size_t)ids[r + 10] * stride;
             _mm_prefetch((const char *)pf, _MM_HINT_T0);
             if (cols > 64) {
                 _mm_prefetch((const char *)(pf + 64), _MM_HINT_T0);
@@ -431,14 +448,17 @@ void lk_gather_e4m3_rows(const uint8_t * __restrict__ src,
         float * d = dst + (size_t)r * stride;
         int c = 0;
         for (; c + 7 < cols; c += 8) {
-            d[c + 0] = e4m3_table[s[c + 0]];
-            d[c + 1] = e4m3_table[s[c + 1]];
-            d[c + 2] = e4m3_table[s[c + 2]];
-            d[c + 3] = e4m3_table[s[c + 3]];
-            d[c + 4] = e4m3_table[s[c + 4]];
-            d[c + 5] = e4m3_table[s[c + 5]];
-            d[c + 6] = e4m3_table[s[c + 6]];
-            d[c + 7] = e4m3_table[s[c + 7]];
+            const __m256i v = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(s + c)));
+            const __m256i sgn = _mm256_slli_epi32(_mm256_and_si256(v, v_sbit), 24);
+            const __m256i ax = _mm256_and_si256(v, v_amask);
+            const __m256i norm_bits = _mm256_or_si256(sgn, _mm256_slli_epi32(_mm256_add_epi32(ax, v_bias), 20));
+            const __m256i sub_bits = _mm256_or_si256(
+                sgn, _mm256_castps_si256(_mm256_mul_ps(_mm256_cvtepi32_ps(ax), v_sub_scale)));
+            const __m256i is_sub = _mm256_cmpgt_epi32(v_8, ax);
+            const __m256i is_nan = _mm256_cmpeq_epi32(ax, v_amask);
+            __m256i res = _mm256_blendv_epi8(norm_bits, sub_bits, is_sub);
+            res = _mm256_blendv_epi8(res, v_nan, is_nan);
+            _mm256_storeu_ps(d + c, _mm256_castsi256_ps(res));
         }
         for (; c < cols; ++c) {
             d[c] = e4m3_table[s[c]];
@@ -676,13 +696,67 @@ static inline void nvfp4_row_dot_m(const uint8_t * __restrict__ src,
     for (int t = 0; t < m; ++t) out[t] = hsum8(acc[t]);
 }
 
-static inline float swiglu_clamped(float g, float u, float limit) {
+// Fast exact-range AVX2 exp(x) using Cody-Waite reduction and degree-6 Taylor polynomial (< 1.5 ULP).
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256 lk_exp256_ps(__m256 x) {
+    const __m256 lo_lim = _mm256_set1_ps(-87.3f);
+    const __m256 hi_lim = _mm256_set1_ps(88.0f);
+    x = _mm256_min_ps(hi_lim, _mm256_max_ps(lo_lim, x));
+    const __m256 log2e  = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693145751953125f);
+    const __m256 ln2_lo = _mm256_set1_ps(1.428606765330187045e-6f);
+    __m256 n = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(n, ln2_hi, x);
+    r = _mm256_fnmadd_ps(n, ln2_lo, r);
+    __m256 p = _mm256_set1_ps(0.0013888889f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.0083333338f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.0416666679f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.1666666716f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
+    __m256i ni = _mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127));
+    __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(ni, 23));
+    return _mm256_mul_ps(p, pow2n);
+}
+
+// 8-wide lane-independent clamped SwiGLU in AVX2+FMA (zero `call expf` / `VZEROUPPER` stalls).
+__attribute__((target("avx2,fma"), always_inline))
+static inline __m256 swiglu_clamped_avx2(__m256 g, __m256 u, float limit) {
     if (limit > 0.0f) {
-        if (g > limit) g = limit;
-        if (u > limit) u = limit;
-        else if (u < -limit) u = -limit;
+        const __m256 vlim = _mm256_set1_ps(limit);
+        const __m256 vnlim = _mm256_set1_ps(-limit);
+        g = _mm256_min_ps(g, vlim);
+        u = _mm256_min_ps(vlim, _mm256_max_ps(vnlim, u));
     }
-    return (g / (1.0f + expf(-g))) * u;
+    const __m256 vone = _mm256_set1_ps(1.0f);
+    const __m256 neg_g = _mm256_sub_ps(_mm256_setzero_ps(), g);
+    const __m256 silu = _mm256_div_ps(g, _mm256_add_ps(vone, lk_exp256_ps(neg_g)));
+    return _mm256_mul_ps(silu, u);
+}
+
+// Scalar lane-0 wrapper around `swiglu_clamped_avx2`: 0-ULP bit-identical to any
+// lane of `swiglu_clamped_avx2` so odd-row tails match batched SIMD paths bit-exact.
+__attribute__((target("avx2,fma"), always_inline))
+static inline float swiglu_clamped_avx2_1(float g, float u, float limit) {
+    return _mm256_cvtss_f32(swiglu_clamped_avx2(_mm256_set1_ps(g), _mm256_set1_ps(u), limit));
+}
+
+__attribute__((target("avx2,fma"), always_inline))
+static inline void apply_swiglu_scaled_avx2(
+    const float * __restrict__ g, const float * __restrict__ u,
+    float s_gate, float s_up, float limit, int len, float * __restrict__ out) {
+    const __m256 vsg = _mm256_set1_ps(s_gate);
+    const __m256 vsu = _mm256_set1_ps(s_up);
+    int i = 0;
+    for (; i + 8 <= len; i += 8) {
+        const __m256 gv = _mm256_mul_ps(_mm256_loadu_ps(g + i), vsg);
+        const __m256 uv = _mm256_mul_ps(_mm256_loadu_ps(u + i), vsu);
+        _mm256_storeu_ps(out + i, swiglu_clamped_avx2(gv, uv, limit));
+    }
+    for (; i < len; ++i) {
+        out[i] = swiglu_clamped_avx2_1(g[i] * s_gate, u[i] * s_up, limit);
+    }
 }
 
 // 4-row x 2-token exact FP32 NVFP4 dot product: loads x[0] and x[1] ONCE across
@@ -841,98 +915,115 @@ void lk_nvfp4_gate_up_rows(const uint8_t * gate, const uint8_t * up,
                            int row_start, int row_end, float * act_out) {
     const size_t stride = (size_t) (k / 64) * 36;
     if (m == 1) {
-        int j = row_start;
-        for (; j + 1 < row_end; j += 2) {
-            const uint8_t * rg0 = gate + (size_t) j * stride;
-            const uint8_t * ru0 = up + (size_t) j * stride;
-            if (j + 2 < row_end) {
-                _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
-                _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
+        float g_buf[64], u_buf[64];
+        for (int j0 = row_start; j0 < row_end; j0 += 64) {
+            const int blk = (row_end - j0 < 64) ? (row_end - j0) : 64;
+            int jj = 0;
+            for (; jj + 1 < blk; jj += 2) {
+                const int j = j0 + jj;
+                const uint8_t * rg0 = gate + (size_t) j * stride;
+                const uint8_t * ru0 = up + (size_t) j * stride;
+                if (j + 2 < row_end) {
+                    _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
+                }
+                nvfp4_row_dot_4r(rg0, rg0 + stride, ru0, ru0 + stride, x_mat, k,
+                                 &g_buf[jj], &g_buf[jj + 1], &u_buf[jj], &u_buf[jj + 1]);
             }
-            float g0, g1, u0, u1;
-            nvfp4_row_dot_4r(rg0, rg0 + stride, ru0, ru0 + stride, x_mat, k, &g0, &g1, &u0, &u1);
-            act_out[j]     = swiglu_clamped(g0 * s_gate, u0 * s_up, limit);
-            act_out[j + 1] = swiglu_clamped(g1 * s_gate, u1 * s_up, limit);
-        }
-        if (j < row_end) {
-            float g0, u0;
-            nvfp4_row_dot_2r(gate + (size_t) j * stride, up + (size_t) j * stride, x_mat, k, &g0, &u0);
-            act_out[j] = swiglu_clamped(g0 * s_gate, u0 * s_up, limit);
+            if (jj < blk) {
+                const int j = j0 + jj;
+                nvfp4_row_dot_2r(gate + (size_t) j * stride, up + (size_t) j * stride,
+                                 x_mat, k, &g_buf[jj], &u_buf[jj]);
+            }
+            apply_swiglu_scaled_avx2(g_buf, u_buf, s_gate, s_up, limit, blk, act_out + j0);
         }
         return;
     }
     if (m == 2) {
-        int j = row_start;
-        for (; j + 1 < row_end; j += 2) {
-            const uint8_t * rg0 = gate + (size_t) j * stride;
-            const uint8_t * ru0 = up + (size_t) j * stride;
-            if (j + 2 < row_end) {
-                _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
-                _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
+        float g_buf[2][64], u_buf[2][64];
+        for (int j0 = row_start; j0 < row_end; j0 += 64) {
+            const int blk = (row_end - j0 < 64) ? (row_end - j0) : 64;
+            int jj = 0;
+            for (; jj + 1 < blk; jj += 2) {
+                const int j = j0 + jj;
+                const uint8_t * rg0 = gate + (size_t) j * stride;
+                const uint8_t * ru0 = up + (size_t) j * stride;
+                if (j + 2 < row_end) {
+                    _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
+                }
+                float g0[2], g1[2], u0[2], u1[2];
+                nvfp4_row_dot_4r_m2(rg0, rg0 + stride, ru0, ru0 + stride, x_mat, x_mat + k, k, g0, g1, u0, u1);
+                g_buf[0][jj] = g0[0]; g_buf[0][jj + 1] = g1[0];
+                u_buf[0][jj] = u0[0]; u_buf[0][jj + 1] = u1[0];
+                g_buf[1][jj] = g0[1]; g_buf[1][jj + 1] = g1[1];
+                u_buf[1][jj] = u0[1]; u_buf[1][jj + 1] = u1[1];
             }
-            float g0[2], g1[2], u0[2], u1[2];
-            nvfp4_row_dot_4r_m2(rg0, rg0 + stride, ru0, ru0 + stride, x_mat, x_mat + k, k, g0, g1, u0, u1);
-            act_out[j]         = swiglu_clamped(g0[0] * s_gate, u0[0] * s_up, limit);
-            act_out[j + 1]     = swiglu_clamped(g1[0] * s_gate, u1[0] * s_up, limit);
-            act_out[n + j]     = swiglu_clamped(g0[1] * s_gate, u0[1] * s_up, limit);
-            act_out[n + j + 1] = swiglu_clamped(g1[1] * s_gate, u1[1] * s_up, limit);
-        }
-        if (j < row_end) {
-            float gv[2], uv[2];
-            nvfp4_row_dot_m(gate + (size_t) j * stride, x_mat, 2, k, gv);
-            nvfp4_row_dot_m(up + (size_t) j * stride, x_mat, 2, k, uv);
-            act_out[j]     = swiglu_clamped(gv[0] * s_gate, uv[0] * s_up, limit);
-            act_out[n + j] = swiglu_clamped(gv[1] * s_gate, uv[1] * s_up, limit);
-        }
-        return;
-    }
-    if (m == 3) {
-        for (int j = row_start; j < row_end; ++j) {
-            const uint8_t * rg = gate + (size_t) j * stride;
-            const uint8_t * ru = up + (size_t) j * stride;
-            if (j + 1 < row_end) {
-                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
-                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+            if (jj < blk) {
+                const int j = j0 + jj;
+                float gv[2], uv[2];
+                nvfp4_row_dot_m(gate + (size_t) j * stride, x_mat, 2, k, gv);
+                nvfp4_row_dot_m(up + (size_t) j * stride, x_mat, 2, k, uv);
+                g_buf[0][jj] = gv[0]; u_buf[0][jj] = uv[0];
+                g_buf[1][jj] = gv[1]; u_buf[1][jj] = uv[1];
             }
-            float gv[3], uv[3];
-            nvfp4_row_dot_2r_m3(rg, ru, x_mat, k, gv, uv);
-            for (int t = 0; t < 3; ++t) {
-                act_out[(size_t) t * n + j] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
-            }
+            apply_swiglu_scaled_avx2(g_buf[0], u_buf[0], s_gate, s_up, limit, blk, act_out + j0);
+            apply_swiglu_scaled_avx2(g_buf[1], u_buf[1], s_gate, s_up, limit, blk, act_out + n + j0);
         }
         return;
     }
-    if (m == 4) {
-        for (int j = row_start; j < row_end; ++j) {
-            const uint8_t * rg = gate + (size_t) j * stride;
-            const uint8_t * ru = up + (size_t) j * stride;
-            if (j + 1 < row_end) {
-                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
-                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+    if (m == 3 || m == 4) {
+        float g_buf[4][64], u_buf[4][64];
+        for (int j0 = row_start; j0 < row_end; j0 += 64) {
+            const int blk = (row_end - j0 < 64) ? (row_end - j0) : 64;
+            for (int jj = 0; jj < blk; ++jj) {
+                const int j = j0 + jj;
+                const uint8_t * rg = gate + (size_t) j * stride;
+                const uint8_t * ru = up + (size_t) j * stride;
+                if (j + 1 < row_end) {
+                    _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+                }
+                float gv[4], uv[4];
+                if (m == 3) nvfp4_row_dot_2r_m3(rg, ru, x_mat, k, gv, uv);
+                else nvfp4_row_dot_2r_m4(rg, ru, x_mat, k, gv, uv);
+                for (int t = 0; t < m; ++t) {
+                    g_buf[t][jj] = gv[t];
+                    u_buf[t][jj] = uv[t];
+                }
             }
-            float gv[4], uv[4];
-            nvfp4_row_dot_2r_m4(rg, ru, x_mat, k, gv, uv);
-            for (int t = 0; t < 4; ++t) {
-                act_out[(size_t) t * n + j] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
+            for (int t = 0; t < m; ++t) {
+                apply_swiglu_scaled_avx2(g_buf[t], u_buf[t], s_gate, s_up, limit, blk,
+                                         act_out + (size_t) t * n + j0);
             }
         }
         return;
     }
+    float g_buf[8][64], u_buf[8][64];
     float gv[8], uv[8];
     for (int c = 0; c < m; c += 8) {
-        int mc = (m - c < 8) ? (m - c) : 8;
+        const int mc = (m - c < 8) ? (m - c) : 8;
         const float * xc = x_mat + (size_t) c * k;
-        for (int j = row_start; j < row_end; ++j) {
-            const uint8_t * rg = gate + (size_t) j * stride;
-            const uint8_t * ru = up + (size_t) j * stride;
-            if (j + 1 < row_end) {
-                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
-                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+        for (int j0 = row_start; j0 < row_end; j0 += 64) {
+            const int blk = (row_end - j0 < 64) ? (row_end - j0) : 64;
+            for (int jj = 0; jj < blk; ++jj) {
+                const int j = j0 + jj;
+                const uint8_t * rg = gate + (size_t) j * stride;
+                const uint8_t * ru = up + (size_t) j * stride;
+                if (j + 1 < row_end) {
+                    _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+                }
+                nvfp4_row_dot_m(rg, xc, mc, k, gv);
+                nvfp4_row_dot_m(ru, xc, mc, k, uv);
+                for (int t = 0; t < mc; ++t) {
+                    g_buf[t][jj] = gv[t];
+                    u_buf[t][jj] = uv[t];
+                }
             }
-            nvfp4_row_dot_m(rg, xc, mc, k, gv);
-            nvfp4_row_dot_m(ru, xc, mc, k, uv);
             for (int t = 0; t < mc; ++t) {
-                act_out[(size_t) (c + t) * n + j] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
+                apply_swiglu_scaled_avx2(g_buf[t], u_buf[t], s_gate, s_up, limit, blk,
+                                         act_out + (size_t) (c + t) * n + j0);
             }
         }
     }
@@ -1172,30 +1263,7 @@ void lk_f32_to_f16_row(const float * __restrict__ src, uint16_t * __restrict__ d
 }
 
 static inline float f16_to_f32_scalar_gemv(uint16_t h) {
-    uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
-    uint32_t exp = (uint32_t) ((h >> 10) & 0x1fu);
-    uint32_t mant = (uint32_t) (h & 0x03ffu);
-    uint32_t out;
-    if (exp == 0) {
-        if (mant == 0) {
-            out = sign;
-        } else {
-            exp = 1;
-            while ((mant & 0x0400u) == 0) {
-                mant <<= 1;
-                --exp;
-            }
-            mant &= 0x03ffu;
-            out = sign | ((exp + 112u) << 23) | (mant << 13);
-        }
-    } else if (exp == 31) {
-        out = sign | 0x7f800000u | (mant << 13);
-    } else {
-        out = sign | ((exp + 112u) << 23) | (mant << 13);
-    }
-    float f;
-    memcpy(&f, &out, sizeof(f));
-    return f;
+    return f16_to_f32_fast(h);
 }
 
 __attribute__((target("avx2,fma,f16c")))
@@ -1334,6 +1402,67 @@ static inline void nvfp4_q8_dot_2r_m1(const uint8_t * __restrict__ s0,
         #undef LK_Q8_2R_M1
     }
     *o0 = hsum8(a0); *o1 = hsum8(a1);
+}
+
+// 4-row x 2-token Q8_0 NVFP4 dot product (8 YMM accumulators, L1D-hot activation
+// reads, bit-identical half-A-then-half-B reduction order vs `nvfp4_q8_dot_4r_m1`).
+__attribute__((target("avx2,fma")))
+static inline void nvfp4_q8_dot_4r_m2(const uint8_t * __restrict__ s0,
+                                      const uint8_t * __restrict__ s1,
+                                      const uint8_t * __restrict__ s2,
+                                      const uint8_t * __restrict__ s3,
+                                      const lk_q8_act64_t * __restrict__ xq0,
+                                      const lk_q8_act64_t * __restrict__ xq1,
+                                      int nb,
+                                      float o0[2], float o1[2], float o2[2], float o3[2]) {
+    const __m256i tbl  = nvfp4_code_table256();
+    const __m256i m4   = _mm256_set1_epi8(0x0f);
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+    __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+    __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
+    __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const lk_q8_act64_t * x0 = xq0 + b;
+        const lk_q8_act64_t * x1 = xq1 + b;
+        #define LK_Q8_4R_M2(src_ptr, ac0, ac1) do { \
+            const uint8_t * blk = (src_ptr) + (size_t) b * 36; \
+            const __m256i q  = _mm256_loadu_si256((const __m256i *) (blk + 4)); \
+            const __m256i lo = _mm256_and_si256(q, m4); \
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4); \
+            { \
+                const __m256i wa  = _mm256_shuffle_epi8(tbl, _mm256_unpacklo_epi64(lo, hi)); \
+                const __m256i aa  = _mm256_sign_epi8(wa, wa); \
+                const __m256  sa  = ue4m3_pair_vec(blk[0], blk[2]); \
+                const __m256i qa0 = _mm256_loadu_si256((const __m256i *) x0->qa); \
+                const __m256i pa0 = _mm256_madd_epi16(_mm256_maddubs_epi16(aa, _mm256_sign_epi8(qa0, wa)), ones); \
+                (ac0) = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_loadu_ps(x0->da), sa), _mm256_cvtepi32_ps(pa0), (ac0)); \
+                const __m256i qa1 = _mm256_loadu_si256((const __m256i *) x1->qa); \
+                const __m256i pa1 = _mm256_madd_epi16(_mm256_maddubs_epi16(aa, _mm256_sign_epi8(qa1, wa)), ones); \
+                (ac1) = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_loadu_ps(x1->da), sa), _mm256_cvtepi32_ps(pa1), (ac1)); \
+            } \
+            { \
+                const __m256i wb  = _mm256_shuffle_epi8(tbl, _mm256_unpackhi_epi64(lo, hi)); \
+                const __m256i ab  = _mm256_sign_epi8(wb, wb); \
+                const __m256  sb  = ue4m3_pair_vec(blk[1], blk[3]); \
+                const __m256i qb0 = _mm256_loadu_si256((const __m256i *) x0->qb); \
+                const __m256i pb0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ab, _mm256_sign_epi8(qb0, wb)), ones); \
+                (ac0) = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_loadu_ps(x0->db), sb), _mm256_cvtepi32_ps(pb0), (ac0)); \
+                const __m256i qb1 = _mm256_loadu_si256((const __m256i *) x1->qb); \
+                const __m256i pb1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ab, _mm256_sign_epi8(qb1, wb)), ones); \
+                (ac1) = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_loadu_ps(x1->db), sb), _mm256_cvtepi32_ps(pb1), (ac1)); \
+            } \
+        } while (0)
+        LK_Q8_4R_M2(s0, a00, a01);
+        LK_Q8_4R_M2(s1, a10, a11);
+        LK_Q8_4R_M2(s2, a20, a21);
+        LK_Q8_4R_M2(s3, a30, a31);
+        #undef LK_Q8_4R_M2
+    }
+    o0[0] = hsum8(a00); o0[1] = hsum8(a01);
+    o1[0] = hsum8(a10); o1[1] = hsum8(a11);
+    o2[0] = hsum8(a20); o2[1] = hsum8(a21);
+    o3[0] = hsum8(a30); o3[1] = hsum8(a31);
 }
 
 // 2-row x 2-token Q8_0 NVFP4 dot product (4 accumulators, zero spills).
@@ -1558,7 +1687,7 @@ void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
         const size_t q_row_bytes = (size_t) (n / 64) * 128;
         if (m == 1) {
             const lk_q8_act64_t * x0 = xqs[0];
-            float tile[64];
+            float g_tile[64], u_tile[64], tile[64];
             for (int jb = row_start; jb < row_end; jb += 64) {
                 for (int jj = 0; jj < 64; jj += 2) {
                     const int j = jb + jj;
@@ -1568,83 +1697,42 @@ void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
                         _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
                         _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
                     }
-                    float g0, g1, u0, u1;
-                    nvfp4_q8_dot_4r_m1(rg0, rg0 + stride, ru0, ru0 + stride, x0, nb, &g0, &g1, &u0, &u1);
-                    tile[jj]     = swiglu_clamped(g0 * s_gate, u0 * s_up, limit);
-                    tile[jj + 1] = swiglu_clamped(g1 * s_gate, u1 * s_up, limit);
+                    nvfp4_q8_dot_4r_m1(rg0, rg0 + stride, ru0, ru0 + stride, x0, nb,
+                                       &g_tile[jj], &g_tile[jj + 1], &u_tile[jj], &u_tile[jj + 1]);
                 }
+                apply_swiglu_scaled_avx2(g_tile, u_tile, s_gate, s_up, limit, 64, tile);
                 lk_nvfp4_quant_act(tile, act_q8_out + (size_t) (jb / 64) * 128, 64);
             }
         } else if (m == 2) {
             const lk_q8_act64_t * x0 = xqs[0];
             const lk_q8_act64_t * x1 = xqs[1];
-            float tile[2][64];
+            float g_tile[2][64], u_tile[2][64], tile[64];
             for (int jb = row_start; jb < row_end; jb += 64) {
-                for (int jj = 0; jj < 64; ++jj) {
+                for (int jj = 0; jj < 64; jj += 2) {
                     const int j = jb + jj;
-                    const uint8_t * rg = gate + (size_t) j * stride;
-                    const uint8_t * ru = up + (size_t) j * stride;
-                    if (j + 1 < row_end) {
-                        _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
-                        _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+                    const uint8_t * rg0 = gate + (size_t) j * stride;
+                    const uint8_t * ru0 = up + (size_t) j * stride;
+                    if (j + 2 < row_end) {
+                        _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
+                        _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
                     }
-                    float gv[2], uv[2];
-                    nvfp4_q8_dot_2r_m2(rg, ru, x0, x1, nb, gv, uv);
-                    tile[0][jj] = swiglu_clamped(gv[0] * s_gate, uv[0] * s_up, limit);
-                    tile[1][jj] = swiglu_clamped(gv[1] * s_gate, uv[1] * s_up, limit);
+                    float g0[2], g1[2], u0[2], u1[2];
+                    nvfp4_q8_dot_4r_m2(rg0, rg0 + stride, ru0, ru0 + stride, x0, x1, nb, g0, g1, u0, u1);
+                    g_tile[0][jj] = g0[0]; g_tile[0][jj + 1] = g1[0];
+                    u_tile[0][jj] = u0[0]; u_tile[0][jj + 1] = u1[0];
+                    g_tile[1][jj] = g0[1]; g_tile[1][jj + 1] = g1[1];
+                    u_tile[1][jj] = u0[1]; u_tile[1][jj + 1] = u1[1];
                 }
                 const size_t q_off = (size_t) (jb / 64) * 128;
-                lk_nvfp4_quant_act(tile[0], act_q8_out + q_off, 64);
-                lk_nvfp4_quant_act(tile[1], act_q8_out + q_row_bytes + q_off, 64);
-            }
-        } else if (m == 3) {
-            float tile[3][64];
-            for (int jb = row_start; jb < row_end; jb += 64) {
-                for (int jj = 0; jj < 64; ++jj) {
-                    const int j = jb + jj;
-                    const uint8_t * rg = gate + (size_t) j * stride;
-                    const uint8_t * ru = up + (size_t) j * stride;
-                    if (j + 1 < row_end) {
-                        _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
-                        _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
-                    }
-                    float gv[3], uv[3];
-                    nvfp4_q8_dot_2r_m3(rg, ru, xqs, nb, gv, uv);
-                    tile[0][jj] = swiglu_clamped(gv[0] * s_gate, uv[0] * s_up, limit);
-                    tile[1][jj] = swiglu_clamped(gv[1] * s_gate, uv[1] * s_up, limit);
-                    tile[2][jj] = swiglu_clamped(gv[2] * s_gate, uv[2] * s_up, limit);
-                }
-                const size_t q_off = (size_t) (jb / 64) * 128;
-                for (int t = 0; t < 3; ++t) {
-                    lk_nvfp4_quant_act(tile[t], act_q8_out + (size_t) t * q_row_bytes + q_off, 64);
-                }
-            }
-        } else if (m == 4) {
-            float tile[4][64];
-            for (int jb = row_start; jb < row_end; jb += 64) {
-                for (int jj = 0; jj < 64; ++jj) {
-                    const int j = jb + jj;
-                    const uint8_t * rg = gate + (size_t) j * stride;
-                    const uint8_t * ru = up + (size_t) j * stride;
-                    if (j + 1 < row_end) {
-                        _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
-                        _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
-                    }
-                    float gv[4], uv[4];
-                    nvfp4_q8_dot_2r_m4(rg, ru, xqs, nb, gv, uv);
-                    for (int t = 0; t < 4; ++t) {
-                        tile[t][jj] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
-                    }
-                }
-                const size_t q_off = (size_t) (jb / 64) * 128;
-                for (int t = 0; t < 4; ++t) {
-                    lk_nvfp4_quant_act(tile[t], act_q8_out + (size_t) t * q_row_bytes + q_off, 64);
-                }
+                apply_swiglu_scaled_avx2(g_tile[0], u_tile[0], s_gate, s_up, limit, 64, tile);
+                lk_nvfp4_quant_act(tile, act_q8_out + q_off, 64);
+                apply_swiglu_scaled_avx2(g_tile[1], u_tile[1], s_gate, s_up, limit, 64, tile);
+                lk_nvfp4_quant_act(tile, act_q8_out + q_row_bytes + q_off, 64);
             }
         } else {
             // 64 rows of gate+up = 110.6 KiB (L2-resident), while 4-token activation
             // slices stay strictly <= 24 KiB inside L1D and share loads across gate+up!
-            float tile[4][64];
+            float g_tile[4][64], u_tile[4][64], tile[64];
             float gv[4], uv[4];
             for (int jb = row_start; jb < row_end; jb += 64) {
                 const size_t q_off = (size_t) (jb / 64) * 128;
@@ -1661,12 +1749,14 @@ void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
                         }
                         nvfp4_q8_dot_2r_mc(rg, ru, xsub, mc, nb, gv, uv);
                         for (int t = 0; t < mc; ++t) {
-                            tile[t][jj] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
+                            g_tile[t][jj] = gv[t];
+                            u_tile[t][jj] = uv[t];
                         }
                     }
                     for (int t = 0; t < mc; ++t) {
+                        apply_swiglu_scaled_avx2(g_tile[t], u_tile[t], s_gate, s_up, limit, 64, tile);
                         lk_nvfp4_quant_act(
-                            tile[t],
+                            tile,
                             act_q8_out + (size_t) (c + t) * q_row_bytes + q_off,
                             64
                         );
@@ -1678,83 +1768,86 @@ void lk_nvfp4_gate_up_rows_q8(const uint8_t * gate, const uint8_t * up,
     }
     if (m == 1) {
         const lk_q8_act64_t * x0 = xqs[0];
-        int j = row_start;
-        for (; j + 1 < row_end; j += 2) {
-            const uint8_t * rg0 = gate + (size_t) j * stride;
-            const uint8_t * ru0 = up + (size_t) j * stride;
-            if (j + 2 < row_end) {
-                _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
-                _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
+        float g_buf[64], u_buf[64];
+        for (int j0 = row_start; j0 < row_end; j0 += 64) {
+            const int blk = (row_end - j0 < 64) ? (row_end - j0) : 64;
+            int jj = 0;
+            for (; jj + 1 < blk; jj += 2) {
+                const int j = j0 + jj;
+                const uint8_t * rg0 = gate + (size_t) j * stride;
+                const uint8_t * ru0 = up + (size_t) j * stride;
+                if (j + 2 < row_end) {
+                    _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
+                }
+                nvfp4_q8_dot_4r_m1(rg0, rg0 + stride, ru0, ru0 + stride, x0, nb,
+                                   &g_buf[jj], &g_buf[jj + 1], &u_buf[jj], &u_buf[jj + 1]);
             }
-            float g0, g1, u0, u1;
-            nvfp4_q8_dot_4r_m1(rg0, rg0 + stride, ru0, ru0 + stride, x0, nb, &g0, &g1, &u0, &u1);
-            act_out[j]     = swiglu_clamped(g0 * s_gate, u0 * s_up, limit);
-            act_out[j + 1] = swiglu_clamped(g1 * s_gate, u1 * s_up, limit);
-        }
-        if (j < row_end) {
-            float g0, u0;
-            nvfp4_q8_dot_2r_m1(gate + (size_t) j * stride, up + (size_t) j * stride, x0, nb, &g0, &u0);
-            act_out[j] = swiglu_clamped(g0 * s_gate, u0 * s_up, limit);
+            if (jj < blk) {
+                const int j = j0 + jj;
+                nvfp4_q8_dot_2r_m1(gate + (size_t) j * stride, up + (size_t) j * stride,
+                                   x0, nb, &g_buf[jj], &u_buf[jj]);
+            }
+            apply_swiglu_scaled_avx2(g_buf, u_buf, s_gate, s_up, limit, blk, act_out + j0);
         }
     } else if (m == 2) {
         const lk_q8_act64_t * x0 = xqs[0];
         const lk_q8_act64_t * x1 = xqs[1];
-        for (int j = row_start; j < row_end; ++j) {
-            const uint8_t * rg = gate + (size_t) j * stride;
-            const uint8_t * ru = up + (size_t) j * stride;
-            if (j + 1 < row_end) {
-                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
-                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+        float g_buf[2][64], u_buf[2][64];
+        for (int j0 = row_start; j0 < row_end; j0 += 64) {
+            const int blk = (row_end - j0 < 64) ? (row_end - j0) : 64;
+            int jj = 0;
+            for (; jj + 1 < blk; jj += 2) {
+                const int j = j0 + jj;
+                const uint8_t * rg0 = gate + (size_t) j * stride;
+                const uint8_t * ru0 = up + (size_t) j * stride;
+                if (j + 2 < row_end) {
+                    _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
+                }
+                float g0[2], g1[2], u0[2], u1[2];
+                nvfp4_q8_dot_4r_m2(rg0, rg0 + stride, ru0, ru0 + stride, x0, x1, nb, g0, g1, u0, u1);
+                g_buf[0][jj] = g0[0]; g_buf[0][jj + 1] = g1[0];
+                u_buf[0][jj] = u0[0]; u_buf[0][jj + 1] = u1[0];
+                g_buf[1][jj] = g0[1]; g_buf[1][jj + 1] = g1[1];
+                u_buf[1][jj] = u0[1]; u_buf[1][jj + 1] = u1[1];
             }
-            float gv[2], uv[2];
-            nvfp4_q8_dot_2r_m2(rg, ru, x0, x1, nb, gv, uv);
-            act_out[j]     = swiglu_clamped(gv[0] * s_gate, uv[0] * s_up, limit);
-            act_out[n + j] = swiglu_clamped(gv[1] * s_gate, uv[1] * s_up, limit);
-        }
-    } else if (m == 3) {
-        for (int j = row_start; j < row_end; ++j) {
-            const uint8_t * rg = gate + (size_t) j * stride;
-            const uint8_t * ru = up + (size_t) j * stride;
-            if (j + 1 < row_end) {
-                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
-                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+            if (jj < blk) {
+                const int j = j0 + jj;
+                float gv[2], uv[2];
+                nvfp4_q8_dot_2r_m2(gate + (size_t) j * stride, up + (size_t) j * stride,
+                                   x0, x1, nb, gv, uv);
+                g_buf[0][jj] = gv[0]; u_buf[0][jj] = uv[0];
+                g_buf[1][jj] = gv[1]; u_buf[1][jj] = uv[1];
             }
-            float gv[3], uv[3];
-            nvfp4_q8_dot_2r_m3(rg, ru, xqs, nb, gv, uv);
-            act_out[(size_t) 0 * n + j] = swiglu_clamped(gv[0] * s_gate, uv[0] * s_up, limit);
-            act_out[(size_t) 1 * n + j] = swiglu_clamped(gv[1] * s_gate, uv[1] * s_up, limit);
-            act_out[(size_t) 2 * n + j] = swiglu_clamped(gv[2] * s_gate, uv[2] * s_up, limit);
-        }
-    } else if (m == 4) {
-        for (int j = row_start; j < row_end; ++j) {
-            const uint8_t * rg = gate + (size_t) j * stride;
-            const uint8_t * ru = up + (size_t) j * stride;
-            if (j + 1 < row_end) {
-                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
-                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
-            }
-            float gv[4], uv[4];
-            nvfp4_q8_dot_2r_m4(rg, ru, xqs, nb, gv, uv);
-            for (int t = 0; t < 4; ++t) {
-                act_out[(size_t) t * n + j] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
-            }
+            apply_swiglu_scaled_avx2(g_buf[0], u_buf[0], s_gate, s_up, limit, blk, act_out + j0);
+            apply_swiglu_scaled_avx2(g_buf[1], u_buf[1], s_gate, s_up, limit, blk, act_out + n + j0);
         }
     } else {
+        float g_buf[4][64], u_buf[4][64];
         float gv[4], uv[4];
-        for (int j = row_start; j < row_end; ++j) {
-            const uint8_t * rg = gate + (size_t) j * stride;
-            const uint8_t * ru = up + (size_t) j * stride;
-            if (j + 1 < row_end) {
-                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
-                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
-            }
-            // Row-outer / 4-token-inner keeps each 864-byte weight row + Q8_0 acts in L1D.
+        for (int j0 = row_start; j0 < row_end; j0 += 64) {
+            const int blk = (row_end - j0 < 64) ? (row_end - j0) : 64;
             for (int c = 0; c < m; c += 4) {
-                int mc = (m - c < 4) ? (m - c) : 4;
+                const int mc = (m - c < 4) ? (m - c) : 4;
                 const lk_q8_act64_t * const * xsub = xqs + c;
-                nvfp4_q8_dot_2r_mc(rg, ru, xsub, mc, nb, gv, uv);
+                for (int jj = 0; jj < blk; ++jj) {
+                    const int j = j0 + jj;
+                    const uint8_t * rg = gate + (size_t) j * stride;
+                    const uint8_t * ru = up + (size_t) j * stride;
+                    if (jj + 1 < blk) {
+                        _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                        _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+                    }
+                    nvfp4_q8_dot_2r_mc(rg, ru, xsub, mc, nb, gv, uv);
+                    for (int t = 0; t < mc; ++t) {
+                        g_buf[t][jj] = gv[t];
+                        u_buf[t][jj] = uv[t];
+                    }
+                }
                 for (int t = 0; t < mc; ++t) {
-                    act_out[(size_t) (c + t) * n + j] = swiglu_clamped(gv[t] * s_gate, uv[t] * s_up, limit);
+                    apply_swiglu_scaled_avx2(g_buf[t], u_buf[t], s_gate, s_up, limit, blk,
+                                             act_out + (size_t) (c + t) * n + j0);
                 }
             }
         }
@@ -1822,9 +1915,19 @@ void lk_nvfp4_down_rows_q8(const uint8_t * down, float s_down,
         const lk_q8_act64_t * a0 = act_base;
         const lk_q8_act64_t * a1 = act_base + nb;
         int i = row_start;
+        for (; i + 3 < row_end; i += 4) {
+            const uint8_t * r0 = down + (size_t) i * stride;
+            if (i + 4 < row_end) _mm_prefetch((const char *) (r0 + 4 * stride), _MM_HINT_T0);
+            float v0[2], v1[2], v2[2], v3[2];
+            nvfp4_q8_dot_4r_m2(r0, r0 + stride, r0 + 2 * stride, r0 + 3 * stride,
+                               a0, a1, nb, v0, v1, v2, v3);
+            d0[i]     += v0[0] * sw0; d1[i]     += v0[1] * sw1;
+            d0[i + 1] += v1[0] * sw0; d1[i + 1] += v1[1] * sw1;
+            d0[i + 2] += v2[0] * sw0; d1[i + 2] += v2[1] * sw1;
+            d0[i + 3] += v3[0] * sw0; d1[i + 3] += v3[1] * sw1;
+        }
         for (; i + 1 < row_end; i += 2) {
             const uint8_t * r0 = down + (size_t) i * stride;
-            if (i + 2 < row_end) _mm_prefetch((const char *) (r0 + 2 * stride), _MM_HINT_T0);
             float v0[2], v1[2];
             nvfp4_q8_dot_2r_m2(r0, r0 + stride, a0, a1, nb, v0, v1);
             d0[i]     += v0[0] * sw0; d1[i]     += v0[1] * sw1;
@@ -2087,41 +2190,55 @@ void lk_mxfp4_gate_up_rows(const uint8_t * gate, const uint8_t * up,
                            int row_start, int row_end, float * act_out) {
     const size_t stride = (size_t) (k / 32) * 17;
     if (m == 1) {
-        int j = row_start;
-        for (; j + 1 < row_end; j += 2) {
-            const uint8_t * rg0 = gate + (size_t) j * stride;
-            const uint8_t * ru0 = up + (size_t) j * stride;
-            if (j + 2 < row_end) {
-                _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
-                _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
+        float g_buf[64], u_buf[64];
+        for (int j0 = row_start; j0 < row_end; j0 += 64) {
+            const int blk = (row_end - j0 < 64) ? (row_end - j0) : 64;
+            int jj = 0;
+            for (; jj + 1 < blk; jj += 2) {
+                const int j = j0 + jj;
+                const uint8_t * rg0 = gate + (size_t) j * stride;
+                const uint8_t * ru0 = up + (size_t) j * stride;
+                if (j + 2 < row_end) {
+                    _mm_prefetch((const char *) (rg0 + 2 * stride), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (ru0 + 2 * stride), _MM_HINT_T0);
+                }
+                mxfp4_row_dot_4r(rg0, rg0 + stride, ru0, ru0 + stride, x_mat, k,
+                                 &g_buf[jj], &g_buf[jj + 1], &u_buf[jj], &u_buf[jj + 1]);
             }
-            float g0, g1, u0, u1;
-            mxfp4_row_dot_4r(rg0, rg0 + stride, ru0, ru0 + stride, x_mat, k, &g0, &g1, &u0, &u1);
-            act_out[j]     = swiglu_clamped(g0, u0, limit);
-            act_out[j + 1] = swiglu_clamped(g1, u1, limit);
-        }
-        if (j < row_end) {
-            float g0 = lk_gemv_mxfp4(gate + (size_t) j * stride, x_mat, k);
-            float u0 = lk_gemv_mxfp4(up + (size_t) j * stride, x_mat, k);
-            act_out[j] = swiglu_clamped(g0, u0, limit);
+            if (jj < blk) {
+                const int j = j0 + jj;
+                g_buf[jj] = lk_gemv_mxfp4(gate + (size_t) j * stride, x_mat, k);
+                u_buf[jj] = lk_gemv_mxfp4(up + (size_t) j * stride, x_mat, k);
+            }
+            apply_swiglu_scaled_avx2(g_buf, u_buf, 1.0f, 1.0f, limit, blk, act_out + j0);
         }
         return;
     }
+    float g_buf[8][64], u_buf[8][64];
     float gv[8], uv[8];
     for (int c = 0; c < m; c += 8) {
-        int mc = (m - c < 8) ? (m - c) : 8;
+        const int mc = (m - c < 8) ? (m - c) : 8;
         const float * xc = x_mat + (size_t) c * k;
-        for (int j = row_start; j < row_end; ++j) {
-            const uint8_t * rg = gate + (size_t) j * stride;
-            const uint8_t * ru = up + (size_t) j * stride;
-            if (j + 1 < row_end) {
-                _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
-                _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+        for (int j0 = row_start; j0 < row_end; j0 += 64) {
+            const int blk = (row_end - j0 < 64) ? (row_end - j0) : 64;
+            for (int jj = 0; jj < blk; ++jj) {
+                const int j = j0 + jj;
+                const uint8_t * rg = gate + (size_t) j * stride;
+                const uint8_t * ru = up + (size_t) j * stride;
+                if (j + 1 < row_end) {
+                    _mm_prefetch((const char *) (rg + stride), _MM_HINT_T0);
+                    _mm_prefetch((const char *) (ru + stride), _MM_HINT_T0);
+                }
+                mxfp4_row_dot_m(rg, xc, mc, k, gv);
+                mxfp4_row_dot_m(ru, xc, mc, k, uv);
+                for (int t = 0; t < mc; ++t) {
+                    g_buf[t][jj] = gv[t];
+                    u_buf[t][jj] = uv[t];
+                }
             }
-            mxfp4_row_dot_m(rg, xc, mc, k, gv);
-            mxfp4_row_dot_m(ru, xc, mc, k, uv);
             for (int t = 0; t < mc; ++t) {
-                act_out[(size_t) (c + t) * n + j] = swiglu_clamped(gv[t], uv[t], limit);
+                apply_swiglu_scaled_avx2(g_buf[t], u_buf[t], 1.0f, 1.0f, limit, blk,
+                                         act_out + (size_t) (c + t) * n + j0);
             }
         }
     }
@@ -2306,30 +2423,6 @@ static inline void pair1_decode_cw8_split_s01(
     *out_s0 = pair1_half_signed_raw(prod, vm0_abs, c2048, c4096);
     __m256i rot3 = _mm256_or_si256(_mm256_slli_epi32(prod, 3), _mm256_srli_epi32(prod, 29));
     *out_s1 = pair1_half_signed_raw(rot3, vm1_abs, c2048, c4096);
-}
-
-// Fast exact-range AVX2 exp(x) using Cody-Waite reduction and degree-6 Taylor polynomial (< 1.5 ULP).
-__attribute__((target("avx2,fma"), always_inline))
-static inline __m256 lk_exp256_ps(__m256 x) {
-    const __m256 lo_lim = _mm256_set1_ps(-87.3f);
-    const __m256 hi_lim = _mm256_set1_ps(88.0f);
-    x = _mm256_min_ps(hi_lim, _mm256_max_ps(lo_lim, x));
-    const __m256 log2e  = _mm256_set1_ps(1.44269504088896341f);
-    const __m256 ln2_hi = _mm256_set1_ps(0.693145751953125f);
-    const __m256 ln2_lo = _mm256_set1_ps(1.428606765330187045e-6f);
-    __m256 n = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
-    __m256 r = _mm256_fnmadd_ps(n, ln2_hi, x);
-    r = _mm256_fnmadd_ps(n, ln2_lo, r);
-    __m256 p = _mm256_set1_ps(0.0013888889f);
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.0083333338f));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.0416666679f));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.1666666716f));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(0.5f));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
-    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0f));
-    __m256i ni = _mm256_add_epi32(_mm256_cvtps_epi32(n), _mm256_set1_epi32(127));
-    __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(ni, 23));
-    return _mm256_mul_ps(p, pow2n);
 }
 
 __attribute__((target("avx2,fma,f16c")))
@@ -3307,20 +3400,11 @@ void lk_stq_pair1_post_swiglu_pre_quant(const uint8_t * svh_g, const uint8_t * s
         }
         hadamard_128_block_avx2(g_row + b0, sc_g);
         hadamard_128_block_avx2(u_row + b0, sc_u);
-        const __m256 v_one = _mm256_set1_ps(1.0f);
-        const __m256 v_lim = _mm256_set1_ps(limit);
-        const __m256 v_nlim = _mm256_set1_ps(-limit);
-        const int has_lim = (limit > 0.0f);
         for (int i = 0; i < 128; i += 8) {
             __m256 gv = _mm256_loadu_ps(g_row + b0 + i);
             __m256 uv = _mm256_loadu_ps(u_row + b0 + i);
-            if (has_lim) {
-                gv = _mm256_min_ps(gv, v_lim);
-                uv = _mm256_min_ps(v_lim, _mm256_max_ps(v_nlim, uv));
-            }
-            __m256 silu = _mm256_div_ps(gv, _mm256_add_ps(v_one, lk_exp256_ps(_mm256_sub_ps(_mm256_setzero_ps(), gv))));
             __m256 sv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (suh_d + 2 * (b0 + i))));
-            _mm256_storeu_ps(xh + b0 + i, _mm256_mul_ps(_mm256_mul_ps(silu, uv), sv));
+            _mm256_storeu_ps(xh + b0 + i, _mm256_mul_ps(swiglu_clamped_avx2(gv, uv, limit), sv));
         }
         hadamard_128_block_avx2(xh + b0, NULL);
         for (int i = 0; i < 128; i += 8) {
@@ -3390,30 +3474,14 @@ void lk_stq_pair1_expert(const uint8_t * blob, int gu_rate, int up_rate, int d_r
     lk_stq_pair1_matvec(blob, gu_rate, suh_g, svh_g, x, m, n_embd, n_ff, g);
     lk_stq_pair1_matvec(blob + g_bytes, up_rate, suh_u, svh_u, x, m, n_embd, n_ff, u);
     const size_t total = (size_t) m * (size_t) n_ff;
-    const __m256 v_one = _mm256_set1_ps(1.0f);
-    const __m256 v_zero = _mm256_setzero_ps();
-    const __m256 v_lim = _mm256_set1_ps(limit);
-    const __m256 v_nlim = _mm256_set1_ps(-limit);
-    const int has_lim = (limit > 0.0f);
     size_t i = 0;
     for (; i + 8 <= total; i += 8) {
         __m256 gv = _mm256_loadu_ps(g + i);
         __m256 uv = _mm256_loadu_ps(u + i);
-        if (has_lim) {
-            gv = _mm256_min_ps(gv, v_lim);
-            uv = _mm256_min_ps(v_lim, _mm256_max_ps(v_nlim, uv));
-        }
-        __m256 silu = _mm256_div_ps(gv, _mm256_add_ps(v_one, lk_exp256_ps(_mm256_sub_ps(v_zero, gv))));
-        _mm256_storeu_ps(g + i, _mm256_mul_ps(silu, uv));
+        _mm256_storeu_ps(g + i, swiglu_clamped_avx2(gv, uv, limit));
     }
     for (; i < total; ++i) {
-        float gv = (has_lim && g[i] > limit) ? limit : g[i];
-        float uv = u[i];
-        if (has_lim) {
-            if (uv > limit) uv = limit;
-            if (uv < -limit) uv = -limit;
-        }
-        g[i] = (gv / (1.0f + expf(-gv))) * uv;
+        g[i] = swiglu_clamped_avx2_1(g[i], u[i], limit);
     }
     lk_stq_pair1_matvec(blob + g_bytes + u_bytes, d_rate, suh_d, svh_d, g, m, n_ff, n_embd, out);
 }

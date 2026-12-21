@@ -15,7 +15,7 @@
 | :-- | :-- |
 | **実 Qwen4-35B-A3B on CUDA** (RTX PRO 4000 Blackwell 24 GB / Q8_0 dense + Q4_K experts 常駐 / `--context-len 262144 --kv int8`) | 非投機 **119.1 tok/s** (4K live QSA **108.7 tok/s**)、in-file `blk.40` MTP **261.4 tok/s** (`--spec 4`) / **282.8 tok/s** (`--spec 5`, 4K live QSA **257.6 tok/s**, 0 mismatches; コールド 32 tok 自然プロンプト 138〜152、HTTP ストリーミング ~191 tok/s)。CPU 参照との max logit 差 **1.43e-5** (FP32 KV) / **4.65e-3** (int8 KV 合成実次元) |
 | 実 Qwen4-35B-A3B on CPU (Xeon E5-2699 v4 ×2, 44 物理コア, Q8_0) | decode **3.9 tok/s** (最適化前は 2.0) |
-| **Hy4-flash 148.5 GiB (Basalt `.basalt` パック)** on CUDA (`--context-len 262144 --kv int8`、継続的バッチング) | 1 列 **53.62 tok/s** (`--route-tail-skip 8`, 262k int8 MLA KV) / lossless (`--stage-engram`) **51.55–52.12 tok/s** (TTFT **238.7 ms**、`>4k` live sparse decode **63.72 tok/s**) ・ 4 列集計 lossless **84.12 tok/s** / tail-skip **110.9 tok/s** ・ 8 列集計 lossless **113.75–114.75 tok/s** / tail-skip **167.3 tok/s** ・ 単独 3.5k prefill **628.7 tok/s** (warm **637.0**) / `>4k` live sparse prefill **633.4 tok/s** (+9.0%) / 並列 prefill 合計 **633.5 tok/s** (+9.3%) / 起動 **31.6 s**・RSS **146.2 GiB** ([docs/hy4-flash.md](docs/hy4-flash.md) §5) |
+| **Hy4-flash 148.5 GiB (Basalt `.basalt` パック)** on CUDA (`--context-len 262144 --kv fp8` / `--kv int8`、継続的バッチング) | **`--kv fp8` (656 B) `temp=1.0, top_p=0.95, effort=max`, lossless, `runs=3` 中央値**: `--spec 5` Decode **42.18–57.03 tok/s** (vs Basalt v0.10.0 `peer` **45.81–52.21** / `split` **27.73–50.66**, `0.88x–1.09x`)・Prefill **385.3–1,043.2 tok/s** (**0–4k は全 6 負荷勝利 `1.20x–2.44x` / TTFT `1.19x–2.47x` 高速**、`15/21` 指標勝利; `--spec 0`: Decode **36.21–40.87** / Prefill **410.0–1,053.4**、[`docs/basalt-comparison.md`](docs/basalt-comparison.md) §2.2 / §3.3) ・ 既存 `--kv int8`: 1 列 **53.62 tok/s** (`--route-tail-skip 8`) / lossless (`--stage-engram`) **51.55–52.12 tok/s** (`>4k` live sparse **63.72 tok/s**) ・ 4 列 lossless **84.12** / tail-skip **110.9** ・ 8 列 lossless **113.75–114.75** / tail-skip **167.3 tok/s** ([docs/hy4-flash.md](docs/hy4-flash.md) §5) |
 | **DeepSeek-V4.1-Flash-1214 (`314.67 GiB` `.basalt` v8 `STQ-2.7bpw`)** (`--context-len 1048576 --kv fp4`, `temp=1.0, top_p=0.95`, lossless, `runs=3` 中央値, 2× RTX PRO 4000 Blackwell + Dual Xeon) | **`--spec 5` (DSpark) で Basalt v0.10.0 `max(peer, split)` に対し全 7 負荷・21/21 指標勝利**: Decode **25.05–29.93 tok/s** (`1.09x–1.26x`) / TTFT **1,802–12,757 ms** (`1.28x–1.93x` 高速) / 16k Prefill **1,346.4 tok/s** (`1.39x`, `--spec 0`: **1,399.4 tok/s / 27.46 tok/s**)。`2,557` VRAM スロット (`--spec 0`: `2,777`), `tier hit rate 80.1%`, `O_DIRECT` Engram, `DS-11` Causal SWA Cone (`0.000e0` CPU / `8.345e-7` CUDA) — [docs/basalt-comparison.md](docs/basalt-comparison.md) §2.3 / [docs/ir/05-deepseek41.md](docs/ir/05-deepseek41.md) §7 |
 | 合成 MoE (256 tok prefill + 32 tok decode) | CUDA **785 tok/s** decode / **14.3k tok/s** prefill vs CPU 56 tok/s |
 | サービング | OpenAI 互換 + Anthropic 互換、SSE ストリーミング動作 |
@@ -43,11 +43,11 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'content-type: application/jso
 ./target/release/llm-server --model models/Qwen4-35B-A3B-NVFP4.basalt --backend cuda --host-experts \
     --context-len 262144 --kv int8 --max-seqs 1 --kv-blocks 16384 --decode-prefill-tokens 16 --port 8080
 
-# Hy4-flash (Basalt パック 148.5 GiB): 262k + int8 MLA KV + ホットティア + NUMA CPU ティア (docs/hy4-flash.md)
+# Hy4-flash (Basalt パック 148.5 GiB): 262k + 656 B fp8 / int8 MLA KV + ホットティア + NUMA CPU ティア (docs/hy4-flash.md)
 # バックグラウンド pin (`--bg-pin-experts`) やページキャッシュ汚染を抑える `--ple-io direct` も指定可能
 ./target/release/llm-server --model models/Hy4-flash-NVFP4.basalt --backend cuda --host-experts \
-    --context-len 262144 --kv int8 --route-tail-skip 8 --bg-pin-experts \
-    --expert-profile refs/basalt/data/profiles/hy4flash-42x512.prof --port 8080 --max-seqs 8
+    --context-len 262144 --kv fp8 --route-tail-skip 0 --pin-experts \
+    --expert-profile refs/basalt/data/profiles/hy4flash-42x512.prof --port 8080 --max-seqs 1
 
 # DeepSeek-V4.1-Flash (GGUF 分割シャード / Basalt v5・v8 STQ パック、3 階層オフロード + .prof 記録)
 ./target/release/llm-server --model models/DeepSeek-V4.1-Flash-1214-STQ-2.7bpw.basalt --backend cuda --host-experts \

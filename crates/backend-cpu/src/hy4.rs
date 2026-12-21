@@ -95,16 +95,26 @@ pub(crate) fn mla_attention(
                 crate::roundtrip_f16_slice(&mut dst[kv_lora..]);
             }
         }
-    } else if kv_dt == engine_core::KvDtype::Fp8 && kv_lora.is_multiple_of(16) {
+    } else if kv_dt == engine_core::KvDtype::Fp8
+        && k_cols > 64
+        && (k_cols - kv_lora) == 64
+        && kv_lora.is_multiple_of(16)
+    {
         for &slot in ctx.slot_mapping {
             if slot >= 0 {
                 let r = layer.row(slot as usize);
                 let dst = &mut layer.k[r];
-                crate::roundtrip_e4m3_slice(&mut dst[..kv_lora]);
+                if kv_lora.is_multiple_of(128) {
+                    crate::quantize_group128_e4m3_roundtrip(&mut dst[..kv_lora]);
+                } else {
+                    crate::roundtrip_e4m3_slice(&mut dst[..kv_lora]);
+                }
                 crate::roundtrip_f16_slice(&mut dst[kv_lora..]);
             }
         }
-    } else if kv_dt == engine_core::KvDtype::F16 {
+    } else if kv_dt == engine_core::KvDtype::F16
+        || (kv_dt == engine_core::KvDtype::Fp8 && k_cols.is_multiple_of(2))
+    {
         for &slot in ctx.slot_mapping {
             if slot >= 0 {
                 let r = layer.row(slot as usize);
@@ -449,8 +459,13 @@ pub(crate) fn silu_mul_clamped(g: &[f32], u: &[f32], limit: f32, out: &mut [f32]
 }
 
 /// `[rows, ca]` and `[rows, cb]` side by side.
-pub(crate) fn concat(a: &[f32], b: &[f32], ca: usize, cb: usize) -> CpuTensor {
-    let rows = a.len() / ca.max(1);
+pub(crate) fn concat(a: &[f32], b: &[f32], rows: usize, ca: usize, cb: usize) -> CpuTensor {
+    if ca == 0 {
+        return b.to_vec();
+    }
+    if cb == 0 {
+        return a.to_vec();
+    }
     let mut out = Vec::with_capacity(a.len() + b.len());
     for r in 0..rows {
         out.extend_from_slice(&a[r * ca..(r + 1) * ca]);

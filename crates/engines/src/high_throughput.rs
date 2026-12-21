@@ -83,8 +83,11 @@ pub struct LookaheadTicket {
 }
 
 struct SeqDflyState {
-    /// Post-`output_norm` hidden state `[1, hidden]` at the last accepted/prompt position.
+    /// Post-`output_norm` hidden state (`[total_rows, hidden]` when `hidden_row` is `Some(r)`,
+    /// or `[1, hidden]` when `hidden_row` is `None`).
     last_hidden: TensorHandle,
+    /// Row index inside `last_hidden` (`None` means already a single-row `[1, hidden]` tensor).
+    hidden_row: Option<usize>,
     /// Per DFly2 target index layer: sparse physical KV slots (empty = dense).
     last_selections: Vec<Vec<i32>>,
     /// Per DFly2 target index layer: zero-sync device-resident sparse selection handle + row.
@@ -114,6 +117,9 @@ pub struct HighThroughputEngine {
     stream: Option<Arc<ForwardStream>>,
     /// Logits of the most recent collected step (`[n_seqs, vocab]`).
     pub last_logits: Option<TensorHandle>,
+    /// Whether to retain `last_logits` across steps (true by default for verification;
+    /// disabled in the HTTP server to avoid pinning `[T, vocab]` VRAM between steps).
+    retain_last_logits: bool,
     pending_batch_tokens: usize,
     /// Request ids in row order of `last_logits`.
     pub last_logits_rows: Vec<u64>,
@@ -179,24 +185,92 @@ struct DraftPlanMeta {
     lookup_count: usize,
 }
 
+/// Streaming collision-resistant 128-bit prefix hasher for SWA tail snapshots.
+struct PrefixHasher128 {
+    h1: u64,
+    h2: u64,
+    len: usize,
+}
+
+impl PrefixHasher128 {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            h1: 0xcbf2_9ce4_8422_2325,
+            h2: 0x9e37_79b9_7f4a_7c15,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, tokens: &[u32]) {
+        for &tok in tokens {
+            let v = tok as u64;
+            self.h1 ^= v;
+            self.h1 = self.h1.wrapping_mul(0x0000_0100_0000_01b3);
+            self.h2 = (self.h2 ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15))
+                .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            self.h2 ^= self.h2 >> 30;
+        }
+        self.len += tokens.len();
+    }
+
+    #[inline]
+    fn finish(&self) -> u128 {
+        let mut h1 = self.h1 ^ (self.len as u64);
+        h1 = h1.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h1 ^= h1 >> 31;
+        let mut h2 = self.h2 ^ (self.len as u64);
+        h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h2 ^= h2 >> 31;
+        ((h1 as u128) << 64) | (h2 as u128)
+    }
+}
+
 /// Collision-resistant 128-bit key over an exact token prefix for SWA tail snapshots.
 fn prefix_hash_128(tokens: &[u32]) -> u128 {
-    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
-    for &tok in tokens {
-        let v = tok as u64;
-        h1 ^= v;
-        h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-        h2 = (h2 ^ v.wrapping_add(0x9e37_79b9_7f4a_7c15)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h2 ^= h2 >> 30;
+    let mut h = PrefixHasher128::new();
+    h.update(tokens);
+    h.finish()
+}
+
+/// Stream-hash the first `target_len` tokens across `slices` without heap allocation.
+fn prefix_hash_128_slices(slices: &[&[u32]], target_len: usize) -> Option<u128> {
+    let mut h = PrefixHasher128::new();
+    let mut rem = target_len;
+    for &s in slices {
+        if rem == 0 {
+            break;
+        }
+        let take = s.len().min(rem);
+        h.update(&s[..take]);
+        rem -= take;
     }
-    h1 ^= tokens.len() as u64;
-    h1 = h1.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h1 ^= h1 >> 31;
-    h2 ^= tokens.len() as u64;
-    h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb);
-    h2 ^= h2 >> 31;
-    ((h1 as u128) << 64) | (h2 as u128)
+    (rem == 0).then(|| h.finish())
+}
+
+/// Compute `(len, prefix_hash_128)` for `prefix_tokens` and every block-aligned
+/// SWA landmark `< prefix_tokens.len()` in one linear pass (returned descending by length).
+fn prefix_hashes_for_landmarks(prefix_tokens: &[u32], bs: usize) -> Vec<(usize, u128)> {
+    let orig_len = prefix_tokens.len();
+    let mut out = Vec::new();
+    let mut h = PrefixHasher128::new();
+    let mut cur = 0usize;
+    for &lm in scheduler::SWA_SNAPSHOT_LANDMARKS {
+        if lm >= orig_len {
+            break;
+        }
+        if !lm.is_multiple_of(bs) {
+            continue;
+        }
+        h.update(&prefix_tokens[cur..lm]);
+        cur = lm;
+        out.push((lm, h.finish()));
+    }
+    h.update(&prefix_tokens[cur..orig_len]);
+    out.push((orig_len, h.finish()));
+    out.reverse();
+    out
 }
 
 fn allocate_model_kv_caches(
@@ -204,43 +278,12 @@ fn allocate_model_kv_caches(
     model: &dyn CausalLM,
     backend: &dyn ComputeBackend,
 ) -> Result<bool> {
-    let (blocks, bs) = (config.scheduler.num_kv_blocks, config.scheduler.block_size);
-    let pool_tokens = blocks * bs;
     let max_chunk = config
         .scheduler
         .per_request_chunk_cap
         .max(config.scheduler.max_prefill_tokens)
         .min(config.scheduler.context_len.max(1));
-    for l in (0..model.num_layers()).filter(|&l| model.layer_needs_kv_cache(l)) {
-        let win = model.layer_kv_window(l);
-        if win > 0 && pool_tokens > win * 2 {
-            let swa_max_chunk = if config.model.deepseek41.is_some() {
-                max_chunk.min(1024)
-            } else {
-                max_chunk
-            };
-            let ring_cap = (win + swa_max_chunk + 64).div_ceil(64) * 64;
-            backend.allocate_kv_cache_window(
-                &model.kv_cache_layer_prefix(l),
-                blocks,
-                bs,
-                model.num_kv_heads(),
-                model.head_dim(),
-                win,
-                ring_cap,
-            )?;
-        } else {
-            backend.allocate_kv_cache(
-                &model.kv_cache_layer_prefix(l),
-                blocks,
-                bs,
-                model.num_kv_heads(),
-                model.head_dim(),
-            )?;
-        }
-    }
-    model.allocate_aux_kv_caches(backend, blocks, bs)?;
-    Ok(backend.has_swa_ring())
+    crate::allocate_model_kv_caches(config, model, backend, max_chunk)
 }
 
 enum ForwardResult {
@@ -319,6 +362,7 @@ impl HighThroughputEngine {
             scheduler,
             stream: None,
             last_logits: None,
+            retain_last_logits: true,
             last_logits_rows: Vec::new(),
             pending_batch_tokens: 0,
             spec_k: 0,
@@ -351,6 +395,22 @@ impl HighThroughputEngine {
 
     pub fn has_swa_ring(&self) -> bool {
         self.has_swa_ring
+    }
+
+    /// Control whether `last_logits` is retained after each `collect_step`.
+    /// Defaults to `true` (used by verification tests); HTTP serving sets `false`
+    /// so `[T, vocab]` FP32 logit buffers are freed immediately after sampling.
+    pub fn set_retain_last_logits(&mut self, retain: bool) {
+        self.retain_last_logits = retain;
+        if !retain {
+            self.last_logits = None;
+            self.last_logits_rows.clear();
+        }
+    }
+
+    /// True when a neural GPU drafter (DFly2 / in-file MTP) runs synchronously inside `submit_step`.
+    pub fn is_neural_spec_active(&self) -> bool {
+        self.dfly_active() || self.mtp_active()
     }
 
     /// Enable or disable n-gram SuffixDrafter lookup bypass / hybrid DFly2 extension.
@@ -561,13 +621,18 @@ impl HighThroughputEngine {
         self.abort_immediate(request_id)
     }
 
-    fn abort_immediate(&mut self, request_id: u64) -> bool {
+    fn cleanup_request_spec_state(&mut self, request_id: u64) -> bool {
         let had_dfly = self.dfly_states.remove(&request_id).is_some();
         let had_mtp = self.remove_mtp_state(request_id);
         let had_sfx = self.suffix_drafters.remove(&request_id).is_some();
         self.seq_draft_stats.remove(&request_id);
+        had_dfly || had_mtp || had_sfx
+    }
+
+    fn abort_immediate(&mut self, request_id: u64) -> bool {
+        let had_spec = self.cleanup_request_spec_state(request_id);
         let aborted = self.scheduler.abort(request_id);
-        if aborted || had_dfly || had_mtp || had_sfx {
+        if aborted || had_spec {
             let _ = self.run_on_backend(move |be| {
                 be.reset_recurrent_state(request_id);
                 Ok(())
@@ -890,10 +955,10 @@ impl HighThroughputEngine {
         let mut target_selections: Vec<Vec<Vec<i32>>> = vec![Vec::with_capacity(bsz); n_sel_layers];
         let mut target_selections_device: Vec<Vec<Option<(SparseSelectionDevice, usize)>>> =
             vec![Vec::with_capacity(bsz); n_sel_layers];
-        let mut hiddens: Vec<TensorHandle> = Vec::with_capacity(bsz);
+        let mut hiddens: Vec<(TensorHandle, Option<usize>)> = Vec::with_capacity(bsz);
         for id in &req_ids {
             let st = &self.dfly_states[id];
-            hiddens.push(st.last_hidden.clone());
+            hiddens.push((st.last_hidden.clone(), st.hidden_row));
             for l in 0..n_sel_layers {
                 target_selections[l].push(st.last_selections.get(l).cloned().unwrap_or_default());
                 target_selections_device[l]
@@ -954,9 +1019,20 @@ impl HighThroughputEngine {
         let req_ids_for_draft = req_ids.clone();
         let proposal = self.run_on_backend(move |be| {
             let target_hidden = if hiddens.len() == 1 {
-                hiddens[0].clone()
+                let (h, row_opt) = &hiddens[0];
+                match *row_opt {
+                    None => h.clone(),
+                    Some(r) => be.slice_rows(h, r, 1)?,
+                }
             } else {
-                let refs: Vec<&TensorHandle> = hiddens.iter().collect();
+                let mut rows_owned: Vec<TensorHandle> = Vec::with_capacity(hiddens.len());
+                for (h, row_opt) in &hiddens {
+                    match *row_opt {
+                        None => rows_owned.push(h.clone()),
+                        Some(r) => rows_owned.push(be.slice_rows(h, r, 1)?),
+                    }
+                }
+                let refs: Vec<&TensorHandle> = rows_owned.iter().collect();
                 be.stack_rows(&refs)?
             };
             let stop_cb = policy_opt.as_ref().map(|pol| {
@@ -1243,35 +1319,105 @@ impl HighThroughputEngine {
                 round_start.elapsed().as_secs_f64() * 1000.0
             );
         }
+        let mut swa_restored: HashMap<u64, Option<usize>> = HashMap::new();
         let mut out = if self.has_swa_ring {
             let stream = self.stream.clone();
             let backend = Arc::clone(&self.backend);
-            let mut validator = move |req_id: u64, prefix_tokens: &[u32]| -> Result<bool> {
-                let key = prefix_hash_128(prefix_tokens);
-                let len = prefix_tokens.len();
-                match &stream {
+            let bs = self.config.scheduler.block_size.max(1);
+            let mut validator = |req_id: u64, prefix_tokens: &[u32]| -> Result<bool> {
+                let want_len = prefix_tokens.len();
+                if let Some(&cached_restored) = swa_restored.get(&req_id) {
+                    match cached_restored {
+                        Some(rlen) if rlen == want_len => return Ok(true),
+                        Some(rlen) if want_len > rlen => return Ok(false),
+                        None => return Ok(false),
+                        Some(_) => {
+                            // Scheduler skipped the larger restored landmark (e.g. KV watermark);
+                            // restore this shorter landmark directly.
+                            let key = prefix_hash_128(prefix_tokens);
+                            let hit = match &stream {
+                                Some(st) => st
+                                    .run(move |be| {
+                                        be.reset_recurrent_state(req_id);
+                                        be.restore_swa_snapshot(req_id, key, want_len)
+                                    })
+                                    .wait()?,
+                                None => {
+                                    backend.reset_recurrent_state(req_id);
+                                    backend.restore_swa_snapshot(req_id, key, want_len)?
+                                }
+                            };
+                            if hit {
+                                swa_restored.insert(req_id, Some(want_len));
+                            }
+                            return Ok(hit);
+                        }
+                    }
+                }
+                // First probe for `req_id`: hash `orig_len` + all smaller block-aligned
+                // landmarks in one linear pass and probe/restore them in a single
+                // ForwardStream round-trip (eliminating up to 31 sequential round-trips).
+                let candidates = prefix_hashes_for_landmarks(prefix_tokens, bs);
+                let restored = match &stream {
                     Some(st) => st
                         .run(move |be| {
                             be.reset_recurrent_state(req_id);
-                            be.restore_swa_snapshot(req_id, key, len)
+                            for (len, key) in candidates {
+                                if be.restore_swa_snapshot(req_id, key, len)? {
+                                    return Ok(Some(len));
+                                }
+                            }
+                            Ok(None)
                         })
-                        .wait(),
+                        .wait()?,
                     None => {
                         backend.reset_recurrent_state(req_id);
-                        backend.restore_swa_snapshot(req_id, key, len)
+                        let mut found = None;
+                        for (len, key) in candidates {
+                            if backend.restore_swa_snapshot(req_id, key, len)? {
+                                found = Some(len);
+                                break;
+                            }
+                        }
+                        found
                     }
-                }
+                };
+                swa_restored.insert(req_id, restored);
+                Ok(restored == Some(want_len))
             };
             self.scheduler
                 .schedule_with_drafts_and_prefix_validator(&draft_map, Some(&mut validator))?
         } else {
             self.scheduler.schedule_with_drafts(&draft_map)?
         };
+        // If a shorter landmark was restored speculatively during validation but the
+        // scheduler ultimately fell back to `num_cached_tokens == 0`, reset its ring.
+        if !swa_restored.is_empty() {
+            let stale_ids: Vec<u64> = swa_restored
+                .iter()
+                .filter_map(|(&id, restored)| {
+                    restored.is_some().then_some(id).filter(|&rid| {
+                        out.scheduled.iter().any(|s| {
+                            s.request_id == rid
+                                && self
+                                    .scheduler
+                                    .running_entry(s.running_index)
+                                    .is_some_and(|e| e.num_cached_tokens == 0)
+                        })
+                    })
+                })
+                .collect();
+            if !stale_ids.is_empty() {
+                self.run_on_backend(move |be| {
+                    for id in stale_ids {
+                        be.reset_recurrent_state(id);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         for id in &out.preempted {
-            self.dfly_states.remove(id);
-            self.remove_mtp_state(*id);
-            self.suffix_drafters.remove(id);
-            self.seq_draft_stats.remove(id);
+            self.cleanup_request_spec_state(*id);
         }
         if out.input_ids.is_empty() && out.failed.is_empty() {
             return Ok(None);
@@ -1297,99 +1443,17 @@ impl HighThroughputEngine {
         self.pending_batch_tokens = out.num_tokens();
         // Row order of the logits covers only emitting sequences (empty on pure
         // intermediate prefill chunks so `!any_emit` skips `lm_head` + sampler).
-        self.last_logits_rows = out
-            .scheduled
-            .iter()
-            .filter(|s| s.emits)
-            .map(|s| s.request_id)
-            .collect();
-        let attn = OwnedAttentionMetadata {
-            cu_seqlens_q: std::mem::take(&mut out.cu_seqlens_q),
-            slot_mapping: std::mem::take(&mut out.slot_mapping),
-            seq_lens: std::mem::take(&mut out.seq_lens),
-            block_tables: std::mem::take(&mut out.block_tables),
-            max_blocks_per_seq: out.max_blocks_per_seq,
-            max_seq_len: out.max_seq_len,
-            block_size: self.config.scheduler.block_size,
-            seq_ids: Vec::new(),
-            history: Vec::new(),
-            logit_rows: None,
-            vision_embeds: Vec::new(),
-            mrope_positions: None,
-            seq_mrope: None,
-        };
-        // Per-sequence batch context: request ids, small trailing window of
-        // prior tokens for n-gram modules (Engram / PLE), multimodal vision
-        // slices intersecting the scheduled chunk, and 3D M-RoPE positions.
-        const HISTORY_WINDOW: usize = 16;
-        let mut seq_ids = Vec::with_capacity(out.scheduled.len());
-        let mut history: Vec<Vec<u32>> = Vec::with_capacity(out.scheduled.len());
-        let mut vision_embeds: Vec<BatchVisionSlice> = Vec::new();
-        let mut any_mrope = false;
-        for s in &out.scheduled {
-            seq_ids.push(s.request_id);
-            let hist = self
-                .scheduler
-                .running_entry(s.running_index)
-                .map(|e| {
-                    if e.seq.has_mrope() {
-                        any_mrope = true;
-                    }
-                    if !s.is_decode && !e.seq.vision_embeds.is_empty() && s.num_new_tokens > 0 {
-                        let c0 = out.positions[s.batch_offset] as usize;
-                        let c1 = c0 + s.num_new_tokens;
-                        for span in &e.seq.vision_embeds {
-                            let lo = c0.max(span.start_token_idx);
-                            let hi = c1.min(span.start_token_idx + span.num_rows);
-                            if lo < hi {
-                                vision_embeds.push(BatchVisionSlice {
-                                    batch_row_offset: s.batch_offset + (lo - c0),
-                                    data: Arc::clone(&span.data),
-                                    span_row_offset: lo - span.start_token_idx,
-                                    num_rows: hi - lo,
-                                    hidden_size: span.hidden_size,
-                                });
-                            }
-                        }
-                    }
-                    let n = e.seq.num_computed_tokens;
-                    let start = n.saturating_sub(HISTORY_WINDOW);
-                    let plen = e.seq.prompt_tokens.len();
-                    let mut t = Vec::with_capacity(n - start);
-                    for p in start..n {
-                        if p < plen {
-                            t.push(e.seq.prompt_tokens[p]);
-                        } else if let Some(&tok) = e.seq.generated_tokens.get(p - plen) {
-                            t.push(tok);
-                        }
-                    }
-                    t
-                })
-                .unwrap_or_default();
-            history.push(hist);
-        }
-        let (mrope_positions, seq_mrope) = if any_mrope {
-            let mut mp = Vec::with_capacity(out.input_ids.len());
-            let mut sm = Vec::with_capacity(out.scheduled.len());
-            for s in &out.scheduled {
-                if let Some(e) = self.scheduler.running_entry(s.running_index) {
-                    for j in 0..s.num_new_tokens {
-                        let cell = out.positions[s.batch_offset + j] as usize;
-                        mp.push(e.seq.mrope_at(cell));
-                    }
-                    sm.push((e.seq.prompt_mrope.clone(), e.seq.rope_delta));
-                } else {
-                    for j in 0..s.num_new_tokens {
-                        let p = out.positions[s.batch_offset + j];
-                        mp.push([p, p, p]);
-                    }
-                    sm.push((None, 0));
-                }
-            }
-            (Some(mp), Some(sm))
+        if self.retain_last_logits {
+            self.last_logits_rows = out
+                .scheduled
+                .iter()
+                .filter(|s| s.emits)
+                .map(|s| s.request_id)
+                .collect();
         } else {
-            (None, None)
-        };
+            self.last_logits_rows.clear();
+        }
+        let (mut attn, any_mrope) = self.build_batch_attention_meta(&mut out);
         // A preempted sequence recomputes from position 0: always drop its
         // recurrent state UNLESS SWA ring KV is active AND the scheduler already
         // re-admitted it with a restored cached prefix (`num_cached_tokens > 0`,
@@ -1422,12 +1486,6 @@ impl HighThroughputEngine {
             }
         }
         self.pending_batch_tokens = out.num_tokens();
-        let mut attn = attn;
-        attn.seq_ids = seq_ids;
-        attn.history = history;
-        attn.vision_embeds = vision_embeds;
-        attn.mrope_positions = mrope_positions;
-        attn.seq_mrope = seq_mrope;
 
         let (forward, lookahead) = if self.spec_active() {
             // Compute which flattened rows need logits + exported hidden/selections:
@@ -1446,7 +1504,9 @@ impl HighThroughputEngine {
                         logit_rows.push((s.batch_offset + j) as u32);
                     }
                     row_ranges.push((start, s.num_new_tokens));
-                    spec_verify_ids.push(s.request_id);
+                    if self.scheduler.recurrent {
+                        spec_verify_ids.push(s.request_id);
+                    }
                 } else {
                     let start = logit_rows.len();
                     logit_rows.push((s.batch_offset + s.num_new_tokens - 1) as u32);
@@ -1746,6 +1806,23 @@ impl HighThroughputEngine {
             };
             (ForwardResult::Standard(ticket), lookahead_base)
         };
+        // Overlap SuffixDrafter prompt indexing with in-flight GPU prefill chunks
+        // so decode step 0 never stalls hashing a 262K prompt synchronously.
+        if self.suffix_draft_enabled && self.spec_active() {
+            for s in &out.scheduled {
+                if !s.is_decode {
+                    if let Some(e) = self.scheduler.running_entry(s.running_index) {
+                        let end = (e.seq.num_computed_tokens + s.num_new_tokens)
+                            .min(e.seq.prompt_tokens.len());
+                        let drafter =
+                            self.suffix_drafters.entry(s.request_id).or_insert_with(|| {
+                                SuffixDrafter::with_capacity(e.seq.prompt_tokens.len())
+                            });
+                        drafter.sync_tokens(&e.seq.prompt_tokens[..end], &[]);
+                    }
+                }
+            }
+        }
         self.in_flight = true;
         Ok(Some(StepTicket {
             out,
@@ -1753,6 +1830,100 @@ impl HighThroughputEngine {
             forward: Some(forward),
             lookahead,
         }))
+    }
+
+    /// Build `OwnedAttentionMetadata` (KV tables, n-gram history window, vision
+    /// slices, and 3D M-RoPE positions) shared by `submit_step` and fallback
+    /// `submit_scheduled_standard`.
+    fn build_batch_attention_meta(
+        &self,
+        out: &mut SchedulerOutput,
+    ) -> (OwnedAttentionMetadata, bool) {
+        const HISTORY_WINDOW: usize = 16;
+        let mut seq_ids = Vec::with_capacity(out.scheduled.len());
+        let mut history: Vec<Vec<u32>> = Vec::with_capacity(out.scheduled.len());
+        let mut vision_embeds: Vec<BatchVisionSlice> = Vec::new();
+        let mut any_mrope = false;
+        for s in &out.scheduled {
+            seq_ids.push(s.request_id);
+            let hist = self
+                .scheduler
+                .running_entry(s.running_index)
+                .map(|e| {
+                    if e.seq.has_mrope() {
+                        any_mrope = true;
+                    }
+                    if !s.is_decode && !e.seq.vision_embeds.is_empty() && s.num_new_tokens > 0 {
+                        let c0 = out.positions[s.batch_offset] as usize;
+                        let c1 = c0 + s.num_new_tokens;
+                        for span in &e.seq.vision_embeds {
+                            let lo = c0.max(span.start_token_idx);
+                            let hi = c1.min(span.start_token_idx + span.num_rows);
+                            if lo < hi {
+                                vision_embeds.push(BatchVisionSlice {
+                                    batch_row_offset: s.batch_offset + (lo - c0),
+                                    data: Arc::clone(&span.data),
+                                    span_row_offset: lo - span.start_token_idx,
+                                    num_rows: hi - lo,
+                                    hidden_size: span.hidden_size,
+                                });
+                            }
+                        }
+                    }
+                    let n = e.seq.num_computed_tokens;
+                    let start = n.saturating_sub(HISTORY_WINDOW);
+                    let plen = e.seq.prompt_tokens.len();
+                    let mut t = Vec::with_capacity(n - start);
+                    for p in start..n {
+                        if p < plen {
+                            t.push(e.seq.prompt_tokens[p]);
+                        } else if let Some(&tok) = e.seq.generated_tokens.get(p - plen) {
+                            t.push(tok);
+                        }
+                    }
+                    t
+                })
+                .unwrap_or_default();
+            history.push(hist);
+        }
+        let (mrope_positions, seq_mrope) = if any_mrope {
+            let mut mp = Vec::with_capacity(out.input_ids.len());
+            let mut sm = Vec::with_capacity(out.scheduled.len());
+            for s in &out.scheduled {
+                if let Some(e) = self.scheduler.running_entry(s.running_index) {
+                    for j in 0..s.num_new_tokens {
+                        let cell = out.positions[s.batch_offset + j] as usize;
+                        mp.push(e.seq.mrope_at(cell));
+                    }
+                    sm.push((e.seq.prompt_mrope.clone(), e.seq.rope_delta));
+                } else {
+                    for j in 0..s.num_new_tokens {
+                        let p = out.positions[s.batch_offset + j];
+                        mp.push([p, p, p]);
+                    }
+                    sm.push((None, 0));
+                }
+            }
+            (Some(mp), Some(sm))
+        } else {
+            (None, None)
+        };
+        let attn = OwnedAttentionMetadata {
+            cu_seqlens_q: std::mem::take(&mut out.cu_seqlens_q),
+            slot_mapping: std::mem::take(&mut out.slot_mapping),
+            seq_lens: std::mem::take(&mut out.seq_lens),
+            block_tables: std::mem::take(&mut out.block_tables),
+            max_blocks_per_seq: out.max_blocks_per_seq,
+            max_seq_len: out.max_seq_len,
+            block_size: self.config.scheduler.block_size,
+            seq_ids,
+            history,
+            logit_rows: None,
+            vision_embeds,
+            mrope_positions,
+            seq_mrope,
+        };
+        (attn, any_mrope)
     }
 
     /// Queue step N+1 onto [`ForwardStream`] immediately after submitting step N
@@ -1909,12 +2080,16 @@ impl HighThroughputEngine {
             .map(|r| r.sampling.clone())
             .collect();
         self.pending_batch_tokens = out.num_tokens();
-        self.last_logits_rows = out
-            .scheduled
-            .iter()
-            .filter(|s| s.emits)
-            .map(|s| s.request_id)
-            .collect();
+        if self.retain_last_logits {
+            self.last_logits_rows = out
+                .scheduled
+                .iter()
+                .filter(|s| s.emits)
+                .map(|s| s.request_id)
+                .collect();
+        } else {
+            self.last_logits_rows.clear();
+        }
         // Clear moved metadata fields matching `submit_step`'s state.
         let _ = std::mem::take(&mut out.cu_seqlens_q);
         let _ = std::mem::take(&mut out.slot_mapping);
@@ -1965,27 +2140,17 @@ impl HighThroughputEngine {
             .map(|r| r.sampling.clone())
             .collect();
         self.pending_batch_tokens = out.num_tokens();
-        self.last_logits_rows = out
-            .scheduled
-            .iter()
-            .filter(|s| s.emits)
-            .map(|s| s.request_id)
-            .collect();
-        let mut attn = OwnedAttentionMetadata {
-            cu_seqlens_q: std::mem::take(&mut out.cu_seqlens_q),
-            slot_mapping: std::mem::take(&mut out.slot_mapping),
-            seq_lens: std::mem::take(&mut out.seq_lens),
-            block_tables: std::mem::take(&mut out.block_tables),
-            max_blocks_per_seq: out.max_blocks_per_seq,
-            max_seq_len: out.max_seq_len,
-            block_size: self.config.scheduler.block_size,
-            seq_ids: out.scheduled.iter().map(|s| s.request_id).collect(),
-            history: vec![Vec::new(); out.scheduled.len()],
-            logit_rows: None,
-            vision_embeds: Vec::new(),
-            mrope_positions: None,
-            seq_mrope: None,
-        };
+        if self.retain_last_logits {
+            self.last_logits_rows = out
+                .scheduled
+                .iter()
+                .filter(|s| s.emits)
+                .map(|s| s.request_id)
+                .collect();
+        } else {
+            self.last_logits_rows.clear();
+        }
+        let (mut attn, _) = self.build_batch_attention_meta(&mut out);
         let mut emit_rows = Vec::new();
         let mut emit_params = Vec::new();
         for (seq_i, s) in out.scheduled.iter().enumerate() {
@@ -2067,7 +2232,9 @@ impl HighThroughputEngine {
                         && lm <= new_computed
                         && lm < e.seq.prompt_tokens.len()
                         && lm.is_multiple_of(bs)
-                        && (self.config.model.deepseek41.is_none() || lm + bs >= new_computed)
+                        && ((self.config.model.deepseek41.is_none()
+                            && self.config.model.hy4.is_none())
+                            || lm + bs >= new_computed)
                     {
                         let key = prefix_hash_128(&e.seq.prompt_tokens[..lm]);
                         to_save.push((s.request_id, key, lm));
@@ -2117,14 +2284,10 @@ impl HighThroughputEngine {
                 let new_computed = e.seq.num_computed_tokens + step_advance;
                 let snap_len = (new_computed / bs) * bs;
                 if snap_len > 0 {
-                    let mut full = Vec::with_capacity(
-                        e.seq.prompt_tokens.len() + e.seq.generated_tokens.len() + toks.len(),
-                    );
-                    full.extend_from_slice(&e.seq.prompt_tokens);
-                    full.extend_from_slice(&e.seq.generated_tokens);
-                    full.extend_from_slice(toks);
-                    if full.len() >= snap_len {
-                        let key = prefix_hash_128(&full[..snap_len]);
+                    if let Some(key) = prefix_hash_128_slices(
+                        &[&e.seq.prompt_tokens, &e.seq.generated_tokens, toks],
+                        snap_len,
+                    ) {
                         to_save.push((s.request_id, key, snap_len));
                     }
                 }
@@ -2159,13 +2322,19 @@ impl HighThroughputEngine {
         let mut results = match forward {
             Some(ForwardResult::Standard(f)) => {
                 let (logits, sampled_emit) = f.wait()?;
-                self.last_logits = Some(logits);
-                self.last_logits_rows = out
-                    .scheduled
-                    .iter()
-                    .filter(|s| s.emits)
-                    .map(|s| s.request_id)
-                    .collect();
+                if self.retain_last_logits {
+                    self.last_logits = Some(logits);
+                    self.last_logits_rows = out
+                        .scheduled
+                        .iter()
+                        .filter(|s| s.emits)
+                        .map(|s| s.request_id)
+                        .collect();
+                } else {
+                    drop(logits);
+                    self.last_logits = None;
+                    self.last_logits_rows.clear();
+                }
                 let mut sampled = vec![0u32; out.scheduled.len()];
                 let mut ei = 0usize;
                 for (i, s) in out.scheduled.iter().enumerate() {
@@ -2207,7 +2376,7 @@ impl HighThroughputEngine {
                         "[round] forward_wait={forward_ms:.2}ms round_so_far={round_ms:.2}ms"
                     );
                 }
-                if export.greedy_argmax_keys.is_some() {
+                if !self.retain_last_logits || export.greedy_argmax_keys.is_some() {
                     self.last_logits = None;
                     self.last_logits_rows.clear();
                 } else if export.logits.shape()[0] == 0 {
@@ -2304,7 +2473,9 @@ impl HighThroughputEngine {
                             };
                             entry.rounds = entry.rounds.saturating_add(1);
                         }
-                        verify_commits.push((s.request_id, 1 + accepted, 1 + k));
+                        if self.scheduler.recurrent {
+                            verify_commits.push((s.request_id, 1 + accepted, 1 + k));
+                        }
                         if let Some(meta) = draft_meta.get(&s.request_id) {
                             let n_dfly = meta.dfly_confs.len();
                             let pol = if params[seq_i].temperature <= 0.0 {
@@ -2329,7 +2500,12 @@ impl HighThroughputEngine {
                                 // On mixed decode+prefill steps pass 0.0 ms so confidence
                                 // bins update without polluting decode-only latency costs.
                                 let obs_ms = if has_prefill { 0.0 } else { round_ms };
-                                pol.observe(&meta.dfly_confs, accepted.min(n_dfly), obs_ms);
+                                pol.observe_with_window(
+                                    &meta.dfly_confs,
+                                    accepted.min(n_dfly),
+                                    1 + n_dfly + meta.lookup_count,
+                                    obs_ms,
+                                );
                             }
                         }
                         committed.push(toks);
@@ -2368,10 +2544,7 @@ impl HighThroughputEngine {
                     })
                     .collect();
                 for id in &finished_ids {
-                    self.dfly_states.remove(id);
-                    self.remove_mtp_state(*id);
-                    self.suffix_drafters.remove(id);
-                    self.seq_draft_stats.remove(id);
+                    self.cleanup_request_spec_state(*id);
                 }
 
                 if self.mtp_active() {
@@ -2633,35 +2806,49 @@ impl HighThroughputEngine {
                         }
                     }
                 } else if self.dfly_active() {
-                    // Extract per-request carried DFly2 hidden state and sparse selections
-                    // for sequences that are still running after this step (single batched
-                    // ForwardStream call instead of B separate round-trips).
+                    // Carry per-request DFly2 hidden state and sparse selections for
+                    // sequences still running after this step. For compact verify batches
+                    // (`total_rows <= 32`), defer `slice_rows` into `draft_for_decode_step`'s
+                    // `ForwardStream` closure to avoid a per-round stream round-trip!
                     let active_keep: Vec<(u64, usize)> = keep_rows
                         .into_iter()
                         .filter(|(req_id, _)| !finished_ids.contains(req_id))
                         .collect();
-                    let hidden_rows: Vec<TensorHandle> = if active_keep.is_empty() {
+                    let hidden_rows: Vec<(TensorHandle, Option<usize>)> = if active_keep.is_empty()
+                    {
                         let h = export.hidden;
                         self.run_on_backend(move |_be| {
                             drop(h);
                             Ok(())
                         })?;
                         Vec::new()
-                    } else if active_keep.len() == 1 && total_rows == 1 && active_keep[0].1 == 0 {
-                        vec![export.hidden]
+                    } else if total_rows <= 32 {
+                        let h = export.hidden;
+                        active_keep
+                            .iter()
+                            .map(|&(_, r)| {
+                                let row_opt = if total_rows == 1 && r == 0 {
+                                    None
+                                } else {
+                                    Some(r)
+                                };
+                                (h.clone(), row_opt)
+                            })
+                            .collect()
                     } else {
                         let h = export.hidden;
                         let row_ids: Vec<usize> = active_keep.iter().map(|&(_, r)| r).collect();
                         self.run_on_backend(move |be| {
                             let mut sliced = Vec::with_capacity(row_ids.len());
                             for r in row_ids {
-                                sliced.push(be.slice_rows(&h, r, 1)?);
+                                sliced.push((be.slice_rows(&h, r, 1)?, None));
                             }
                             drop(h);
                             Ok(sliced)
                         })?
                     };
-                    for ((req_id, row_idx), hidden_row) in active_keep.into_iter().zip(hidden_rows)
+                    for ((req_id, row_idx), (hidden_row, hidden_row_opt)) in
+                        active_keep.into_iter().zip(hidden_rows)
                     {
                         let sels: Vec<Vec<i32>> = export
                             .target_selections
@@ -2677,6 +2864,7 @@ impl HighThroughputEngine {
                             req_id,
                             SeqDflyState {
                                 last_hidden: hidden_row,
+                                hidden_row: hidden_row_opt,
                                 last_selections: sels,
                                 last_selections_device: sels_dev,
                             },
@@ -2699,10 +2887,7 @@ impl HighThroughputEngine {
         let mut reset_ids: Vec<u64> = Vec::new();
         for (id, _why) in &out.failed {
             reset_ids.push(*id);
-            self.dfly_states.remove(id);
-            self.remove_mtp_state(*id);
-            self.suffix_drafters.remove(id);
-            self.seq_draft_stats.remove(id);
+            self.cleanup_request_spec_state(*id);
             results.push(StepOutput::Finished {
                 request_id: *id,
                 reason: engine_core::StopReason::Cancelled,
@@ -2717,10 +2902,7 @@ impl HighThroughputEngine {
                 if !reset_ids.contains(request_id) {
                     reset_ids.push(*request_id);
                 }
-                self.dfly_states.remove(request_id);
-                self.remove_mtp_state(*request_id);
-                self.suffix_drafters.remove(request_id);
-                self.seq_draft_stats.remove(request_id);
+                self.cleanup_request_spec_state(*request_id);
             }
         }
         if !reset_ids.is_empty() {

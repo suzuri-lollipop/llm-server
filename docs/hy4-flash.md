@@ -1,7 +1,7 @@
 # Hy4-flash (`hy4flash`) — Basalt パックの並列推論実装
 
 Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NVFP4`, 148.5 GiB) から読み、
-本エンジンの High-Throughput エンジン (継続的バッチング) で動かす実装です。2026-12-15 時点 (262,144 コンテキスト + grouped-64 int8 MLA KV 対応済み) の状態を示します。
+本エンジンの High-Throughput エンジン (継続的バッチング) で動かす実装です。2026-12-20 時点 (262,144 コンテキスト + grouped-64 int8 / 656 B ブロック 128 E4M3 fp8 MLA KV 対応済み) の状態を示します。
 
 ## 1. 対象と目的
 
@@ -52,7 +52,7 @@ Tencent Hy4-flash を Basalt 配布の `.basalt` パック (`jesdga/Hy4-flash-NV
 
 ## 4. GPU メモリ構成 / 実行方式 (RTX PRO 4000 Blackwell 24 GB × 2)
 
-* dense 重み (Q8_0 + F32 + BF16 head): 約 11 GiB 常駐 (GPU0)。grouped-64 symmetric int8 MLA KV (`--kv int8`) により **262,144 コンテキストを約 2.23 GiB** (`kv_est_gib=2.23`) で収容。
+* dense 重み (Q8_0 + F32 + BF16 head): 約 11 GiB 常駐 (GPU0)。grouped-64 symmetric int8 MLA KV (`--kv int8`) により **262,144 コンテキストを約 2.23 GiB** (`kv_est_gib=2.23`)、656 B/row block-128 pow2-scaled E4M3 (`--kv fp8`) により **約 2.1 GiB** で収容。
 * **エキスパートティア**: GPU0 ローカル + **GPU1 compute peer** にホットエキスパートをインターリーブ配置
   (プロファイル `refs/basalt/data/profiles/hy4flash-42x512.prof` で事前充填、ランク減衰初期ヒート + 使用回数ベース置換)。
   実測で 8k FP32 KV 時 local 3,359 + peer 6,152 = **9,511 スロット** (35.27 GiB)、**262k int8 KV 時 local 3,172 + peer 6,152 = 9,324 スロット** (34.57 GiB 常駐、既定 `--vram-reserve-mib 1536`)。
@@ -183,7 +183,7 @@ cargo build --release -p server --features cuda
     --context-len 262144 --kv int8 --route-tail-skip 8 --max-seqs 8
 ```
 
-`--kv auto|f32|f16|int8` (`--kv-cache-dtype` エイリアス、既定 `auto`、262k は `--kv int8` を指定)、`--spec N` (投機ドラフト数、既定 5、0 で無効)、`--no-suffix-draft`、`--decode-prefill-tokens` / `--decode-prefill-interval`、`--route-tail-skip R` / `--route-prior L` (lossy decode routing、既定 off)、
+`--kv auto|fp8|int8|f16|f32` (`--kv-cache-dtype` エイリアス、既定 `auto`、262k は `--kv fp8` または `--kv int8` を指定)、`--spec N` (投機ドラフト数、既定 5、0 で無効)、`--no-suffix-draft`、`--decode-prefill-tokens` / `--decode-prefill-interval`、`--route-tail-skip R` / `--route-prior L` (lossy decode routing、既定 off)、
 `--expert-slots N`、`--vram-reserve-mib`、`--no-stage-experts`、`--cpu-experts` / `--no-cpu-experts`、`--no-decode-pcie-split`、`--pin-experts`、
 `LK_NO_PEER=1` (compute peer 無効)。CPU 参照は `--backend cpu`。
 速度優先の推奨: `--host-experts --context-len 262144 --kv int8 --route-tail-skip 8`（品質わずかにトレード）。
@@ -191,7 +191,7 @@ cargo build --release -p server --features cuda
 ## 7. 未対応 / 既知の制限
 
 * vision (`vision/mmproj`) は読み込まない (DFly2 ドラフターは対応済み)。
-* KV は grouped-64 int8 (`--kv int8`) / FP16 / FP32 に対応済み（Basalt の `--kv fp8` 相当の FP8 KV は未実装）。
+* KV は 656 B/row ブロック 128・2 の冪スケール E4M3 (`--kv fp8`, Basalt `--kv fp8` 互換・CPU FP32 参照検証済み)・grouped-64 int8 (`--kv int8`)・FP16・FP32 に対応済み。Basalt `v0.10.0` との 262K `--kv fp8` (`temp=1.0, top_p=0.95, reasoning_effort=max`, lossless) 7 ワークロード比較は [docs/basalt-comparison.md](basalt-comparison.md) §2.2 / §3.3 を参照。
 * `--max-context` 1M は KV プール次第。CUDA では sparse indexer のプール更新・TC Q16 スコアリング・top-k・セル展開まで GPU 常駐化済み（21.6k prefill で **857.7 tok/s** 維持）。
 * ルーティングの softmax モード (`expert_gating_func = 1`) は実装済みだが実パックでは未検証。
 * compute peer は P2P が有効な 2 GPU 構成で動作。単一 GPU / P2P 不可の場合は自動的にローカルティアへフォールバック。

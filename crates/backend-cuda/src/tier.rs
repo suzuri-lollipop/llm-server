@@ -195,6 +195,19 @@ impl DecodeSplitTracker {
         if m >= 12 || n_miss < 2 || n_links == 0 || !host_pinned {
             return 0;
         }
+        // On high-core-count NUMA hosts (>= 16 persistent workers), decode/spec-verify steps
+        // (`m <= 8`) stay 100% on the spinning `NumaExpertPool` doorbell path to avoid per-layer
+        // `std::thread::scope` spawns, QPI DMA contention, and synchronous `g_stream` waits.
+        // Opt back in via `LK_DECODE_PCIE_SPLIT=1` (or `LK_DECODE_PCIE_SHARE`).
+        static FORCE_DECODE_PCIE_SPLIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let force_split = *FORCE_DECODE_PCIE_SPLIT.get_or_init(|| {
+            std::env::var("LK_DECODE_PCIE_SPLIT")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        });
+        if m <= 8 && !force_split && crate::cpu_pool::NumaExpertPool::global().worker_count() >= 16
+        {
+            return 0;
+        }
         let pcie_unit = self.pcie_us_pinned;
         let total_pairs: usize = miss_lens_desc.iter().sum();
         let est_cpu = |e: usize, p: usize| -> f32 {
@@ -347,6 +360,68 @@ impl GpuPairs {
     }
 }
 
+/// Flat CSR batch of routed experts and their `(token, weight)` pairs, shared across
+/// peer GPU1, GPU0/GPU1 TC prefill, and dual-GPU decode PCIe streaming paths.
+#[derive(Default)]
+pub(crate) struct CsrExpertBatch {
+    pub(crate) blobs: Vec<usize>,
+    pub(crate) is_host: Vec<u8>,
+    pub(crate) scales: Vec<f32>,
+    pub(crate) first: Vec<i32>,
+    pub(crate) len: Vec<i32>,
+    pub(crate) tokens: Vec<i32>,
+    pub(crate) weights: Vec<f32>,
+}
+
+impl CsrExpertBatch {
+    pub(crate) fn with_capacity(experts: usize, pairs: usize) -> Self {
+        Self {
+            blobs: Vec::with_capacity(experts),
+            is_host: Vec::with_capacity(experts),
+            scales: Vec::with_capacity(experts * 4),
+            first: Vec::with_capacity(experts),
+            len: Vec::with_capacity(experts),
+            tokens: Vec::with_capacity(pairs),
+            weights: Vec::with_capacity(pairs),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.blobs.clear();
+        self.is_host.clear();
+        self.scales.clear();
+        self.first.clear();
+        self.len.clear();
+        self.tokens.clear();
+        self.weights.clear();
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blobs.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn push_expert(
+        &mut self,
+        blob: usize,
+        is_host: u8,
+        scales: &[f32; 4],
+        members: &[(usize, f32)],
+    ) {
+        self.blobs.push(blob);
+        self.is_host.push(is_host);
+        self.scales.extend_from_slice(scales);
+        self.first.push(self.tokens.len() as i32);
+        self.len.push(members.len() as i32);
+        for &(tok, w) in members {
+            self.tokens.push(tok as i32);
+            self.weights.push(w);
+        }
+    }
+}
+
 /// Reusable scratch buffers for zero-allocation decode & mixed-prefill MoE partitioning & dispatch.
 pub(crate) struct MoeScratch {
     pub(crate) ids: Vec<u32>,
@@ -362,43 +437,15 @@ pub(crate) struct MoeScratch {
     pub(crate) grouped_members: Vec<(usize, f32)>,
     pub(crate) expert_ranges: Vec<(usize, usize, usize)>,
     pub(crate) gpu: GpuPairs,
-    pub(crate) peer_ptrs: Vec<*const c_void>,
-    pub(crate) peer_scales: Vec<f32>,
-    pub(crate) peer_first: Vec<i32>,
-    pub(crate) peer_len: Vec<i32>,
-    pub(crate) peer_tokens: Vec<i32>,
-    pub(crate) peer_weights: Vec<f32>,
-    pub(crate) tc_blobs: Vec<usize>,
-    pub(crate) tc_is_host: Vec<u8>,
-    pub(crate) tc_scales: Vec<f32>,
-    pub(crate) tc_first: Vec<i32>,
-    pub(crate) tc_len: Vec<i32>,
-    pub(crate) tc_tokens: Vec<i32>,
-    pub(crate) tc_weights: Vec<f32>,
-    pub(crate) ptc_blobs: Vec<usize>,
-    pub(crate) ptc_is_host: Vec<u8>,
-    pub(crate) ptc_scales: Vec<f32>,
-    pub(crate) ptc_first: Vec<i32>,
-    pub(crate) ptc_len: Vec<i32>,
-    pub(crate) ptc_tokens: Vec<i32>,
-    pub(crate) ptc_weights: Vec<f32>,
-    pub(crate) dec_pcie0_blobs: Vec<usize>,
-    pub(crate) dec_pcie0_scales: Vec<f32>,
-    pub(crate) dec_pcie0_first: Vec<i32>,
-    pub(crate) dec_pcie0_len: Vec<i32>,
-    pub(crate) dec_pcie0_tokens: Vec<i32>,
-    pub(crate) dec_pcie0_weights: Vec<f32>,
-    pub(crate) dec_pcie1_blobs: Vec<usize>,
-    pub(crate) dec_pcie1_scales: Vec<f32>,
-    pub(crate) dec_pcie1_first: Vec<i32>,
-    pub(crate) dec_pcie1_len: Vec<i32>,
-    pub(crate) dec_pcie1_tokens: Vec<i32>,
-    pub(crate) dec_pcie1_weights: Vec<f32>,
+    pub(crate) peer: CsrExpertBatch,
+    pub(crate) tc: CsrExpertBatch,
+    pub(crate) ptc: CsrExpertBatch,
+    pub(crate) dec_pcie0: CsrExpertBatch,
+    pub(crate) dec_pcie1: CsrExpertBatch,
     pub(crate) miss_lens: Vec<usize>,
     pub(crate) tc_to_peer: Vec<bool>,
     pub(crate) cpu_jobs: Vec<(usize, [f32; 4], usize, usize)>,
     pub(crate) hit_slots: Vec<usize>,
-    pub(crate) deferred_fills: Vec<(usize, *const u8, usize)>,
 }
 
 unsafe impl Send for MoeScratch {}
@@ -419,43 +466,15 @@ impl Default for MoeScratch {
             grouped_members: Vec::with_capacity(1024),
             expert_ranges: Vec::with_capacity(512),
             gpu: GpuPairs::default(),
-            peer_ptrs: Vec::with_capacity(128),
-            peer_scales: Vec::with_capacity(512),
-            peer_first: Vec::with_capacity(128),
-            peer_len: Vec::with_capacity(128),
-            peer_tokens: Vec::with_capacity(256),
-            peer_weights: Vec::with_capacity(256),
-            tc_blobs: Vec::new(),
-            tc_is_host: Vec::new(),
-            tc_scales: Vec::new(),
-            tc_first: Vec::new(),
-            tc_len: Vec::new(),
-            tc_tokens: Vec::new(),
-            tc_weights: Vec::new(),
-            ptc_blobs: Vec::new(),
-            ptc_is_host: Vec::new(),
-            ptc_scales: Vec::new(),
-            ptc_first: Vec::new(),
-            ptc_len: Vec::new(),
-            ptc_tokens: Vec::new(),
-            ptc_weights: Vec::new(),
-            dec_pcie0_blobs: Vec::new(),
-            dec_pcie0_scales: Vec::new(),
-            dec_pcie0_first: Vec::new(),
-            dec_pcie0_len: Vec::new(),
-            dec_pcie0_tokens: Vec::new(),
-            dec_pcie0_weights: Vec::new(),
-            dec_pcie1_blobs: Vec::new(),
-            dec_pcie1_scales: Vec::new(),
-            dec_pcie1_first: Vec::new(),
-            dec_pcie1_len: Vec::new(),
-            dec_pcie1_tokens: Vec::new(),
-            dec_pcie1_weights: Vec::new(),
+            peer: CsrExpertBatch::with_capacity(128, 256),
+            tc: CsrExpertBatch::default(),
+            ptc: CsrExpertBatch::default(),
+            dec_pcie0: CsrExpertBatch::default(),
+            dec_pcie1: CsrExpertBatch::default(),
             miss_lens: Vec::with_capacity(128),
             tc_to_peer: Vec::with_capacity(128),
             cpu_jobs: Vec::with_capacity(256),
             hit_slots: Vec::with_capacity(256),
-            deferred_fills: Vec::with_capacity(4),
         }
     }
 }
@@ -870,8 +889,9 @@ pub struct ExpertTier {
     pub(crate) grid_epoch: std::sync::atomic::AtomicU64,
     /// Reverse map `slot -> (layer, expert)` for O(1) eviction.
     pub(crate) slot_owner: Mutex<Vec<Option<(usize, usize)>>>,
-    /// Per-layer resident slot indices (`layer_slots[l]` for packed tiers; empty falls back to clock scan).
-    pub(crate) layer_slots: Vec<Vec<usize>>,
+    /// Per-layer resident slot indices (`layer_slots[l]` for packed & warmed uniform tiers;
+    /// empty falls back to 64-sample clock scan).
+    pub(crate) layer_slots: Mutex<Vec<Vec<usize>>>,
     /// Unified session lookup count per `(layer, expert)` (`looks[layer * 1024 + expert]`).
     /// Untouched `.prof`-warmed slots stay at `0`, enabling best-fit eviction & ping-pong immunity.
     pub(crate) looks: Box<[std::sync::atomic::AtomicU32]>,
@@ -901,7 +921,6 @@ pub struct ExpertTier {
     /// Dedicated dual-PCIe background fill workers (GPU0 local + GPU1 peer).
     pub(crate) fill_worker: FillWorker,
     pub(crate) freeze_tier: bool,
-    pub(crate) step_fills: std::sync::atomic::AtomicUsize,
     pub filled: std::sync::atomic::AtomicU64,
     pub(crate) clock: std::sync::atomic::AtomicU64,
     pub hits: std::sync::atomic::AtomicU64,
@@ -946,7 +965,7 @@ impl ExpertTier {
             layer_local_count,
             grid_epoch: std::sync::atomic::AtomicU64::new(0),
             slot_owner: Mutex::new(vec![None; total]),
-            layer_slots: Vec::new(),
+            layer_slots: Mutex::new(Vec::new()),
             looks,
             look_layer_ticks: std::sync::atomic::AtomicU64::new(0),
             last_prompt_decay_tick: std::sync::atomic::AtomicU64::new(0),
@@ -963,7 +982,6 @@ impl ExpertTier {
             in_flight_experts: Mutex::new(HashSet::new()),
             fill_worker: FillWorker::spawn(main_device, peer_slots > 0),
             freeze_tier: std::env::var_os("LK_FREEZE_TIER").is_some(),
-            step_fills: std::sync::atomic::AtomicUsize::new(0),
             filled: std::sync::atomic::AtomicU64::new(0),
             clock: std::sync::atomic::AtomicU64::new(1),
             hits: std::sync::atomic::AtomicU64::new(0),
@@ -1219,7 +1237,7 @@ impl ExpertTier {
                 layer_local_count,
                 grid_epoch: std::sync::atomic::AtomicU64::new(1),
                 slot_owner: Mutex::new(slot_owner),
-                layer_slots,
+                layer_slots: Mutex::new(layer_slots),
                 looks,
                 look_layer_ticks: std::sync::atomic::AtomicU64::new(0),
                 last_prompt_decay_tick: std::sync::atomic::AtomicU64::new(0),
@@ -1236,7 +1254,6 @@ impl ExpertTier {
                 in_flight_experts: Mutex::new(HashSet::new()),
                 fill_worker: FillWorker::spawn(main_device, peer_slots > 0),
                 freeze_tier: std::env::var_os("LK_FREEZE_TIER").is_some(),
-                step_fills: std::sync::atomic::AtomicUsize::new(0),
                 filled: std::sync::atomic::AtomicU64::new(0),
                 clock: std::sync::atomic::AtomicU64::new((total as u64).saturating_add(2)),
                 hits: std::sync::atomic::AtomicU64::new(0),
@@ -1435,56 +1452,6 @@ impl ExpertTier {
             .fetch_add(pin_slots.len() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Record a miss and bump the lock-free fixed-point 8.8 EMA by `bump` (capped at `2048`).
-    /// Returns the updated EMA value (`0` if frozen or `bump == 0`).
-    #[allow(dead_code)]
-    pub(crate) fn record_miss_and_bump_ema(
-        &self,
-        layer: usize,
-        expert: usize,
-        bump: u32,
-        count_miss: bool,
-    ) -> u32 {
-        if count_miss {
-            self.misses
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        if self.freeze_tier || bump == 0 {
-            return 0;
-        }
-        if layer < TIER_GRID_LAYERS && expert < TIER_GRID_EXPERTS {
-            let slot_idx = layer * TIER_GRID_EXPERTS + expert;
-            let prev = self.miss_ema[slot_idx].load(std::sync::atomic::Ordering::Relaxed);
-            let next = (prev.saturating_add(bump)).min(2048);
-            self.miss_ema[slot_idx].store(next, std::sync::atomic::Ordering::Relaxed);
-            let tick = self
-                .miss_decay_tick
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                + 1;
-            if tick.is_multiple_of(4096) {
-                for cell in self.miss_ema.iter() {
-                    let v = cell.load(std::sync::atomic::Ordering::Relaxed);
-                    if v != 0 {
-                        cell.store(v >> 1, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            }
-            next
-        } else {
-            let mut misses = self.misses_recent.lock().expect("tier misses");
-            let n = misses.entry((layer, expert)).or_insert(0);
-            *n = (*n + 1).min(8);
-            let n = *n;
-            if misses.len() > 4 * self.capacity() {
-                misses.retain(|_, v| *v > 1);
-                for v in misses.values_mut() {
-                    *v >>= 1;
-                }
-            }
-            n * 256
-        }
-    }
-
     #[inline]
     pub(crate) fn decay_session_looks(&self, shift: u32) {
         if self.freeze_tier {
@@ -1528,6 +1495,25 @@ impl ExpertTier {
         next
     }
 
+    /// Record a decode / speculative-verify look for `(layer, expert)` when either
+    /// single-token decode (`m == 1`), multi-token reuse (`members.len() >= 2`), or
+    /// one of the first 3 speculative positions (`tok <= 2`) touched the expert.
+    #[inline]
+    pub(crate) fn note_decode_look(
+        &self,
+        layer: usize,
+        expert: usize,
+        m: usize,
+        members: &[(usize, f32)],
+    ) -> u32 {
+        let look_add = if m == 1 || members.len() >= 2 || members.iter().any(|&(tok, _)| tok <= 2) {
+            1u32
+        } else {
+            0u32
+        };
+        self.note_look(layer, expert, look_add)
+    }
+
     #[inline]
     pub(crate) fn tick_decode_looks_decay(&self) {
         if self.freeze_tier {
@@ -1544,7 +1530,7 @@ impl ExpertTier {
         }
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_async_promote_decode_with_looks(
         &self,
         layer: usize,
@@ -1609,87 +1595,6 @@ impl ExpertTier {
             true,
             true,
         )
-    }
-
-    /// Dispatch a non-blocking background promotion to `FillWorker` if either PCIe queue has room.
-    #[allow(dead_code)]
-    pub(crate) fn try_async_promote(
-        &self,
-        layer: usize,
-        expert: usize,
-        host: *const u8,
-        bytes: usize,
-    ) -> Result<Option<usize>> {
-        self.try_async_promote_opts(layer, expert, host, bytes, false)
-    }
-
-    pub(crate) fn try_async_promote_opts(
-        &self,
-        layer: usize,
-        expert: usize,
-        host: *const u8,
-        bytes: usize,
-        src_pinned: bool,
-    ) -> Result<Option<usize>> {
-        self.try_async_promote_margin_opts(layer, expert, host, bytes, src_pinned, u32::MAX)
-    }
-
-    pub(crate) fn try_async_promote_margin_opts(
-        &self,
-        layer: usize,
-        expert: usize,
-        host: *const u8,
-        bytes: usize,
-        src_pinned: bool,
-        candidate_ema: u32,
-    ) -> Result<Option<usize>> {
-        self.try_async_promote_lanes(
-            layer,
-            expert,
-            host,
-            bytes,
-            src_pinned,
-            candidate_ema,
-            true,
-            true,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn try_async_promote_lanes(
-        &self,
-        layer: usize,
-        expert: usize,
-        host: *const u8,
-        bytes: usize,
-        src_pinned: bool,
-        candidate_ema: u32,
-        allow_local_lane: bool,
-        allow_peer_lane: bool,
-    ) -> Result<Option<usize>> {
-        if self.freeze_tier
-            || (!allow_local_lane && !allow_peer_lane)
-            || !self.fill_worker.has_capacity()
-        {
-            return Ok(None);
-        }
-        self.commit_completed_fill();
-        let res = self.fill_margin_lanes_opts(
-            layer,
-            expert,
-            host,
-            bytes,
-            true,
-            src_pinned,
-            candidate_ema,
-            allow_local_lane,
-            allow_peer_lane,
-        )?;
-        if res.is_some() && layer < TIER_GRID_LAYERS && expert < TIER_GRID_EXPERTS {
-            let slot_idx = layer * TIER_GRID_EXPERTS + expert;
-            self.miss_ema[slot_idx].store(0, std::sync::atomic::Ordering::Relaxed);
-        }
-        Ok(res)
     }
 
     /// Touch LRU recency and heat for a batch of local slots without pinning
@@ -1810,7 +1715,7 @@ impl ExpertTier {
             }
             std::mem::take(&mut *g)
         };
-        const PROMOTE_INIT_HEAT: u32 = 5;
+        const PROMOTE_INIT_HEAT: u32 = 9;
         let mut resident = self.resident.lock().expect("tier");
         let mut slot_owner = self.slot_owner.lock().expect("tier owner");
         let mut lru = self.lru.lock().expect("tier lru");
@@ -1823,6 +1728,14 @@ impl ExpertTier {
             }
             in_flight_exp.remove(&(layer, expert));
             if !ok || resident.contains_key(&(layer, expert)) {
+                if layer < TIER_GRID_LAYERS {
+                    let mut ls = self.layer_slots.lock().expect("tier layer_slots");
+                    if layer < ls.len() {
+                        if let Some(pos) = ls[layer].iter().position(|&s| s == slot) {
+                            ls[layer].swap_remove(pos);
+                        }
+                    }
+                }
                 free.push_back(slot);
                 continue;
             }
@@ -1976,7 +1889,15 @@ impl ExpertTier {
                     .and_then(|pos| free.remove(pos))
             };
             match free_fit {
-                Some(s) => (s, false),
+                Some(s) => {
+                    if layer < TIER_GRID_LAYERS {
+                        let mut ls = self.layer_slots.lock().expect("tier layer_slots");
+                        if layer < ls.len() && !ls[layer].is_empty() {
+                            ls[layer].push(s);
+                        }
+                    }
+                    (s, false)
+                }
                 None => {
                     let pinned = self.pinned.lock().expect("pin");
                     let flags = &pinned.0;
@@ -1984,15 +1905,19 @@ impl ExpertTier {
                     if n_slots == 0 {
                         return Ok(None);
                     }
+                    let layer_slots = self.layer_slots.lock().expect("tier layer_slots");
                     let use_layer_scan =
-                        layer < self.layer_slots.len() && !self.layer_slots[layer].is_empty();
+                        layer < layer_slots.len() && !layer_slots[layer].is_empty();
                     let Some(s) = (if use_layer_scan {
                         // Clean-room per-layer best-fit + session `looks` victim selection:
-                        // scans only `layer`'s resident slots (~73), picks untouched `.prof`
-                        // (`looks == 0`) slots best-fit by capacity first, and refuses to
-                        // evict active slots unless `cand_looks >= victim_looks + 1`.
-                        let mut best_layer: Option<(usize, (u32, usize, u64, usize))> = None;
-                        for &idx in &self.layer_slots[layer] {
+                        // scans only `layer`'s resident slots, picks untouched `.prof`
+                        // (`looks == 0`) slots first (preferring local GPU0 over GPU1 peer,
+                        // lowest-ranked `.prof` first), protects GPU1 peer slots unless
+                        // `cand_looks >= victim_looks + 8`, and refuses to evict active
+                        // slots unless `cand_looks >= victim_looks + 2`.
+                        type LayerVictimKey = (u32, usize, u8, u64, usize);
+                        let mut best_layer: Option<(usize, LayerVictimKey)> = None;
+                        for &idx in &layer_slots[layer] {
                             if flags[idx]
                                 || !lane_ok(idx)
                                 || self.in_flight_slots[idx]
@@ -2010,18 +1935,32 @@ impl ExpertTier {
                                 }
                                 _ => 0,
                             };
+                            let is_peer_slot = idx >= self.local_slots;
+                            if async_ && is_peer_slot && self.local_slots > 0 {
+                                let cl = cand_looks.unwrap_or(0);
+                                if cl < vo_looks.saturating_add(8) {
+                                    continue;
+                                }
+                            }
                             let cap = self
                                 .packed_caps
                                 .as_ref()
                                 .map_or(self.slot_bytes, |c| c[idx]);
                             let (used, _) = lru[idx];
-                            let key = (vo_looks, if vo_looks == 0 { cap } else { 0 }, used, cap);
+                            let peer_pen = u8::from(async_ && self.local_slots > 0 && is_peer_slot);
+                            let key = (
+                                vo_looks,
+                                if vo_looks == 0 { cap } else { 0 },
+                                peer_pen,
+                                used,
+                                cap,
+                            );
                             if best_layer.is_none_or(|(_, bk)| key < bk) {
                                 best_layer = Some((idx, key));
                             }
                         }
                         match best_layer {
-                            Some((idx, (victim_looks, _, _, _))) => {
+                            Some((idx, (victim_looks, _, _, _, _))) => {
                                 if async_ {
                                     if let Some(cl) = cand_looks {
                                         if victim_looks > 0 && cl < victim_looks.saturating_add(2) {
@@ -2034,7 +1973,7 @@ impl ExpertTier {
                             None => None,
                         }
                     } else {
-                        // O(1) 64-sample clock-hand eviction fallback for non-packed uniform tiers.
+                        // O(1) 64-sample clock-hand eviction fallback for un-warmed uniform tiers.
                         let hand = self
                             .evict_hand
                             .fetch_add(32, std::sync::atomic::Ordering::Relaxed);
@@ -2055,6 +1994,23 @@ impl ExpertTier {
                                     || !self.slot_fits(idx, bytes)
                                 {
                                     continue;
+                                }
+                                if async_ && self.local_slots > 0 && idx >= self.local_slots {
+                                    if let Some(cl) = cand_looks {
+                                        let vo_looks = match slot_owner[idx] {
+                                            Some((ol, oe))
+                                                if ol < TIER_GRID_LAYERS
+                                                    && oe < TIER_GRID_EXPERTS =>
+                                            {
+                                                self.looks[ol * TIER_GRID_EXPERTS + oe]
+                                                    .load(std::sync::atomic::Ordering::Relaxed)
+                                            }
+                                            _ => 0,
+                                        };
+                                        if cl < vo_looks.saturating_add(8) {
+                                            continue;
+                                        }
+                                    }
                                 }
                                 let (used, heat) = lru[idx];
                                 let key = (heat, used);
@@ -2085,6 +2041,10 @@ impl ExpertTier {
                             None => (0..n_slots).find(|&idx| {
                                 !flags[idx]
                                     && lane_ok(idx)
+                                    && !(async_
+                                        && self.local_slots > 0
+                                        && idx >= self.local_slots
+                                        && cand_looks.is_some())
                                     && !self.in_flight_slots[idx]
                                         .load(std::sync::atomic::Ordering::Acquire)
                                     && self.slot_fits(idx, bytes)
@@ -2232,24 +2192,9 @@ impl ExpertTier {
 
     /// Called at the start of every MoE layer: commits any finished background
     /// fills into `resident` and returns whether either PCIe worker queue has space.
-    pub(crate) fn begin_layer(&self, layer: usize) -> Result<bool> {
-        if layer == 0 {
-            self.step_fills
-                .store(0, std::sync::atomic::Ordering::Relaxed);
-        }
+    pub(crate) fn begin_layer(&self, _layer: usize) -> Result<bool> {
         self.commit_completed_fill();
         Ok(self.fill_worker.has_capacity())
-    }
-
-    pub(crate) fn record_step_fill(&self) {
-        self.step_fills
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn step_fills(&self) -> usize {
-        self.step_fills.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Wait until any in-flight background fills finish touching the copy streams
@@ -2275,6 +2220,10 @@ impl ExpertTier {
         let mut slot_owner = self.slot_owner.lock().expect("tier owner");
         let mut lru = self.lru.lock().expect("tier lru");
         let mut free = self.free.lock().expect("tier free");
+        let mut layer_slots = self.layer_slots.lock().expect("tier layer_slots");
+        if layer_slots.len() < TIER_GRID_LAYERS {
+            layer_slots.resize_with(TIER_GRID_LAYERS, Vec::new);
+        }
         // Separate local and peer free slots for proportional hot interleaving
         let mut free_local: VecDeque<usize> = VecDeque::new();
         let mut free_peer: VecDeque<usize> = VecDeque::new();
@@ -2290,6 +2239,7 @@ impl ExpertTier {
         let peer_dev = self.peer.as_ref().map(|p| p.device);
         let mut acc_local = 0usize;
         let mut acc_peer = 0usize;
+        let total_warm = pairs.len().max(1);
         for &(l, e) in pairs {
             if resident.contains_key(&(l, e)) {
                 continue;
@@ -2327,17 +2277,20 @@ impl ExpertTier {
             resident.insert((l, e), slot);
             self.set_grid(l, e, slot as i32);
             slot_owner[slot] = Some((l, e));
-            // Give top-ranked profile experts higher initial heat (4 down to 1)
-            // plus a layer boost for early wide-routing MoE layers (1..=15) so
-            // actively hit experts climb past unused warmed slots quickly.
-            let base_heat = if n < pairs.len() / 4 {
-                4
-            } else if n < pairs.len() / 2 {
-                3
-            } else if n < (pairs.len() * 3) / 4 {
-                2
+            if l < layer_slots.len() {
+                layer_slots[l].push(slot);
+            }
+            // Give `.prof`-warmed experts strong initial heat (8..=14) so cold one-shot
+            // misses never bypass the `victim_heat >= 8` guard, and set `init_used`
+            // descending with rank so untouched lower-ranked slots evict before top ranks.
+            let base_heat = if n < total_warm / 4 {
+                12
+            } else if n < total_warm / 2 {
+                10
+            } else if n < (total_warm * 3) / 4 {
+                9
             } else {
-                1
+                8
             };
             let layer_boost = if (1..=10).contains(&l) {
                 2
@@ -2346,12 +2299,17 @@ impl ExpertTier {
             } else {
                 0
             };
-            lru[slot] = (n as u64, (base_heat + layer_boost).min(15));
+            let init_used = (total_warm.saturating_sub(n)).max(1) as u64;
+            lru[slot] = (init_used, (base_heat + layer_boost).min(14));
             n += 1;
         }
         // Return any unused slots back to free
         free.extend(free_local);
         free.extend(free_peer);
+        self.clock.fetch_max(
+            (total_warm as u64).saturating_add(2),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         check(
             unsafe { ffi::lk_cuda_copy_event_record() },
             "warm copy event record",
@@ -2376,9 +2334,7 @@ impl ExpertTier {
 
 #[cfg(test)]
 use crate::ple_io::upload_packed_rows_and_dequant;
-pub(crate) use crate::ple_io::{
-    dequant_e4m3_to_device, gather_raw_rows_direct_or_slice, EngramPrefetcher,
-};
+pub(crate) use crate::ple_io::{gather_raw_rows_direct_or_slice, EngramPrefetcher};
 
 #[cfg(test)]
 mod tests {

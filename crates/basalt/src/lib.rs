@@ -637,6 +637,8 @@ impl Pack {
     pub fn set_ple_io(&mut self, mode: PleIoMode) -> Result<()> {
         if mode == PleIoMode::Direct && self.direct_file.is_none() {
             self.direct_file = Some(Arc::new(File::open(self.file.path())?));
+        } else if mode != PleIoMode::Direct {
+            self.advise_engram_random();
         }
         self.ple_io = mode;
         Ok(())

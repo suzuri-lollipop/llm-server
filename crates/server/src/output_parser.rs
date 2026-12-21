@@ -5,6 +5,7 @@
 //! and standard/Qwen4 (`<think>`, `</think>`, `<tool_call>` XML or JSON).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use llm_tokenizer::ChatDialect;
 
@@ -135,7 +136,7 @@ fn find_earliest<'a>(buf: &str, tags: &[&'a str]) -> Option<(usize, &'a str)> {
 
 pub struct OutputParser {
     dialect: ChatDialect,
-    hy4: Option<Hy4Tags>,
+    hy4: Option<Arc<Hy4Tags>>,
     state: State,
     buf: String,
     trim_leading_newlines: bool,
@@ -153,7 +154,7 @@ impl OutputParser {
         call_id_prefix: String,
     ) -> Self {
         let hy4 = match &dialect {
-            ChatDialect::Hy4Flash { suffix } => Some(Hy4Tags::new(suffix)),
+            ChatDialect::Hy4Flash { suffix } => Some(Arc::new(Hy4Tags::new(suffix))),
             ChatDialect::Standard => None,
         };
         Self {
@@ -170,13 +171,6 @@ impl OutputParser {
             schemas,
             next_call_idx: 0,
             call_id_prefix,
-        }
-    }
-
-    fn tool_block_open(&self) -> &str {
-        match &self.hy4 {
-            Some(t) => &t.calls_open,
-            None => "<tool_call>",
         }
     }
 
@@ -296,19 +290,18 @@ impl OutputParser {
     }
 
     fn step_reasoning(&mut self, out: &mut Vec<OutputEvent>) -> bool {
-        let tool_open = self.tool_block_open().to_string();
-        let hy4_close = self.hy4.as_ref().map(|t| t.think_close.clone());
-        let close_tags: Vec<&str> = match &hy4_close {
-            Some(c) => vec![c.as_str()],
-            None => STD_THINK_CLOSE_TAGS.to_vec(),
+        let single_tag: [&str; 1];
+        let (close_tags, tool_open, is_hy4): (&[&str], &str, bool) = match &self.hy4 {
+            Some(t) => {
+                single_tag = [t.think_close.as_str()];
+                (&single_tag, t.calls_open.as_str(), true)
+            }
+            None => (STD_THINK_CLOSE_TAGS, "<tool_call>", false),
         };
-        let close_hit = find_earliest(&self.buf, &close_tags);
-        let dsml_pos = self
-            .hy4
-            .is_none()
-            .then(|| self.buf.find(DSML_CALLS_OPEN))
-            .flatten();
-        let std_tool_pos = self.buf.find(&tool_open);
+        let tool_open_len = tool_open.len();
+        let close_hit = find_earliest(&self.buf, close_tags).map(|(p, t)| (p, t.len()));
+        let dsml_pos = (!is_hy4).then(|| self.buf.find(DSML_CALLS_OPEN)).flatten();
+        let std_tool_pos = self.buf.find(tool_open);
         let (tool_pos, is_dsml) = match (std_tool_pos, dsml_pos) {
             (Some(a), Some(b)) if b < a => (Some(b), true),
             (Some(a), _) => (Some(a), false),
@@ -317,8 +310,7 @@ impl OutputParser {
         };
 
         match (close_hit, tool_pos) {
-            (Some((c, tag)), None) => {
-                let tag_len = tag.len();
+            (Some((c, tag_len)), None) => {
                 if c > 0 {
                     out.push(OutputEvent::Reasoning(self.buf[..c].to_string()));
                 }
@@ -327,8 +319,7 @@ impl OutputParser {
                 self.trim_leading_newlines = true;
                 true
             }
-            (Some((c, tag)), Some(tp)) if c <= tp => {
-                let tag_len = tag.len();
+            (Some((c, tag_len)), Some(tp)) if c <= tp => {
                 if c > 0 {
                     out.push(OutputEvent::Reasoning(self.buf[..c].to_string()));
                 }
@@ -345,7 +336,7 @@ impl OutputParser {
                     self.buf.drain(..tp + DSML_CALLS_OPEN.len());
                     self.state = State::DsmlToolBlock;
                 } else {
-                    self.buf.drain(..tp + tool_open.len());
+                    self.buf.drain(..tp + tool_open_len);
                     self.state = if matches!(self.dialect, ChatDialect::Hy4Flash { .. }) {
                         self.emitted_any_hy4_call_in_block = false;
                         State::Hy4ToolBlock
@@ -356,12 +347,16 @@ impl OutputParser {
                 true
             }
             (None, None) => {
-                let mut candidates = close_tags;
-                candidates.push(tool_open.as_str());
-                if self.hy4.is_none() {
-                    candidates.push(DSML_CALLS_OPEN);
+                let mut cand_buf = [""; 12];
+                let mut n_cand = close_tags.len();
+                cand_buf[..n_cand].copy_from_slice(close_tags);
+                cand_buf[n_cand] = tool_open;
+                n_cand += 1;
+                if !is_hy4 {
+                    cand_buf[n_cand] = DSML_CALLS_OPEN;
+                    n_cand += 1;
                 }
-                let keep = hold_back(&self.buf, &candidates);
+                let keep = hold_back(&self.buf, &cand_buf[..n_cand]);
                 let safe = self.buf.len() - keep;
                 if safe > 0 {
                     out.push(OutputEvent::Reasoning(self.buf[..safe].to_string()));
@@ -385,19 +380,18 @@ impl OutputParser {
             }
         }
 
-        let tool_open = self.tool_block_open().to_string();
-        let hy4_open = self.hy4.as_ref().map(|t| t.think_open.clone());
-        let open_tags: Vec<&str> = match &hy4_open {
-            Some(o) => vec![o.as_str()],
-            None => STD_THINK_OPEN_TAGS.to_vec(),
+        let single_tag: [&str; 1];
+        let (open_tags, tool_open, is_hy4): (&[&str], &str, bool) = match &self.hy4 {
+            Some(t) => {
+                single_tag = [t.think_open.as_str()];
+                (&single_tag, t.calls_open.as_str(), true)
+            }
+            None => (STD_THINK_OPEN_TAGS, "<tool_call>", false),
         };
-        let think_hit = find_earliest(&self.buf, &open_tags);
-        let dsml_pos = self
-            .hy4
-            .is_none()
-            .then(|| self.buf.find(DSML_CALLS_OPEN))
-            .flatten();
-        let std_tool_pos = self.buf.find(&tool_open);
+        let tool_open_len = tool_open.len();
+        let think_hit = find_earliest(&self.buf, open_tags).map(|(p, t)| (p, t.len()));
+        let dsml_pos = (!is_hy4).then(|| self.buf.find(DSML_CALLS_OPEN)).flatten();
+        let std_tool_pos = self.buf.find(tool_open);
         let (tool_pos, is_dsml) = match (std_tool_pos, dsml_pos) {
             (Some(a), Some(b)) if b < a => (Some(b), true),
             (Some(a), _) => (Some(a), false),
@@ -406,8 +400,7 @@ impl OutputParser {
         };
 
         match (think_hit, tool_pos) {
-            (Some((th, tag)), None) => {
-                let tag_len = tag.len();
+            (Some((th, tag_len)), None) => {
                 if th > 0 {
                     out.push(OutputEvent::Content(self.buf[..th].to_string()));
                 }
@@ -415,8 +408,7 @@ impl OutputParser {
                 self.state = State::Reasoning;
                 true
             }
-            (Some((th, tag)), Some(tp)) if th <= tp => {
-                let tag_len = tag.len();
+            (Some((th, tag_len)), Some(tp)) if th <= tp => {
                 if th > 0 {
                     out.push(OutputEvent::Content(self.buf[..th].to_string()));
                 }
@@ -432,7 +424,7 @@ impl OutputParser {
                     self.buf.drain(..tp + DSML_CALLS_OPEN.len());
                     self.state = State::DsmlToolBlock;
                 } else {
-                    self.buf.drain(..tp + tool_open.len());
+                    self.buf.drain(..tp + tool_open_len);
                     self.state = if matches!(self.dialect, ChatDialect::Hy4Flash { .. }) {
                         self.emitted_any_hy4_call_in_block = false;
                         State::Hy4ToolBlock
@@ -443,12 +435,16 @@ impl OutputParser {
                 true
             }
             (None, None) => {
-                let mut candidates = open_tags;
-                candidates.push(tool_open.as_str());
-                if self.hy4.is_none() {
-                    candidates.push(DSML_CALLS_OPEN);
+                let mut cand_buf = [""; 12];
+                let mut n_cand = open_tags.len();
+                cand_buf[..n_cand].copy_from_slice(open_tags);
+                cand_buf[n_cand] = tool_open;
+                n_cand += 1;
+                if !is_hy4 {
+                    cand_buf[n_cand] = DSML_CALLS_OPEN;
+                    n_cand += 1;
                 }
-                let keep = hold_back(&self.buf, &candidates);
+                let keep = hold_back(&self.buf, &cand_buf[..n_cand]);
                 let safe = self.buf.len() - keep;
                 if safe > 0 {
                     out.push(OutputEvent::Content(self.buf[..safe].to_string()));
@@ -460,7 +456,7 @@ impl OutputParser {
     }
 
     fn step_hy4_tool_block(&mut self, out: &mut Vec<OutputEvent>) -> bool {
-        let Some(t) = self.hy4.clone() else {
+        let Some(t) = self.hy4.as_ref().map(Arc::clone) else {
             self.state = State::Content;
             return true;
         };

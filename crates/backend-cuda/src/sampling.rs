@@ -664,7 +664,15 @@ impl CudaBackend {
             .collect();
         if fallbacks.iter().any(|&f| f != 0) {
             let mut row_buf = vec![0f32; cols];
+            let mut seq_rejected = false;
             for r in 0..rows {
+                let is_draft = specs[r].draft.is_some();
+                if seq_rejected {
+                    if !is_draft {
+                        seq_rejected = false;
+                    }
+                    continue;
+                }
                 if fallbacks[r] != 0 {
                     check(
                         unsafe {
@@ -680,6 +688,9 @@ impl CudaBackend {
                     out[r] = backend_cpu::sampling::verify_speculative_row(
                         &row_buf, &specs[r], &mut rng,
                     );
+                }
+                if is_draft && !out[r].accepted {
+                    seq_rejected = true;
                 }
             }
         }

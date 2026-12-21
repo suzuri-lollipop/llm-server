@@ -220,6 +220,7 @@ def resolve_sampling_config(
     min_p: float | None,
     top_k: int | None,
     min_k: int | None,
+    reasoning_effort: str | None = None,
     allow_non_official: bool,
 ) -> dict[str, Any]:
     if profile_arg:
@@ -259,14 +260,19 @@ def resolve_sampling_config(
             base[k] = v
     if has_override:
         base["label"] = f"{base['label']}+custom"
+    if reasoning_effort:
+        base["reasoning_effort"] = reasoning_effort
     return base
 
 
 def format_sampling_summary(sp: dict[str, Any]) -> str:
-    return (
+    s = (
         f"temp={sp['temperature']} top_p={sp['top_p']} min_p={sp['min_p']} "
         f"top_k={sp['top_k']} min_k={sp['min_k']}"
     )
+    if sp.get("reasoning_effort"):
+        s += f" effort={sp['reasoning_effort']}"
+    return s
 
 
 def parse_presets(raw: str) -> list[str]:
@@ -399,7 +405,19 @@ def wait_http_ready(url: str, timeout_s: float, proc: subprocess.Popen[bytes] | 
                 req = urllib.request.Request(probe, method="GET")
                 with urllib.request.urlopen(req, timeout=2.0) as resp:
                     if 200 <= resp.status < 300:
+                        if probe.endswith("/health"):
+                            body = resp.read().decode("utf-8", errors="replace").strip()
+                            if body:
+                                try:
+                                    obj = json.loads(body)
+                                    if isinstance(obj, dict) and obj.get("loaded") is False:
+                                        break
+                                except json.JSONDecodeError:
+                                    pass
                         return
+            except urllib.error.HTTPError as exc:
+                if probe.endswith("/health") and exc.code != 404:
+                    break
             except Exception:
                 pass
         time.sleep(0.5)
@@ -427,6 +445,8 @@ def run_sse_request(
         "stream_options": {"include_usage": True},
     }
     if endpoint.rstrip("/").endswith("/chat/completions"):
+        if sampling.get("reasoning_effort"):
+            common["reasoning_effort"] = sampling["reasoning_effort"]
         body = {"messages": [{"role": "user", "content": prompt_text}], **common}
     else:
         body = {"prompt": prompt_text, **common}
@@ -569,6 +589,7 @@ def cmd_record_bench(args: argparse.Namespace) -> int:
         min_p=args.min_p,
         top_k=args.top_k,
         min_k=args.min_k,
+        reasoning_effort=args.reasoning_effort,
         allow_non_official=args.allow_non_official,
     )
     hardware = args.hardware or detect_hardware(args.backend)
@@ -858,14 +879,15 @@ def stop_server_process(
     if wait_min_ram_gib > 0.0 or wait_max_vram_mib > 0:
         deadline = time.monotonic() + drain_timeout_s
         while time.monotonic() < deadline:
-            basalt_alive = (
+            basalt_alive = any(
                 subprocess.run(
-                    ["pgrep", "-x", "basalt-gguf"],
+                    ["pgrep", "-x", name],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                     check=False,
                 ).returncode
                 == 0
+                for name in ("basalt", "basalt-gguf")
             )
             ram_ok = wait_min_ram_gib <= 0.0 or _mem_available_gib() >= wait_min_ram_gib
             vram = _gpu_used_mib()
@@ -1020,6 +1042,7 @@ def cmd_record_http(args: argparse.Namespace) -> int:
         min_p=args.min_p,
         top_k=args.top_k,
         min_k=args.min_k,
+        reasoning_effort=args.reasoning_effort,
         allow_non_official=args.allow_non_official,
     )
     store = load_store(Path(args.records))
@@ -1068,6 +1091,7 @@ def cmd_ab_http(args: argparse.Namespace) -> int:
         min_p=args.min_p,
         top_k=args.top_k,
         min_k=args.min_k,
+        reasoning_effort=args.reasoning_effort,
         allow_non_official=args.allow_non_official,
     )
     store = load_store(Path(args.records))
@@ -1305,6 +1329,21 @@ def cmd_selftest(_args: argparse.Namespace) -> int:
     p2 = build_prompt_text("prose", target_prompt_tokens=512, cold_prefill=True, run_tag="n2")
     assert p1.startswith("[bench-nonce: n1]\n") and p2.startswith("[bench-nonce: n2]\n")
     assert p1 != p2 and len(p1) >= 2000
+
+    # 5) reasoning_effort passthrough without requiring --allow-non-official
+    sp_eff = resolve_sampling_config(
+        profile_arg="hy4",
+        model_hint="Hy4-flash-NVFP4.basalt",
+        temperature=None,
+        top_p=None,
+        min_p=None,
+        top_k=None,
+        min_k=None,
+        reasoning_effort="max",
+        allow_non_official=False,
+    )
+    assert sp_eff["reasoning_effort"] == "max"
+    assert "effort=max" in format_sampling_summary(sp_eff), sp_eff
     print("selftest: PASS")
     return 0
 
@@ -1319,6 +1358,12 @@ def add_sampling_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--min-p", type=float, default=None)
     p.add_argument("--top-k", type=int, default=None)
     p.add_argument("--min-k", type=int, default=None)
+    p.add_argument(
+        "--reasoning-effort",
+        choices=("none", "low", "medium", "high", "xhigh", "max"),
+        default=None,
+        help="Optional chat-template reasoning_effort sent on /v1/chat/completions requests",
+    )
     p.add_argument(
         "--allow-non-official",
         action="store_true",

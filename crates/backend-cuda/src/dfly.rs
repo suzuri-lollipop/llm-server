@@ -73,39 +73,6 @@ impl CudaBackend {
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub(crate) fn dfly_head_two_steps_impl(
-        &self,
-        state: &TensorHandle,
-        seed_emb: &TensorHandle,
-        bsz: usize,
-        width: usize,
-        eps: f32,
-        embd_prefix: &str,
-        head_prefix: &str,
-        profile: engine_core::KernelDispatchProfile,
-    ) -> Result<Option<(Vec<f32>, Vec<u32>, Vec<f32>, Vec<u32>)>> {
-        let Some((mut probs, mut ids)) = self.dfly_head_n_steps_impl(
-            state,
-            seed_emb,
-            bsz,
-            width,
-            2,
-            eps,
-            embd_prefix,
-            head_prefix,
-            profile,
-        )?
-        else {
-            return Ok(None);
-        };
-        let ids1 = ids.pop().unwrap();
-        let ids0 = ids.pop().unwrap();
-        let probs1 = probs.pop().unwrap();
-        let probs0 = probs.pop().unwrap();
-        Ok(Some((probs0, ids0, probs1, ids1)))
-    }
-
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn dfly_head_n_steps_impl(
         &self,
         state: &TensorHandle,
@@ -221,37 +188,35 @@ impl CudaBackend {
     }
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    pub(crate) fn dfly_head_two_steps_sampled_impl(
+    pub(crate) fn dfly_head_n_steps_sampled_impl(
         &self,
         state: &TensorHandle,
         seed_emb: &TensorHandle,
         bsz: usize,
         width: usize,
+        n_steps: usize,
         eps: f32,
         embd_prefix: &str,
         head_prefix: &str,
         params: &[SamplingParams],
-        seeds_step0: &[u64],
-        seeds_step1: &[u64],
+        step_seeds: &[Vec<u64>],
         profile: engine_core::KernelDispatchProfile,
     ) -> Result<
         Option<(
-            Vec<f32>,
-            Vec<u32>,
-            Vec<engine_core::DraftSparseDist>,
-            Vec<f32>,
-            Vec<u32>,
-            Vec<engine_core::DraftSparseDist>,
+            Vec<Vec<f32>>,
+            Vec<Vec<u32>>,
+            Vec<Vec<engine_core::DraftSparseDist>>,
         )>,
     > {
         const MAX_SUPP: usize = engine_core::MAX_DRAFT_SUPP;
         if self.graph.mode() != graph::Mode::Idle
             || bsz == 0
             || bsz > 32
-            || width < 3
+            || !(2..=5).contains(&n_steps)
+            || width < n_steps + 1
             || params.len() != bsz
-            || seeds_step0.len() != bsz
-            || seeds_step1.len() != bsz
+            || step_seeds.len() != n_steps
+            || !step_seeds.iter().all(|s| s.len() == bsz)
         {
             return Ok(None);
         }
@@ -261,139 +226,113 @@ impl CudaBackend {
             return Ok(None);
         };
 
-        // Step 0: slot 1 + seed_emb -> hc -> conf0 + screened stochastic Q0 & keys0 (d_0 ~ Q0)
-        let corr0 = self.dfly_hc_correlate_step(state, seed_emb, bsz, width, 1, eps, profile)?;
-        let Some((keys0_buf, packed0_buf)) =
-            self.screen2_sample_device(&corr0, head_prefix, params, seeds_step0)?
-        else {
-            return Ok(None);
-        };
-        let clog0 = self.linear(&corr0, "dfly.conf.proj", profile)?;
-        let clog0 = self.add_bias(&clog0, "dfly.conf.bias")?;
+        let mut clog_handles: Vec<TensorHandle> = Vec::with_capacity(n_steps);
+        let mut keys_bufs: Vec<DeviceBuffer> = Vec::with_capacity(n_steps);
+        let mut packed_bufs: Vec<DeviceBuffer> = Vec::with_capacity(n_steps);
+        let mut prev_emb = seed_emb.clone();
 
-        // Zero-sync device-side Q8_0 embedding lookup for the SAMPLED token d_0!
-        let prev_emb1_buf = DeviceBuffer::alloc(bsz * hidden)?;
-        check(
-            unsafe {
-                ffi::lk_embed_q8_from_argmax_keys(
-                    emb_dev_ptr,
-                    keys0_buf.as_ptr() as *const u64,
-                    prev_emb1_buf.as_mut_ptr(),
-                    bsz as i32,
-                    hidden as i32,
-                    vocab_rows as i32,
-                )
-            },
-            "dfly sampled embed_q8_from_argmax_keys",
-        )?;
-        let prev_emb1 = self.tensor(vec![bsz, hidden], prev_emb1_buf);
+        for (step, seeds) in step_seeds.iter().enumerate() {
+            let corr =
+                self.dfly_hc_correlate_step(state, &prev_emb, bsz, width, step + 1, eps, profile)?;
+            let Some((keys_buf, packed_buf)) =
+                self.screen2_sample_device(&corr, head_prefix, params, seeds)?
+            else {
+                return Ok(None);
+            };
+            let clog = self.linear(&corr, "dfly.conf.proj", profile)?;
+            let clog = self.add_bias(&clog, "dfly.conf.bias")?;
+            if step + 1 < n_steps {
+                let next_emb_buf = DeviceBuffer::alloc(bsz * hidden)?;
+                check(
+                    unsafe {
+                        ffi::lk_embed_q8_from_argmax_keys(
+                            emb_dev_ptr,
+                            keys_buf.as_ptr() as *const u64,
+                            next_emb_buf.as_mut_ptr(),
+                            bsz as i32,
+                            hidden as i32,
+                            vocab_rows as i32,
+                        )
+                    },
+                    "dfly_n_steps_sampled embed_q8_from_argmax_keys",
+                )?;
+                prev_emb = self.tensor(vec![bsz, hidden], next_emb_buf);
+            }
+            clog_handles.push(clog);
+            keys_bufs.push(keys_buf);
+            packed_bufs.push(packed_buf);
+        }
 
-        // Step 1: slot 2 + emb(d_0) -> hc -> conf1 + screened stochastic Q1 & keys1 (d_1 ~ Q1)
-        let corr1 = self.dfly_hc_correlate_step(state, &prev_emb1, bsz, width, 2, eps, profile)?;
-        let Some((keys1_buf, packed1_buf)) =
-            self.screen2_sample_device(&corr1, head_prefix, params, seeds_step1)?
-        else {
-            return Ok(None);
-        };
-        let clog1 = self.linear(&corr1, "dfly.conf.proj", profile)?;
-        let clog1 = self.add_bias(&clog1, "dfly.conf.bias")?;
-
-        // Single async pinned D2H + 1 stream sync for both stochastic steps!
-        let clog0_buf = self.buf(&clog0)?;
-        let clog1_buf = self.buf(&clog1)?;
+        // Single async pinned D2H + 1 stream sync for all `n_steps` stochastic steps!
         let packed_u32 = bsz * (2 + 2 * MAX_SUPP);
-        let off_clog1 = bsz;
-        let off_keys0 = bsz * 2;
-        let off_keys1 = bsz * 4;
-        let off_pack0 = bsz * 6;
-        let off_pack1 = off_pack0 + packed_u32;
-        let total_u32 = off_pack1 + packed_u32;
+        let keys_base = n_steps * bsz;
+        let pack_base = keys_base + n_steps * bsz * 2;
+        let total_u32 = pack_base + n_steps * packed_u32;
         flush_pending_cpu_moe();
         let mut pinned = self.route_pinned.lock().expect("route pinned");
         let host = pinned.as_u32_slice_mut(total_u32)?;
-        check(
-            unsafe {
-                ffi::lk_cuda_d2h_async(
-                    host.as_mut_ptr() as *mut c_void,
-                    clog0_buf.as_ptr() as *const c_void,
-                    bsz * 4,
-                )
-            },
-            "dfly2 sampled clog0 d2h",
-        )?;
-        check(
-            unsafe {
-                ffi::lk_cuda_d2h_async(
-                    host.as_mut_ptr().add(off_clog1) as *mut c_void,
-                    clog1_buf.as_ptr() as *const c_void,
-                    bsz * 4,
-                )
-            },
-            "dfly2 sampled clog1 d2h",
-        )?;
-        check(
-            unsafe {
-                ffi::lk_cuda_d2h_async(
-                    host.as_mut_ptr().add(off_keys0) as *mut c_void,
-                    keys0_buf.as_ptr() as *const c_void,
-                    bsz * 8,
-                )
-            },
-            "dfly2 sampled keys0 d2h",
-        )?;
-        check(
-            unsafe {
-                ffi::lk_cuda_d2h_async(
-                    host.as_mut_ptr().add(off_keys1) as *mut c_void,
-                    keys1_buf.as_ptr() as *const c_void,
-                    bsz * 8,
-                )
-            },
-            "dfly2 sampled keys1 d2h",
-        )?;
-        check(
-            unsafe {
-                ffi::lk_cuda_d2h_async(
-                    host.as_mut_ptr().add(off_pack0) as *mut c_void,
-                    packed0_buf.as_ptr() as *const c_void,
-                    packed_u32 * 4,
-                )
-            },
-            "dfly2 sampled pack0 d2h",
-        )?;
-        check(
-            unsafe {
-                ffi::lk_cuda_d2h_async(
-                    host.as_mut_ptr().add(off_pack1) as *mut c_void,
-                    packed1_buf.as_ptr() as *const c_void,
-                    packed_u32 * 4,
-                )
-            },
-            "dfly2 sampled pack1 d2h",
-        )?;
+        for (s, h) in clog_handles.iter().enumerate() {
+            let cb = self.buf(h)?;
+            check(
+                unsafe {
+                    ffi::lk_cuda_d2h_async(
+                        host.as_mut_ptr().add(s * bsz) as *mut c_void,
+                        cb.as_ptr() as *const c_void,
+                        bsz * 4,
+                    )
+                },
+                "dfly_n_steps_sampled clog d2h",
+            )?;
+        }
+        for (s, kb) in keys_bufs.iter().enumerate() {
+            check(
+                unsafe {
+                    ffi::lk_cuda_d2h_async(
+                        host.as_mut_ptr().add(keys_base + s * bsz * 2) as *mut c_void,
+                        kb.as_ptr() as *const c_void,
+                        bsz * 8,
+                    )
+                },
+                "dfly_n_steps_sampled keys d2h",
+            )?;
+        }
+        for (s, pb) in packed_bufs.iter().enumerate() {
+            check(
+                unsafe {
+                    ffi::lk_cuda_d2h_async(
+                        host.as_mut_ptr().add(pack_base + s * packed_u32) as *mut c_void,
+                        pb.as_ptr() as *const c_void,
+                        packed_u32 * 4,
+                    )
+                },
+                "dfly_n_steps_sampled pack d2h",
+            )?;
+        }
         check(
             unsafe { ffi::lk_cuda_stream_synchronize() },
-            "dfly2 two-step sampled sync",
+            "dfly_n_steps_sampled head sync",
         )?;
-        let mut probs0 = Vec::with_capacity(bsz);
-        let mut probs1 = Vec::with_capacity(bsz);
-        for i in 0..bsz {
-            let v0 = f32::from_bits(host[i]);
-            probs0.push(1.0 / (1.0 + (-v0).exp()));
-            let v1 = f32::from_bits(host[off_clog1 + i]);
-            probs1.push(1.0 / (1.0 + (-v1).exp()));
+        let mut probs_all = Vec::with_capacity(n_steps);
+        let mut ids_all = Vec::with_capacity(n_steps);
+        let mut dists_all = Vec::with_capacity(n_steps);
+        for s in 0..n_steps {
+            let mut probs = Vec::with_capacity(bsz);
+            for i in 0..bsz {
+                let v = f32::from_bits(host[s * bsz + i]);
+                probs.push(1.0 / (1.0 + (-v).exp()));
+            }
+            let k_off = keys_base + s * bsz * 2;
+            let p_off = pack_base + s * packed_u32;
+            let (ids, dists) = Self::unpack_screen2_q(
+                &host[k_off..k_off + bsz * 2],
+                &host[p_off..p_off + packed_u32],
+                bsz,
+            );
+            probs_all.push(probs);
+            ids_all.push(ids);
+            dists_all.push(dists);
         }
-        let (ids0, dists0) = Self::unpack_screen2_q(
-            &host[off_keys0..off_keys0 + bsz * 2],
-            &host[off_pack0..off_pack0 + packed_u32],
-            bsz,
-        );
-        let (ids1, dists1) = Self::unpack_screen2_q(
-            &host[off_keys1..off_keys1 + bsz * 2],
-            &host[off_pack1..off_pack1 + packed_u32],
-            bsz,
-        );
-        Ok(Some((probs0, ids0, dists0, probs1, ids1, dists1)))
+        Ok(Some((probs_all, ids_all, dists_all)))
     }
 
     /// Release any cached DFly2 piecewise CUDA graph + fixed-address input slot so
@@ -984,28 +923,25 @@ impl CudaBackend {
             } else {
                 let contiguous_same = devs.len() >= bsz
                     && devs[0].as_ref().is_some_and(|(h0, r0)| {
-                        *r0 == 0
-                            && h0.data.downcast_ref::<CudaSparseSel>().is_some_and(|s0| {
-                                s0.n_rows >= bsz
-                                    && devs.iter().take(bsz).enumerate().all(|(b, item)| {
-                                        item.as_ref().is_some_and(|(hb, rb)| {
-                                            *rb == b
-                                                && hb
-                                                    .data
-                                                    .downcast_ref::<CudaSparseSel>()
-                                                    .is_some_and(|sb| std::ptr::eq(s0, sb))
-                                        })
+                        h0.data.downcast_ref::<CudaSparseSel>().is_some_and(|s0| {
+                            s0.n_rows >= r0.saturating_add(bsz)
+                                && devs.iter().take(bsz).enumerate().all(|(b, item)| {
+                                    item.as_ref().is_some_and(|(hb, rb)| {
+                                        *rb == *r0 + b
+                                            && hb
+                                                .data
+                                                .downcast_ref::<CudaSparseSel>()
+                                                .is_some_and(|sb| std::ptr::eq(s0, sb))
                                     })
-                            })
+                                })
+                        })
                     });
                 if contiguous_same {
-                    let (handle, _) = devs[0].as_ref().unwrap();
+                    let (handle, r0) = devs[0].as_ref().unwrap();
                     let sel = handle.data.downcast_ref::<CudaSparseSel>().unwrap();
-                    (
-                        sel.d_sel.as_ptr() as *const i32,
-                        sel.d_nsel.as_ptr() as *const i32,
-                        sel.max_sel as i32,
-                    )
+                    let sp = unsafe { (sel.d_sel.as_ptr() as *const i32).add(*r0 * sel.max_sel) };
+                    let np = unsafe { (sel.d_nsel.as_ptr() as *const i32).add(*r0) };
+                    (sp, np, sel.max_sel as i32)
                 } else {
                     let max_sel_u = devs
                         .iter()

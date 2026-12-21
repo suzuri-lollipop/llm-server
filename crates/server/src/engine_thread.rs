@@ -216,6 +216,7 @@ fn emit_filtered_delta(id: u64, a: &mut Active, flush: bool) -> EmitOutcome {
             }
             a.text.truncate(cut);
             a.emitted_offset = cut;
+            let text = std::mem::take(&mut a.text);
             let _ = try_emit(
                 id,
                 &a.reply,
@@ -223,7 +224,7 @@ fn emit_filtered_delta(id: u64, a: &mut Active, flush: bool) -> EmitOutcome {
                     reason: StopReason::StopString,
                     stop_sequence: Some(matched_owned),
                     error: None,
-                    text: a.text.clone(),
+                    text,
                     prompt_tokens: a.prompt_len,
                     completion_tokens: a.generated_tokens,
                 },
@@ -498,10 +499,10 @@ fn run(
 
         // 2) Mutate scheduler safely while `in_flight` is `None`:
         //    drain deferred aborts, abort disconnected HTTP clients, and admit new requests.
+        //    Note: telemetry was already recorded when each id was queued onto `pending_aborts`.
         let mut sched_dirty = false;
         for id in pending_aborts.drain(..) {
             engine.abort(id);
-            telemetry.on_abort(id);
             sched_dirty = true;
         }
         let disconnected: Vec<u64> = active
@@ -529,8 +530,8 @@ fn run(
             let id = next_id;
             next_id += 1;
             let prompt_len = req.prompt_tokens.len();
-            let mut seq = SequenceRequest::new(id, req.prompt_tokens.clone())
-                .with_sampling(req.params.clone());
+            let mut seq =
+                SequenceRequest::new(id, req.prompt_tokens).with_sampling(req.params.clone());
             if !req.vision_embeds.is_empty() || req.prompt_mrope.is_some() || req.rope_delta != 0 {
                 seq = seq.with_vision(req.vision_embeds, req.prompt_mrope, req.rope_delta);
             }
@@ -585,6 +586,25 @@ fn run(
                         );
                     }
                 }
+            }
+        }
+        // 2b) When a neural drafter (DFly2/MTP) is active, `submit_step` runs
+        //     synchronous GPU drafting (~4-10 ms) before returning. Flush step N-1's
+        //     SSE deltas and early stop-string aborts first so clients see tokens
+        //     immediately and early-stopped requests don't waste a draft+verify round.
+        let flushed_before_submit = engine.is_neural_spec_active() && !outputs.is_empty();
+        if flushed_before_submit {
+            let aborted_any = process_step_outputs(
+                &outputs,
+                &mut engine,
+                &tokenizer,
+                &mut active,
+                &telemetry,
+                false,
+                &mut pending_aborts,
+            );
+            if aborted_any {
+                sched_dirty = true;
             }
         }
         if sched_dirty {
@@ -672,186 +692,18 @@ fn run(
             }
         }
 
-        // 4) Overlapped host post-processing of step N-1's `outputs`.
-        let sched = engine.scheduler();
-        if sched.metrics.steps.is_multiple_of(50) && !outputs.is_empty() {
-            let stats = engine.backend().stats();
-            if !stats.is_empty() {
-                let hit = stats
-                    .iter()
-                    .find(|s| s.0 == "tier_hits")
-                    .map(|s| s.1)
-                    .unwrap_or(0);
-                let miss = stats
-                    .iter()
-                    .find(|s| s.0 == "tier_misses")
-                    .map(|s| s.1)
-                    .unwrap_or(0);
-                let parts: Vec<String> = stats.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                tracing::info!(
-                    "tier hit rate {:.1}%  {}",
-                    100.0 * hit as f64 / (hit + miss).max(1) as f64,
-                    parts.join(" ")
-                );
-            }
-            let spec = engine.spec_metrics();
-            if spec.rounds > 0 {
-                tracing::info!(
-                    rounds = spec.rounds,
-                    drafted = spec.drafted,
-                    accepted = spec.accepted,
-                    mean_committed = format_args!("{:.2}", spec.mean_committed()),
-                    accept_pct = format_args!("{:.1}%", 100.0 * spec.accept_rate()),
-                    "speculative decoding stats"
-                );
-            }
-            tracing::debug!(
-                "step {}: running {} waiting {} cache hit {:.1}%",
-                sched.metrics.steps,
-                sched.num_running(),
-                sched.num_waiting(),
-                100.0 * sched.metrics.cache_hit_tokens as f64
-                    / (sched.metrics.cache_hit_tokens + sched.metrics.prefill_tokens).max(1) as f64
+        // 4) Overlapped host post-processing of step N-1's `outputs` (skipped if
+        //    already flushed before neural drafting in step 2b).
+        if !flushed_before_submit {
+            let _ = process_step_outputs(
+                &outputs,
+                &mut engine,
+                &tokenizer,
+                &mut active,
+                &telemetry,
+                in_flight.is_some(),
+                &mut pending_aborts,
             );
-        }
-
-        for o in &outputs {
-            match o {
-                StepOutput::Token { request_id, token } => {
-                    if let Some(a) = active.get_mut(request_id) {
-                        a.ids.push(*token);
-                        a.generated_tokens += 1;
-                        a.dirty = true;
-                    }
-                }
-                StepOutput::Finished {
-                    request_id,
-                    reason,
-                    token: Some(token),
-                } => {
-                    if let Some(a) = active.get_mut(request_id) {
-                        a.generated_tokens += 1;
-                        // Never emit the EOS control token itself into decoded text
-                        // (important when preserve_special = true).
-                        if *reason != StopReason::EosToken {
-                            a.ids.push(*token);
-                            a.dirty = true;
-                        }
-                    }
-                }
-                StepOutput::Finished {
-                    request_id,
-                    reason,
-                    token: None,
-                } => {
-                    tracing::warn!(
-                        req = *request_id,
-                        ?reason,
-                        "request finished without emitting any token"
-                    );
-                }
-            }
-        }
-        let mut stopped_early: Vec<u64> = Vec::new();
-        let mut need_abort: Vec<u64> = Vec::new();
-        let mut completed_ids: Vec<u64> = Vec::new();
-        for (&id, a) in active.iter_mut() {
-            if !a.dirty {
-                continue;
-            }
-            a.dirty = false;
-            if a.decode_incremental(&tokenizer, false) {
-                match emit_filtered_delta(id, a, false) {
-                    EmitOutcome::Continue => {}
-                    EmitOutcome::StoppedEarly | EmitOutcome::Disconnected => {
-                        stopped_early.push(id);
-                        need_abort.push(id);
-                    }
-                }
-            }
-        }
-        for o in &outputs {
-            if let StepOutput::Finished {
-                request_id, reason, ..
-            } = o
-            {
-                if stopped_early.contains(request_id) {
-                    continue;
-                }
-                if let Some(a) = active.get_mut(request_id) {
-                    let _ = a.decode_incremental(&tokenizer, true);
-                    match emit_filtered_delta(*request_id, a, true) {
-                        EmitOutcome::StoppedEarly | EmitOutcome::Disconnected => {
-                            completed_ids.push(*request_id);
-                        }
-                        EmitOutcome::Continue => {
-                            let error =
-                                if *reason == StopReason::Cancelled && a.generated_tokens == 0 {
-                                    Some((400, "request exceeds KV cache capacity".to_string()))
-                                } else {
-                                    None
-                                };
-                            let _ = try_emit(
-                                *request_id,
-                                &a.reply,
-                                StreamEvent::Done {
-                                    reason: *reason,
-                                    stop_sequence: None,
-                                    error,
-                                    text: a.text.clone(),
-                                    prompt_tokens: a.prompt_len,
-                                    completion_tokens: a.generated_tokens,
-                                },
-                            );
-                            completed_ids.push(*request_id);
-                        }
-                    }
-                }
-            }
-        }
-        for id in completed_ids {
-            let finished = active.remove(&id);
-            telemetry.on_finish(id, Instant::now());
-            if let Some(a) = finished {
-                let elapsed_s = a.admitted_at.elapsed().as_secs_f64();
-                let tok_s = if elapsed_s > 1e-4 {
-                    a.generated_tokens as f64 / elapsed_s
-                } else {
-                    0.0
-                };
-                tracing::debug!(
-                    req = id,
-                    prompt_tokens = a.prompt_len,
-                    completion_tokens = a.generated_tokens,
-                    elapsed_ms = format_args!("{:.1}", elapsed_s * 1000.0),
-                    tok_s = format_args!("{:.1}", tok_s),
-                    "request finished"
-                );
-            }
-        }
-        for id in need_abort {
-            let aborted = active.remove(&id);
-            telemetry.on_abort(id);
-            // CRITICAL: never call `engine.abort(id)` while `in_flight.is_some()`
-            // because `Scheduler::abort` shifts `running_index` used by `collect_step`.
-            if in_flight.is_some() {
-                if !pending_aborts.contains(&id) {
-                    pending_aborts.push(id);
-                }
-            } else {
-                engine.abort(id);
-                telemetry.update_scheduler_snap(snapshot_scheduler(&engine));
-            }
-            if let Some(a) = aborted {
-                let elapsed_ms = a.admitted_at.elapsed().as_secs_f64() * 1000.0;
-                tracing::debug!(
-                    req = id,
-                    prompt_tokens = a.prompt_len,
-                    completion_tokens = a.generated_tokens,
-                    elapsed_ms = format_args!("{:.1}", elapsed_ms),
-                    "request aborted"
-                );
-            }
         }
         // 5) Idle handling (never sleep while a step is in-flight or aborts remain)
         if in_flight.is_none()
@@ -871,6 +723,244 @@ fn run(
             idle_ticks = 0;
         }
     }
+}
+
+/// Detokenize and emit SSE deltas/completions for `outputs`, returning `true`
+/// if any active request was aborted synchronously in `engine`.
+fn process_step_outputs(
+    outputs: &[StepOutput],
+    engine: &mut HighThroughputEngine,
+    tokenizer: &llm_tokenizer::Tokenizer,
+    active: &mut HashMap<u64, Active>,
+    telemetry: &ServerTelemetry,
+    has_in_flight: bool,
+    pending_aborts: &mut Vec<u64>,
+) -> bool {
+    let sched = engine.scheduler();
+    if sched.metrics.steps.is_multiple_of(50) && !outputs.is_empty() {
+        let stats = engine.backend().stats();
+        if !stats.is_empty() {
+            let hit = stats
+                .iter()
+                .find(|s| s.0 == "tier_hits")
+                .map(|s| s.1)
+                .unwrap_or(0);
+            let miss = stats
+                .iter()
+                .find(|s| s.0 == "tier_misses")
+                .map(|s| s.1)
+                .unwrap_or(0);
+            let parts: Vec<String> = stats.iter().map(|(k, v)| format!("{k}={v}")).collect();
+            tracing::info!(
+                "tier hit rate {:.1}%  {}",
+                100.0 * hit as f64 / (hit + miss).max(1) as f64,
+                parts.join(" ")
+            );
+        }
+        let spec = engine.spec_metrics();
+        if spec.rounds > 0 {
+            tracing::info!(
+                rounds = spec.rounds,
+                drafted = spec.drafted,
+                accepted = spec.accepted,
+                mean_committed = format_args!("{:.2}", spec.mean_committed()),
+                accept_pct = format_args!("{:.1}%", 100.0 * spec.accept_rate()),
+                "speculative decoding stats"
+            );
+        }
+        tracing::debug!(
+            "step {}: running {} waiting {} cache hit {:.1}%",
+            sched.metrics.steps,
+            sched.num_running(),
+            sched.num_waiting(),
+            100.0 * sched.metrics.cache_hit_tokens as f64
+                / (sched.metrics.cache_hit_tokens + sched.metrics.prefill_tokens).max(1) as f64
+        );
+    }
+
+    let mut stopped_early: Vec<u64> = Vec::new();
+    let mut disconnected_ids: Vec<u64> = Vec::new();
+    let mut completed_ids: Vec<u64> = Vec::new();
+    let mut engine_cancel_ids: Vec<u64> = Vec::new();
+
+    for o in outputs {
+        match o {
+            StepOutput::Token { request_id, token } => {
+                if stopped_early.contains(request_id) || disconnected_ids.contains(request_id) {
+                    continue;
+                }
+                if let Some(a) = active.get_mut(request_id) {
+                    a.ids.push(*token);
+                    a.generated_tokens += 1;
+                    // When stop strings are configured, check incrementally per token so
+                    // multi-token speculative rounds never over-count `generated_tokens`
+                    // past the exact token that completed the stop string.
+                    if !a.params.stop.is_empty() {
+                        if a.decode_incremental(tokenizer, false) {
+                            match emit_filtered_delta(*request_id, a, false) {
+                                EmitOutcome::Continue => {}
+                                EmitOutcome::StoppedEarly => {
+                                    stopped_early.push(*request_id);
+                                    completed_ids.push(*request_id);
+                                    engine_cancel_ids.push(*request_id);
+                                }
+                                EmitOutcome::Disconnected => {
+                                    disconnected_ids.push(*request_id);
+                                    engine_cancel_ids.push(*request_id);
+                                }
+                            }
+                        }
+                    } else {
+                        a.dirty = true;
+                    }
+                }
+            }
+            StepOutput::Finished {
+                request_id,
+                reason,
+                token: Some(token),
+            } => {
+                if stopped_early.contains(request_id) || disconnected_ids.contains(request_id) {
+                    continue;
+                }
+                if let Some(a) = active.get_mut(request_id) {
+                    a.generated_tokens += 1;
+                    // Never emit the EOS control token itself into decoded text
+                    // (important when preserve_special = true).
+                    if *reason != StopReason::EosToken {
+                        a.ids.push(*token);
+                        a.dirty = true;
+                    }
+                }
+            }
+            StepOutput::Finished {
+                request_id,
+                reason,
+                token: None,
+            } => {
+                tracing::warn!(
+                    req = *request_id,
+                    ?reason,
+                    "request finished without emitting any token"
+                );
+            }
+        }
+    }
+    for (&id, a) in active.iter_mut() {
+        if !a.dirty || stopped_early.contains(&id) || disconnected_ids.contains(&id) {
+            continue;
+        }
+        a.dirty = false;
+        if a.decode_incremental(tokenizer, false) {
+            match emit_filtered_delta(id, a, false) {
+                EmitOutcome::Continue => {}
+                EmitOutcome::StoppedEarly => {
+                    stopped_early.push(id);
+                    completed_ids.push(id);
+                    engine_cancel_ids.push(id);
+                }
+                EmitOutcome::Disconnected => {
+                    disconnected_ids.push(id);
+                    engine_cancel_ids.push(id);
+                }
+            }
+        }
+    }
+    for o in outputs {
+        if let StepOutput::Finished {
+            request_id, reason, ..
+        } = o
+        {
+            if stopped_early.contains(request_id) || disconnected_ids.contains(request_id) {
+                // Already finished/cancelled inside this step; no extra `engine.abort` needed
+                // because the scheduler already finished the request!
+                engine_cancel_ids.retain(|&cid| cid != *request_id);
+                continue;
+            }
+            if let Some(a) = active.get_mut(request_id) {
+                let _ = a.decode_incremental(tokenizer, true);
+                match emit_filtered_delta(*request_id, a, true) {
+                    EmitOutcome::StoppedEarly => {
+                        completed_ids.push(*request_id);
+                    }
+                    EmitOutcome::Disconnected => {
+                        disconnected_ids.push(*request_id);
+                    }
+                    EmitOutcome::Continue => {
+                        let error = if *reason == StopReason::Cancelled && a.generated_tokens == 0 {
+                            Some((400, "request exceeds KV cache capacity".to_string()))
+                        } else {
+                            None
+                        };
+                        let _ = try_emit(
+                            *request_id,
+                            &a.reply,
+                            StreamEvent::Done {
+                                reason: *reason,
+                                stop_sequence: None,
+                                error,
+                                text: std::mem::take(&mut a.text),
+                                prompt_tokens: a.prompt_len,
+                                completion_tokens: a.generated_tokens,
+                            },
+                        );
+                        completed_ids.push(*request_id);
+                    }
+                }
+            }
+        }
+    }
+    for id in completed_ids {
+        let finished = active.remove(&id);
+        telemetry.on_finish(id, Instant::now());
+        if let Some(a) = finished {
+            let elapsed_s = a.admitted_at.elapsed().as_secs_f64();
+            let tok_s = if elapsed_s > 1e-4 {
+                a.generated_tokens as f64 / elapsed_s
+            } else {
+                0.0
+            };
+            tracing::debug!(
+                req = id,
+                prompt_tokens = a.prompt_len,
+                completion_tokens = a.generated_tokens,
+                elapsed_ms = format_args!("{:.1}", elapsed_s * 1000.0),
+                tok_s = format_args!("{:.1}", tok_s),
+                "request finished"
+            );
+        }
+    }
+    for id in disconnected_ids {
+        let aborted = active.remove(&id);
+        telemetry.on_abort(id);
+        if let Some(a) = aborted {
+            let elapsed_ms = a.admitted_at.elapsed().as_secs_f64() * 1000.0;
+            tracing::debug!(
+                req = id,
+                prompt_tokens = a.prompt_len,
+                completion_tokens = a.generated_tokens,
+                elapsed_ms = format_args!("{:.1}", elapsed_ms),
+                "request aborted"
+            );
+        }
+    }
+    let mut aborted_sync = false;
+    for id in engine_cancel_ids {
+        // CRITICAL: never call `engine.abort(id)` while `has_in_flight`
+        // because `Scheduler::abort` shifts `running_index` used by `collect_step`.
+        if has_in_flight {
+            if !pending_aborts.contains(&id) {
+                pending_aborts.push(id);
+            }
+        } else {
+            engine.abort(id);
+            aborted_sync = true;
+        }
+    }
+    if aborted_sync {
+        telemetry.update_scheduler_snap(snapshot_scheduler(engine));
+    }
+    aborted_sync
 }
 
 thread_local! {

@@ -12,14 +12,69 @@
 //!   lands on a previously seen phrase.
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
-/// Maximum recent occurrences stored per 3-gram hash bucket (bounds lookup cost
-/// to O(1) even on 131K-token contexts).
-const MAX_BUCKET_POS: usize = 32;
+/// Maximum recent occurrences stored inline per 3-gram hash bucket (bounds
+/// lookup cost to O(1) with zero per-bucket heap allocations even at 262K ctx).
+const MAX_BUCKET_POS: usize = 16;
 /// Maximum backward match verification depth.
 const MAX_MATCH_DEPTH: usize = 32;
 /// High bit marking synthetic multimodal placeholder tokens (never drafted or indexed).
 const SYNTHETIC_TOKEN_BIT: u32 = 0x8000_0000;
+
+/// Identity hasher for already-avalanched `u64` trigram keys (eliminates SipHash
+/// overhead across up to 262K trigram insertions/lookups).
+#[derive(Default)]
+struct IdentityU64Hasher(u64);
+
+impl Hasher for IdentityU64Hasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h ^ b as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+}
+
+/// Fixed-capacity inline circular buffer of recent 3-gram end positions.
+/// Replaces heap-allocated `Vec<u32>` buckets (`O(1)` push, zero heap churn).
+#[derive(Clone, Copy, Debug, Default)]
+struct PosRing {
+    slots: [u32; MAX_BUCKET_POS],
+    len: u8,
+    next: u8,
+}
+
+impl PosRing {
+    #[inline]
+    fn push(&mut self, pos: u32) {
+        let idx = self.next as usize;
+        self.slots[idx] = pos;
+        self.next = ((idx + 1) & (MAX_BUCKET_POS - 1)) as u8;
+        if (self.len as usize) < MAX_BUCKET_POS {
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    fn iter_rev(&self) -> impl Iterator<Item = u32> + '_ {
+        let len = self.len as usize;
+        let next = self.next as usize;
+        (0..len).map(move |k| self.slots[(next + (MAX_BUCKET_POS - 1) - k) & (MAX_BUCKET_POS - 1)])
+    }
+}
 
 #[inline]
 fn hash_trigram(a: u32, b: u32, c: u32) -> u64 {
@@ -32,18 +87,28 @@ fn hash_trigram(a: u32, b: u32, c: u32) -> u64 {
 #[derive(Clone, Debug, Default)]
 pub struct SuffixDrafter {
     tokens: Vec<u32>,
-    /// Map from 3-gram hash `(t[i-2], t[i-1], t[i])` to recent end indices `i`.
-    index: HashMap<u64, Vec<u32>>,
+    /// Map from 3-gram hash `(t[i-2], t[i-1], t[i])` to inline ring of recent end indices `i`.
+    index: HashMap<u64, PosRing, BuildHasherDefault<IdentityU64Hasher>>,
 }
 
 impl SuffixDrafter {
+    pub fn with_capacity(expected_tokens: usize) -> Self {
+        let cap = (expected_tokens / 2).clamp(64, 262_144);
+        Self {
+            tokens: Vec::with_capacity(expected_tokens.saturating_add(64)),
+            index: HashMap::with_capacity_and_hasher(cap, BuildHasherDefault::default()),
+        }
+    }
+
     pub fn new(prompt: &[u32]) -> Self {
-        let mut s = Self {
-            tokens: Vec::with_capacity(prompt.len() + 64),
-            index: HashMap::with_capacity(prompt.len().min(65536)),
-        };
+        let mut s = Self::with_capacity(prompt.len());
         s.extend(prompt);
         s
+    }
+
+    pub fn clear(&mut self) {
+        self.tokens.clear();
+        self.index.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -64,15 +129,12 @@ impl SuffixDrafter {
                 return;
             }
             let h = hash_trigram(a, b, tok);
-            let entry = self.index.entry(h).or_default();
-            if entry.len() >= MAX_BUCKET_POS {
-                entry.remove(0);
-            }
-            entry.push(idx as u32);
+            self.index.entry(h).or_default().push(idx as u32);
         }
     }
 
     pub fn extend(&mut self, toks: &[u32]) {
+        self.tokens.reserve(toks.len());
         for &t in toks {
             self.push_token(t);
         }
@@ -138,7 +200,7 @@ impl SuffixDrafter {
         let mut best_pos: Option<usize> = None;
         let mut best_match = min_match - 1;
         // Iterate newest -> oldest so ties naturally keep the most recent match.
-        for &pos_u32 in candidates.iter().rev() {
+        for pos_u32 in candidates.iter_rev() {
             let pos = pos_u32 as usize;
             // Must have at least 1 continuation token strictly inside history and
             // cannot match the tail's own final position.
@@ -205,5 +267,57 @@ mod tests {
         let (out3, mlen3) = d.draft(&[], 3, 3).expect("after sync");
         assert!(mlen3 >= 6);
         assert_eq!(out3, vec![13, 50, 0]);
+    }
+
+    #[test]
+    fn suffix_drafter_pos_ring_256k_exact_and_fast() {
+        // 1. Verify PosRing evicts oldest entries cleanly and preserves most-recent tie-breaking
+        //    even when > 16 identical 3-grams occur across a 256K-token prompt.
+        let n = 262_144usize;
+        let mut tokens = Vec::with_capacity(n);
+        let mut s = 0x517c_c1b7_2722_0a95u64;
+        for _ in 0..n {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            tokens.push(((s >> 33) as u32) % 100_000 + 100);
+        }
+        // Inject 24 occurrences of [7, 8, 9, 10, 11] with unique markers at the end;
+        // the 24th (most recent, before final query suffix) must win over earlier copies.
+        for occ in 0..24usize {
+            let base = 1024 + occ * 10_000;
+            tokens[base..base + 5].copy_from_slice(&[7, 8, 9, 10, 11]);
+            tokens[base + 5] = 50_000 + occ as u32;
+            tokens[base + 6] = 60_000 + occ as u32;
+            tokens[base + 7] = 70_000 + occ as u32;
+        }
+        // Also put a longer match (length 6) earlier, within the last 16 occurrences of [9, 10, 11].
+        let long_base = 1024 + 12 * 10_000;
+        tokens[long_base - 1] = 6;
+        tokens[long_base..long_base + 5].copy_from_slice(&[7, 8, 9, 10, 11]);
+        tokens[long_base + 5..long_base + 9].copy_from_slice(&[90_001, 90_002, 90_003, 90_004]);
+
+        // Query ends with [6, 7, 8, 9, 10, 11]: must pick the length-6 match at `long_base`.
+        let tail = n - 6;
+        tokens[tail..n].copy_from_slice(&[6, 7, 8, 9, 10, 11]);
+
+        let t0 = std::time::Instant::now();
+        let d = SuffixDrafter::new(&tokens);
+        let build_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let (draft, mlen) = d.draft(&[], 3, 4).expect("256K suffix match");
+        assert_eq!(mlen, 6);
+        assert_eq!(draft, vec![90_001, 90_002, 90_003, 90_004]);
+
+        // Query ending with [42, 7, 8, 9, 10, 11]: length-5 tie broken by most-recent occurrence (occ=23).
+        let mut tokens2 = tokens;
+        tokens2[tail] = 42;
+        let d2 = SuffixDrafter::new(&tokens2);
+        let (draft2, mlen2) = d2.draft(&[], 3, 3).expect("256K most-recent tie");
+        assert_eq!(mlen2, 5);
+        assert_eq!(draft2, vec![50_023, 60_023, 70_023]);
+        assert!(
+            build_ms < 250.0,
+            "262K SuffixDrafter build took {build_ms:.1} ms (expected fast zero-Vec PosRing)"
+        );
     }
 }

@@ -480,31 +480,34 @@ impl ComputeBackend for Traced {
         self.inner
             .dfly_conf_and_sample(c, cp, cb, hp, params, seeds, prof)
     }
-    fn dfly_head_two_steps_sampled(
+    fn dfly_head_n_steps_sampled(
         &self,
         st: &TensorHandle,
         se: &TensorHandle,
         bsz: usize,
         w: usize,
+        n_steps: usize,
         eps: f32,
         ep: &str,
         hp: &str,
         params: &[SamplingParams],
-        s0: &[u64],
-        s1: &[u64],
+        step_seeds: &[Vec<u64>],
         prof: KernelDispatchProfile,
-    ) -> Result<
-        Option<(
-            Vec<f32>,
-            Vec<u32>,
-            Vec<DraftSparseDist>,
-            Vec<f32>,
-            Vec<u32>,
-            Vec<DraftSparseDist>,
-        )>,
-    > {
-        self.inner
-            .dfly_head_two_steps_sampled(st, se, bsz, w, eps, ep, hp, params, s0, s1, prof)
+    ) -> Result<Option<(Vec<Vec<f32>>, Vec<Vec<u32>>, Vec<Vec<DraftSparseDist>>)>> {
+        self.inner.dfly_head_n_steps_sampled(
+            st, se, bsz, w, n_steps, eps, ep, hp, params, step_seeds, prof,
+        )
+    }
+    fn alloc_uninit_matrix(&self, rows: usize, cols: usize) -> Result<TensorHandle> {
+        self.inner.alloc_uninit_matrix(rows, cols)
+    }
+    fn copy_rows_into(
+        &self,
+        dst: TensorHandle,
+        dst_row_offset: usize,
+        src: &TensorHandle,
+    ) -> Result<TensorHandle> {
+        tr!(self, "copy_rows_into", dst, dst_row_offset, src => self.inner.copy_rows_into(dst, dst_row_offset, src))
     }
     fn reshape(&self, x: &TensorHandle, r: usize, c: usize) -> Result<TensorHandle> {
         self.inner.reshape(x, r, c)

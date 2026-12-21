@@ -253,13 +253,21 @@ fn apply_scheduler_overrides(
         config.scheduler.decode_prefill_tokens = config.scheduler.decode_prefill_tokens.min(16);
     }
     if config.model.hy4.is_some() && eff_host_experts {
-        // With --pin-experts or --bg-pin-experts, PCIe DMA runs at full zero-copy speed so a
-        // 4,096-token solo chunk halves host MoE weight scans vs 2,048 while
-        // sub-chunked attention/engram keep peak VRAM bounded.
-        let solo_chunk = if args.pin_experts || args.bg_pin_experts {
+        // Sub-chunked `engram`, `attention`, Layer-0 dense FFN, and MoE `shared_out`
+        // plus in-place `hc_post` bound peak GPU0 activations to ~1.34 GiB at T=17,664,
+        // letting solo `--max-seqs 1 --pin-experts` prefill scan all 512 routed experts
+        // ONCE across a 16k prompt instead of 4-5 times (mirroring DeepSeek-V4.1 below).
+        let hy4_multi_chunk = if args.pin_experts || args.bg_pin_experts {
             4096
         } else {
             2048
+        };
+        let solo_chunk = if args.max_seqs == Some(1) && (args.pin_experts || args.bg_pin_experts) {
+            17664
+        } else if args.max_seqs == Some(1) {
+            8192
+        } else {
+            hy4_multi_chunk
         };
         if args.max_prefill_tokens.is_none() {
             config.scheduler.max_prefill_tokens =
@@ -350,10 +358,13 @@ fn estimate_model_kv_bytes(config: &engine_core::EngineConfig) -> u64 {
     if let Some(hy4) = &config.model.hy4 {
         let sparse_layers = hy4.is_swa.iter().filter(|&&swa| !swa).count() as u64;
         // Per sparse-layer token: MLA KV row + FP16 pooled sparse indexer entry (64 B/tok).
-        let row_bytes: u64 = match config.kv_cache_dtype.to_ascii_lowercase().as_str() {
-            "int8" => 736,
-            "f32" => 2368,
-            _ => 1216,
+        let row_bytes: u64 = match engine_core::KvDtype::parse(&config.kv_cache_dtype)
+            .unwrap_or(engine_core::KvDtype::Auto)
+        {
+            engine_core::KvDtype::Fp8 => 720,
+            engine_core::KvDtype::Int8 | engine_core::KvDtype::Fp4 => 736,
+            engine_core::KvDtype::F32 => 2368,
+            engine_core::KvDtype::F16 | engine_core::KvDtype::Auto => 1216,
         };
         return sparse_layers
             .saturating_mul(pool_tokens)
@@ -654,6 +665,12 @@ fn main() -> anyhow::Result<()> {
         let mut staged = false;
         // Stage routed experts into NUMA-striped anonymous RAM in parallel.
         if args.backend == "cuda" && !skip_stage_experts {
+            // Drop any stale file page cache from prior runs before allocating
+            // and page-locking 78 GiB of anonymous expert RAM.
+            pack.advise_experts_dontneed();
+            if !args.stage_engram {
+                pack.advise_engram_dontneed();
+            }
             let t = std::time::Instant::now();
             let bytes = pack.stage_experts_in_ram()?;
             if args.pin_experts {
@@ -939,6 +956,7 @@ fn main() -> anyhow::Result<()> {
         Arc::clone(&backend),
     )
     .context("failed to initialize engine (KV cache allocation)")?;
+    engine.set_retain_last_logits(false);
     let use_overlap = args.overlap || !args.no_overlap;
     if use_overlap {
         let stream = Arc::new(engines::ForwardStream::new(Arc::clone(&backend)));
@@ -959,6 +977,8 @@ fn main() -> anyhow::Result<()> {
         let expert_profile_resolved = args.expert_profile.clone().or_else(|| {
             if config.model.deepseek41.is_some() {
                 discover_default_profile("deepseek41-40x384.prof")
+            } else if config.model.hy4.is_some() {
+                discover_default_profile("hy4flash-42x512.prof")
             } else {
                 None
             }

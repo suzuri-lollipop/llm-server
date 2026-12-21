@@ -253,10 +253,34 @@ pub fn e4m3_to_f32(b: u8) -> f32 {
     sign * (1.0f32 + (mant as f32) * 0.125f32) * scale
 }
 
-/// Round-trip a slice through OCP FP8 `E4M3fn` (matching CUDA `StdFp8` / `MlaFp8`).
+/// Round-trip a slice through OCP FP8 `E4M3fn` (matching CUDA `StdFp8` / unscaled `MlaFp8`).
 pub(crate) fn roundtrip_e4m3_slice(slice: &mut [f32]) {
     for v in slice.iter_mut() {
         *v = e4m3_to_f32(f32_to_e4m3_sat(*v));
+    }
+}
+
+/// Power-of-two group-128 E4M3 scale matching `fp8_ds_mla` (`2^ceil(log2(clamp(amax / 448, 1e-4, 1e30)))`).
+#[inline]
+pub(crate) fn fp8_group128_pow2_scale(amax: f32) -> f32 {
+    const INV_448: f32 = 1.0 / 448.0;
+    let raw = if amax.is_finite() {
+        (amax * INV_448).clamp(1e-4, 1e30)
+    } else {
+        1.0
+    };
+    f32::from_bits((raw.to_bits() + 0x007f_ffff) & 0x7f80_0000)
+}
+
+/// Round-trip a slice through block-128 power-of-two scaled OCP FP8 `E4M3fn` (matching CUDA 656 B `MlaFp8`).
+pub(crate) fn quantize_group128_e4m3_roundtrip(slice: &mut [f32]) {
+    for chunk in slice.as_chunks_mut::<128>().0 {
+        let amax = chunk.iter().fold(0.0f32, |a, &x| a.max(x.abs()));
+        let sc = fp8_group128_pow2_scale(amax);
+        let inv = f32::from_bits(0x7f00_0000 - sc.to_bits());
+        for x in chunk.iter_mut() {
+            *x = e4m3_to_f32(f32_to_e4m3_sat(*x * inv)) * sc;
+        }
     }
 }
 
@@ -540,6 +564,7 @@ impl CpuBackend {
                             engine_core::QuantType::Iq4Nl => unsafe {
                                 kernels_c::gemv_iq4_nl_avx2(src, xi)
                             },
+                            engine_core::QuantType::Nvfp4 => kernels_c::gemv_nvfp4_avx2(src, xi),
                             _ => unreachable!("kernel listed as available"),
                         }
                     });
@@ -773,6 +798,35 @@ impl ComputeBackend for CpuBackend {
             out.extend_from_slice(&x[r * cols..(r + 1) * cols]);
         }
         Ok(TensorHandle::matrix(rows.len(), cols, Arc::new(out)))
+    }
+
+    fn alloc_uninit_matrix(&self, rows: usize, cols: usize) -> Result<TensorHandle> {
+        Ok(TensorHandle::matrix(
+            rows,
+            cols,
+            Arc::new(vec![0.0f32; rows * cols]),
+        ))
+    }
+
+    fn copy_rows_into(
+        &self,
+        dst: TensorHandle,
+        dst_row_offset: usize,
+        src: &TensorHandle,
+    ) -> Result<TensorHandle> {
+        let (dst_rows, dst_cols) = dst.try_dims2("copy_rows_into dst")?;
+        let (src_rows, src_cols) = src.try_dims2("copy_rows_into src")?;
+        if dst_cols != src_cols || dst_row_offset + src_rows > dst_rows {
+            return Err(EngineError::TensorShape(format!(
+                "copy_rows_into: dst=[{dst_rows}, {dst_cols}] offset={dst_row_offset} src=[{src_rows}, {src_cols}]"
+            )));
+        }
+        let d = self.tensor(&dst)?;
+        let s = self.tensor(src)?;
+        let mut out = d.to_vec();
+        let start = dst_row_offset * dst_cols;
+        out[start..start + src_rows * dst_cols].copy_from_slice(&s[..src_rows * dst_cols]);
+        Ok(TensorHandle::matrix(dst_rows, dst_cols, Arc::new(out)))
     }
 
     fn silu(&self, x: &TensorHandle) -> Result<TensorHandle> {
@@ -1357,7 +1411,7 @@ impl ComputeBackend for CpuBackend {
                 "concat_cols: {ra} and {rb} rows"
             )));
         }
-        let out = hy4::concat(xa, xb, ca, cb);
+        let out = hy4::concat(xa, xb, ra, ca, cb);
         Ok(TensorHandle::matrix(ra, ca + cb, Arc::new(out)))
     }
 

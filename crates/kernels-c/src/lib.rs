@@ -224,6 +224,7 @@ pub fn has_kernel(dtype: QuantType) -> bool {
                 | QuantType::Q4K
                 | QuantType::Q5K
                 | QuantType::Q6K
+                | QuantType::Nvfp4
                 | QuantType::Mxfp4
                 | QuantType::Iq4Nl
         )
@@ -279,6 +280,7 @@ pub const KERNEL_TYPES: &[QuantType] = &[
     QuantType::Q4K,
     QuantType::Q5K,
     QuantType::Q6K,
+    QuantType::Nvfp4,
     QuantType::Mxfp4,
     QuantType::Iq4Nl,
 ];
@@ -1189,6 +1191,10 @@ pub const NVFP4_Q8_BLOCK_BYTES: usize = 128;
 /// # Safety
 /// `src` must hold `len` floats, `dst` `(len / 64) * 128` writable bytes, `len % 64 == 0`, AVX2+FMA.
 pub unsafe fn nvfp4_quant_act(src: *const f32, dst: *mut u8, len: usize) {
+    assert!(
+        c_kernels_enabled(),
+        "nvfp4_quant_act requires enabled C/AVX2 kernels"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         lk_nvfp4_quant_act(src, dst, len as i32);
@@ -1206,6 +1212,10 @@ pub unsafe fn nvfp4_quant_act(src: *const f32, dst: *mut u8, len: usize) {
 /// # Safety
 /// `src_f16` must hold `len` `u16`s, `dst` `(len / 64) * 128` writable bytes, `len % 64 == 0`, AVX2+FMA.
 pub unsafe fn nvfp4_quant_act_f16(src_f16: *const u16, dst: *mut u8, len: usize) {
+    assert!(
+        c_kernels_enabled(),
+        "nvfp4_quant_act_f16 requires enabled C/AVX2 kernels"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         lk_nvfp4_quant_act_f16(src_f16, dst, len as i32);
@@ -1322,6 +1332,10 @@ pub unsafe fn nvfp4_gate_up_rows_q8(
     act_out: *mut f32,
     act_q8_out: *mut u8,
 ) {
+    assert!(
+        c_kernels_enabled(),
+        "nvfp4_gate_up_rows_q8 requires enabled C/AVX2 kernels"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         lk_nvfp4_gate_up_rows_q8(
@@ -1368,6 +1382,10 @@ pub unsafe fn nvfp4_down_rows_q8(
     tok_idx: *const i32,
     out_acc: *mut f32,
 ) {
+    assert!(
+        c_kernels_enabled(),
+        "nvfp4_down_rows_q8 requires enabled C/AVX2 kernels"
+    );
     #[cfg(target_arch = "x86_64")]
     {
         lk_nvfp4_down_rows_q8(
@@ -1431,7 +1449,7 @@ mod nvfp4_tests {
 
     #[test]
     fn nvfp4_q8_rows_match_fp32_all_m() {
-        if !cpu_supported() {
+        if !c_kernels_enabled() {
             return;
         }
         let k = 256usize;
@@ -1896,7 +1914,7 @@ mod nvfp4_tests {
 
     #[test]
     fn nvfp4_q8_batched_m_ge_5_matches_m1_bit_exact() {
-        if !cpu_supported() {
+        if !c_kernels_enabled() {
             return;
         }
         let k = 256usize;
@@ -2198,7 +2216,7 @@ mod nvfp4_tests {
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn nvfp4_down_rows_q8_tiled_matches_scalar() {
-        if !cpu_supported() {
+        if !c_kernels_enabled() {
             return;
         }
         let (n, hidden) = (128usize, 195usize); // non-multiple of 64 to exercise odd tail + partial tile

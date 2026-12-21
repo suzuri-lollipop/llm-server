@@ -360,29 +360,17 @@ impl Hy4ForCausalLM {
 
     /// `x_i += cur * post_i` for every stream.
     #[allow(dead_code)]
-    fn hc_post(
-        &self,
-        be: &dyn ComputeBackend,
-        x: &TensorHandle,
-        cur: &TensorHandle,
-        post: &TensorHandle,
-    ) -> Result<TensorHandle> {
-        be.add_grouped_scale(x, cur, post, self.hy4.hc_count)
-    }
-
-    /// Engram module of `module` over the streams `x`: hashed rows of the
-    /// table, normed per row and scaled by the head weights, a fused
-    /// key/value projection with bias, DeepSeek's gate, and the delta
-    /// `rms(value) * pre_gamma * (gate + hc_scale)` masked by validity.
-    #[allow(clippy::too_many_arguments)]
+    /// Precompute hashed Engram table row ids for all modules plus shared per-token
+    /// validity (`valid`, `all_valid`) in one pass, reading only the last
+    /// `ngram_size - 1` history tokens per sequence (zero `all_scratch` allocation).
     #[allow(clippy::needless_range_loop)]
-    fn compute_engram_rows(
+    fn compute_engram_all_modules(
         &self,
         input_ids: &[u32],
         ctx: &ForwardContext,
-        module: usize,
-    ) -> Result<(Vec<u32>, Vec<f32>, bool)> {
+    ) -> Result<(Vec<Vec<u32>>, Vec<f32>, bool)> {
         let eng = self.hy4.engram.as_ref().expect("engram");
+        let n_mods = eng.layers.len();
         let cols = eng.num_heads();
         if !ctx.seq_ids.is_empty() && ctx.seq_ids.len() != ctx.seq_lens.len() {
             return Err(EngineError::InvalidArgument(format!(
@@ -391,12 +379,13 @@ impl Hy4ForCausalLM {
                 ctx.seq_lens.len()
             )));
         }
-        // row ids and validity per token (zero per-token heap allocations)
         let t = input_ids.len();
-        let mut rows: Vec<u32> = vec![0u32; t * cols];
+        let prev_cap = eng.ngram_size.saturating_sub(1);
+        let mut rows_per_mod: Vec<Vec<u32>> = (0..n_mods).map(|_| vec![0u32; t * cols]).collect();
         let mut valid: Vec<f32> = Vec::with_capacity(t);
         let mut all_valid = true;
-        let mut all_scratch: Vec<u32> = Vec::new();
+        let mut prev_stack = [0u32; 16];
+        let mut prev_heap: Vec<u32> = Vec::new();
         let mut tok_idx = 0usize;
         for seq in 0..ctx.seq_lens.len() {
             let (qs, qe) = (
@@ -404,43 +393,61 @@ impl Hy4ForCausalLM {
                 ctx.cu_seqlens_q[seq + 1] as usize,
             );
             let hist = ctx.history.get(seq).map(|h| h.as_slice()).unwrap_or(&[]);
-            let base = hist.len();
-            let all_slice: &[u32] = if hist.is_empty() {
-                &input_ids[qs..qe]
-            } else {
-                all_scratch.clear();
-                all_scratch.reserve(base + (qe - qs));
-                all_scratch.extend_from_slice(hist);
-                all_scratch.extend_from_slice(&input_ids[qs..qe]);
-                &all_scratch
-            };
+            let h_start = hist.len().saturating_sub(prev_cap);
+            let hist_tail = &hist[h_start..];
             for i in qs..qe {
-                let pos_in_all = i - qs + base;
-                let start = pos_in_all.saturating_sub(eng.ngram_size - 1);
-                let prev = &all_slice[start..pos_in_all];
-                let v = eng.hash_into(
-                    module,
-                    input_ids[i],
-                    prev,
-                    &mut rows[tok_idx * cols..(tok_idx + 1) * cols],
-                );
-                if !v {
+                let rel = i - qs;
+                let prev: &[u32] = if prev_cap == 0 {
+                    &[]
+                } else if rel >= prev_cap {
+                    &input_ids[i - prev_cap..i]
+                } else {
+                    let need_hist = (prev_cap - rel).min(hist_tail.len());
+                    let h_part = &hist_tail[hist_tail.len() - need_hist..];
+                    let in_part = &input_ids[qs..i];
+                    let tot = h_part.len() + in_part.len();
+                    if tot <= prev_stack.len() {
+                        prev_stack[..h_part.len()].copy_from_slice(h_part);
+                        prev_stack[h_part.len()..tot].copy_from_slice(in_part);
+                        &prev_stack[..tot]
+                    } else {
+                        prev_heap.clear();
+                        prev_heap.extend_from_slice(h_part);
+                        prev_heap.extend_from_slice(in_part);
+                        &prev_heap
+                    }
+                };
+                let mut v0 = true;
+                for m in 0..n_mods {
+                    let v = eng.hash_into(
+                        m,
+                        input_ids[i],
+                        prev,
+                        &mut rows_per_mod[m][tok_idx * cols..(tok_idx + 1) * cols],
+                    );
+                    if m == 0 {
+                        v0 = v;
+                    }
+                }
+                if !v0 {
                     all_valid = false;
                 }
-                valid.push(if v { 1.0 } else { 0.0 });
+                valid.push(if v0 { 1.0 } else { 0.0 });
                 tok_idx += 1;
             }
         }
-        Ok((rows, valid, all_valid))
+        Ok((rows_per_mod, valid, all_valid))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn engram(
         &self,
         be: &dyn ComputeBackend,
-        x: &TensorHandle,
+        mut x: TensorHandle,
         input_ids: &[u32],
-        precomputed: &(Vec<u32>, Vec<f32>, bool),
+        rows: &[u32],
+        valid: &[f32],
+        all_valid: bool,
         prefetch_tok: Option<u64>,
         layer: usize,
         module: usize,
@@ -449,19 +456,16 @@ impl Hy4ForCausalLM {
         let eng = self.hy4.engram.as_ref().expect("engram");
         let cols = eng.num_heads();
         let t = input_ids.len();
-        let (rows, valid, all_valid) = precomputed;
         const ENGRAM_SUB_CHUNK: usize = 1024;
         if t > ENGRAM_SUB_CHUNK {
-            let mut parts = Vec::with_capacity(t.div_ceil(ENGRAM_SUB_CHUNK));
             for s0 in (0..t).step_by(ENGRAM_SUB_CHUNK) {
                 let s1 = (s0 + ENGRAM_SUB_CHUNK).min(t);
-                let sub_t = s1 - s0;
-                let x_sub = be.slice_rows(x, s0, sub_t)?;
                 let sub_valid = &valid[s0..s1];
-                let sub_all_valid = *all_valid || sub_valid.iter().all(|&v| v == 1.0);
-                let part = self.engram_chunk(
+                let sub_all_valid = all_valid || sub_valid.iter().all(|&v| v == 1.0);
+                x = self.engram_chunk(
                     be,
-                    &x_sub,
+                    x,
+                    s0,
                     &rows[s0 * cols..s1 * cols],
                     sub_valid,
                     sub_all_valid,
@@ -471,17 +475,16 @@ impl Hy4ForCausalLM {
                     layer,
                     p,
                 )?;
-                parts.push(part);
             }
-            let refs: Vec<&TensorHandle> = parts.iter().collect();
-            return be.concat_rows(&refs);
+            return Ok(x);
         }
         self.engram_chunk(
             be,
             x,
+            0,
             rows,
             valid,
-            *all_valid,
+            all_valid,
             prefetch_tok,
             module,
             0,
@@ -494,7 +497,8 @@ impl Hy4ForCausalLM {
     fn engram_chunk(
         &self,
         be: &dyn ComputeBackend,
-        x: &TensorHandle,
+        x: TensorHandle,
+        row_offset: usize,
         rows: &[u32],
         valid: &[f32],
         all_valid: bool,
@@ -508,6 +512,8 @@ impl Hy4ForCausalLM {
         let (hc, n) = (self.hy4.hc_count, self.cfg.hidden_size);
         let cols = eng.num_heads();
         let t = valid.len();
+        let total_t = x.shape()[0];
+        let is_full = row_offset == 0 && t == total_t;
         let gathered = match prefetch_tok
             .map(|tok| be.take_prefetched_e4m3_slice(tok, module, row_start, rows.len()))
             .transpose()?
@@ -527,8 +533,30 @@ impl Hy4ForCausalLM {
             (Some(vt), r_masked)
         };
         let kv = be.linear(&r, &ln.engram_kv, p)?; // [T, n*(hc+1)]
-        if let Some(fused) = be.hy4_engram_kv_apply(
+        let (x, applied) = be.hy4_engram_kv_apply_slice_inplace(
             x,
+            row_offset,
+            &kv,
+            &ln.engram_kv_b,
+            &ln.engram_gate,
+            &ln.engram_pre_gamma,
+            &ln.engram_hc_scale,
+            valid_t.as_ref(),
+            hc,
+            ENGRAM_EPS,
+        )?;
+        if applied {
+            return Ok(x);
+        }
+        let x_sub_owned;
+        let x_ref: &TensorHandle = if is_full {
+            &x
+        } else {
+            x_sub_owned = be.slice_rows(&x, row_offset, t)?;
+            &x_sub_owned
+        };
+        if let Some(fused) = be.hy4_engram_kv_apply(
+            x_ref,
             &kv,
             &ln.engram_kv_b,
             &ln.engram_gate,
@@ -538,14 +566,18 @@ impl Hy4ForCausalLM {
             hc,
             ENGRAM_EPS,
         )? {
-            return Ok(fused);
+            return if is_full {
+                Ok(fused)
+            } else {
+                be.copy_rows_into(x, row_offset, &fused)
+            };
         }
         let kv = be.add_bias(&kv, &ln.engram_kv_b)?;
         let (key, value) = be.split_cols(&kv, n * hc)?; // key [T, hc*n], value [T, n]
         drop(kv);
         // gate = sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot)),
         // dot = rms(x) . (egate * rms(key)) / sqrt(n)
-        let xn = be.rmsnorm_groups(x, &ln.engram_gate, hc, ENGRAM_EPS)?;
+        let xn = be.rmsnorm_groups(x_ref, &ln.engram_gate, hc, ENGRAM_EPS)?;
         let keyn = self.norm_streams(be, &key, hc, n)?;
         drop(key);
         let gate = be.ple_gate(&xn, &keyn, hc)?; // [T, hc]
@@ -553,27 +585,38 @@ impl Hy4ForCausalLM {
         drop(keyn);
         let signal = be.rmsnorm(&value, &ln.engram_pre_gamma, ENGRAM_EPS)?; // [T, n]
         drop(value);
-        if let Some(fused) =
-            be.hy4_engram_apply(x, &signal, &gate, &ln.engram_hc_scale, valid_t.as_ref(), hc)?
-        {
-            return Ok(fused);
-        }
-        // the gate is per stream: [T, hc] -> [T*hc, 1] -> [T*hc, n] -> [T, hc*n],
-        // so stream s's gate precedes its n channels (repeat_groups copies rows)
-        let gate_wide = be.reshape(
-            &be.repeat_groups(&be.reshape(&gate, t * hc, 1)?, n)?,
-            t,
-            hc * n,
-        )?;
-        let scale = be.add_bias(&gate_wide, &ln.engram_hc_scale)?; // [T, hc*n]
-        drop(gate_wide);
-        let delta = be.mul(&be.repeat_groups(&signal, hc)?, &scale)?;
-        drop(scale);
-        let delta = match valid_t {
-            Some(ref vt) => be.mul_rows(&delta, vt)?,
-            None => delta,
+        let part = if let Some(fused) = be.hy4_engram_apply(
+            x_ref,
+            &signal,
+            &gate,
+            &ln.engram_hc_scale,
+            valid_t.as_ref(),
+            hc,
+        )? {
+            fused
+        } else {
+            // the gate is per stream: [T, hc] -> [T*hc, 1] -> [T*hc, n] -> [T, hc*n],
+            // so stream s's gate precedes its n channels (repeat_groups copies rows)
+            let gate_wide = be.reshape(
+                &be.repeat_groups(&be.reshape(&gate, t * hc, 1)?, n)?,
+                t,
+                hc * n,
+            )?;
+            let scale = be.add_bias(&gate_wide, &ln.engram_hc_scale)?; // [T, hc*n]
+            drop(gate_wide);
+            let delta = be.mul(&be.repeat_groups(&signal, hc)?, &scale)?;
+            drop(scale);
+            let delta = match valid_t {
+                Some(ref vt) => be.mul_rows(&delta, vt)?,
+                None => delta,
+            };
+            be.add(x_ref, &delta)?
         };
-        be.add(x, &delta)
+        if is_full {
+            Ok(part)
+        } else {
+            be.copy_rows_into(x, row_offset, &part)
+        }
     }
 
     /// Rope on the trailing `rot` of every `head`-wide head in `x` `[T, H*head]`
@@ -642,7 +685,7 @@ impl Hy4ForCausalLM {
         let t = positions.len();
         let attn_sub_chunk = if t <= 1536 { 1536 } else { 1024 };
         if t > attn_sub_chunk {
-            let mut out_parts: Vec<TensorHandle> = Vec::with_capacity(t.div_ceil(attn_sub_chunk));
+            let mut attn_out = be.alloc_uninit_matrix(t, self.cfg.hidden_size)?;
             let mut export_sel = export_sel;
             if let Some((rows, dst_host, dst_dev)) = export_sel.as_mut() {
                 dst_host.clear();
@@ -754,10 +797,10 @@ impl Hy4ForCausalLM {
                         None,
                     )?
                 };
-                out_parts.push(part);
+                attn_out = be.copy_rows_into(attn_out, s0, &part)?;
+                drop(part);
             }
-            let refs: Vec<&TensorHandle> = out_parts.iter().collect();
-            return be.concat_rows(&refs);
+            return Ok(attn_out);
         }
         self.attention_chunk(be, cur, layer, positions, ctx, p, export_sel)
     }
@@ -810,10 +853,8 @@ impl Hy4ForCausalLM {
         // q: low-rank query, per head [nope | rope]
         let qr = be.rmsnorm(qr_raw, &ln.attn_q_a_norm, self.eps())?;
         let longest = ctx.seq_lens.iter().copied().max().unwrap_or(0) as usize;
-        let idx_needs_q = is_idx
-            && longest
-                > (h4.indexer_top_k / h4.indexer_kpool - usize::from(h4.indexer_select_tail))
-                    * h4.indexer_kpool;
+        let keep_pools = h4.indexer_top_k / h4.indexer_kpool - usize::from(h4.indexer_select_tail);
+        let idx_needs_q = is_idx && longest > (keep_pools + 1) * h4.indexer_kpool;
         let (q_raw, pre_iq) = if idx_needs_q {
             let mut qb_pair = be.linears(&qr, &[&ln.attn_q_b, &ln.indexer_attn_q_b], p)?;
             let iq_raw = qb_pair.pop().unwrap();
@@ -1012,7 +1053,7 @@ impl Hy4ForCausalLM {
             self.eps(),
         )?;
         if used_incremental {
-            if longest <= keep_pools * kpool {
+            if longest <= (keep_pools + 1) * kpool {
                 return Ok(IndexerSelection::Dense);
             }
             let heads = h4.indexer_heads;
@@ -1125,7 +1166,7 @@ impl Hy4ForCausalLM {
             )?;
         }
         be.kv_write_rows(cache_prefix, &packed, ctx.slot_mapping)?;
-        if longest <= keep_pools * kpool {
+        if longest <= (keep_pools + 1) * kpool {
             return Ok(IndexerSelection::Dense);
         }
         // query and weights
@@ -1357,17 +1398,20 @@ impl Hy4ForCausalLM {
             // instead of ~648 MiB so GPU0 stays well inside the 2 GiB VRAM reserve.
             if t > 1536 {
                 let sub_chunk = 1024usize;
-                let mut parts: Vec<TensorHandle> = Vec::with_capacity(t.div_ceil(sub_chunk));
+                let mut ffn_out = be.alloc_uninit_matrix(t, self.cfg.hidden_size)?;
                 for s0 in (0..t).step_by(sub_chunk) {
                     let sub_t = (t - s0).min(sub_chunk);
                     let cur_sub = be.slice_rows(cur, s0, sub_t)?;
                     let gu = be.linears(&cur_sub, &[&ln.ffn_gate, &ln.ffn_up], p)?;
                     let act = be.silu_mul(&gu[0], &gu[1])?;
                     drop(gu);
-                    parts.push(be.linear(&act, &ln.ffn_down, p)?);
+                    let part = be.linear(&act, &ln.ffn_down, p)?;
+                    drop(act);
+                    drop(cur_sub);
+                    ffn_out = be.copy_rows_into(ffn_out, s0, &part)?;
+                    drop(part);
                 }
-                let refs: Vec<&TensorHandle> = parts.iter().collect();
-                return Ok((be.concat_rows(&refs)?, None));
+                return Ok((ffn_out, None));
             }
             let gu = be.linears(cur, &[&ln.ffn_gate, &ln.ffn_up], p)?;
             let act = be.silu_mul(&gu[0], &gu[1])?;
@@ -1601,37 +1645,37 @@ impl Hy4ForCausalLM {
                 }
             }
         }
-        let precomputed_engram: Vec<(Vec<u32>, Vec<f32>, bool)> =
-            if let Some(eng) = self.hy4.engram.as_ref() {
-                (0..eng.layers.len())
-                    .map(|m| self.compute_engram_rows(input_ids, ctx, m))
-                    .collect::<Result<Vec<_>>>()?
-            } else {
-                Vec::new()
-            };
-        let prefetch_tok = if !precomputed_engram.is_empty() {
-            let batches: Vec<Vec<u32>> = precomputed_engram
-                .iter()
-                .map(|(r, _, _)| r.clone())
-                .collect();
-            be.prefetch_e4m3_embeddings("per_layer_token_embd", &batches)
-        } else {
-            None
-        };
-        let _engram_prefetch_guard = EngramPrefetchGuard {
-            be,
-            token: prefetch_tok,
-        };
+        // Defer CPU Engram hashing + background E4M3 prefetch until right after
+        // Layer 0 queues onto GPU on decode/small batches (`t <= 64`) whenever
+        // Layer 0 itself has no Engram module (Hy4 uses layers [1, 7, 14, 21]).
+        let defer_engram = self
+            .hy4
+            .engram
+            .as_ref()
+            .is_some_and(|e| t <= 64 && !e.layers.contains(&0));
+        let mut engram_state: Option<(Vec<Vec<u32>>, Vec<f32>, bool)> = None;
+        let mut engram_prefetch_guard = EngramPrefetchGuard { be, token: None };
+        if self.hy4.engram.is_some() && !defer_engram {
+            let (rows_per_mod, valid, all_valid) =
+                self.compute_engram_all_modules(input_ids, ctx)?;
+            engram_prefetch_guard.token =
+                be.prefetch_e4m3_embeddings("per_layer_token_embd", &rows_per_mod);
+            engram_state = Some((rows_per_mod, valid, all_valid));
+        }
         for l in 0..self.cfg.num_layers {
             let ln = &self.layer_names[l];
             if let Some(m) = module_of(l) {
                 let te = std::time::Instant::now();
+                let (ref rows_per_mod, ref valid, all_valid) =
+                    *engram_state.as_ref().expect("engram_state initialized");
                 x = self.engram(
                     be,
-                    &x,
+                    x,
                     input_ids,
-                    &precomputed_engram[m],
-                    prefetch_tok,
+                    &rows_per_mod[m],
+                    valid,
+                    all_valid,
+                    engram_prefetch_guard.token,
                     l,
                     m,
                     p,
@@ -1652,50 +1696,44 @@ impl Hy4ForCausalLM {
                     [scales[l][0], scales[l][1]],
                     p,
                 )?;
-                let export_slot = match (export_rows, &self.hy4.dfly2) {
-                    (Some(rows), Some(dfly)) => dfly
+                let export_slots: Vec<usize> = match (export_rows, &self.hy4.dfly2) {
+                    (Some(_), Some(dfly)) => dfly
                         .target_index_layers
                         .iter()
-                        .position(|&tl| tl == l)
-                        .map(|idx| (rows, idx)),
-                    _ => None,
+                        .enumerate()
+                        .filter_map(|(idx, &tl)| (tl == l).then_some(idx))
+                        .collect(),
+                    _ => Vec::new(),
                 };
-                let attn_out = match export_slot {
-                    Some((rows, idx)) => self.attention(
-                        be,
-                        &attn_in,
-                        l,
-                        positions,
-                        ctx,
-                        p,
-                        Some((
-                            rows,
-                            &mut target_selections[idx],
-                            &mut target_selections_device[idx],
-                        )),
-                    )?,
-                    None => self.attention(be, &attn_in, l, positions, ctx, p, None)?,
-                };
+                let attn_out =
+                    if let (Some(erows), Some(&first_idx)) = (export_rows, export_slots.first()) {
+                        let res = self.attention(
+                            be,
+                            &attn_in,
+                            l,
+                            positions,
+                            ctx,
+                            p,
+                            Some((
+                                erows,
+                                &mut target_selections[first_idx],
+                                &mut target_selections_device[first_idx],
+                            )),
+                        )?;
+                        for &dup_idx in &export_slots[1..] {
+                            target_selections[dup_idx] = target_selections[first_idx].clone();
+                            target_selections_device[dup_idx] =
+                                target_selections_device[first_idx].clone();
+                        }
+                        res
+                    } else {
+                        self.attention(be, &attn_in, l, positions, ctx, p, None)?
+                    };
                 drop(attn_in);
-                x = be.hy4_add_rmsnorm_hc_post(
-                    &attn_out,
-                    None,
-                    &ln.post_attention_norm,
-                    self.eps(),
-                    &x,
-                    &post,
-                    hc,
-                )?;
-            }
-            if prof {
-                attn_us += ta.elapsed().as_micros();
-            }
-            // Bit-exact last-layer prompt-skip: after the final layer's attention
-            // has written KV for all T tokens, FFN + output head are strictly
-            // token-independent, so skip entirely when `rows` is empty or gather
-            // only the emitting `rows` before MoE FFN!
-            if l + 1 == self.cfg.num_layers {
-                if rows.is_empty() {
+                // Bit-exact last-layer prompt-skip: after the final layer's attention
+                // has written KV + indexer pools for all T tokens, post-norm, FFN, and
+                // output head are strictly unused when `rows` is empty.
+                if l + 1 == self.cfg.num_layers && rows.is_empty() {
                     return Ok(VerifyForwardOutput {
                         logits: TensorHandle::matrix(
                             0,
@@ -1709,10 +1747,22 @@ impl Hy4ForCausalLM {
                         greedy_argmax_keys: None,
                     });
                 }
-                if !all_rows {
-                    x = be.gather_rows(&x, rows)?;
-                    gathered_early = true;
-                }
+                x = be.hy4_add_rmsnorm_hc_post_inplace(
+                    &attn_out,
+                    None,
+                    &ln.post_attention_norm,
+                    self.eps(),
+                    x,
+                    &post,
+                    hc,
+                )?;
+            }
+            if prof {
+                attn_us += ta.elapsed().as_micros();
+            }
+            if l + 1 == self.cfg.num_layers && !all_rows {
+                x = be.gather_rows(&x, rows)?;
+                gathered_early = true;
             }
             let tf = std::time::Instant::now();
             {
@@ -1728,18 +1778,25 @@ impl Hy4ForCausalLM {
                 )?;
                 let (ffn_out, ffn_b) = self.ffn(be, &ffn_in, l, p)?;
                 drop(ffn_in);
-                x = be.hy4_add_rmsnorm_hc_post(
+                x = be.hy4_add_rmsnorm_hc_post_inplace(
                     &ffn_out,
                     ffn_b.as_ref(),
                     &ln.post_ffw_norm,
                     self.eps(),
-                    &x,
+                    x,
                     &post,
                     hc,
                 )?;
             }
             if prof {
                 ffn_us += tf.elapsed().as_micros();
+            }
+            if l == 0 && defer_engram && engram_state.is_none() {
+                let (rows_per_mod, valid, all_valid) =
+                    self.compute_engram_all_modules(input_ids, ctx)?;
+                engram_prefetch_guard.token =
+                    be.prefetch_e4m3_embeddings("per_layer_token_embd", &rows_per_mod);
+                engram_state = Some((rows_per_mod, valid, all_valid));
             }
         }
         if rows.is_empty() {

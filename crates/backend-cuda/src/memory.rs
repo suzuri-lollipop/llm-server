@@ -441,11 +441,13 @@ pub(crate) fn size_class(len: usize) -> usize {
     len.max(256).next_power_of_two()
 }
 
-/// Small uploads go through a pinned arena copied asynchronously on the work
-/// stream; a synchronous pageable memcpy would drain the pipeline per call.
+/// Small uploads go through a 4-segment event-fenced pinned ring (`4 x 8 MiB = 32 MiB`)
+/// copied asynchronously on the work stream without draining `g_stream` on wrap.
 pub(crate) const UPLOAD_ASYNC_MAX: usize = 1 << 20;
 pub(crate) const UPLOAD_ASYNC_DIRECT_MAX: usize = 2 << 20;
-pub(crate) const UPLOAD_ARENA_BYTES: usize = 16 << 20;
+const UPLOAD_ARENA_SEGS: usize = 4;
+const UPLOAD_ARENA_SEG_BYTES: usize = 8 << 20;
+pub(crate) const UPLOAD_ARENA_BYTES: usize = UPLOAD_ARENA_SEGS * UPLOAD_ARENA_SEG_BYTES;
 
 pub(crate) fn bytemuck_bytes<T>(v: &[T]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v)) }
@@ -453,10 +455,21 @@ pub(crate) fn bytemuck_bytes<T>(v: &[T]) -> &[u8] {
 
 pub(crate) struct UploadArena {
     pub(crate) ptr: *mut c_void,
-    pub(crate) used: usize,
+    pub(crate) seg: usize,
+    pub(crate) seg_used: usize,
+    pub(crate) seg_events: [*mut c_void; UPLOAD_ARENA_SEGS],
+    pub(crate) seg_pending: [bool; UPLOAD_ARENA_SEGS],
 }
 unsafe impl Send for UploadArena {}
 unsafe impl Sync for UploadArena {}
+
+impl UploadArena {
+    pub(crate) fn reset_after_sync(&mut self) {
+        self.seg = 0;
+        self.seg_used = 0;
+        self.seg_pending = [false; UPLOAD_ARENA_SEGS];
+    }
+}
 
 pub(crate) static UPLOAD_ARENA: Mutex<Option<UploadArena>> = Mutex::new(None);
 
@@ -501,6 +514,22 @@ pub(crate) fn upload_async_with(
         drop(orphan);
         return Ok(b);
     }
+    if byte_len > UPLOAD_ARENA_SEG_BYTES {
+        let mut host = vec![0u8; byte_len];
+        fill(&mut host);
+        let b = DeviceBuffer::alloc(floats)?;
+        check(
+            unsafe {
+                ffi::lk_cuda_memcpy_h2d(
+                    b.as_mut_ptr() as *mut c_void,
+                    host.as_ptr() as *const c_void,
+                    byte_len,
+                )
+            },
+            "upload large fallback",
+        )?;
+        return Ok(b);
+    }
     let mut guard = UPLOAD_ARENA.lock().expect("upload arena");
     if guard.is_none() {
         let mut p: *mut c_void = std::ptr::null_mut();
@@ -508,21 +537,53 @@ pub(crate) fn upload_async_with(
             unsafe { ffi::lk_cuda_pinned_alloc(&mut p, UPLOAD_ARENA_BYTES) },
             "upload pinned",
         )?;
-        *guard = Some(UploadArena { ptr: p, used: 0 });
+        *guard = Some(UploadArena {
+            ptr: p,
+            seg: 0,
+            seg_used: 0,
+            seg_events: [std::ptr::null_mut(); UPLOAD_ARENA_SEGS],
+            seg_pending: [false; UPLOAD_ARENA_SEGS],
+        });
     }
     let arena = guard.as_mut().unwrap();
-    if arena.used + byte_len > UPLOAD_ARENA_BYTES {
-        flush_pending_cpu_moe();
+    if arena.seg_used + byte_len > UPLOAD_ARENA_SEG_BYTES {
+        let cur = arena.seg;
+        if arena.seg_events[cur].is_null() {
+            let mut ev: *mut c_void = std::ptr::null_mut();
+            check(
+                unsafe { ffi::lk_cuda_event_create_notiming(&mut ev) },
+                "upload event create",
+            )?;
+            arena.seg_events[cur] = ev;
+        }
         check(
-            unsafe { ffi::lk_cuda_stream_synchronize() },
-            "upload arena sync",
+            unsafe { ffi::lk_cuda_event_record_main(arena.seg_events[cur]) },
+            "upload event record",
         )?;
-        arena.used = 0;
+        arena.seg_pending[cur] = true;
+
+        let next = (cur + 1) & (UPLOAD_ARENA_SEGS - 1);
+        arena.seg = next;
+        arena.seg_used = 0;
+        if arena.seg_pending[next] {
+            let ev = arena.seg_events[next];
+            let q = unsafe { ffi::lk_cuda_event_query(ev) };
+            if q == 0 {
+                flush_pending_cpu_moe();
+                check(
+                    unsafe { ffi::lk_cuda_event_sync(ev) },
+                    "upload arena seg sync",
+                )?;
+            } else if q < 0 {
+                check(q, "upload arena seg query")?;
+            }
+            arena.seg_pending[next] = false;
+        }
     }
-    let at = arena.used;
+    let at = arena.seg * UPLOAD_ARENA_SEG_BYTES + arena.seg_used;
     let dst = unsafe { std::slice::from_raw_parts_mut((arena.ptr as *mut u8).add(at), byte_len) };
     fill(dst);
-    arena.used = (at + byte_len + 15) & !15;
+    arena.seg_used = (arena.seg_used + byte_len + 15) & !15;
     let b = DeviceBuffer::alloc(floats)?;
     check(
         unsafe {
@@ -566,7 +627,7 @@ impl DeviceBuffer {
             unsafe { ffi::lk_cuda_stream_synchronize() };
             if let Ok(mut g) = UPLOAD_ARENA.lock() {
                 if let Some(a) = g.as_mut() {
-                    a.used = 0;
+                    a.reset_after_sync();
                 }
             }
             let drained: Vec<RawCudaPtr> = origin
@@ -735,7 +796,7 @@ impl DeviceBuffer {
             unsafe { ffi::lk_cuda_stream_synchronize() };
             if let Ok(mut g) = UPLOAD_ARENA.lock() {
                 if let Some(a) = g.as_mut() {
-                    a.used = 0;
+                    a.reset_after_sync();
                 }
             }
             let drained: Vec<RawCudaPtr> = origin

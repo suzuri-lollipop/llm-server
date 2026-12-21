@@ -67,8 +67,14 @@ fn init_basalt_expert_tiers(
 
     let min_reserve_mib = if config.model.deepseek41.is_some() {
         4224usize
-    } else if config.model.hy4.is_some() && config.scheduler.max_prefill_tokens >= 2048 {
-        2048usize
+    } else if config.model.hy4.is_some() {
+        if config.scheduler.max_prefill_tokens > 4096 {
+            1664usize
+        } else if config.scheduler.max_prefill_tokens >= 2048 {
+            1536usize
+        } else {
+            960usize
+        }
     } else {
         960usize
     };

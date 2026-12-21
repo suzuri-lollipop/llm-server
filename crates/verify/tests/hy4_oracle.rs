@@ -486,3 +486,74 @@ fn hy4_vision_and_mrope_cpu_and_cuda_parity() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn hy4_fp8_kv_cpu_matches_cuda() {
+    use engine_core::{KvDtype, QuantType};
+    use std::sync::Arc;
+    use verify::synthetic_hy4::{write_hy4, Hy4Shape};
+
+    let dir = std::env::temp_dir().join(format!("hy4-fp8-kv-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut sh_mla = Hy4Shape::default();
+    sh_mla.kv_lora = 512;
+    sh_mla.rope = 64;
+    sh_mla.key_mla = 192;
+    sh_mla.value_mla = 128;
+    sh_mla.idx_dim = 128;
+
+    let cases = [
+        (
+            "f16_fallback_default",
+            Hy4Shape::default(),
+            "m_default.gguf",
+        ),
+        ("mla_fp8_656b", sh_mla, "m_mla_fp8.gguf"),
+    ];
+
+    let prompt: Vec<u32> = (3..27).collect();
+    let steps = 4usize;
+
+    for (label, sh, fname) in cases {
+        let p = dir.join(fname);
+        write_hy4(&p, &sh, QuantType::F32, 23).unwrap();
+
+        let run = |backend: Arc<dyn engine_core::ComputeBackend>| -> Vec<Vec<f32>> {
+            backend.set_kv_cache_dtype(KvDtype::Fp8).unwrap();
+            let loaded = verify::load_model(&p, backend).unwrap();
+            verify::low_latency_logits(&loaded, &prompt, steps, |c| {
+                c.kv_cache_dtype = "fp8".into();
+                c.scheduler.num_kv_blocks = 64;
+                c.scheduler.context_len = 64 * c.scheduler.block_size;
+            })
+            .unwrap()
+        };
+
+        let cpu_logits = run(verify::cpu_backend());
+        #[cfg(feature = "cuda")]
+        {
+            if let Ok(cuda) = backend_cuda::CudaBackend::new(backend_cuda::CudaOptions::default()) {
+                let cuda_logits = run(Arc::new(cuda));
+                let diff = verify::compare_logits(&cpu_logits, &cuda_logits);
+                eprintln!(
+                    "hy4_fp8_kv_cpu_matches_cuda[{label}]: max |dlogit|={:.3e}, argmax mismatches={}",
+                    diff.max_abs, diff.argmax_mismatches
+                );
+                assert!(
+                    diff.max_abs < 5e-3 && diff.argmax_mismatches == 0,
+                    "Hy4 FP8 KV ({label}) CPU vs CUDA mismatch: max_abs={:.3e}, argmax_mismatches={}",
+                    diff.max_abs,
+                    diff.argmax_mismatches
+                );
+            }
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = label;
+            assert_eq!(cpu_logits.len(), steps);
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

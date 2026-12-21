@@ -826,11 +826,22 @@ impl HostExpertCache {
                 overflow.insert((l, e), (off, blen));
             }
             let aligned = blen.div_ceil(4096) * 4096;
-            let ci = off >> PIN_CHUNK_SHIFT;
-            let chunk_start = ci << PIN_CHUNK_SHIFT;
-            let end_in_chunk = off.saturating_add(aligned).saturating_sub(chunk_start);
-            if end_in_chunk <= PIN_CHUNK && end_in_chunk > chunk_used[ci] {
-                chunk_used[ci] = end_in_chunk;
+            if aligned > 0 {
+                let end_abs = off.saturating_add(aligned);
+                let first_ci = off >> PIN_CHUNK_SHIFT;
+                let last_ci = (end_abs - 1) >> PIN_CHUNK_SHIFT;
+                for (ci, used) in chunk_used
+                    .iter_mut()
+                    .enumerate()
+                    .take(last_ci.min(n_chunks.saturating_sub(1)) + 1)
+                    .skip(first_ci)
+                {
+                    let chunk_start = ci << PIN_CHUNK_SHIFT;
+                    let end_in_chunk = end_abs.saturating_sub(chunk_start).min(PIN_CHUNK);
+                    if end_in_chunk > *used {
+                        *used = end_in_chunk;
+                    }
+                }
             }
         }
         let _ = self.static_arena.set(StaticWarmArena {

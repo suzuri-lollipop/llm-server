@@ -71,6 +71,50 @@ pub fn serve(state: Arc<AppState>, host: &str, port: u16) -> anyhow::Result<()> 
     })
 }
 
+async fn render_and_encode_chat(
+    tokenizer: Arc<llm_tokenizer::Tokenizer>,
+    messages: Vec<serde_json::Value>,
+    tpl_opts: ChatTemplateOptions,
+) -> Result<(Vec<u32>, bool, llm_tokenizer::ChatDialect), (StatusCode, String)> {
+    tokio::task::spawn_blocking(move || {
+        let prompt = tokenizer
+            .apply_chat_template_with_options(&messages, &tpl_opts)
+            .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+        let starts_in_thinking = tokenizer.prompt_opens_thinking(&prompt);
+        let dialect = tokenizer.chat_dialect();
+        let ids = tokenizer
+            .encode(&prompt, tokenizer.add_bos)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        Ok((ids, starts_in_thinking, dialect))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("prompt tokenization task failed: {e}"),
+        )
+    })?
+}
+
+async fn encode_prompt_blocking(
+    tokenizer: Arc<llm_tokenizer::Tokenizer>,
+    prompt: String,
+    add_bos: bool,
+) -> Result<Vec<u32>, (StatusCode, String)> {
+    tokio::task::spawn_blocking(move || {
+        tokenizer
+            .encode(&prompt, add_bos)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("prompt tokenization task failed: {e}"),
+        )
+    })?
+}
+
 async fn health(State(s): State<Arc<AppState>>) -> impl IntoResponse {
     if s.engine.is_alive() {
         (StatusCode::OK, Json(serde_json::json!({ "status": "ok" })))
@@ -1339,23 +1383,16 @@ async fn chat_completions(
         preserved_thinking: None,
         extra_kwargs: req.chat_template_kwargs.clone(),
     };
-    let prompt = match s
-        .tokenizer
-        .apply_chat_template_with_options(&normalized_messages, &tpl_opts)
-    {
-        Ok(p) => p,
-        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    };
-    let starts_in_thinking = s.tokenizer.prompt_opens_thinking(&prompt);
-    let dialect = s.tokenizer.chat_dialect();
     let schemas = effective_tools
         .as_deref()
         .map(extract_tool_schemas)
         .unwrap_or_default();
-    let ids = match s.tokenizer.encode(&prompt, s.tokenizer.add_bos) {
-        Ok(ids) => ids,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
+    let (ids, starts_in_thinking, dialect) =
+        match render_and_encode_chat(Arc::clone(&s.tokenizer), normalized_messages, tpl_opts).await
+        {
+            Ok(v) => v,
+            Err((code, msg)) => return (code, msg).into_response(),
+        };
     let (ids, vision_embeds, prompt_mrope, rope_delta) =
         match prepare_multimodal_prompt(&s, ids, images).await {
             Ok(v) => v,
@@ -1553,9 +1590,9 @@ async fn completions(
         _ => vec![String::new()],
     };
     let prompt = texts.join("");
-    let ids = match s.tokenizer.encode(&prompt, false) {
+    let ids = match encode_prompt_blocking(Arc::clone(&s.tokenizer), prompt, false).await {
         Ok(ids) => ids,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err((code, msg)) => return (code, msg).into_response(),
     };
     if let Err((code, msg)) = validate_prompt_len(&s, ids.len()) {
         return (code, msg).into_response();
@@ -2025,23 +2062,15 @@ async fn anthropic_messages(
         preserved_thinking: None,
         extra_kwargs: None,
     };
-    let prompt = match s
-        .tokenizer
-        .apply_chat_template_with_options(&messages, &tpl_opts)
-    {
-        Ok(p) => p,
-        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
-    };
-    let starts_in_thinking = s.tokenizer.prompt_opens_thinking(&prompt);
-    let dialect = s.tokenizer.chat_dialect();
     let schemas = effective_tools
         .as_deref()
         .map(extract_tool_schemas)
         .unwrap_or_default();
-    let ids = match s.tokenizer.encode(&prompt, s.tokenizer.add_bos) {
-        Ok(ids) => ids,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-    };
+    let (ids, starts_in_thinking, dialect) =
+        match render_and_encode_chat(Arc::clone(&s.tokenizer), messages, tpl_opts).await {
+            Ok(v) => v,
+            Err((code, msg)) => return (code, msg).into_response(),
+        };
     let (ids, vision_embeds, prompt_mrope, rope_delta) =
         match prepare_multimodal_prompt(&s, ids, images).await {
             Ok(v) => v,
